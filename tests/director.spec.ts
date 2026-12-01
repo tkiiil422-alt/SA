@@ -2321,4 +2321,112 @@ describe('director service, tools, high-risk confirmation & wechat bridge', () =
     expect(run.status).toBe('ok')
     expect(ranChannels).toEqual(['qq'])
   })
+
+  it('paginates and slims getSessionDetail tool payloads, and emits text_delta streaming events', async () => {
+    // 1. 验证 callToolModel 在 OpenAI / Anthropic SSE 流式模式下触发 onTextDelta
+    const openaiDeltas: string[] = []
+    const openaiSse = [
+      'data: {"choices":[{"delta":{"content":"你好，"}}]}\n\n',
+      'data: {"choices":[{"delta":{"content":"世界！"}}]}\n\n',
+      'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n',
+      'data: [DONE]\n\n',
+    ].join('')
+    const oaiRes = await callToolModel(
+      { api: 'openai-completions', baseUrl: 'https://api.example.com/v1', apiKey: 'sk-oai' },
+      { model: 'm1', system: 'sys', messages: [{ role: 'user', content: 'hi' }], tools: [], maxTokens: 256 },
+      {
+        timeoutMs: 5000,
+        stream: true,
+        fetch: async () => new Response(openaiSse, { status: 200, headers: { 'content-type': 'text/event-stream' } }),
+        onTextDelta: d => openaiDeltas.push(d),
+      },
+    )
+    expect(oaiRes.ok).toBe(true)
+    expect(oaiRes.text).toBe('你好，世界！')
+    expect(openaiDeltas).toEqual(['你好，', '世界！'])
+
+    const antDeltas: string[] = []
+    const antSse = [
+      'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"第一段"}} \n\n',
+      'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"第二段"}}\n\n',
+      'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+    ].join('')
+    const antRes = await callToolModel(
+      { api: 'anthropic-messages', baseUrl: 'https://api.anthropic.com', apiKey: 'sk-ant' },
+      { model: 'claude', system: 'sys', messages: [{ role: 'user', content: 'hi' }], tools: [], maxTokens: 256 },
+      {
+        timeoutMs: 5000,
+        stream: true,
+        fetch: async () => new Response(antSse, { status: 200, headers: { 'content-type': 'text/event-stream' } }),
+        onTextDelta: d => antDeltas.push(d),
+      },
+    )
+    expect(antRes.ok).toBe(true)
+    expect(antRes.text).toBe('第一段第二段')
+    expect(antDeltas).toEqual(['第一段', '第二段'])
+
+    // 2. 验证 getSessionDetail(limit) 分页与默认 tool 正文裁剪
+    const env = setup()
+    const sess = env.store.getOrCreateSession('web', 'perf_user')
+    const hugeTool = 'A'.repeat(4500)
+    for (let i = 0; i < 8; i += 1) {
+      env.store.addMessage({ sessionId: sess.id, role: 'user', content: `用户消息 ${i}` })
+      env.store.addMessage({
+        sessionId: sess.id,
+        role: 'assistant',
+        content: '',
+        toolCalls: [{ id: `tc_${i}`, name: 'platform_query', arguments: { action: 'host' } }],
+      })
+      env.store.addMessage({ sessionId: sess.id, role: 'tool', toolCallId: `tc_${i}`, toolName: 'platform_query', content: hugeTool })
+      env.store.addMessage({ sessionId: sess.id, role: 'assistant', content: `助手回复 ${i}` })
+    }
+
+    const events: { type: string; step?: number; delta?: string }[] = []
+    const director = new DirectorService({
+      host: env.fake.host,
+      options: env.options,
+      ledger: env.ledger,
+      events: env.events,
+      store: env.store,
+      redact: env.redact,
+      callTool: async (_target, _req, opts) => {
+        opts.onTextDelta?.('正在')
+        opts.onTextDelta?.('流式')
+        opts.onTextDelta?.('输出')
+        return { ok: true, status: 200, latencyMs: 5, text: '正在流式输出', toolCalls: [] }
+      },
+    })
+
+    const slim = director.getSessionDetail(sess.id, { limit: 10 })
+    expect(slim).toBeDefined()
+    expect(slim!.messages).toHaveLength(10)
+    expect(slim!.hasMore).toBe(true)
+    const slimTools = slim!.messages.filter(m => m.role === 'tool')
+    expect(slimTools.length).toBeGreaterThan(0)
+    for (const tm of slimTools) {
+      expect(tm.content.length).toBeLessThan(1800)
+      expect(tm.content).toContain('已省略')
+    }
+
+    const full = director.getSessionDetail(sess.id, { limit: 10, fullTools: true })
+    const fullTools = full!.messages.filter(m => m.role === 'tool')
+    expect(fullTools[0]!.content.length).toBe(4500)
+
+    const chatOut = await director.chat({
+      channel: 'web',
+      userId: 'stream_user',
+      text: '验证实时流式输出',
+      onProgress: ev => {
+        if (ev.type === 'text_delta') events.push({ type: ev.type, step: ev.step, delta: ev.delta })
+        else events.push({ type: ev.type })
+      },
+    })
+    expect(chatOut.reply).toBe('正在流式输出')
+    expect(events.filter(e => e.type === 'text_delta')).toEqual([
+      { type: 'text_delta', step: 1, delta: '正在' },
+      { type: 'text_delta', step: 1, delta: '流式' },
+      { type: 'text_delta', step: 1, delta: '输出' },
+    ])
+    director.close()
+  })
 })

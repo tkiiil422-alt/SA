@@ -55,6 +55,8 @@ export interface ToolModelOptions {
   retryDelayMs?: number
   /** 流式请求在该毫秒数内未收到上游任何响应头即视为连接挂起，中止本次尝试并换新连接重试（默认 45000，传 0 关闭；仅 stream 生效）。 */
   firstByteTimeoutMs?: number
+  /** 流式响应收到文本增量分片时的实时回调。 */
+  onTextDelta?: (delta: string) => void
 }
 
 export interface ToolModelResult {
@@ -267,6 +269,7 @@ function extractAnthropicResponse(json: unknown): { text: string; toolCalls: Too
 async function readToolStream(
   api: ModelTarget['api'],
   response: Response,
+  onTextDelta?: (delta: string) => void,
 ): Promise<{ text: string; toolCalls: ToolCall[]; truncated: boolean; usage?: Usage }> {
   const usage = createSseUsageParser()
   const decoder = new TextDecoder()
@@ -301,7 +304,10 @@ async function readToolStream(
         }
         finish_reason?: unknown
       } | undefined
-      if (typeof first?.delta?.content === 'string') text += first.delta.content
+      if (typeof first?.delta?.content === 'string' && first.delta.content.length > 0) {
+        text += first.delta.content
+        onTextDelta?.(first.delta.content)
+      }
       if (Array.isArray(first?.delta?.tool_calls)) {
         for (const delta of first.delta.tool_calls) {
           const index = typeof delta.index === 'number' ? delta.index : 0
@@ -331,8 +337,9 @@ async function readToolStream(
       } else if (type === 'content_block_delta') {
         const index = typeof event.index === 'number' ? event.index : 0
         const delta = event.delta as { type?: unknown; text?: unknown; partial_json?: unknown } | undefined
-        if (delta?.type === 'text_delta' && typeof delta.text === 'string') {
+        if (delta?.type === 'text_delta' && typeof delta.text === 'string' && delta.text.length > 0) {
           text += delta.text
+          onTextDelta?.(delta.text)
         } else if (delta?.type === 'input_json_delta' && typeof delta.partial_json === 'string') {
           const slot = anthropicBlocks.get(index)
           if (slot) slot.argsRaw += delta.partial_json
@@ -684,7 +691,7 @@ export async function callToolModel(
       })
       if (stallTimer) clearTimeout(stallTimer)
       if (opts.stream === true && response.ok && (response.headers.get('content-type') ?? '').toLowerCase().includes('text/event-stream')) {
-        const streamed = await readToolStream(target.api, response)
+        const streamed = await readToolStream(target.api, response, opts.onTextDelta)
         if (streamed.toolCalls.length === 0) {
           const disguised = detectDisguisedUpstreamError(streamed.text)
           if (disguised) {

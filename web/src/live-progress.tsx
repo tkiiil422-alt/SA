@@ -6,7 +6,7 @@
  * - 活跃 DAG 任务计划（保留全部开工/暂停/恢复/取消/节点批准/局部重试能力）
  * - 最近交付清单
  */
-import { useState } from 'react'
+import { memo, useState } from 'react'
 import { post } from './api'
 import { ago, money } from './hooks'
 import { useLive, useTick, clock, secondsSince, type RunningStep } from './useLive'
@@ -105,7 +105,7 @@ export interface LiveProgressPanelProps {
   compact?: boolean
 }
 
-export function LiveProgressPanel({
+function LiveProgressPanelInner({
   missions,
   onReloadMissions,
   onMissionOp,
@@ -409,3 +409,5 @@ export function LiveProgressPanel({
     </div>
   </div>
 }
+
+export const LiveProgressPanel = memo(LiveProgressPanelInner)

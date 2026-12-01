@@ -118,7 +118,13 @@ export async function handleDirectorRoutes(deps: AdminRouteDeps, { req, res, url
   }
   if (dirSessionMatch !== null && method === 'GET') {
     const sid = decodeSegment(dirSessionMatch[1] ?? '')
-    const detail = sid ? requireDirector(deps).getSessionDetail(sid) : undefined
+    const limitParam = url.searchParams.get('limit')
+    const parsedLimit = limitParam !== null ? Number.parseInt(limitParam, 10) : Number.NaN
+    const fullTools = url.searchParams.get('fullTools') === '1'
+    const detail = sid ? requireDirector(deps).getSessionDetail(sid, {
+      ...(Number.isFinite(parsedLimit) ? { limit: parsedLimit } : {}),
+      ...(fullTools ? { fullTools: true } : {}),
+    }) : undefined
     if (!detail) {
       sendJson(res, 404, { error: 'not_found', message: '找不到这个总控会话。' })
       return true
@@ -145,6 +151,7 @@ export async function handleDirectorRoutes(deps: AdminRouteDeps, { req, res, url
       'x-accel-buffering': 'no',
       connection: 'keep-alive',
     })
+    res.flushHeaders?.()
     const writeEvent = (ev: unknown): void => {
       if (res.writableEnded || res.destroyed) return
       res.write(`event: progress\ndata: ${JSON.stringify(ev)}\n\n`)

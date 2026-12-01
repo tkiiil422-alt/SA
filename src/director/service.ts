@@ -142,6 +142,8 @@ export interface DirectorSessionDetail {
   pendingActions: PendingAction[]
   followups: DirectorFollowup[]
   contextUsage?: DirectorContextUsage
+  /** 是否还有未加载的更早历史消息。 */
+  hasMore?: boolean
 }
 
 export interface DirectorStatus {
@@ -1191,6 +1193,7 @@ export class DirectorService {
           cacheTtl: '5m',
           maxRetries,
           firstByteTimeoutMs,
+          onTextDelta: delta => input.onProgress?.({ type: 'text_delta', step: step + 1, delta }),
         })
 
         this.recordUsage(activeModel.provider, activeModel.model, result.status ?? 0, result.usage, result.latencyMs)
@@ -1236,6 +1239,7 @@ export class DirectorService {
               cacheTtl: '5m',
               maxRetries,
               firstByteTimeoutMs,
+              onTextDelta: delta => input.onProgress?.({ type: 'text_delta', step: step + 1, delta }),
             })
             this.recordUsage(activeModel.provider, activeModel.model, result.status ?? 0, result.usage, result.latencyMs)
           }
@@ -2458,16 +2462,27 @@ export class DirectorService {
     }
   }
 
-  getSessionDetail(sessionId: string): DirectorSessionDetail | undefined {
+  getSessionDetail(sessionId: string, opts: { limit?: number; fullTools?: boolean } = {}): DirectorSessionDetail | undefined {
     const session = this.store.getSession(sessionId)
     if (!session) return undefined
+    const limit = Math.max(10, Math.min(300, Math.floor(opts.limit ?? 80)))
+    const rawMessages = this.store.recentMessages(sessionId, limit + 1)
+    const hasMore = rawMessages.length > limit
+    const sliced = hasMore ? rawMessages.slice(rawMessages.length - limit) : rawMessages
+    const TOOL_DETAIL_PREVIEW_CHARS = 1_600
+    const messages = opts.fullTools === true
+      ? sliced
+      : sliced.map(m => (m.role === 'tool' && m.content.length > TOOL_DETAIL_PREVIEW_CHARS
+        ? { ...m, content: `${m.content.slice(0, TOOL_DETAIL_PREVIEW_CHARS)}\n…（已省略 ${m.content.length - TOOL_DETAIL_PREVIEW_CHARS} 字）` }
+        : m))
     const contextUsage = this.getSessionContextUsage(sessionId)
     return {
       session,
-      messages: this.store.recentMessages(sessionId, 160),
+      messages,
       pendingActions: this.store.listPendingActions(sessionId, false).map(redactPendingAction),
       followups: this.store.listFollowups(sessionId, false),
       ...(contextUsage ? { contextUsage } : {}),
+      ...(hasMore ? { hasMore: true } : {}),
     }
   }
 

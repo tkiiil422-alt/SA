@@ -812,8 +812,12 @@ function Shell({ h, m, k: key, logout, top }: { h: string; m: RegExpExecArray | 
   }
 
   const shellClass = ['shell', isDirector ? 'is-director' : 'is-subpage'].join(' ')
+  const liveValue = useMemo(
+    () => ({ board: live.board, live: live.live, err: live.err, skew: live.skew }),
+    [live.board, live.live, live.err, live.skew],
+  )
 
-  return <LiveContext.Provider value={live}>
+  return <LiveContext.Provider value={liveValue}>
     <div className={shellClass}>
       {/* 移动端极简顶栏（48px，无底部 5 格遮挡栏） */}
       <header className="mbar only-mobile">

@@ -449,6 +449,7 @@ export interface RunnerDescriptor {
 export type DirectorProgressEvent =
   | { type: 'start'; sessionId: string; model?: string }
   | { type: 'thinking'; step: number; message: string }
+  | { type: 'text_delta'; step: number; delta: string }
   | { type: 'tool_start'; step: number; name: string; action?: string; summary: string }
   | { type: 'tool_done'; step: number; name: string; action?: string; ok: boolean; ms: number; summary: string; pendingActionId?: string }
   | { type: 'done'; result: Record<string, unknown> }

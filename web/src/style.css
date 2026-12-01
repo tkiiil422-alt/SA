@@ -929,7 +929,7 @@ main.login {
 .dir__err { margin: 4px 0; }
 
 /* Conversation Turns (Editorial AI Prose + Soft User Capsule) */
-.dir-turn { display: flex; flex-direction: column; gap: 7px; min-width: 0; }
+.dir-turn { display: flex; flex-direction: column; gap: 7px; min-width: 0; content-visibility: auto; contain-intrinsic-size: auto 120px; }
 .dir-turn.is-user { align-items: flex-end; }
 .dir-turn.is-ai { align-items: flex-start; width: 100%; }
 .dir-turn.is-arch, .dir-event.is-arch { opacity: .56; }
@@ -1005,6 +1005,8 @@ main.login {
   border-radius: var(--r1);
   background: color-mix(in srgb, var(--need-bg) 42%, var(--surface));
   border: 1px solid color-mix(in srgb, var(--need) 25%, var(--line));
+  content-visibility: auto;
+  contain-intrinsic-size: auto 96px;
 }
 .dir-event__head { display: flex; justify-content: space-between; align-items: center; font-size: .78rem; font-weight: 600; color: var(--need); margin-bottom: 4px; }
 .dir-event__body { font-size: .86rem; }
@@ -1021,6 +1023,24 @@ main.login {
 .dir-stream__head b { flex: 1; font-size: .86rem; font-weight: 600; color: var(--ink); }
 .dir__pulse { width: 8px; height: 8px; border-radius: 50%; background: var(--run); animation: beat 1.8s var(--ease) infinite; flex: none; }
 .dir-stream__list { margin: 8px 0 0; padding-left: 16px; font-size: .78rem; color: var(--ink2); display: flex; flex-direction: column; gap: 3px; }
+.dir-stream__prose { position: relative; }
+.dir-stream__cursor {
+  display: inline-block;
+  width: 7px;
+  height: 15px;
+  margin-left: 3px;
+  vertical-align: -2px;
+  border-radius: 2px;
+  background: var(--accent, var(--ink));
+  animation: beat 1s var(--ease) infinite;
+}
+.dir-loadmore {
+  align-self: center;
+  margin: 2px auto 6px;
+  padding: 5px 14px;
+  border-radius: 99px;
+  font-size: .78rem;
+}
 
 /* Bulk Message / Session Selection */
 .dir__bulkbar {

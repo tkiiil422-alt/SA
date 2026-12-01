@@ -11,12 +11,12 @@ async function fail(r: Response): Promise<never> {
   if (r.status === 401) window.dispatchEvent(new Event('sa-401'))
   throw new HttpError(r.status, msg)
 }
-export async function get<T = any>(path: string): Promise<T> {
-  const r = await fetch(API(path), { credentials: 'same-origin', headers: { Accept: 'application/json' } })
+export async function get<T = any>(path: string, signal?: AbortSignal): Promise<T> {
+  const r = await fetch(API(path), { credentials: 'same-origin', headers: { Accept: 'application/json' }, ...(signal ? { signal } : {}) })
   if (!r.ok) return fail(r)
   return r.json()
 }
-export async function post(path: string, body: unknown = {}) {
+export async function post<T = any>(path: string, body: unknown = {}): Promise<T> {
   const r = await fetch(API(path), { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json', 'x-sa-request': '1' }, body: JSON.stringify(body) })
   if (!r.ok) return fail(r)
   return r.json().catch(() => ({}))

@@ -5,10 +5,10 @@
  * - 新开对话支持自由选择「网页对话」或「飞书对话」（自动关联/输入飞书 ID 并默认同步推送）
  * - 完整保留：SSE 流式推理与中途停止、会话历史与批量删除、消息批量删除、高危操作审批、自动续接、上下文约束与 DAG 计划审批
  */
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { API, del, get, post } from './api'
 import { usePoll, ago, money } from './hooks'
-import { useLive, useTick } from './useLive'
+import { useLive } from './useLive'
 import { Icon } from './icons'
 import { Empty, Markdown, Sheet, confirmAction, toast, useAction } from './ui'
 import { LiveProgressPanel } from './live-progress'
@@ -131,26 +131,348 @@ const QUICK_CHIPS: { label: string; cmd?: string; fill?: string }[] = [
   { label: 'DAG 拆解', fill: STARTER_CARDS[0]!.prompt },
 ]
 
+interface SessionDetailState {
+  session: SessionItem
+  messages: DirMessage[]
+  pendingActions: PendingAct[]
+  followups?: PendingFollowup[]
+  contextUsage?: DirectorContextUsageView
+  hasMore?: boolean
+}
+
+interface PendingTurn {
+  userText: string
+  createdAt: string
+  streamText: string
+  doneReply?: string
+}
+
+function detailSignature(res: SessionDetailState | null, limit: number): string {
+  if (!res?.session) return ''
+  const msgs = res.messages ?? []
+  const last = msgs.length > 0 ? msgs[msgs.length - 1] : undefined
+  const actSig = (res.pendingActions ?? []).map(a => `${a.id}:${a.status}`).join(',')
+  const fwSig = (res.followups ?? []).map(f => `${f.id}:${f.status}`).join(',')
+  return [
+    res.session.id,
+    res.session.updatedAt,
+    res.session.summary || '',
+    limit,
+    res.hasMore ? 1 : 0,
+    msgs.length,
+    last?.id ?? 0,
+    last?.content.length ?? 0,
+    actSig,
+    fwSig,
+    res.contextUsage?.usedTokens ?? 0,
+  ].join('|')
+}
+
+interface MessageItemProps {
+  m: DirMessage
+  toolResultMap: Map<string, DirMessage>
+  manageMsgs: boolean
+  picked: boolean
+  onTogglePick: (id: number) => void
+  onCopy: (text: string) => void
+}
+
+const MessageItem = memo(function MessageItem({
+  m,
+  toolResultMap,
+  manageMsgs,
+  picked,
+  onTogglePick,
+  onCopy,
+}: MessageItemProps) {
+  let inner: ReactNode
+  let alignRight = false
+
+  if (m.role === 'event') {
+    inner = (
+      <div className={m.archived ? 'dir-event is-arch' : 'dir-event'}>
+        <div className="dir-event__head">
+          <span>平台动态</span>
+          <span className="meta">{ago(m.createdAt)}</span>
+        </div>
+        <div className="dir-event__body"><Markdown text={m.content} /></div>
+      </div>
+    )
+  } else if (m.role === 'user') {
+    alignRight = true
+    inner = (
+      <div className={m.archived ? 'dir-turn is-user is-arch' : 'dir-turn is-user'}>
+        <div className="dir-userbubble">{m.content}</div>
+        <span className="meta dir-turn__time">{ago(m.createdAt)}</span>
+      </div>
+    )
+  } else {
+    const calls = m.toolCalls ?? []
+    inner = (
+      <div className={m.archived ? 'dir-turn is-ai is-arch' : 'dir-turn is-ai'}>
+        {calls.length > 0 && (
+          <details className="dir-trace">
+            <summary>
+              <span className="dir-trace__dot" aria-hidden="true" />
+              <span>已调用 {calls.length} 项工具：{calls.map(c => {
+                const act = typeof c.arguments?.action === 'string' ? c.arguments.action : ''
+                return act ? `${c.name}(${act})` : c.name
+              }).join('、')}</span>
+            </summary>
+            <div className="dir-trace__list">
+              {calls.map(c => {
+                const res = toolResultMap.get(c.id)
+                const ok = res?.meta?.ok !== false
+                return <div key={c.id} className="dir-trace__item">
+                  <div className="dir-trace__head">
+                    <b className="mono">{c.name}{typeof c.arguments?.action === 'string' ? `.${c.arguments.action}` : ''}</b>
+                    <span className="meta mono" data-tone={ok ? 'done' : 'bad'}>
+                      {ok ? '成功' : '失败'}{typeof res?.meta?.ms === 'number' ? ` · ${res.meta.ms}ms` : ''}
+                    </span>
+                  </div>
+                  <pre className="mono">{JSON.stringify(c.arguments ?? {}, null, 2)}</pre>
+                  {res && <pre className="mono dir-trace__out">{res.content.slice(0, 1200)}{res.content.length > 1200 ? '\n…（已折叠）' : ''}</pre>}
+                </div>
+              })}
+            </div>
+          </details>
+        )}
+        {m.content && (
+          <div className="dir-prose">
+            <Markdown text={m.content} />
+          </div>
+        )}
+        <div className="dir-turn__foot">
+          <span className="meta">
+            {ago(m.createdAt)}
+            {typeof m.meta?.model === 'string' && ` · ${m.meta.model}`}
+            {typeof m.meta?.toolsCount === 'number' && m.meta.toolsCount > 0 && ` · ${m.meta.toolsCount} 次工具`}
+          </span>
+          {m.content && !manageMsgs && (
+            <button type="button" className="dir-copy" onClick={() => onCopy(m.content)} title="复制回复">
+              <Icon name="copy" size={13} />复制
+            </button>
+          )}
+        </div>
+      </div>
+    )
+  }
+
+  if (!manageMsgs) return inner
+  return (
+    <div
+      className={['dir__msgpick', alignRight ? 'is-right' : '', picked ? 'is-picked' : ''].filter(Boolean).join(' ')}
+      onClick={() => onTogglePick(m.id)}
+    >
+      <input
+        type="checkbox"
+        className="dir__chk"
+        checked={picked}
+        onChange={() => onTogglePick(m.id)}
+        onClick={e => e.stopPropagation()}
+        aria-label={`选择消息 #${m.id}`}
+      />
+      {inner}
+    </div>
+  )
+}, (prev, next) =>
+  prev.manageMsgs === next.manageMsgs
+  && prev.picked === next.picked
+  && prev.m.id === next.m.id
+  && prev.m.archived === next.m.archived
+  && prev.m.content === next.m.content
+  && (prev.m.toolCalls?.length ?? 0) === (next.m.toolCalls?.length ?? 0)
+  && prev.toolResultMap === next.toolResultMap)
+
+interface DirectorComposerProps {
+  sending: boolean
+  activeChannel?: string
+  readyProjects: { id: string; name: string }[]
+  draftSeed: { id: number; text: string } | null
+  focusNonce: number
+  onSend: (text: string) => Promise<boolean>
+  onStop: () => void
+}
+
+const DirectorComposer = memo(function DirectorComposer({
+  sending,
+  activeChannel,
+  readyProjects,
+  draftSeed,
+  focusNonce,
+  onSend,
+  onStop,
+}: DirectorComposerProps) {
+  const [input, setInput] = useState('')
+  const [ctxOpen, setCtxOpen] = useState(false)
+  const [bindProjectId, setBindProjectId] = useState('')
+  const [bindMode, setBindMode] = useState<ProjectWorkspaceMode>('worktree')
+  const [strategy, setStrategy] = useState<'auto' | 'plan_first' | 'council_first'>('auto')
+  const [requireVerify, setRequireVerify] = useState(true)
+  const textareaRef = useRef<HTMLTextAreaElement>(null)
+
+  useEffect(() => {
+    if (!draftSeed) return
+    setInput(draftSeed.text)
+    const t = setTimeout(() => textareaRef.current?.focus(), 40)
+    return () => clearTimeout(t)
+  }, [draftSeed])
+
+  useEffect(() => {
+    if (focusNonce <= 0) return
+    const t = setTimeout(() => textareaRef.current?.focus(), 60)
+    return () => clearTimeout(t)
+  }, [focusNonce])
+
+  useLayoutEffect(() => {
+    const ta = textareaRef.current
+    if (!ta) return
+    ta.style.height = 'auto'
+    const maxH = window.innerWidth < 900 ? 108 : 152
+    ta.style.height = `${Math.min(maxH, Math.max(44, ta.scrollHeight))}px`
+  }, [input])
+
+  const composeWithContext = (raw: string): string => {
+    if (raw.startsWith('/')) return raw
+    const hints: string[] = []
+    if (bindProjectId) {
+      const proj = readyProjects.find(p => p.id === bindProjectId)
+      hints.push(`目标项目：${proj ? `${proj.name} (${proj.id})` : bindProjectId}，挂载模式：${bindMode}`)
+    }
+    if (strategy === 'plan_first') hints.push('执行策略：请先通过 mission_create(autoStart:false) 生成 DAG 方案供我确认，不要立即启动')
+    if (strategy === 'council_first') hints.push('执行策略：请先发起多角色会商（council_start）敲定方案再实施')
+    if (requireVerify && (bindProjectId || strategy !== 'auto')) {
+      hints.push('验收要求：必须建立任务约定并附带客观验收证据（测试命令/浏览器自检/数据核对）后方可交付')
+    }
+    if (hints.length === 0) return raw
+    return `[需求上下文约束]\n- ${hints.join('\n- ')}\n\n${raw}`
+  }
+
+  const activeContextTags: string[] = []
+  if (bindProjectId) {
+    const pName = readyProjects.find(p => p.id === bindProjectId)?.name || bindProjectId
+    activeContextTags.push(`${pName} · ${bindMode}`)
+  }
+  if (strategy === 'plan_first') activeContextTags.push('先出 DAG 方案')
+  if (strategy === 'council_first') activeContextTags.push('先多角色会商')
+
+  const submit = async (overrideCmd?: string) => {
+    const raw = (overrideCmd ?? input).trim()
+    if (!raw || sending) return
+    const text = overrideCmd ? raw : composeWithContext(raw)
+    if (!overrideCmd) setInput('')
+    const ok = await onSend(text)
+    if (!ok && !overrideCmd) setInput(prev => (prev ? prev : raw))
+  }
+
+  return (
+    <div className="dir-dock">
+      <div className="dir-dock__inner">
+        {ctxOpen && (
+          <div className="dir-ctxpanel">
+            <label className="dir-ctxfield">
+              <span>目标项目</span>
+              <select value={bindProjectId} onChange={e => setBindProjectId(e.target.value)}>
+                <option value="">不限定项目</option>
+                {readyProjects.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
+              </select>
+            </label>
+            {bindProjectId && (
+              <label className="dir-ctxfield">
+                <span>代码模式</span>
+                <select value={bindMode} onChange={e => setBindMode(e.target.value as ProjectWorkspaceMode)}>
+                  <option value="worktree">worktree 隔离分支</option>
+                  <option value="copy">copy 独立副本</option>
+                  <option value="direct">direct 直接改原件</option>
+                </select>
+              </label>
+            )}
+            <label className="dir-ctxfield">
+              <span>执行策略</span>
+              <select value={strategy} onChange={e => setStrategy(e.target.value as any)}>
+                <option value="auto">自动理解并派发</option>
+                <option value="plan_first">先出 DAG 方案确认</option>
+                <option value="council_first">先多角色会商</option>
+              </select>
+            </label>
+            <label className="dir-ctxcheck">
+              <input type="checkbox" checked={requireVerify} onChange={e => setRequireVerify(e.target.checked)} />
+              <span>要求客观证据验收</span>
+            </label>
+          </div>
+        )}
+
+        <div className="dir-box">
+          <textarea
+            ref={textareaRef}
+            rows={1}
+            value={input}
+            onChange={e => setInput(e.target.value)}
+            onKeyDown={e => {
+              if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && input.trim()) {
+                if (window.innerWidth >= 960 || e.ctrlKey || e.metaKey) {
+                  e.preventDefault()
+                  void submit()
+                }
+              }
+            }}
+            placeholder={activeChannel === 'feishu' ? '发消息给总控（将同步推送至飞书）…' : activeChannel === 'qq' ? '发消息给总控（将同步推送至 QQ）…' : '向总控下达目标、拆解计划或干预任务…'}
+          />
+          <div className="dir-box__bar">
+            <div className="dir-box__chips">
+              <button
+                type="button"
+                className={ctxOpen || activeContextTags.length > 0 ? 'dir-chip is-on' : 'dir-chip'}
+                onClick={() => setCtxOpen(v => !v)}
+              >
+                <Icon name="settings" size={13} />
+                <span>约束{activeContextTags.length > 0 ? ` (${activeContextTags.length})` : ''}</span>
+              </button>
+              {activeContextTags.map(tag => <span key={tag} className="dir-ctxtag">{tag}</span>)}
+              {QUICK_CHIPS.map(ch => (
+                <button
+                  key={ch.label}
+                  type="button"
+                  className="dir-chip"
+                  disabled={sending}
+                  onClick={() => ch.cmd ? void submit(ch.cmd) : (setInput(ch.fill || ''), setTimeout(() => textareaRef.current?.focus(), 20))}
+                >
+                  {ch.label}
+                </button>
+              ))}
+            </div>
+            {sending ? (
+              <button type="button" className="dir-send is-stop" onClick={onStop} aria-label="停止推理">
+                <Icon name="x" size={16} />
+              </button>
+            ) : (
+              <button type="button" className="dir-send" disabled={!input.trim()} onClick={() => void submit()} aria-label="发送消息">
+                <Icon name="arrowUp" size={17} stroke={2.1} />
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  )
+})
+
 export function Director() {
-  const sessionsPoll = usePoll<{ status: any; items: SessionItem[]; pendingActions: PendingAct[] }>('api/director/sessions', 4000)
-  const missionsPoll = usePoll<MissionListResponse>('api/missions?limit=12', 4000)
+  const sessionsPoll = usePoll<{ status: any; items: SessionItem[]; pendingActions: PendingAct[] }>('api/director/sessions', 6000)
+  const missionsPoll = usePoll<MissionListResponse>('api/missions?limit=12', 6000)
   const projectsPoll = usePoll<{ items: { id: string; name: string; status: string }[] }>('api/projects', 30000)
   const { board } = useLive()
-  useTick()
 
   const [selectedId, setSelectedId] = useState<string>('')
-  const [detail, setDetail] = useState<{
-    session: SessionItem
-    messages: DirMessage[]
-    pendingActions: PendingAct[]
-    followups?: PendingFollowup[]
-    contextUsage?: DirectorContextUsageView
-  } | null>(null)
+  const [detailLimit, setDetailLimit] = useState(60)
+  const [detail, setDetail] = useState<SessionDetailState | null>(null)
   const [detailErr, setDetailErr] = useState('')
-  const [input, setInput] = useState('')
   const [syncChannel, setSyncChannel] = useState(true)
   const [sending, setSending] = useState(false)
   const [streamEvents, setStreamEvents] = useState<DirectorProgressEvent[]>([])
+  const [pendingTurn, setPendingTurn] = useState<PendingTurn | null>(null)
+  const [draftSeed, setDraftSeed] = useState<{ id: number; text: string } | null>(null)
+  const [focusNonce, setFocusNonce] = useState(0)
 
   // 面板与抽屉开关
   const [showProgress, setShowProgress] = useState(true)
@@ -162,12 +484,7 @@ export function Director() {
   const [feishuTarget, setFeishuTarget] = useState('')
   const [feishuReset, setFeishuReset] = useState(false)
 
-  // 上下文约束与更多操作
-  const [ctxOpen, setCtxOpen] = useState(false)
-  const [bindProjectId, setBindProjectId] = useState('')
-  const [bindMode, setBindMode] = useState<ProjectWorkspaceMode>('worktree')
-  const [strategy, setStrategy] = useState<'auto' | 'plan_first' | 'council_first'>('auto')
-  const [requireVerify, setRequireVerify] = useState(true)
+  // 更多操作与滚动状态
   const [chatMenuOpen, setChatMenuOpen] = useState(false)
   const [showJumpBottom, setShowJumpBottom] = useState(false)
 
@@ -180,11 +497,17 @@ export function Director() {
 
   const { busy, run } = useAction()
   const feedRef = useRef<HTMLDivElement>(null)
-  const textareaRef = useRef<HTMLTextAreaElement>(null)
   const abortRef = useRef<AbortController | null>(null)
+  const detailAbortRef = useRef<AbortController | null>(null)
+  const detailSigRef = useRef('')
+  const detailLimitRef = useRef(60)
+  const sendingRef = useRef(false)
+  const streamTextRef = useRef('')
+  const streamRafRef = useRef<number | null>(null)
   const stickToBottomRef = useRef(true)
   const lastSessionScrolledRef = useRef('')
   const lastMsgIdRef = useRef(0)
+  const seedSeqRef = useRef(0)
 
   const scrollToBottom = (behavior: 'auto' | 'smooth' = 'auto') => {
     const el = feedRef.current
@@ -209,15 +532,19 @@ export function Director() {
   }
 
   const rawItems = sessionsPoll.d?.items ?? []
-  const items = removedSessionIds.length > 0
-    ? rawItems.filter(s => !removedSessionIds.includes(s.id))
-    : rawItems
-  const feishuSessions = items.filter(s => s.channel === 'feishu')
-  const qqSessions = items.filter(s => s.channel === 'qq')
+  const items = useMemo(
+    () => (removedSessionIds.length > 0 ? rawItems.filter(s => !removedSessionIds.includes(s.id)) : rawItems),
+    [rawItems, removedSessionIds],
+  )
+  const feishuSessions = useMemo(() => items.filter(s => s.channel === 'feishu'), [items])
+  const qqSessions = useMemo(() => items.filter(s => s.channel === 'qq'), [items])
   const st = sessionsPoll.d?.status
   const globalPending = sessionsPoll.d?.pendingActions ?? []
   const missions = missionsPoll.d?.items ?? []
-  const readyProjects = (projectsPoll.d?.items ?? []).filter(p => p.status === 'ready')
+  const readyProjects = useMemo(
+    () => (projectsPoll.d?.items ?? []).filter(p => p.status === 'ready').map(p => ({ id: p.id, name: p.name })),
+    [projectsPoll.d],
+  )
 
   const openTickets = board?.open ?? []
   const needCount = openTickets.filter(t => t.needsPerson).length
@@ -245,10 +572,14 @@ export function Director() {
   useEffect(() => {
     if (selectedId && items.length > 0 && !items.some(s => s.id === selectedId)) {
       const next = items.find(s => s.channel === 'web') ?? items[0]!
+      setDetailLimit(60)
+      detailLimitRef.current = 60
+      detailSigRef.current = ''
       setSelectedId(next.id)
       return
     }
     if (selectedId && sessionsPoll.d && items.length === 0) {
+      detailSigRef.current = ''
       setSelectedId('')
       setDetail(null)
       return
@@ -271,30 +602,65 @@ export function Director() {
     setPickedMsgIds([])
   }, [selectedId])
 
-  const loadDetail = async (sid: string) => {
-    if (!sid) { setDetail(null); return }
+  const loadDetail = useCallback(async (sid: string, limit = detailLimitRef.current, force = false) => {
+    if (!sid) {
+      detailAbortRef.current?.abort()
+      detailAbortRef.current = null
+      detailSigRef.current = ''
+      setDetail(null)
+      return
+    }
+    detailAbortRef.current?.abort()
+    const ctl = new AbortController()
+    detailAbortRef.current = ctl
     try {
-      const res = await get<any>(`api/director/sessions/${encodeURIComponent(sid)}`)
-      setDetail(res)
-      setDetailErr('')
+      const res = await get<SessionDetailState>(`api/director/sessions/${encodeURIComponent(sid)}?limit=${limit}`, ctl.signal)
+      if (ctl.signal.aborted) return
+      const nextSig = detailSignature(res, limit)
+      if (force || nextSig !== detailSigRef.current) {
+        detailSigRef.current = nextSig
+        setDetail(res)
+      }
+      setDetailErr(prev => (prev ? '' : prev))
     } catch (e: any) {
+      if (e?.name === 'AbortError' || ctl.signal.aborted) return
       if (e?.status === 404) {
+        detailSigRef.current = ''
         setDetail(null)
         setDetailErr('')
         return
       }
       setDetailErr(e?.message || '读取会话详情失败')
+    } finally {
+      if (detailAbortRef.current === ctl) detailAbortRef.current = null
     }
-  }
+  }, [])
 
   useEffect(() => {
-    if (!selectedId) return
-    void loadDetail(selectedId)
-    const t = setInterval(() => void loadDetail(selectedId), 4000)
-    return () => clearInterval(t)
-  }, [selectedId])
+    if (!selectedId) {
+      detailAbortRef.current?.abort()
+      detailAbortRef.current = null
+      return
+    }
+    detailLimitRef.current = detailLimit
+    void loadDetail(selectedId, detailLimit, false)
+    const t = setInterval(() => {
+      if (!document.hidden && !sendingRef.current) {
+        void loadDetail(selectedId, detailLimitRef.current, false)
+      }
+    }, 8000)
+    return () => {
+      clearInterval(t)
+      detailAbortRef.current?.abort()
+      if (detailAbortRef.current) detailAbortRef.current = null
+    }
+  }, [selectedId, detailLimit, loadDetail])
 
-  useEffect(() => () => { abortRef.current?.abort() }, [])
+  useEffect(() => () => {
+    abortRef.current?.abort()
+    detailAbortRef.current?.abort()
+    if (streamRafRef.current !== null) cancelAnimationFrame(streamRafRef.current)
+  }, [])
 
   // 承接其他页转交的总控指令
   useEffect(() => {
@@ -302,15 +668,14 @@ export function Director() {
       const handoff = sessionStorage.getItem('sa-director-handoff')
       if (handoff && handoff.trim()) {
         sessionStorage.removeItem('sa-director-handoff')
-        setInput(handoff)
-        setTimeout(() => textareaRef.current?.focus(), 60)
+        setDraftSeed({ id: ++seedSeqRef.current, text: handoff })
       }
     } catch { /* ignore */ }
   }, [])
 
   const activeSession = detail?.session ?? items.find(s => s.id === selectedId)
   const messages = detail?.messages ?? []
-  const visibleMessages = messages.filter(m => m.role !== 'tool')
+  const visibleMessages = useMemo(() => messages.filter(m => m.role !== 'tool'), [messages])
   const lastMsgId = visibleMessages.length > 0 ? visibleMessages[visibleMessages.length - 1]!.id : 0
   const detailSessionId = detail?.session?.id ?? ''
 
@@ -323,8 +688,8 @@ export function Director() {
   }, [selectedId])
 
   useLayoutEffect(() => {
-    if (!detailSessionId && !sending) return
-    const isInitial = lastSessionScrolledRef.current !== detailSessionId && visibleMessages.length > 0
+    if (!detailSessionId && !sending && !pendingTurn) return
+    const isInitial = detailSessionId !== '' && lastSessionScrolledRef.current !== detailSessionId && visibleMessages.length > 0
     const hasNew = lastMsgId > lastMsgIdRef.current
 
     if (isInitial) {
@@ -335,14 +700,14 @@ export function Director() {
       return () => cancelAnimationFrame(raf)
     }
 
-    if (hasNew || sending) {
+    if (hasNew || sending || pendingTurn) {
       lastMsgIdRef.current = lastMsgId
-      if (stickToBottomRef.current || sending) {
-        const raf = requestAnimationFrame(() => scrollToBottom(sending ? 'auto' : 'smooth'))
+      if (stickToBottomRef.current || sending || pendingTurn) {
+        const raf = requestAnimationFrame(() => scrollToBottom(sending || pendingTurn ? 'auto' : 'smooth'))
         return () => cancelAnimationFrame(raf)
       }
     }
-  }, [detailSessionId, visibleMessages.length, lastMsgId, sending, streamEvents.length])
+  }, [detailSessionId, visibleMessages.length, lastMsgId, sending, streamEvents.length, pendingTurn])
 
   useEffect(() => {
     const vv = window.visualViewport
@@ -354,42 +719,13 @@ export function Director() {
     return () => vv.removeEventListener('resize', onResize)
   }, [])
 
-  useLayoutEffect(() => {
-    const ta = textareaRef.current
-    if (!ta) return
-    ta.style.height = 'auto'
-    const maxH = window.innerWidth < 900 ? 108 : 152
-    ta.style.height = `${Math.min(maxH, Math.max(44, ta.scrollHeight))}px`
-  }, [input])
-
-  const toolResultMap = new Map<string, DirMessage>()
-  for (const m of messages) {
-    if (m.role === 'tool' && m.toolCallId) toolResultMap.set(m.toolCallId, m)
-  }
-
-  const composeWithContext = (raw: string): string => {
-    if (raw.startsWith('/')) return raw
-    const hints: string[] = []
-    if (bindProjectId) {
-      const proj = readyProjects.find(p => p.id === bindProjectId)
-      hints.push(`目标项目：${proj ? `${proj.name} (${proj.id})` : bindProjectId}，挂载模式：${bindMode}`)
+  const toolResultMap = useMemo(() => {
+    const map = new Map<string, DirMessage>()
+    for (const m of messages) {
+      if (m.role === 'tool' && m.toolCallId) map.set(m.toolCallId, m)
     }
-    if (strategy === 'plan_first') hints.push('执行策略：请先通过 mission_create(autoStart:false) 生成 DAG 方案供我确认，不要立即启动')
-    if (strategy === 'council_first') hints.push('执行策略：请先发起多角色会商（council_start）敲定方案再实施')
-    if (requireVerify && (bindProjectId || strategy !== 'auto')) {
-      hints.push('验收要求：必须建立任务约定并附带客观验收证据（测试命令/浏览器自检/数据核对）后方可交付')
-    }
-    if (hints.length === 0) return raw
-    return `[需求上下文约束]\n- ${hints.join('\n- ')}\n\n${raw}`
-  }
-
-  const activeContextTags: string[] = []
-  if (bindProjectId) {
-    const pName = readyProjects.find(p => p.id === bindProjectId)?.name || bindProjectId
-    activeContextTags.push(`${pName} · ${bindMode}`)
-  }
-  if (strategy === 'plan_first') activeContextTags.push('先出 DAG 方案')
-  if (strategy === 'council_first') activeContextTags.push('先多角色会商')
+    return map
+  }, [messages])
 
   const openNewChatModal = () => {
     setNewChatChannel('web')
@@ -418,14 +754,17 @@ export function Director() {
       }
       const res = await post<{ ok: boolean; session: SessionItem }>('api/director/sessions', body)
       if (res?.session?.id) {
+        setDetailLimit(60)
+        detailLimitRef.current = 60
+        detailSigRef.current = ''
         setSelectedId(res.session.id)
         if (newChatChannel === 'feishu' || newChatChannel === 'qq') setSyncChannel(true)
-        await loadDetail(res.session.id)
+        await loadDetail(res.session.id, 60, true)
       }
       setNewChatOpen(false)
       setSessionsOpen(false)
       sessionsPoll.reload()
-      setTimeout(() => textareaRef.current?.focus(), 60)
+      setFocusNonce(n => n + 1)
     }, newChatChannel === 'feishu'
       ? '已开启飞书总控对话（回复将自动同步飞书）'
       : newChatChannel === 'qq'
@@ -433,31 +772,44 @@ export function Director() {
         : '已开启全新网页对话')
   }
 
-  const stopSending = () => {
+  const stopSending = useCallback(() => {
     abortRef.current?.abort()
     abortRef.current = null
+    if (streamRafRef.current !== null) {
+      cancelAnimationFrame(streamRafRef.current)
+      streamRafRef.current = null
+    }
+    sendingRef.current = false
     setSending(false)
     setStreamEvents([])
+    setPendingTurn(null)
     toast('已中止当前推理')
-  }
+  }, [])
 
-  const sendMessage = async (overrideText?: string) => {
-    const raw = (overrideText ?? input).trim()
-    if (!raw || sending) return
-    const text = overrideText ? raw : composeWithContext(raw)
+  const sendMessage = useCallback(async (text: string): Promise<boolean> => {
+    const clean = text.trim()
+    if (!clean || sendingRef.current) return false
+    detailAbortRef.current?.abort()
+    detailAbortRef.current = null
+    sendingRef.current = true
     setSending(true)
     setStreamEvents([])
+    streamTextRef.current = ''
+    if (streamRafRef.current !== null) {
+      cancelAnimationFrame(streamRafRef.current)
+      streamRafRef.current = null
+    }
+    setPendingTurn({ userText: clean, createdAt: new Date().toISOString(), streamText: '' })
     setChatMenuOpen(false)
     setMobileProgressOpen(false)
     stickToBottomRef.current = true
-    if (!overrideText) setInput('')
     requestAnimationFrame(() => scrollToBottom('auto'))
 
     const targetChannel = activeSession?.channel ?? 'web'
     const targetUserId = activeSession?.userId ?? 'console'
     const imChannel = targetChannel === 'wechat' || targetChannel === 'feishu' || targetChannel === 'qq'
     const payload = {
-      text,
+      text: clean,
       channel: targetChannel,
       userId: targetUserId,
       deliverToWechat: imChannel ? syncChannel : false,
@@ -465,6 +817,40 @@ export function Director() {
 
     const ctl = new AbortController()
     abortRef.current = ctl
+
+    const processChunk = (chunk: string): any => {
+      const dataLine = chunk.split(/\r?\n/).find(l => l.startsWith('data:'))
+      if (!dataLine) return undefined
+      let ev: DirectorProgressEvent
+      try {
+        ev = JSON.parse(dataLine.slice(5).trim()) as DirectorProgressEvent
+      } catch {
+        return undefined
+      }
+      if (ev.type === 'done') return ev.result
+      if (ev.type === 'error') throw new Error(ev.message)
+      if (ev.type === 'text_delta') {
+        streamTextRef.current += ev.delta
+        if (streamRafRef.current === null) {
+          streamRafRef.current = requestAnimationFrame(() => {
+            streamRafRef.current = null
+            const nextText = streamTextRef.current
+            setPendingTurn(prev => (prev ? { ...prev, streamText: nextText } : prev))
+          })
+        }
+        return undefined
+      }
+      if (ev.type === 'thinking' && streamTextRef.current) {
+        streamTextRef.current = ''
+        if (streamRafRef.current !== null) {
+          cancelAnimationFrame(streamRafRef.current)
+          streamRafRef.current = null
+        }
+        setPendingTurn(prev => (prev && prev.streamText ? { ...prev, streamText: '' } : prev))
+      }
+      setStreamEvents(prev => [...prev.slice(-14), ev])
+      return undefined
+    }
 
     try {
       let finalResult: any = null
@@ -489,23 +875,29 @@ export function Director() {
           const { done, value } = await reader.read()
           if (done) break
           buf += decoder.decode(value, { stream: true })
-          const chunks = buf.split('\n\n')
+          const chunks = buf.split(/\r?\n\r?\n/)
           buf = chunks.pop() ?? ''
           for (const chunk of chunks) {
-            const dataLine = chunk.split('\n').find(l => l.startsWith('data:'))
-            if (!dataLine) continue
-            try {
-              const ev = JSON.parse(dataLine.slice(5).trim()) as DirectorProgressEvent
-              if (ev.type === 'done') finalResult = ev.result
-              else if (ev.type === 'error') throw new Error(ev.message)
-              else setStreamEvents(prev => [...prev.slice(-14), ev])
-            } catch (parseErr) {
-              if (parseErr instanceof Error && parseErr.message && !parseErr.message.includes('JSON')) throw parseErr
-            }
+            const doneRes = processChunk(chunk)
+            if (doneRes) finalResult = doneRes
           }
+        }
+        buf += decoder.decode()
+        if (buf.trim()) {
+          const doneRes = processChunk(buf)
+          if (doneRes) finalResult = doneRes
         }
       } else {
         finalResult = await post('api/director/chat', payload)
+      }
+
+      if (streamRafRef.current !== null) {
+        cancelAnimationFrame(streamRafRef.current)
+        streamRafRef.current = null
+      }
+      const replyText = typeof finalResult?.reply === 'string' ? finalResult.reply : streamTextRef.current
+      if (replyText) {
+        setPendingTurn(prev => (prev ? { ...prev, streamText: replyText, doneReply: replyText } : prev))
       }
 
       if (imChannel && syncChannel && finalResult) {
@@ -514,47 +906,60 @@ export function Director() {
         else if (finalResult.wechatDelivered === false) toast(`回复已生成，但推送${label}失败：${finalResult.wechatError || '未知错误'}`, true)
       }
       if (finalResult?.sessionId) {
-        setSelectedId(finalResult.sessionId)
-        await loadDetail(finalResult.sessionId)
+        const sid = String(finalResult.sessionId)
+        await loadDetail(sid, detailLimitRef.current, true)
+        setSelectedId(sid)
       }
       sessionsPoll.reload()
       missionsPoll.reload()
-      requestAnimationFrame(() => scrollToBottom('smooth'))
+      requestAnimationFrame(() => scrollToBottom('auto'))
+      return true
     } catch (e: any) {
-      if (e?.name !== 'AbortError') {
-        toast(e?.message || '发送失败', true)
-        if (!overrideText) setInput(raw)
-      }
+      if (e?.name === 'AbortError') return true
+      toast(e?.message || '发送失败', true)
+      return false
     } finally {
       if (abortRef.current === ctl) abortRef.current = null
+      if (streamRafRef.current !== null) {
+        cancelAnimationFrame(streamRafRef.current)
+        streamRafRef.current = null
+      }
+      sendingRef.current = false
       setSending(false)
       setStreamEvents([])
+      setPendingTurn(null)
     }
-  }
+  }, [activeSession?.channel, activeSession?.userId, syncChannel, loadDetail, sessionsPoll.reload, missionsPoll.reload])
 
   const pickSession = (id: string) => {
+    if (id !== selectedId) {
+      setDetailLimit(60)
+      detailLimitRef.current = 60
+      detailSigRef.current = ''
+      setDetailErr('')
+    }
     setSelectedId(id)
     setSessionsOpen(false)
   }
 
-  const fillInput = (text: string) => {
-    setInput(text)
+  const fillInput = useCallback((text: string) => {
+    setDraftSeed({ id: ++seedSeqRef.current, text })
     setMobileProgressOpen(false)
-    setTimeout(() => textareaRef.current?.focus(), 40)
-  }
+  }, [])
 
-  const copyText = (text: string) => {
+  const copyText = useCallback((text: string) => {
     navigator.clipboard?.writeText(text).then(
       () => toast('已复制到剪贴板'),
       () => toast('当前环境无法自动复制', true),
     )
-  }
+  }, [])
 
   const resetCurrent = async () => {
     if (!selectedId) return
     if (!await confirmAction('清空当前会话的短期记忆？历史审计记录会保留，仅重新开始对话上下文。', { title: '清空上下文', okLabel: '确认清空' })) return
     await run(() => post(`api/director/sessions/${encodeURIComponent(selectedId)}/reset`, {}), '已清空当前对话上下文', () => {
-      void loadDetail(selectedId)
+      detailSigRef.current = ''
+      void loadDetail(selectedId, detailLimitRef.current, true)
       sessionsPoll.reload()
     })
   }
@@ -579,6 +984,7 @@ export function Director() {
     }, undefined, () => {
       setRemovedSessionIds(prev => [...new Set([...prev, ...toDelete])])
       if (selectedId && toDelete.includes(selectedId)) {
+        detailSigRef.current = ''
         setSelectedId('')
         setDetail(null)
       }
@@ -595,6 +1001,7 @@ export function Director() {
     const targetId = selectedId
     await run(() => del(`api/director/sessions/${encodeURIComponent(targetId)}`), '已删除当前对话', () => {
       setRemovedSessionIds(prev => [...new Set([...prev, targetId])])
+      detailSigRef.current = ''
       setSelectedId('')
       setDetail(null)
       setPickedSessions(prev => prev.filter(x => x !== targetId))
@@ -602,9 +1009,11 @@ export function Director() {
     })
   }
 
-  const toggleMsgPick = (id: number) => {
+  const toggleMsgPick = useCallback((id: number) => {
     setPickedMsgIds(prev => prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id])
-  }
+  }, [])
+
+  const pickedMsgSet = useMemo(() => new Set(pickedMsgIds), [pickedMsgIds])
 
   const toggleAllMsgs = () => {
     if (pickedMsgIds.length === visibleMessages.length) setPickedMsgIds([])
@@ -623,7 +1032,7 @@ export function Director() {
     }, undefined, () => {
       setPickedMsgIds([])
       setManageMsgs(false)
-      void loadDetail(targetSessionId)
+      void loadDetail(targetSessionId, detailLimitRef.current, true)
       sessionsPoll.reload()
     })
   }
@@ -633,7 +1042,7 @@ export function Director() {
     toast(r?.message || (decision === 'approve' ? '已批准执行' : '已拒绝'), !r?.ok)
   }, undefined, () => {
     sessionsPoll.reload()
-    if (selectedId) void loadDetail(selectedId)
+    if (selectedId) void loadDetail(selectedId, detailLimitRef.current, true)
   })
 
   const cancelFollowup = (id: string) => run(async () => {
@@ -641,7 +1050,7 @@ export function Director() {
     toast(`已取消自动续接 #${id}`)
   }, undefined, () => {
     sessionsPoll.reload()
-    if (selectedId) void loadDetail(selectedId)
+    if (selectedId) void loadDetail(selectedId, detailLimitRef.current, true)
   })
 
   const missionOp = (m: MissionRecord, op: 'start' | 'pause' | 'resume' | 'cancel') =>
@@ -901,9 +1310,23 @@ export function Director() {
               </div>
             )}
 
+            {detail?.hasMore && (
+              detailLimit < 300 ? (
+                <button
+                  type="button"
+                  className="ghost small dir-loadmore"
+                  onClick={() => setDetailLimit(prev => (prev < 140 ? 140 : prev < 240 ? 240 : 300))}
+                >
+                  加载更早消息（当前展示最近 {visibleMessages.length} 条）
+                </button>
+              ) : (
+                <span className="meta dir-loadmore">更早消息已归档，当前展示最近 300 条</span>
+              )
+            )}
+
             {detailErr && <p className="warn dir__err">{detailErr}</p>}
 
-            {visibleMessages.length === 0 && !sending && (
+            {visibleMessages.length === 0 && !sending && !pendingTurn && (
               <div className="dir-hero">
                 <div className="dir-hero__head">
                   <h1>有什么可以帮你？</h1>
@@ -928,122 +1351,56 @@ export function Director() {
               </div>
             )}
 
-            {visibleMessages.map(m => {
-              const picked = pickedMsgIds.includes(m.id)
-              const wrapMsg = (node: ReactNode, alignRight = false) => {
-                if (!manageMsgs) return node
-                return <div
-                  key={m.id}
-                  className={['dir__msgpick', alignRight ? 'is-right' : '', picked ? 'is-picked' : ''].filter(Boolean).join(' ')}
-                  onClick={() => toggleMsgPick(m.id)}
-                >
-                  <input
-                    type="checkbox"
-                    className="dir__chk"
-                    checked={picked}
-                    onChange={() => toggleMsgPick(m.id)}
-                    onClick={e => e.stopPropagation()}
-                    aria-label={`选择消息 #${m.id}`}
-                  />
-                  {node}
+            {visibleMessages.map(m => (
+              <MessageItem
+                key={m.id}
+                m={m}
+                toolResultMap={toolResultMap}
+                manageMsgs={manageMsgs}
+                picked={pickedMsgSet.has(m.id)}
+                onTogglePick={toggleMsgPick}
+                onCopy={copyText}
+              />
+            ))}
+
+            {pendingTurn && (
+              <>
+                <div className="dir-turn is-user">
+                  <div className="dir-userbubble">{pendingTurn.userText}</div>
+                  <span className="meta dir-turn__time">{pendingTurn.doneReply !== undefined ? '刚刚' : '发送中…'}</span>
                 </div>
-              }
-
-              if (m.role === 'event') {
-                return wrapMsg(
-                  <div key={m.id} className={m.archived ? 'dir-event is-arch' : 'dir-event'}>
-                    <div className="dir-event__head">
-                      <span>平台动态</span>
-                      <span className="meta">{ago(m.createdAt)}</span>
-                    </div>
-                    <div className="dir-event__body"><Markdown text={m.content} /></div>
-                  </div>,
-                )
-              }
-
-              if (m.role === 'user') {
-                return wrapMsg(
-                  <div key={m.id} className={m.archived ? 'dir-turn is-user is-arch' : 'dir-turn is-user'}>
-                    <div className="dir-userbubble">{m.content}</div>
-                    <span className="meta dir-turn__time">{ago(m.createdAt)}</span>
-                  </div>,
-                  true,
-                )
-              }
-
-              const calls = m.toolCalls ?? []
-              return wrapMsg(
-                <div key={m.id} className={m.archived ? 'dir-turn is-ai is-arch' : 'dir-turn is-ai'}>
-                  {calls.length > 0 && (
-                    <details className="dir-trace">
-                      <summary>
-                        <span className="dir-trace__dot" aria-hidden="true" />
-                        <span>已调用 {calls.length} 项工具：{calls.map(c => {
-                          const act = typeof c.arguments?.action === 'string' ? c.arguments.action : ''
-                          return act ? `${c.name}(${act})` : c.name
-                        }).join('、')}</span>
-                      </summary>
-                      <div className="dir-trace__list">
-                        {calls.map(c => {
-                          const res = toolResultMap.get(c.id)
-                          const ok = res?.meta?.ok !== false
-                          return <div key={c.id} className="dir-trace__item">
-                            <div className="dir-trace__head">
-                              <b className="mono">{c.name}{typeof c.arguments?.action === 'string' ? `.${c.arguments.action}` : ''}</b>
-                              <span className="meta mono" data-tone={ok ? 'done' : 'bad'}>
-                                {ok ? '成功' : '失败'}{typeof res?.meta?.ms === 'number' ? ` · ${res.meta.ms}ms` : ''}
-                              </span>
-                            </div>
-                            <pre className="mono">{JSON.stringify(c.arguments ?? {}, null, 2)}</pre>
-                            {res && <pre className="mono dir-trace__out">{res.content.slice(0, 1200)}{res.content.length > 1200 ? '\n…（已折叠）' : ''}</pre>}
-                          </div>
-                        })}
+                {(sending || pendingTurn.doneReply !== undefined || pendingTurn.streamText) && (
+                  <div className="dir-turn is-ai">
+                    {(pendingTurn.doneReply !== undefined || pendingTurn.streamText) && (
+                      <div className="dir-prose dir-stream__prose">
+                        <Markdown text={pendingTurn.doneReply ?? pendingTurn.streamText} />
+                        {sending && pendingTurn.doneReply === undefined && <span className="dir-stream__cursor" aria-hidden="true" />}
                       </div>
-                    </details>
-                  )}
-                  {m.content && (
-                    <div className="dir-prose">
-                      <Markdown text={m.content} />
-                    </div>
-                  )}
-                  <div className="dir-turn__foot">
-                    <span className="meta">
-                      {ago(m.createdAt)}
-                      {typeof m.meta?.model === 'string' && ` · ${m.meta.model}`}
-                      {typeof m.meta?.toolsCount === 'number' && m.meta.toolsCount > 0 && ` · ${m.meta.toolsCount} 次工具`}
-                    </span>
-                    {m.content && !manageMsgs && (
-                      <button type="button" className="dir-copy" onClick={() => copyText(m.content)} title="复制回复">
-                        <Icon name="copy" size={13} />复制
-                      </button>
+                    )}
+                    {sending && pendingTurn.doneReply === undefined && (
+                      <div className="dir-stream">
+                        <div className="dir-stream__head">
+                          <span className="dir__pulse" aria-hidden="true" />
+                          <b>{pendingTurn.streamText ? '正在流式生成回复…' : '总控正在推理与调度…'}</b>
+                          <button type="button" className="ghost small danger" onClick={stopSending}>停止</button>
+                        </div>
+                        {streamEvents.length > 0 && (
+                          <ul className="dir-stream__list mono">
+                            {streamEvents.map((ev, i) => (
+                              <li key={i}>
+                                {ev.type === 'start' && `已连接模型 ${ev.model || ''}`}
+                                {ev.type === 'thinking' && `第 ${ev.step} 轮 · ${ev.message}`}
+                                {ev.type === 'tool_start' && `调用 ${ev.name}${ev.action ? `(${ev.action})` : ''}…`}
+                                {ev.type === 'tool_done' && `${ev.ok ? '✓' : '✗'} ${ev.name}${ev.action ? `(${ev.action})` : ''} (${ev.ms}ms) ${ev.summary}`}
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
                     )}
                   </div>
-                </div>,
-              )
-            })}
-
-            {sending && (
-              <div className="dir-turn is-ai">
-                <div className="dir-stream">
-                  <div className="dir-stream__head">
-                    <span className="dir__pulse" aria-hidden="true" />
-                    <b>总控正在推理与调度…</b>
-                    <button type="button" className="ghost small danger" onClick={stopSending}>停止</button>
-                  </div>
-                  {streamEvents.length > 0 && (
-                    <ul className="dir-stream__list mono">
-                      {streamEvents.map((ev, i) => (
-                        <li key={i}>
-                          {ev.type === 'start' && `已连接模型 ${ev.model || ''}`}
-                          {ev.type === 'thinking' && `第 ${ev.step} 轮 · ${ev.message}`}
-                          {ev.type === 'tool_start' && `调用 ${ev.name}${ev.action ? `(${ev.action})` : ''}…`}
-                          {ev.type === 'tool_done' && `${ev.ok ? '✓' : '✗'} ${ev.name}${ev.action ? `(${ev.action})` : ''} (${ev.ms}ms) ${ev.summary}`}
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-                </div>
-              </div>
+                )}
+              </>
             )}
           </div>
         </div>
@@ -1055,95 +1412,16 @@ export function Director() {
         )}
       </div>
 
-      {/* 底部雕塑悬浮输入框 */}
-      <div className="dir-dock">
-        <div className="dir-dock__inner">
-          {ctxOpen && (
-            <div className="dir-ctxpanel">
-              <label className="dir-ctxfield">
-                <span>目标项目</span>
-                <select value={bindProjectId} onChange={e => setBindProjectId(e.target.value)}>
-                  <option value="">不限定项目</option>
-                  {readyProjects.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
-                </select>
-              </label>
-              {bindProjectId && (
-                <label className="dir-ctxfield">
-                  <span>代码模式</span>
-                  <select value={bindMode} onChange={e => setBindMode(e.target.value as ProjectWorkspaceMode)}>
-                    <option value="worktree">worktree 隔离分支</option>
-                    <option value="copy">copy 独立副本</option>
-                    <option value="direct">direct 直接改原件</option>
-                  </select>
-                </label>
-              )}
-              <label className="dir-ctxfield">
-                <span>执行策略</span>
-                <select value={strategy} onChange={e => setStrategy(e.target.value as any)}>
-                  <option value="auto">自动理解并派发</option>
-                  <option value="plan_first">先出 DAG 方案确认</option>
-                  <option value="council_first">先多角色会商</option>
-                </select>
-              </label>
-              <label className="dir-ctxcheck">
-                <input type="checkbox" checked={requireVerify} onChange={e => setRequireVerify(e.target.checked)} />
-                <span>要求客观证据验收</span>
-              </label>
-            </div>
-          )}
-
-          <div className="dir-box">
-            <textarea
-              ref={textareaRef}
-              rows={1}
-              value={input}
-              onChange={e => setInput(e.target.value)}
-              onKeyDown={e => {
-                if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && input.trim()) {
-                  if (window.innerWidth >= 960 || e.ctrlKey || e.metaKey) {
-                    e.preventDefault()
-                    void sendMessage()
-                  }
-                }
-              }}
-              placeholder={activeSession?.channel === 'feishu' ? '发消息给总控（将同步推送至飞书）…' : '向总控下达目标、拆解计划或干预任务…'}
-            />
-            <div className="dir-box__bar">
-              <div className="dir-box__chips">
-                <button
-                  type="button"
-                  className={ctxOpen || activeContextTags.length > 0 ? 'dir-chip is-on' : 'dir-chip'}
-                  onClick={() => setCtxOpen(v => !v)}
-                >
-                  <Icon name="settings" size={13} />
-                  <span>约束{activeContextTags.length > 0 ? ` (${activeContextTags.length})` : ''}</span>
-                </button>
-                {activeContextTags.map(tag => <span key={tag} className="dir-ctxtag">{tag}</span>)}
-                {QUICK_CHIPS.map(ch => (
-                  <button
-                    key={ch.label}
-                    type="button"
-                    className="dir-chip"
-                    disabled={sending}
-                    onClick={() => ch.cmd ? void sendMessage(ch.cmd) : fillInput(ch.fill || '')}
-                  >
-                    {ch.label}
-                  </button>
-                ))}
-              </div>
-              {sending ? (
-                <button type="button" className="dir-send is-stop" onClick={stopSending} aria-label="停止推理">
-                  <Icon name="x" size={16} />
-                </button>
-              ) : (
-                <button type="button" className="dir-send" disabled={!input.trim()} onClick={() => void sendMessage()} aria-label="发送消息">
-                  <Icon name="arrowUp" size={17} stroke={2.1} />
-                </button>
-              )}
-            </div>
-          </div>
-        </div>
-      </div>
+      {/* 底部雕塑悬浮输入框（独立 memo 组件，避免敲字重渲染历史消息） */}
+      <DirectorComposer
+        sending={sending}
+        activeChannel={activeSession?.channel}
+        readyProjects={readyProjects}
+        draftSeed={draftSeed}
+        focusNonce={focusNonce}
+        onSend={sendMessage}
+        onStop={stopSending}
+      />
     </section>
 
     {/* PC 端右侧实时任务执行与进度面板 */}

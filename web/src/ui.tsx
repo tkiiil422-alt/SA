@@ -1,4 +1,4 @@
-import { Component, Fragment, useEffect, useState, type ReactNode } from 'react'
+import { Component, Fragment, memo, useEffect, useMemo, useState, type ReactNode } from 'react'
 
 /** Shared UI primitives: toast, modal confirm/prompt, busy-guarded actions, sheets, safe Markdown, theme & media hooks. */
 let pushToast: (text: string, bad?: boolean) => void = () => {}
@@ -243,77 +243,80 @@ function renderInline(line: string): ReactNode[] {
   return out
 }
 
-export function Markdown({ text }: { text: string }) {
-  const lines = String(text || '').replace(/\r\n/g, '\n').split('\n')
-  const nodes: ReactNode[] = []
-  let i = 0
-  let k = 0
-  while (i < lines.length) {
-    const line = lines[i]!
-    if (line.trimStart().startsWith('```')) {
-      const lang = line.trim().slice(3).trim()
-      const buf: string[] = []
+export const Markdown = memo(function Markdown({ text }: { text: string }) {
+  const nodes = useMemo(() => {
+    const lines = String(text || '').replace(/\r\n/g, '\n').split('\n')
+    const out: ReactNode[] = []
+    let i = 0
+    let k = 0
+    while (i < lines.length) {
+      const line = lines[i]!
+      if (line.trimStart().startsWith('```')) {
+        const lang = line.trim().slice(3).trim()
+        const buf: string[] = []
+        i += 1
+        while (i < lines.length && !lines[i]!.trimStart().startsWith('```')) { buf.push(lines[i]!); i += 1 }
+        i += 1
+        const code = buf.join('\n')
+        out.push(<div className="md__code" key={k++}>
+          <div className="md__codebar"><span>{lang || 'code'}</span>
+            <button type="button" className="ghost small" onClick={() => navigator.clipboard?.writeText(code).then(() => toast('已复制代码'), () => toast('复制失败', true))}>复制</button>
+          </div>
+          <pre>{code}</pre>
+        </div>)
+        continue
+      }
+      if (!line.trim()) { i += 1; continue }
+      const heading = /^(#{1,4})\s+(.+)$/.exec(line)
+      if (heading) {
+        const lv = heading[1]!.length
+        const content = renderInline(heading[2]!)
+        out.push(lv === 1 ? <h2 key={k++}>{content}</h2> : lv === 2 ? <h3 key={k++}>{content}</h3> : <h4 key={k++}>{content}</h4>)
+        i += 1
+        continue
+      }
+      if (line.trimStart().startsWith('>')) {
+        const q: string[] = []
+        while (i < lines.length && lines[i]!.trimStart().startsWith('>')) {
+          q.push(lines[i]!.replace(/^\s*>\s?/, ''))
+          i += 1
+        }
+        out.push(<blockquote key={k++}>{q.map((l, idx) => <Fragment key={idx}>{idx > 0 && <br />}{renderInline(l)}</Fragment>)}</blockquote>)
+        continue
+      }
+      if (/^\s*[-*]\s+/.test(line)) {
+        const items: string[] = []
+        while (i < lines.length && /^\s*[-*]\s+/.test(lines[i]!)) { items.push(lines[i]!.replace(/^\s*[-*]\s+/, '')); i += 1 }
+        out.push(<ul key={k++}>{items.map((it, idx) => <li key={idx}>{renderInline(it)}</li>)}</ul>)
+        continue
+      }
+      if (/^\s*\d+\.\s+/.test(line)) {
+        const items: string[] = []
+        while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i]!)) { items.push(lines[i]!.replace(/^\s*\d+\.\s+/, '')); i += 1 }
+        out.push(<ol key={k++}>{items.map((it, idx) => <li key={idx}>{renderInline(it)}</li>)}</ol>)
+        continue
+      }
+      if (line.includes('|') && i + 1 < lines.length && /^\s*\|?[\s:-]+\|/.test(lines[i + 1]!)) {
+        const splitRow = (r: string) => r.trim().replace(/^\||\|$/g, '').split('|').map(c => c.trim())
+        const head = splitRow(line)
+        i += 2
+        const body: string[][] = []
+        while (i < lines.length && lines[i]!.includes('|') && lines[i]!.trim() !== '') { body.push(splitRow(lines[i]!)); i += 1 }
+        out.push(<div className="md__tblwrap" key={k++}><table>
+          <thead><tr>{head.map((c, idx) => <th key={idx}>{renderInline(c)}</th>)}</tr></thead>
+          <tbody>{body.map((row, ri) => <tr key={ri}>{row.map((c, ci) => <td key={ci}>{renderInline(c)}</td>)}</tr>)}</tbody>
+        </table></div>)
+        continue
+      }
+      const para: string[] = [line]
       i += 1
-      while (i < lines.length && !lines[i]!.trimStart().startsWith('```')) { buf.push(lines[i]!); i += 1 }
-      i += 1
-      const code = buf.join('\n')
-      nodes.push(<div className="md__code" key={k++}>
-        <div className="md__codebar"><span>{lang || 'code'}</span>
-          <button type="button" className="ghost small" onClick={() => navigator.clipboard?.writeText(code).then(() => toast('已复制代码'), () => toast('复制失败', true))}>复制</button>
-        </div>
-        <pre>{code}</pre>
-      </div>)
-      continue
-    }
-    if (!line.trim()) { i += 1; continue }
-    const heading = /^(#{1,4})\s+(.+)$/.exec(line)
-    if (heading) {
-      const lv = heading[1]!.length
-      const content = renderInline(heading[2]!)
-      nodes.push(lv === 1 ? <h2 key={k++}>{content}</h2> : lv === 2 ? <h3 key={k++}>{content}</h3> : <h4 key={k++}>{content}</h4>)
-      i += 1
-      continue
-    }
-    if (line.trimStart().startsWith('>')) {
-      const q: string[] = []
-      while (i < lines.length && lines[i]!.trimStart().startsWith('>')) {
-        q.push(lines[i]!.replace(/^\s*>\s?/, ''))
+      while (i < lines.length && lines[i]!.trim() !== '' && !/^(#{1,4}\s|```|\s*[-*]\s|\s*\d+\.\s|\s*>)/.test(lines[i]!)) {
+        para.push(lines[i]!)
         i += 1
       }
-      nodes.push(<blockquote key={k++}>{q.map((l, idx) => <Fragment key={idx}>{idx > 0 && <br />}{renderInline(l)}</Fragment>)}</blockquote>)
-      continue
+      out.push(<p key={k++}>{para.map((l, idx) => <Fragment key={idx}>{idx > 0 && <br />}{renderInline(l)}</Fragment>)}</p>)
     }
-    if (/^\s*[-*]\s+/.test(line)) {
-      const items: string[] = []
-      while (i < lines.length && /^\s*[-*]\s+/.test(lines[i]!)) { items.push(lines[i]!.replace(/^\s*[-*]\s+/, '')); i += 1 }
-      nodes.push(<ul key={k++}>{items.map((it, idx) => <li key={idx}>{renderInline(it)}</li>)}</ul>)
-      continue
-    }
-    if (/^\s*\d+\.\s+/.test(line)) {
-      const items: string[] = []
-      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i]!)) { items.push(lines[i]!.replace(/^\s*\d+\.\s+/, '')); i += 1 }
-      nodes.push(<ol key={k++}>{items.map((it, idx) => <li key={idx}>{renderInline(it)}</li>)}</ol>)
-      continue
-    }
-    if (line.includes('|') && i + 1 < lines.length && /^\s*\|?[\s:-]+\|/.test(lines[i + 1]!)) {
-      const splitRow = (r: string) => r.trim().replace(/^\||\|$/g, '').split('|').map(c => c.trim())
-      const head = splitRow(line)
-      i += 2
-      const body: string[][] = []
-      while (i < lines.length && lines[i]!.includes('|') && lines[i]!.trim() !== '') { body.push(splitRow(lines[i]!)); i += 1 }
-      nodes.push(<div className="md__tblwrap" key={k++}><table>
-        <thead><tr>{head.map((c, idx) => <th key={idx}>{renderInline(c)}</th>)}</tr></thead>
-        <tbody>{body.map((row, ri) => <tr key={ri}>{row.map((c, ci) => <td key={ci}>{renderInline(c)}</td>)}</tr>)}</tbody>
-      </table></div>)
-      continue
-    }
-    const para: string[] = [line]
-    i += 1
-    while (i < lines.length && lines[i]!.trim() !== '' && !/^(#{1,4}\s|```|\s*[-*]\s|\s*\d+\.\s|\s*>)/.test(lines[i]!)) {
-      para.push(lines[i]!)
-      i += 1
-    }
-    nodes.push(<p key={k++}>{para.map((l, idx) => <Fragment key={idx}>{idx > 0 && <br />}{renderInline(l)}</Fragment>)}</p>)
-  }
+    return out
+  }, [text])
   return <div className="md">{nodes}</div>
-}
+})
