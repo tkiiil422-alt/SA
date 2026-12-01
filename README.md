@@ -1,5 +1,7 @@
 # SuperAgent
 
+![SuperAgent 项目横幅](./docs/images/banner.png)
+
 自托管（Self-Hosted）的多模型 AI Agent 运行时与全平台控制台：将任务执行放进受限 Podman 容器沙箱，由统一网关、账本与 MCP 协议管控模型调用与工具权限，并提供面向日常运维、软件研发、安全审计与内容创作的全链路控制平面。
 
 > 领域内核（`src/core/`）、策略/准入/限额、文本工具及核心内核测试源自 MIT 开源原型 [dsh-superagent-prototype](https://github.com/deepseek-ai/dsh-superagent-prototype)（commit `8c32a9d`）。完整署名与许可证文本见 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)。
@@ -8,8 +10,12 @@
 
 ## 核心能力
 
+![SuperAgent 六大核心能力](./docs/images/features.png)
+
 ### 1. 总控 AI 助手（Director）
-- **多端统一入口**：接入**飞书**（Webhook / 长连接 WebSocket）、**微信**（个人微信 iLink 扫码 / 企业微信 / 公众号 / Webhook 桥接）与**控制台 Web 对话**。
+- **多端统一入口**：接入**飞书**（Webhook / 长连接 WebSocket）、**微信**（个人微信 iLink 扫码 / 企业微信 / 公众号 / Webhook 桥接）、**QQ**（官方机器人 / C2C 会话）与**控制台 Web 对话 / CLI**。
+- **任务路由预分析**：收到新需求先做代码级预分析，自动判断**续做旧工单 / 分叉承接 / 新建工单 / 先问清楚**；低风险自动执行，拿不准时通过卡片按钮让用户确认。
+- **原工单续做与承接**：续接时不再重发旧需求，直接读取 Pi 历史会话并在同修改时间下按文件名倒序稳定选取最新会话（适配 Pi 1.7.0）。
 - **全平台控制台与宿主机掌管**：支持查询全部运行指标、管理任务工单、调用各子系统，以及修改**全部 17 个平台配置分区**（模型服务商/模型清单/API Key/路由、总控模型与重试次数、并发与资源、预算、受理策略、通道凭据、联网搜索、协作与会商角色、小说/目标/预览/项目限制、SSH 全局策略等）。
 - **宿主机运维（Host Ops）**：支持主机资源巡检、systemd 服务日志与状态查看、Podman 容器/镜像维护及受控主机命令执行（自动屏蔽敏感凭据路径）。
 - **自动续接（Follow-ups）**：派单或发起会商时支持 `onComplete` 触发器，任务结束后自动唤醒总控推进部署、验收或下一步动作。
@@ -36,7 +42,17 @@
 ### 6. 安全与防御工作台、密钥库与多渠道接入
 - **防御工作台（`#/defense`）与渗透工作台（`#/pentest`）**：提供纯防御视角的应用安全代码审查/基线核查/加固闭环（含 6 套防御 Playbook），以及内部红队扫描工作台，支持一键推送邮件报告。
 - **密钥保险库（Vault）与 SSH 管理**：凭据加密存储于宿主端，工单仅在明确授权后按需注入，不接触宿主机明文密钥。
-- **多通道与扩展引擎**：集成飞书、微信、IMAP/SMTP 邮件、GitHub PR 联动，以及长篇小说写作引擎与番茄发布（`fanqie`）。
+- **多通道与扩展引擎**：集成飞书、微信、QQ（官方机器人）、IMAP/SMTP 邮件、GitHub PR 联动，以及长篇小说写作引擎与番茄发布（`fanqie`）。
+
+---
+
+## 架构总览
+
+![SuperAgent 架构总览](./docs/images/architecture.png)
+
+系统自上而下分为五层：**多渠道接入 → 总控与编排 → 能力子系统 → 执行与隔离 → 基础设施**。消息从飞书 / 微信 / QQ / 邮件 / Web / CLI 进入总控，由 Director 完成路由预分析、工单编排与安全闸门；模型调用统一走网关与账本，业务能力以可插拔子系统提供；每个工单最终在独立受限的 rootless Podman 容器中由 Pi 执行器完成，并通过 MCP 受控访问工具。SQLite 持久化、Vault 密钥库与预算熔断构成底层治理基础。
+
+图片源文件位于 [`docs/images/src/`](./docs/images/src/)，可用 headless Chrome 重新截图生成。
 
 ---
 
@@ -51,7 +67,7 @@ superagent/
 │   ├── control/        # 守护进程本地控制面
 │   ├── core/           # 工单状态机与领域内核
 │   ├── council/        # 多角色会商服务
-│   ├── director/       # 总控 AI 助手（对话、工具路由、配置补丁、主机运维、自动续接）
+│   ├── director/       # 总控 AI 助手（对话、任务路由预分析、配置补丁、主机运维、自动续接）
 │   ├── effects/        # 副作用队列与持久化调度
 │   ├── eval/           # 评测运行器
 │   ├── executor/       # Pi RPC 执行器、协作扩展、Pi 版本与开发环境镜像管理
@@ -72,7 +88,7 @@ superagent/
 │   ├── scheduler/      # Cron / Watch 定时调度器
 │   ├── shared/         # 前后端共享 API 类型定义
 │   ├── skills/         # 技能 SOP 库
-│   ├── sources/        # 飞书 / 微信 / 邮件 / GitHub 消息源接入
+│   ├── sources/        # 飞书 / 微信 / QQ / 邮件 / GitHub 消息源接入
 │   ├── ssh/            # SSH 连接配置与主机指纹扫描
 │   ├── store/          # SQLite 持久化层
 │   ├── web/            # 联网搜索与网页抓取服务

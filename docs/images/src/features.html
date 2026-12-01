@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<style>
+  * { box-sizing:border-box; }
+  html, body { margin:0; width:1600px; height:1180px; overflow:hidden; }
+  body {
+    font-family:"Microsoft YaHei","PingFang SC","Segoe UI",sans-serif; color:#e8eefc;
+    background:
+      radial-gradient(700px 420px at 88% 0%, rgba(139,92,246,.16), transparent 60%),
+      radial-gradient(700px 420px at 0% 100%, rgba(14,165,233,.14), transparent 60%),
+      linear-gradient(155deg,#070b18,#0a1229 70%,#0a1530);
+    padding:44px 60px 40px;
+  }
+  .head { text-align:center; margin-bottom:30px; }
+  .head .kicker { font-size:14px; letter-spacing:6px; color:#7dd3fc; font-weight:700; }
+  .head h1 { margin:10px 0 8px; font-size:44px; font-weight:800;
+    background:linear-gradient(90deg,#fff,#9ad9ff 50%,#c4b5fd); -webkit-background-clip:text; background-clip:text; color:transparent; }
+  .head p { margin:0; color:#8fa5cc; font-size:16px; }
+  .grid { display:grid; grid-template-columns:repeat(3,1fr); gap:24px; }
+  .card {
+    height:456px; border-radius:18px; padding:30px 30px 26px; position:relative; overflow:hidden;
+    background:linear-gradient(165deg,rgba(255,255,255,.075),rgba(255,255,255,.02));
+    border:1px solid rgba(160,195,255,.15);
+  }
+  .card::after { content:""; position:absolute; width:260px; height:260px; right:-90px; top:-110px; border-radius:50%; background:var(--accent); filter:blur(70px); opacity:.16; }
+  .num { position:absolute; right:26px; top:18px; font-size:62px; font-weight:800; color:rgba(255,255,255,.045); }
+  .icon { width:62px; height:62px; border-radius:15px; display:flex; align-items:center; justify-content:center;
+    font-size:30px; color:var(--accent); background:rgba(255,255,255,.06); border:1px solid var(--accent); margin-bottom:22px; }
+  h2 { font-size:24px; margin:0 0 6px; font-weight:800; }
+  .en { font-size:12px; letter-spacing:2px; color:var(--accent); font-weight:700; margin-bottom:18px; }
+  ul { list-style:none; padding:0; margin:0; }
+  li { font-size:16px; color:#b9c9e6; margin:13px 0; padding-left:22px; position:relative; line-height:1.45; }
+  li::before { content:""; position:absolute; left:0; top:8px; width:7px; height:7px; border-radius:2px; background:var(--accent); }
+  li b { color:#eaf2ff; font-weight:700; }
+  .foot { text-align:center; color:#6f85ad; font-size:13px; margin-top:26px; letter-spacing:1px; }
+</style>
+</head>
+<body>
+  <div class="head">
+    <div class="kicker">WHAT IT CAN DO</div>
+    <h1>六大核心能力</h1>
+    <p>从多端接入到受限执行，从长期记忆到安全治理，一套运行时覆盖完整链路</p>
+  </div>
+  <div class="grid">
+    <div class="card" style="--accent:#22d3ee">
+      <div class="num">01</div>
+      <div class="icon">✦</div><div class="en">DIRECTOR</div><h2>总控 AI 助手</h2>
+      <ul>
+        <li><b>多端统一入口</b>：飞书 / 微信 / QQ / Web / CLI</li>
+        <li><b>任务路由预分析</b>：续做、分叉、新建或先问</li>
+        <li><b>工单承接</b>：原工单续接不重发旧需求</li>
+        <li><b>L3 安全闸门</b>：写操作二次确认与递归脱敏</li>
+        <li><b>自动续接</b>：onComplete 唤醒下一步动作</li>
+      </ul>
+    </div>
+    <div class="card" style="--accent:#a78bfa">
+      <div class="num">02</div>
+      <div class="icon">▤</div><div class="en">EXECUTOR / SANDBOX</div><h2>容器沙箱与执行器</h2>
+      <ul>
+        <li><b>rootless Podman</b>：每工单只读独立容器</li>
+        <li><b>pasta 网络</b>：仅放通网关与 MCP 端口</li>
+        <li><b>Pi 1.7 会话</b>：历史读取与稳定续接</li>
+        <li><b>DevEnv 镜像</b>：浏览器 / 数据库 / 调试工具</li>
+        <li><b>实时预览</b>：令牌化端口代理</li>
+      </ul>
+    </div>
+    <div class="card" style="--accent:#60a5fa">
+      <div class="num">03</div>
+      <div class="icon">▣</div><div class="en">GATEWAY / COLLAB</div><h2>多模型网关与协作</h2>
+      <ul>
+        <li><b>双协议兼容</b>：openai-completions / anthropic</li>
+        <li><b>自动发现</b>：远端模型拉取与连通性测通</li>
+        <li><b>缓存与预算</b>：命中统计、熔断与备援降级</li>
+        <li><b>多角色协作</b>：Collab 子代理与会商 Council</li>
+        <li><b>智能选模</b>：任务前分析自动匹配模型</li>
+      </ul>
+    </div>
+    <div class="card" style="--accent:#34d399">
+      <div class="num">04</div>
+      <div class="icon">◇</div><div class="en">PROJECTS / GOAL</div><h2>项目库与目标验收</h2>
+      <ul>
+        <li><b>项目导入</b>：目录与分片压缩包上传</li>
+        <li><b>双模式</b>：沙箱副本 / 直改原件+快照回滚</li>
+        <li><b>worktree 隔离</b>与 AGENTS.md 规范注入</li>
+        <li><b>目标验收</b>：Goal / Missions / Eval 循环</li>
+        <li><b>护栏</b>：最大轮次、预算与时长约束</li>
+      </ul>
+    </div>
+    <div class="card" style="--accent:#fbbf24">
+      <div class="num">05</div>
+      <div class="icon">◷</div><div class="en">MEMORY / SCHEDULER</div><h2>记忆、技能与调度</h2>
+      <ul>
+        <li><b>三层记忆</b>：偏好、项目知识与任务复盘</li>
+        <li><b>技能库</b>：可复用 SOP 与插件注册表</li>
+        <li><b>Cron 定时</b>派单与总控主动巡检</li>
+        <li><b>零 Token HTTP</b>监控</li>
+        <li><b>上下文配额</b>按模型窗口 80% 自动对齐</li>
+      </ul>
+    </div>
+    <div class="card" style="--accent:#f472b6">
+      <div class="num">06</div>
+      <div class="icon">◈</div><div class="en">SECURITY / CHANNELS</div><h2>安全工作台与多渠道</h2>
+      <ul>
+        <li><b>防御 / 渗透工作台</b>：Playbook 与红队扫描</li>
+        <li><b>Vault 与 SSH</b>：凭据加密、按需注入</li>
+        <li><b>多通道</b>：飞书 / 微信 / QQ / 邮件 / GitHub PR</li>
+        <li><b>小说引擎</b>：长篇流水线与番茄发布</li>
+        <li><b>一键报告</b>：邮件推送安全评估结果</li>
+      </ul>
+    </div>
+  </div>
+  <div class="foot">SUPERAGENT · SELF-HOSTED AI AGENT RUNTIME & FULL-PLATFORM CONTROL PLANE</div>
+</body>
+</html>
