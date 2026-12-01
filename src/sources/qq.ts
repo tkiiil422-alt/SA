@@ -206,9 +206,22 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
   res.end(text)
 }
 
-function looksLikeRichUnsupported(status: number, bodyText: string): boolean {
+function looksLikeRichPermissionDenied(status: number, bodyText: string): boolean {
   if (status >= 500) return false
-  return /not allowed|keyboard|markdown|template|304057|40054005|11292|50040|无权限|不支持/i.test(bodyText)
+  return /304057|40054005|11292|50040|not allowed|no permission|无权限|未开通|不支持/i.test(bodyText)
+}
+
+function looksLikeRichPayloadError(status: number, bodyText: string): boolean {
+  if (status < 400 || status >= 500) return false
+  return /markdown|keyboard|template|param|invalid|length|content|format|参数|过长|不合法/i.test(bodyText)
+}
+
+function sanitizeQqMarkdownContent(raw: string, maxLen = 1800): string {
+  return raw
+    .replace(/<([^>\n]{1,40})>/g, '‹$1›')
+    .replace(/[<>]/g, '')
+    .trim()
+    .slice(0, maxLen)
 }
 
 export class QqSource {
@@ -796,7 +809,9 @@ export class QqSource {
         const richPayload: Record<string, unknown> = {}
         if (input.markdown) {
           richPayload.msg_type = 2
-          richPayload.markdown = input.markdown
+          richPayload.markdown = typeof input.markdown.content === 'string'
+            ? { ...input.markdown, content: sanitizeQqMarkdownContent(input.markdown.content, 1800) }
+            : input.markdown
         } else if (cfg.markdownTemplateId) {
           richPayload.msg_type = 2
           richPayload.markdown = {
@@ -805,7 +820,7 @@ export class QqSource {
           }
         } else {
           richPayload.msg_type = 2
-          richPayload.markdown = { content: formatTextForQq(input.text, { markdownMode: true }).slice(0, 2000) }
+          richPayload.markdown = { content: sanitizeQqMarkdownContent(formatTextForQq(input.text, { markdownMode: true }), 1800) }
         }
         if (input.keyboard) {
           richPayload.keyboard = cfg.keyboardTemplateId
@@ -816,14 +831,42 @@ export class QqSource {
           richPayload[passive.kind] = passive.id
           richPayload.msg_seq = passive.seq
         }
-        const okRich = await this.postMessageWithRetry(cfg, path, richPayload, true)
-        if (okRich === 'sent') {
+        let richRes = await this.postMessageWithRetry(cfg, path, richPayload, true)
+        if (richRes.status === 'sent') {
           this.sentCount += 1
           continue
         }
-        // 高阶按钮/Markdown 权限未开通：记下冷却并立刻自动补发优化排版纯文本
-        this.richDisabledUntilMs = Date.now() + RICH_FALLBACK_COOLDOWN_MS
-        this.emit({ kind: 'qq.fallback', level: 'info', text: 'QQ 自定义按钮/Markdown 未获授权，已自动切换纯文本优化排版下发' })
+        // 格式/长度校验失败时：先用极简安全 Markdown + 原按钮重试一次，避免因特殊符号导致按钮白白丢失；
+        // 且绝不因此触发全局 10 分钟按钮冷却期。
+        if (richRes.status === 'payload_fallback' && input.keyboard && !cfg.markdownTemplateId) {
+          const retryPassive = this.nextPassiveRef(targetKey)
+          const safeContent = sanitizeQqMarkdownContent(partText, 1200) || '请点击下方按钮操作'
+          const retryPayload: Record<string, unknown> = {
+            msg_type: 2,
+            markdown: { content: safeContent },
+            keyboard: cfg.keyboardTemplateId ? { id: cfg.keyboardTemplateId, ...input.keyboard } : input.keyboard,
+            ...(retryPassive ? { [retryPassive.kind]: retryPassive.id, msg_seq: retryPassive.seq } : {}),
+          }
+          richRes = await this.postMessageWithRetry(cfg, path, retryPayload, true)
+          if (richRes.status === 'sent') {
+            this.sentCount += 1
+            continue
+          }
+        }
+        if (richRes.status === 'perm_fallback') {
+          this.richDisabledUntilMs = Date.now() + RICH_FALLBACK_COOLDOWN_MS
+          this.emit({
+            kind: 'qq.fallback',
+            level: 'info',
+            text: `QQ 自定义按钮/Markdown 未获授权，已自动切换纯文本优化排版下发（${richRes.detail}）`,
+          })
+        } else {
+          this.emit({
+            kind: 'qq.fallback',
+            level: 'warn',
+            text: `QQ 富文本消息格式校验失败，本条已降级纯文本（${richRes.detail}）`,
+          })
+        }
         const fallbackPassive = this.nextPassiveRef(targetKey)
         const plainPayload: Record<string, unknown> = {
           msg_type: 0,
@@ -850,7 +893,7 @@ export class QqSource {
     path: string,
     payload: Record<string, unknown>,
     allowRichFallback: boolean,
-  ): Promise<'sent' | 'fallback'> {
+  ): Promise<{ status: 'sent' } | { status: 'perm_fallback'; detail: string } | { status: 'payload_fallback'; detail: string }> {
     const url = `${resolveApiBase(cfg)}${path}`
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const token = await this.getAccessToken(attempt > 0)
@@ -862,13 +905,17 @@ export class QqSource {
         },
         body: JSON.stringify(payload),
       })
-      if (res.ok) return 'sent'
+      if (res.ok) return { status: 'sent' }
       const txt = await res.text().catch(() => '')
       if (res.status === 401 && attempt === 0) continue
-      if (allowRichFallback && looksLikeRichUnsupported(res.status, txt)) {
-        return 'fallback'
+      const detail = scrub(txt.slice(0, 180), cfg, token)
+      if (allowRichFallback && looksLikeRichPermissionDenied(res.status, txt)) {
+        return { status: 'perm_fallback', detail }
       }
-      throw new Error(`发送 QQ 消息失败（HTTP ${res.status}）：${scrub(txt.slice(0, 200), cfg, token)}`)
+      if (allowRichFallback && looksLikeRichPayloadError(res.status, txt)) {
+        return { status: 'payload_fallback', detail }
+      }
+      throw new Error(`发送 QQ 消息失败（HTTP ${res.status}）：${detail}`)
     }
     throw new Error('发送 QQ 消息鉴权失败')
   }

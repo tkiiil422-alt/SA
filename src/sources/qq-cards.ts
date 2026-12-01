@@ -335,7 +335,7 @@ export function extractQqChoiceButtons(replyText: string): { label: string; text
 
   const allLines = text.split(/\r?\n/)
   const tailLines = allLines.slice(-8).join('\n')
-  const tailHasQuestion = /(?:请回复|请选择|请拍板|请确认下一步|请决定|选哪|怎么处理|是否需要[^。\n]*[？?]|[？?]\s*$)/.test(tailLines)
+  const tailHasQuestion = /(?:请回复|请选择|请拍板|请确认下一步|请决定|选哪|怎么处理|确认下|走哪|哪条|哪个方案|哪种方案|选定后|倾向|打算怎么|需要我怎么|是否需要[^。\n]*[？?]|[？?]\s*$)/.test(tailLines)
   // 定时巡检报告或明确说明"无需回复/干预"的状态汇报，若末尾没有真实二选一提问，绝不强行生成交互按钮
   if (/无需.{0,8}(?:回复|确认|干预|操作|处理)|(?:无需|不必|不用)你(?:确认|回复|拍板)/.test(tailLines) && !tailHasQuestion) {
     return []
@@ -344,21 +344,25 @@ export function extractQqChoiceButtons(replyText: string): { label: string; text
     return []
   }
 
-  // 1. 优先识别末尾提示行里的「动作A」「动作B」并列候选（如：请回复「确认」或「取消」 / 可选择「继续重试」/「先停掉」）
-  const tailHasChoiceHint = /(?:(?:请|可|直接)?(?:回复|选择|发送|点选)|请决定|选哪|请拍板|请确认下一步)/.test(tailLines)
+  // 1. 优先识别末尾提示行里的「动作A」「动作B」并列候选（支持同行“或/还是”分隔，也支持独立换行排列的选项行）
+  const tailHasChoiceHint = /(?:(?:请|可|直接)?(?:回复|选择|发送|点选)|请决定|选哪|请拍板|请确认下一步|确认下|走哪|哪条|哪个方案|哪种方案|选定后|倾向|打算怎么|需要我怎么)/.test(tailLines)
   if (tailHasChoiceHint) {
     const quoted: string[] = []
     for (const line of allLines.slice(-6)) {
       if (/无需|不用|不必|不需要/.test(line)) continue
-      if (!/(?:(?:请|可|直接)?(?:回复|选择|发送|点选)|请决定|选哪|还是|或者|是否)/.test(line)) continue
-      const matches = [...line.matchAll(/[「『]([^「『」』\n]{1,16})[」』]/g)].map(m => m[1]!.trim())
+      const matches = [...line.matchAll(/[「『]([^「『」』\n]{1,28})[」』]/g)].map(m => m[1]!.trim())
+      const lineHasHint = /(?:(?:请|可|直接)?(?:回复|选择|发送|点选)|请决定|选哪|还是|或者|是否|确认下|走哪|哪条|哪个方案|哪种方案|选定后)/.test(line)
+      if (!lineHasHint && matches.length < 2) continue
       for (const m of matches) {
         if (!m || m.startsWith('/')) continue
         if (!quoted.includes(m)) quoted.push(m)
       }
     }
     if (quoted.length >= 2 && quoted.length <= 4) {
-      return quoted.map(q => ({ label: q, text: q }))
+      return quoted.map(q => ({
+        label: q.length <= 14 ? q : `${q.slice(0, 13)}…`,
+        text: q,
+      }))
     }
   }
 
@@ -401,11 +405,20 @@ export function buildQqPendingActionPayload(input: {
   const expireStr = input.expiresAt
     ? new Date(input.expiresAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
     : '10 分钟内'
+  const cleanForMd = (raw: string, maxLen: number): string => raw
+    .replace(/<([^>\n]{1,40})>/g, '‹$1›')
+    .replace(/[<>]/g, '')
+    .trim()
+    .slice(0, maxLen)
+  const safeSummary = cleanForMd(input.summary.replace(/\s+/g, ' '), 180) || input.toolName
+  const safeReplyMd = input.replyBody?.trim()
+    ? cleanForMd(formatTextForQq(input.replyBody, { markdownMode: true }), 1200)
+    : ''
   const lines = [
     ...(input.replyBody?.trim() ? [formatTextForQq(input.replyBody), '──────────'] : []),
     `🛡️ 待确认高危指令 #${input.actionId}`,
     `• 工具：${input.toolName}`,
-    `• 摘要：${input.summary}`,
+    `• 摘要：${safeSummary}`,
     `• 有效期至：${expireStr}`,
     '',
     `直接点击下方按钮执行；若无法点击，回复「/确认 ${input.actionId}」或「/取消 ${input.actionId}」。`,
@@ -421,7 +434,7 @@ export function buildQqPendingActionPayload(input: {
   ]])
   return {
     text,
-    markdown: { content: `${input.replyBody?.trim() ? `${formatTextForQq(input.replyBody, { markdownMode: true })}\n\n---\n\n` : ''}**🛡️ 待确认高危指令 \`#${input.actionId}\`**\n- 工具：\`${input.toolName}\`\n- 摘要：${input.summary}\n- 有效期至：${expireStr}` },
+    markdown: { content: `${safeReplyMd ? `${safeReplyMd}\n\n---\n\n` : ''}**🛡️ 待确认高危指令 \`#${input.actionId}\`**\n- 工具：\`${input.toolName}\`\n- 摘要：${safeSummary}\n- 有效期至：${expireStr}` },
     keyboard,
   }
 }

@@ -118,6 +118,26 @@ describe('QQ formatter, choice extraction and action codec', () => {
 
     const completedList = '本轮排查汇报：\n1. 已完成数据库检查\n2. 已修复重连限流\n如需「查看日志」或「重启服务」可告知。'
     expect(extractQqChoiceButtons(completedList)).toEqual([])
+
+    // 换行排列引号选项 + 引导词“确认下/走哪/选定后”必须正确抽出按钮
+    const multilineChoices = [
+      '确认下您想走哪条路径，选定后我直接排工单推进：',
+      '「按方案A做平台原生功能」「按方案B先统一同步全部仓库」「只先同步PX（确认#DYE8）」',
+    ].join('\n')
+    const extractedMulti = extractQqChoiceButtons(multilineChoices)
+    expect(extractedMulti).toHaveLength(3)
+    expect(extractedMulti.map(c => c.text)).toEqual([
+      '按方案A做平台原生功能',
+      '按方案B先统一同步全部仓库',
+      '只先同步PX（确认#DYE8）',
+    ])
+
+    const inlineColonChoices = '请选择「方案A：平台原生同步」、「方案B：全仓脚本同步」还是「只先同步PX」？'
+    expect(extractQqChoiceButtons(inlineColonChoices)).toEqual([
+      { label: '方案A：平台原生同步', text: '方案A：平台原生同步' },
+      { label: '方案B：全仓脚本同步', text: '方案B：全仓脚本同步' },
+      { label: '只先同步PX', text: '只先同步PX' },
+    ])
   })
 
   it('builds pending action & novel edit payloads with clickable keyboard buttons', () => {
@@ -147,6 +167,18 @@ describe('QQ formatter, choice extraction and action codec', () => {
     expect(p2.text).toContain('改稿完成')
     expect(p2.text).toContain('2400 字 → 2950 字')
     expect(p2.keyboard?.content?.rows[0]?.buttons[0]?.action.data).toBe('nu:b_9:12')
+
+    // 确认卡片含多行 heredoc 与超长 summary 时，markdown 应压缩单行并去除尖括号
+    const pLong = buildQqPendingActionPayload({
+      actionId: 'DYE8',
+      toolName: 'host_exec',
+      summary: `在宿主机执行命令：set -euo pipefail\ncat <<'EOF' > /home/ghost/px.ts\n${'a'.repeat(300)}\nEOF`,
+      replyBody: '准备部署，详情见 <tag> 与 <<EOF 片段。',
+    })
+    expect(pLong.markdown?.content).toBeDefined()
+    expect(pLong.markdown!.content).not.toContain('<')
+    expect(pLong.markdown!.content).not.toContain('>')
+    expect(pLong.markdown!.content!.length).toBeLessThan(600)
   })
 })
 
@@ -647,5 +679,82 @@ describe('NovelService chapter edit live progress & onEditSettled', () => {
     expect(gatewayCalls).toBe(beforeBlockedCalls)
     qq.stop()
     qqRl.stop()
+  })
+
+  it('retries with safe markdown on non-permission 400 payload error and does not trigger global richDisabled cooldown', async () => {
+    const cfg = baseQqConfig({ mode: 'webhook' })
+    const posted: Array<Record<string, unknown>> = []
+    const events: Array<{ kind: string; level: string; text: string }> = []
+    let richCall = 0
+    const fakeFetch = (async (input: string | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.includes('getAppAccessToken')) {
+        return new Response(JSON.stringify({ access_token: 'tok_md_err', expires_in: 7200 }), { status: 200 })
+      }
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+      posted.push(body)
+      if (body.msg_type === 2) {
+        richCall += 1
+        // 首次富文本故意返回普通 markdown 格式/参数错误（无 304057 / 未授权字样），第 2 次简化 markdown 重试应成功保留按钮
+        if (richCall === 1) {
+          return new Response(JSON.stringify({ code: 50000, message: 'invalid markdown content format' }), { status: 400 })
+        }
+        return new Response(JSON.stringify({ id: `ok_rich_${richCall}` }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ id: 'ok_plain' }), { status: 200 })
+    }) as typeof fetch
+
+    const qq = new QqSource({
+      config: () => cfg,
+      fetch: fakeFetch,
+      onEvent: ev => events.push({ kind: ev.kind, level: ev.level, text: ev.text }),
+      onMessage: () => undefined,
+    })
+
+    // 1. 首次因格式报 400 时，自动用精简安全 markdown + 原 keyboard 重试并成功，绝不触发 richDisabled 熔断
+    const payload1 = buildQqChoicePayload('请选择方案：\n「方案A」「方案B」', [
+      { label: '方案A', text: '方案A' },
+      { label: '方案B', text: '方案B' },
+    ])
+    await qq.send({ to: 'user_1', chatType: 'c2c', replyTo: 'msg_1', ...payload1 })
+    expect(posted).toHaveLength(2)
+    expect(posted[0]?.msg_type).toBe(2)
+    expect(posted[1]?.msg_type).toBe(2)
+    expect(posted[1]?.keyboard).toBeDefined()
+    expect(qq.status().richDisabled).toBeFalsy()
+
+    // 2. 紧接着第二条消息仍正常发送 msg_type=2 + keyboard
+    const payload2 = buildQqChoicePayload('请选择：\n「继续」「取消」', [
+      { label: '继续', text: '继续' },
+      { label: '取消', text: '取消' },
+    ])
+    await qq.send({ to: 'user_1', chatType: 'c2c', replyTo: 'msg_2', ...payload2 })
+    expect(posted).toHaveLength(3)
+    expect(posted[2]?.msg_type).toBe(2)
+    expect(posted[2]?.keyboard).toBeDefined()
+
+    // 3. 若精简重试仍报 400 格式错误，仅本条降级纯文本，依然不能全局禁用下一条的按钮
+    const alwaysBadFetch = (async (input: string | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.includes('getAppAccessToken')) {
+        return new Response(JSON.stringify({ access_token: 'tok_bad', expires_in: 7200 }), { status: 200 })
+      }
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+      posted.push(body)
+      if (body.msg_type === 2) {
+        return new Response(JSON.stringify({ code: 40001, message: 'markdown param length invalid' }), { status: 400 })
+      }
+      return new Response(JSON.stringify({ id: 'ok_plain_fallback' }), { status: 200 })
+    }) as typeof fetch
+    const qqBad = new QqSource({
+      config: () => cfg,
+      fetch: alwaysBadFetch,
+      onEvent: ev => events.push({ kind: ev.kind, level: ev.level, text: ev.text }),
+      onMessage: () => undefined,
+    })
+    await qqBad.send({ to: 'user_1', chatType: 'c2c', replyTo: 'msg_3', ...payload2 })
+    expect(posted.slice(-3).map(p => p.msg_type)).toEqual([2, 2, 0])
+    expect(qqBad.status().richDisabled).toBeFalsy()
+    expect(events.some(e => e.kind === 'qq.fallback' && e.text.includes('格式校验失败'))).toBe(true)
   })
 })
