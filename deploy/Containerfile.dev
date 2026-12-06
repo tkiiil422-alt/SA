@@ -22,15 +22,27 @@ RUN set -eux; \
   case " $FEATURES " in *" java "*) extra="$extra default-jdk-headless maven";; esac; \
   apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 update; \
   apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 install -y --no-install-recommends \
-    ca-certificates git less procps ripgrep \
+    ca-certificates git less procps ripgrep fd-find fzf \
     curl wget jq zip unzip xz-utils file tree patch \
+    netcat-openbsd dnsutils iproute2 tmux htop gnupg \
     build-essential pkg-config \
     libssl-dev libffi-dev libpq-dev default-libmysqlclient-dev libsqlite3-dev \
     python3 python3-pip python3-venv python3-dev \
     sqlite3 postgresql-client default-mysql-client redis-tools \
-    openssh-client rsync \
+    openssh-client sshpass rsync \
     $extra; \
+  if command -v fdfind >/dev/null && ! command -v fd >/dev/null; then ln -sf /usr/bin/fdfind /usr/local/bin/fd; fi; \
   rm -rf /var/lib/apt/lists/*
+
+# Install GitHub CLI (gh) matching target architecture (best effort, never fails build on offline mirrors).
+RUN set -eux; \
+  arch="$(dpkg --print-architecture)"; \
+  gh_ver="2.67.0"; \
+  if curl -fsSL --retry 3 --retry-delay 2 "https://github.com/cli/cli/releases/download/v${gh_ver}/gh_${gh_ver}_linux_${arch}.tar.gz" -o /tmp/gh.tgz; then \
+    tar -xzf /tmp/gh.tgz -C /tmp; \
+    install -m 0755 "/tmp/gh_${gh_ver}_linux_${arch}/bin/gh" /usr/local/bin/gh; \
+    rm -rf /tmp/gh.tgz "/tmp/gh_${gh_ver}_linux_${arch}"; \
+  fi
 
 # uv for Python projects and interpreters, pnpm and tsx for JS. Installed into /usr/local, which stays read-only for the
 # worker; what a worker installs globally goes to the shared tools directory instead (see pi-container.sh).

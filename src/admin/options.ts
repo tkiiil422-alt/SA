@@ -400,6 +400,8 @@ export const DirectorSchema = z.object({
   summarizeReports: z.boolean().default(true),
   /** Require explicit user confirmation for high-risk tools (delete, secret grant, global switches). */
   confirmHighRisk: z.boolean().default(true),
+  /** 系统级自主权限模式：confirm_all 全部高危需确认；confirm_destructive 仅破坏性动作需确认；full 系统级全能力直接自主执行。 */
+  systemAutonomy: z.enum(['confirm_all', 'confirm_destructive', 'full']).default('confirm_all'),
   /** Coalesce burst WeChat messages from the same user within this window (ms). */
   debounceMs: z.number().int('必须是整数').min(0, '不能小于 0').max(10_000, '最多 10000 毫秒').default(1500),
   /** Max tool-calling rounds per user turn. */
@@ -430,6 +432,35 @@ export const DirectorSchema = z.object({
   milestoneMinutes: z.number().int('必须是整数').min(0, '不能小于 0').max(120, '最多 120 分钟').default(5),
   /** Send interactive Feishu button cards for high-risk confirmations, DAG approvals, vault requests, and escalations. */
   feishuInteractiveCards: z.boolean().default(true),
+}).strict()
+
+/** Outbound proxy (e.g. host FlClash / Mihomo mixed-port & controller). Controller secret never leaves in public views. */
+export const ProxySchema = z.object({
+  enabled: z.boolean().default(false),
+  url: z.string().trim().max(500).refine(value => {
+    if (value === '') return true
+    try {
+      const u = new URL(value)
+      return u.protocol === 'http:' || u.protocol === 'https:'
+    } catch {
+      return false
+    }
+  }, '必须是有效的 http(s) 代理地址').default('http://127.0.0.1:7890'),
+  controllerUrl: z.string().trim().max(500).refine(value => {
+    if (value === '') return true
+    try {
+      const u = new URL(value)
+      return u.protocol === 'http:' || u.protocol === 'https:'
+    } catch {
+      return false
+    }
+  }, '必须是有效的 http(s) 控制器地址').default('http://127.0.0.1:9090'),
+  controllerSecret: z.string().max(500).default(''),
+  noProxy: z.string().trim().max(2000).default('127.0.0.1,localhost,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,.local'),
+  applyToGithub: z.boolean().default(true),
+  applyToHostExec: z.boolean().default(true),
+  applyToContainers: z.boolean().default(true),
+  applyToWebSearch: z.boolean().default(true),
 }).strict()
 
 export const OptionsSchema = z.object({
@@ -472,6 +503,17 @@ export const OptionsSchema = z.object({
   web: WebSchema,
   ssh: SshSchema,
   director: DirectorSchema,
+  proxy: ProxySchema.default({
+    enabled: false,
+    url: 'http://127.0.0.1:7890',
+    controllerUrl: 'http://127.0.0.1:9090',
+    controllerSecret: '',
+    noProxy: '127.0.0.1,localhost,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,.local',
+    applyToGithub: true,
+    applyToHostExec: true,
+    applyToContainers: true,
+    applyToWebSearch: true,
+  }),
 }).strict().superRefine((options, ctx) => {
   // Model references are validated against the models section, which a per-section parse cannot see. A seat may reuse
   // the moderator's model, so only explicit `model` overrides and the moderator itself are checked when the feature is enabled.
@@ -533,6 +575,8 @@ export type CollabOptions = z.infer<typeof CollabSchema>
 export type GoalOptions = z.infer<typeof GoalSchema>
 export type WebOptions = z.infer<typeof WebSchema>
 export type DirectorOptions = z.infer<typeof DirectorSchema>
+export type ProxyOptions = z.infer<typeof ProxySchema>
+export type PublicProxy = Omit<ProxyOptions, 'controllerSecret'> & { controllerSecretSet: boolean }
 export type PublicWeb = Omit<WebOptions, 'exaKey'> & { exaKeySet: boolean }
 export type PublicFeishu = Omit<FeishuOptions, 'appSecret' | 'verificationToken' | 'encryptKey'> & {
   appSecretSet: boolean
@@ -559,6 +603,7 @@ export interface PublicOptions {
   web: PublicWeb
   ssh: Options['ssh']
   director: Options['director']
+  proxy: PublicProxy
 }
 
 function publicFeishu({ appSecret, verificationToken, encryptKey, ...rest }: FeishuOptions): PublicFeishu {
@@ -574,6 +619,13 @@ function publicQq({ appSecret, ...rest }: QqOptions): PublicQq {
   return {
     ...rest,
     appSecretSet: appSecret.length > 0,
+  }
+}
+
+function publicProxy({ controllerSecret, ...rest }: ProxyOptions): PublicProxy {
+  return {
+    ...rest,
+    controllerSecretSet: controllerSecret.length > 0,
   }
 }
 
@@ -608,7 +660,7 @@ export class OptionsError extends Error {
 
 type Listener = (section: OptionsSection, next: Options, changed: string[]) => void
 
-const SECTIONS: OptionsSection[] = ['executor', 'models', 'budget', 'feishu', 'qq', 'preview', 'projects', 'github', 'email', 'wechat', 'council', 'novel', 'collab', 'goal', 'web', 'ssh', 'director']
+const SECTIONS: OptionsSection[] = ['executor', 'models', 'budget', 'feishu', 'qq', 'preview', 'projects', 'github', 'email', 'wechat', 'council', 'novel', 'collab', 'goal', 'web', 'ssh', 'director', 'proxy']
 
 function clone<T>(value: T): T {
   return structuredClone(value)
@@ -819,7 +871,7 @@ export class OptionsStore {
   }
 
   getPublic(): PublicOptions {
-    const { executor, models, budget, feishu, qq, preview, projects, github, email, wechat, council, novel, collab, goal, web, ssh, director } = this.current
+    const { executor, models, budget, feishu, qq, preview, projects, github, email, wechat, council, novel, collab, goal, web, ssh, director, proxy } = this.current
     const { exaKey, ...webRest } = web
     return {
       feishu: publicFeishu(feishu),
@@ -846,6 +898,7 @@ export class OptionsStore {
       web: { ...clone(webRest), exaKeySet: exaKey.length > 0 },
       ssh: clone(ssh),
       director: clone(director),
+      proxy: publicProxy(proxy),
     }
   }
 
@@ -1003,6 +1056,20 @@ export class OptionsStore {
         .filter(sender => sender !== '')
     }
     return this.update('email', input)
+  }
+
+  /** Replace the whole proxy section. Empty/omitted `controllerSecret` keeps the stored secret. */
+  updateProxy(value: unknown): { changed: string[] } {
+    const input: Record<string, unknown> = isPlainObject(value) ? { ...value } : {}
+    const prior = this.current.proxy
+    const incomingSecret = input.controllerSecret
+    const next: Record<string, unknown> = {
+      ...prior,
+      ...input,
+      controllerSecret: incomingSecret === undefined || incomingSecret === '' ? prior.controllerSecret : incomingSecret,
+    }
+    delete next.controllerSecretSet
+    return this.update('proxy', next)
   }
 
   /** Register a change listener. Returns a function that removes it. */
@@ -1205,6 +1272,7 @@ export function defaultOptions(env: NodeJS.ProcessEnv): Options {
       notifyScope: 'all',
       summarizeReports: true,
       confirmHighRisk: true,
+      systemAutonomy: 'confirm_all',
       debounceMs: 1500,
       maxToolSteps: 8,
       maxRetries: 5,
@@ -1220,6 +1288,17 @@ export function defaultOptions(env: NodeJS.ProcessEnv): Options {
       stallMinutes: 8,
       milestoneMinutes: 5,
       feishuInteractiveCards: true,
+    },
+    proxy: {
+      enabled: false,
+      url: env.HTTPS_PROXY ?? env.HTTP_PROXY ?? 'http://127.0.0.1:7890',
+      controllerUrl: 'http://127.0.0.1:9090',
+      controllerSecret: '',
+      noProxy: env.NO_PROXY ?? '127.0.0.1,localhost,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,.local',
+      applyToGithub: true,
+      applyToHostExec: true,
+      applyToContainers: true,
+      applyToWebSearch: true,
     },
   })
 }

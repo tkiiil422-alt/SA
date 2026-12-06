@@ -25,6 +25,7 @@ import { AdminAuth, createCliToken } from './admin/auth.ts'
 import { OptionsStore, defaultOptions, findModel, formatRef, parseRef, type ModelRef } from './admin/options.ts'
 import { Vault, VaultError } from './admin/vault.ts'
 import { GithubClient } from './admin/github.ts'
+import { buildProxyEnv, createProxyFetch, parseLocalProxyPort } from './net/proxy-fetch.ts'
 import { TicketLinks } from './admin/links.ts'
 import { PreviewStore, createPreviewProxy } from './admin/preview.ts'
 import { ProjectService, type ProjectMode } from './projects/service.ts'
@@ -303,6 +304,10 @@ export async function createRuntime(config: Config): Promise<Runtime> {
       root: projectsRoot,
       workspaceRoot,
       limits: () => optionsStore.get().projects,
+      proxyEnv: () => {
+        const proxy = optionsStore.get().proxy
+        return proxy.enabled && proxy.applyToGithub ? buildProxyEnv(proxy) : {}
+      },
     })
     cleanup.push(() => projects.close())
     // Books live under the state directory, never in a ticket workspace, so deleting a ticket never deletes a book.
@@ -866,7 +871,11 @@ export async function createRuntime(config: Config): Promise<Runtime> {
           return { ok: false, message: pushed.message }
         }
       }
-      const client = new GithubClient({ apiBase: cfg.apiBase, token, repos: cfg.repos })
+      const githubFetch = createProxyFetch(() => {
+        const proxy = optionsStore.get().proxy
+        return proxy.enabled && proxy.applyToGithub ? proxy : undefined
+      })
+      const client = new GithubClient({ apiBase: cfg.apiBase, token, repos: cfg.repos, fetch: githubFetch })
       const result = await client.createPullRequest({
         repo: input.repo,
         head: input.head,
@@ -1110,10 +1119,15 @@ export async function createRuntime(config: Config): Promise<Runtime> {
       }
       return false
     }
+    const exaProxyFetch = createProxyFetch(() => {
+      const proxy = optionsStore.get().proxy
+      return proxy.enabled && proxy.applyToWebSearch ? proxy : undefined
+    })
     // Web search for workers: Exa, Gemini built-in search, and Claude server-side search; booked on the ticket's ledger.
     const webSearch = new WebSearchService({
       db: repo.db,
       settings: () => optionsStore.get().web,
+      exaFetch: exaProxyFetch,
       claude: () => {
         const models = optionsStore.get().models
         const configured = optionsStore.get().web.claudeModel
@@ -1605,6 +1619,9 @@ export async function createRuntime(config: Config): Promise<Runtime> {
             }
           }
         }
+        const proxyCfg = optionsStore.get().proxy
+        const proxyPort = proxyCfg.enabled && proxyCfg.applyToContainers ? parseLocalProxyPort(proxyCfg.url) : undefined
+        const containerProxyUrl = proxyPort !== undefined ? `http://127.0.0.1:${proxyPort}` : ''
         return {
           command: config.launcher.command,
           args: [...launchArgs(config.launcher.args, picked.ref, context.resume), ...forkArgs, ...goalArgs(ticket.id), ...collabPromptArgs, ...pluginPromptArgs],
@@ -1618,6 +1635,7 @@ export async function createRuntime(config: Config): Promise<Runtime> {
             SA_GATEWAY_URL: gatewayUrl,
             PI_CODING_AGENT_DIR: directory,
             ...(previewOptions.enabled ? { SA_PREVIEW_PORTS: previewPorts.join(',') } : {}),
+            ...(proxyPort !== undefined ? { SA_PROXY_PORT: String(proxyPort), SA_PROXY_URL: containerProxyUrl, SA_NO_PROXY: proxyCfg.noProxy } : {}),
             ...(preparedProject.directTree ? { SA_PROJECT_DIR: preparedProject.directTree, SA_PROJECTS_ROOT: projectsRoot } : {}),
             ...(preparedProject.worktreeGitDir ? { SA_WORKTREE_GIT_DIR: preparedProject.worktreeGitDir, SA_PROJECTS_ROOT: projectsRoot } : {}),
           },
@@ -2219,7 +2237,21 @@ export async function createRuntime(config: Config): Promise<Runtime> {
     }
     // 平台总控 AI 助手（Director）：接管微信/飞书/控制台多轮对话，掌管宿主机运维与控制台全部能力
     const directorStore = new DirectorStore(repo.db)
-    const hostOps = new HostOpsService({ stateDir, workspaceRoot, projectsRoot })
+    const hostOps = new HostOpsService({
+      stateDir,
+      workspaceRoot,
+      projectsRoot,
+      getProxy: () => optionsStore.get().proxy,
+    })
+    const readGithubToken = (): string | undefined => {
+      if (!vault.has('GITHUB_TOKEN')) return undefined
+      try { return vault.reveal('GITHUB_TOKEN') } catch { return undefined }
+    }
+    const readSshKey = (connectionName: string): string | undefined => {
+      const secret = keySecretName(connectionName)
+      if (!vault.has(secret)) return undefined
+      try { return vault.reveal(secret) } catch { return undefined }
+    }
     director = new DirectorService({
       host: adminHost,
       options: optionsStore,
@@ -2229,6 +2261,8 @@ export async function createRuntime(config: Config): Promise<Runtime> {
       redact: text => vault.redactSecrets(text),
       activity,
       projects,
+      githubToken: readGithubToken,
+      readSshKey,
       councils,
       novels,
       fanqie,
@@ -2325,13 +2359,15 @@ export async function createRuntime(config: Config): Promise<Runtime> {
       events,
       activity,
       plugins,
+      hostOps,
+      sweepDirector: () => director?.sweepStaleTurns() ?? 0,
       onError: error => console.error(`superagentd: director watchdog failed: ${error instanceof Error ? error.message : String(error)}`),
     })
     directorWatchdog.start()
     cleanup.push(() => directorWatchdog.stop())
     syncWechat()
     syncQq()
-    const adminApi = createAdminApi({ host: adminHost, auth, options: optionsStore, ledger, events, cliToken, projects, councils, activity, novels, fanqie, piVersions, goals, contracts, createTicketPr, devEnv, pentest, director, plugins })
+    const adminApi = createAdminApi({ host: adminHost, auth, options: optionsStore, ledger, events, cliToken, projects, councils, activity, novels, fanqie, piVersions, goals, contracts, createTicketPr, githubToken: readGithubToken, devEnv, pentest, director, plugins })
     const adminServer = createConsoleServer({
       api: adminApi,
       previews,

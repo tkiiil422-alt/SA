@@ -53,8 +53,12 @@ export interface ToolModelOptions {
   maxRetries?: number
   /** 首次重试基准退避毫秒数，默认 600。 */
   retryDelayMs?: number
-  /** 流式请求在该毫秒数内未收到上游任何响应头即视为连接挂起，中止本次尝试并换新连接重试（默认 45000，传 0 关闭；仅 stream 生效）。 */
+  /** 流式请求在该毫秒数内未收到上游任何响应头或首个分片即视为连接挂起，中止本次尝试并换新连接重试（默认 45000，传 0 关闭；仅 stream 生效）。 */
   firstByteTimeoutMs?: number
+  /** 流式响应收到首个分片后，连续多少毫秒无任何新分片即视为中途卡死，中止本次尝试并换新连接重试（默认 90000，若 firstByteTimeoutMs 更小则取较小值；传 0 关闭；仅 stream 生效）。 */
+  streamIdleTimeoutMs?: number
+  /** 外部主动中止信号（如客户端断开、点击停止或发送 /停止）；触发后立即中止本次调用且不再重试。 */
+  signal?: AbortSignal
   /** 流式响应收到文本增量分片时的实时回调。 */
   onTextDelta?: (delta: string) => void
 }
@@ -270,6 +274,8 @@ async function readToolStream(
   api: ModelTarget['api'],
   response: Response,
   onTextDelta?: (delta: string) => void,
+  onChunk?: () => void,
+  signal?: AbortSignal,
 ): Promise<{ text: string; toolCalls: ToolCall[]; truncated: boolean; usage?: Usage }> {
   const usage = createSseUsageParser()
   const decoder = new TextDecoder()
@@ -353,21 +359,42 @@ async function readToolStream(
 
   const reader = response.body?.getReader()
   if (reader) {
-    for (;;) {
-      const { done, value } = await reader.read()
-      if (done) break
-      const chunk = decoder.decode(value, { stream: true })
-      usage.push(chunk)
-      buffer += chunk
-      let nl = buffer.indexOf('\n')
-      while (nl !== -1) {
-        onLine(buffer.slice(0, nl))
-        buffer = buffer.slice(nl + 1)
-        nl = buffer.indexOf('\n')
+    let onAbortReject: (() => void) | undefined
+    const abortPromise = signal
+      ? new Promise<never>((_resolve, reject) => {
+          const fire = (): void => reject(makeAbortError(signal.reason))
+          if (signal.aborted) { fire(); return }
+          onAbortReject = fire
+          signal.addEventListener('abort', fire, { once: true })
+        })
+      : undefined
+    abortPromise?.catch(() => undefined)
+    try {
+      for (;;) {
+        const { done, value } = abortPromise
+          ? await Promise.race([reader.read(), abortPromise])
+          : await reader.read()
+        if (done) break
+        onChunk?.()
+        const chunk = decoder.decode(value, { stream: true })
+        usage.push(chunk)
+        buffer += chunk
+        let nl = buffer.indexOf('\n')
+        while (nl !== -1) {
+          onLine(buffer.slice(0, nl))
+          buffer = buffer.slice(nl + 1)
+          nl = buffer.indexOf('\n')
+        }
       }
+    } catch (err) {
+      void reader.cancel(err).catch(() => undefined)
+      throw err
+    } finally {
+      if (signal && onAbortReject) signal.removeEventListener('abort', onAbortReject)
     }
   } else {
     const all = await response.text()
+    onChunk?.()
     usage.push(all)
     buffer = all
   }
@@ -470,6 +497,10 @@ export function nodeHttpFetch(input: Parameters<typeof fetch>[0], init?: Request
       agent: false,
     })
     req.setTimeout(0)
+    // 开启 TCP Keepalive 探测，及时发现 WiFi/NAT/CDN 静默回收造成的半开 TLS 连接
+    req.on('socket', socket => {
+      if (typeof socket.setKeepAlive === 'function') socket.setKeepAlive(true, 30_000)
+    })
 
     let activeRes: import('node:http').IncomingMessage | undefined
     let onStreamAbort: ((err: Error) => void) | undefined
@@ -503,6 +534,7 @@ export function nodeHttpFetch(input: Parameters<typeof fetch>[0], init?: Request
 
     req.on('response', res => {
       activeRes = res
+      if (typeof res.socket?.setKeepAlive === 'function') res.socket.setKeepAlive(true, 30_000)
       const status = res.statusCode ?? 502
       const resHeaders = toWebHeaders(res.headers)
       if (NULL_BODY_STATUSES.has(status)) {
@@ -571,6 +603,22 @@ export function nodeHttpFetch(input: Parameters<typeof fetch>[0], init?: Request
 
     if (bodyBuf && bodyBuf.byteLength > 0) req.write(bodyBuf)
     req.end()
+  })
+}
+
+function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal?.aborted) return Promise.resolve()
+  if (!signal) return sleepMs(ms)
+  return new Promise(resolve => {
+    const onAbort = (): void => {
+      clearTimeout(timer)
+      resolve()
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    signal.addEventListener('abort', onAbort, { once: true })
   })
 }
 
@@ -646,29 +694,82 @@ export async function callToolModel(
   const retryDelayMs = Math.max(0, opts.retryDelayMs ?? 600)
   const minRetryBudgetMs = 2_000
 
+  if (opts.signal?.aborted) {
+    return { ok: false, text: '', toolCalls: [], latencyMs: Date.now() - started, error: '模型调用已中止' }
+  }
+
   for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    if (opts.signal?.aborted) {
+      return { ok: false, text: '', toolCalls: [], latencyMs: Date.now() - started, error: '模型调用已中止' }
+    }
     const remaining = deadline - Date.now()
     if (remaining <= 0) {
       return { ok: false, text: '', toolCalls: [], latencyMs: Date.now() - started, error: `模型调用超时（${Math.round(opts.timeoutMs / 1000)} 秒）` }
     }
     const controller = new AbortController()
+    let externallyAborted = false
+    const onExternalAbort = (): void => {
+      externallyAborted = true
+      controller.abort(opts.signal?.reason)
+    }
+    if (opts.signal) {
+      opts.signal.addEventListener('abort', onExternalAbort, { once: true })
+    }
     const timer = setTimeout(() => controller.abort(), remaining)
-    // 上游「接了连接却长时间不吐字」是网关最常见的挂起形态：先用首字节看门狗截断并重试（传 0 可关闭以等待超长静默思考）。
+    // 上游「接了连接却长时间不吐字」或「SSE 发了几包后半开静默」是中转网关最常见的挂起形态：
+    // 1) 首字节看门狗保持至收到首个 SSE 分片（传 0 可关闭以等待超长静默思考）；
+    // 2) 收到首个分片后自动切换为分片空闲看门狗（默认 90 秒无新分片即换新连接重试）。
     let stalled = false
+    let stallKind: 'first_byte' | 'stream_idle' | undefined
     const rawFirstByte = opts.firstByteTimeoutMs
     const firstByteMs = rawFirstByte === 0 ? 0 : Math.max(5_000, rawFirstByte ?? 45_000)
-    const stallTimer = opts.stream === true && firstByteMs > 0 && firstByteMs < remaining
-      ? setTimeout(() => { stalled = true; controller.abort() }, firstByteMs)
+    const rawStreamIdle = opts.streamIdleTimeoutMs
+    const streamIdleMs = rawStreamIdle === 0
+      ? 0
+      : rawStreamIdle !== undefined
+        ? Math.max(50, rawStreamIdle)
+        : (firstByteMs > 0 ? Math.min(90_000, firstByteMs) : 90_000)
+    let stallTimer: ReturnType<typeof setTimeout> | undefined = opts.stream === true && firstByteMs > 0 && firstByteMs < remaining
+      ? setTimeout(() => { stalled = true; stallKind = 'first_byte'; controller.abort() }, firstByteMs)
       : undefined
+    let idleTimer: ReturnType<typeof setTimeout> | undefined
+    const clearStallTimer = (): void => {
+      if (stallTimer) {
+        clearTimeout(stallTimer)
+        stallTimer = undefined
+      }
+    }
+    const clearIdleTimer = (): void => {
+      if (idleTimer) {
+        clearTimeout(idleTimer)
+        idleTimer = undefined
+      }
+    }
+    const resetIdleTimer = (): void => {
+      clearStallTimer()
+      clearIdleTimer()
+      if (opts.stream !== true || streamIdleMs <= 0) return
+      const budget = deadline - Date.now()
+      if (streamIdleMs < budget) {
+        idleTimer = setTimeout(() => {
+          stalled = true
+          stallKind = 'stream_idle'
+          controller.abort()
+        }, streamIdleMs)
+      }
+    }
     // 重试时禁用 keep-alive 连接复用，强制建立全新 TCP+TLS 连接，避免撞到代理/TUN 半开旧套接字。
     const attemptHeaders = attempt > 0 ? { ...headers, connection: 'close' } : headers
     const handleDisguised = async (disguised: string, statusCode: number, usage?: Usage): Promise<ToolModelResult | null> => {
-      if (attempt < maxRetries && (deadline - Date.now()) > minRetryBudgetMs) {
+      if (!opts.signal?.aborted && attempt < maxRetries && (deadline - Date.now()) > minRetryBudgetMs) {
         const wait = Math.min(
           retryBackoffMs(attempt, retryDelayMs),
           Math.max(0, deadline - Date.now() - minRetryBudgetMs),
         )
-        await sleepMs(wait)
+        await sleepWithSignal(wait, opts.signal)
+        if (opts.signal?.aborted) {
+          return { ok: false, text: '', toolCalls: [], latencyMs: Date.now() - started, error: '模型调用已中止' }
+        }
         return null
       }
       const suffix = attempt > 0 ? `（已自动重试 ${attempt} 次）` : ''
@@ -689,9 +790,10 @@ export async function callToolModel(
         body: payload,
         signal: controller.signal,
       })
-      if (stallTimer) clearTimeout(stallTimer)
       if (opts.stream === true && response.ok && (response.headers.get('content-type') ?? '').toLowerCase().includes('text/event-stream')) {
-        const streamed = await readToolStream(target.api, response, opts.onTextDelta)
+        const streamed = await readToolStream(target.api, response, opts.onTextDelta, resetIdleTimer, controller.signal)
+        clearStallTimer()
+        clearIdleTimer()
         if (streamed.toolCalls.length === 0) {
           const disguised = detectDisguisedUpstreamError(streamed.text)
           if (disguised) {
@@ -711,10 +813,13 @@ export async function callToolModel(
         }
       }
       const raw = await response.text()
+      clearStallTimer()
+      clearIdleTimer()
       const latencyMs = Date.now() - started
       if (!response.ok) {
         const safeRaw = redact(raw)
-        const canRetry = attempt < maxRetries
+        const canRetry = !opts.signal?.aborted
+          && attempt < maxRetries
           && RETRYABLE_HTTP_STATUSES.has(response.status)
           && (deadline - Date.now()) > minRetryBudgetMs
         if (canRetry) {
@@ -722,7 +827,10 @@ export async function callToolModel(
             retryBackoffMs(attempt, retryDelayMs, response.headers.get('retry-after')),
             Math.max(0, deadline - Date.now() - minRetryBudgetMs),
           )
-          await sleepMs(wait)
+          await sleepWithSignal(wait, opts.signal)
+          if (opts.signal?.aborted) {
+            return { ok: false, text: '', toolCalls: [], latencyMs: Date.now() - started, error: '模型调用已中止' }
+          }
           continue
         }
         const suffix = attempt > 0 ? `（已自动重试 ${attempt} 次）` : ''
@@ -762,6 +870,9 @@ export async function callToolModel(
         ...(extracted.truncated ? { truncated: true } : {}),
       }
     } catch (error) {
+      if (externallyAborted || opts.signal?.aborted) {
+        return { ok: false, text: '', toolCalls: [], latencyMs: Date.now() - started, error: '模型调用已中止' }
+      }
       const timedOut = controller.signal.aborted && !stalled
       const canRetry = (stalled || (!timedOut && isRetryableNetworkError(error)))
         && attempt < maxRetries
@@ -771,7 +882,10 @@ export async function callToolModel(
           retryBackoffMs(attempt, retryDelayMs),
           Math.max(0, deadline - Date.now() - minRetryBudgetMs),
         )
-        await sleepMs(wait)
+        await sleepWithSignal(wait, opts.signal)
+        if (opts.signal?.aborted) {
+          return { ok: false, text: '', toolCalls: [], latencyMs: Date.now() - started, error: '模型调用已中止' }
+        }
         continue
       }
       const latencyMs = Date.now() - started
@@ -779,12 +893,16 @@ export async function callToolModel(
       const message = timedOut
         ? `模型调用超时（${Math.round(opts.timeoutMs / 1000)} 秒）`
         : stalled
-          ? `上游连接挂起：${Math.round(firstByteMs / 1000)} 秒内无任何响应${suffix}`
+          ? (stallKind === 'stream_idle'
+            ? `上游流式响应中断：连续 ${Math.round(streamIdleMs / 1000)} 秒无新分片${suffix}`
+            : `上游连接挂起：${Math.round(firstByteMs / 1000)} 秒内无任何响应${suffix}`)
           : `${describeFetchError(error)}${suffix}`
       return { ok: false, text: '', toolCalls: [], latencyMs, error: redact(message) }
     } finally {
       clearTimeout(timer)
-      if (stallTimer) clearTimeout(stallTimer)
+      clearStallTimer()
+      clearIdleTimer()
+      if (opts.signal) opts.signal.removeEventListener('abort', onExternalAbort)
     }
   }
   return { ok: false, text: '', toolCalls: [], latencyMs: Date.now() - started, error: `模型调用超时（${Math.round(opts.timeoutMs / 1000)} 秒）` }

@@ -6,8 +6,11 @@
  *
  * 永久禁区：不提供读取明文密钥或修改控制台登录密码的工具。
  */
-import { existsSync, lstatSync, openSync, readSync, closeSync, readdirSync, realpathSync, statSync } from 'node:fs'
+import { closeSync, existsSync, lstatSync, mkdtempSync, openSync, readdirSync, readSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
+import { inspectCommandOutput } from './command-outcome.ts'
+import { defaultHostRunner, type HostOpsService } from './host-ops.ts'
 import { readLatestPiSession } from '../executor/pi-sessions.ts'
 import { routeTask } from './router.ts'
 import type { AdminHost } from '../admin/host.ts'
@@ -28,7 +31,6 @@ import type { WebSearchService } from '../web/search.ts'
 import { formatHits } from '../web/search.ts'
 import type { PluginRegistry } from '../plugins/registry.ts'
 import type { ContractStore } from '../contracts/store.ts'
-import type { HostOpsService } from './host-ops.ts'
 import type { ToolDefinition } from './llm.ts'
 import { buildDirectorToolDefinitions, DIRECTOR_TOOL_DEFINITIONS } from './tool-schemas.ts'
 import {
@@ -50,6 +52,7 @@ export interface DirectorToolsDeps {
   redact: (text: string) => string
   activity?: Pick<ActivityLog, 'list'>
   projects?: ProjectService
+  githubToken?: () => string | undefined
   councils?: CouncilService
   novels?: NovelService
   fanqie?: FanqieService
@@ -60,6 +63,8 @@ export interface DirectorToolsDeps {
   devEnv?: DevEnvService
   hostOps?: HostOpsService
   webSearch?: WebSearchService
+  /** 读取已配置 SSH 连接对应的私钥文本（仅用于一次性 tempfile 执行 `ssh_exec`，绝不回显）。 */
+  readSshKey?: (connectionName: string) => string | undefined
   /** 子系统插件注册中心（用于动态发现与分发记忆/技能/定时调度等扩展动作）。 */
   plugins?: PluginRegistry
   /** 修改控制台设置分区后触发运行时热联动（可选额外钩子）。 */
@@ -70,6 +75,8 @@ export interface DirectorToolsDeps {
 export interface ToolRunContext {
   session: DirectorSession
   confirmHighRisk: boolean
+  /** 系统级自主权限策略：`confirm_all` 全部拦截；`confirm_destructive` 仅不可逆破坏操作拦截；`full` 全部直行。 */
+  systemAutonomy?: 'confirm_all' | 'confirm_destructive' | 'full'
   /** 仅在用户显式批准 PendingAction 后由代码置为 true。 */
   bypassConfirm?: boolean
   /** 动态工具返回文本上限（字符数，未传时按默认 MAX_TOOL_OUTPUT_CHARS）。 */
@@ -226,8 +233,10 @@ export class DirectorToolExecutor {
       ok: false,
       output: clampOutput(JSON.stringify({ ok: false, error: message }), this.deps.redact, ctx.maxOutputChars),
     })
-    const needConfirm = (summary: string, cleanArgs: Record<string, unknown>): ToolRunResult | undefined => {
-      if (!ctx.confirmHighRisk || ctx.bypassConfirm) return undefined
+    const needConfirm = (summary: string, cleanArgs: Record<string, unknown>, opts?: { destructive?: boolean }): ToolRunResult | undefined => {
+      const autonomy = ctx.systemAutonomy ?? (ctx.confirmHighRisk ? 'confirm_all' : 'full')
+      if (!ctx.confirmHighRisk || ctx.bypassConfirm || autonomy === 'full') return undefined
+      if (autonomy === 'confirm_destructive' && opts?.destructive !== true) return undefined
       const pending = this.deps.store.createPendingAction({
         sessionId: ctx.session.id,
         toolName,
@@ -972,29 +981,225 @@ export class DirectorToolExecutor {
           return out(wrapUntrusted(`host:service:${unit}`, r.out || `exit=${r.code}`))
         }
 
+        case 'host_processes': {
+          if (!this.deps.hostOps) return fail('当前运行时未启用宿主机运维模块')
+          const grep = optStr(args.grep)
+          const rawSort = str(args.sortBy)
+          const sortBy = (rawSort === 'mem' || rawSort === 'pid' ? rawSort : 'cpu') as 'cpu' | 'mem' | 'pid'
+          const limit = int(args.limit, 30, 5, 80)
+          const res = await this.deps.hostOps.processes({ ...(grep ? { grep } : {}), sortBy, limit })
+          if (!res.ok) return fail(res.error ?? '查询进程失败')
+          return out(wrapUntrusted('host:processes', res.lines.join('\n') || '（无匹配进程）'))
+        }
+
+        case 'service_list': {
+          if (!this.deps.hostOps) return fail('当前运行时未启用宿主机运维模块')
+          const scope = str(args.scope) === 'system' ? 'system' as const : 'user' as const
+          const grep = optStr(args.grep)
+          const state = optStr(args.state)
+          const res = await this.deps.hostOps.serviceList({ scope, ...(grep ? { grep } : {}), ...(state ? { state } : {}) })
+          if (!res.ok) return fail(res.error ?? '查询 systemd 服务列表失败')
+          return out(wrapUntrusted(`host:services:${scope}`, res.lines.join('\n') || '（无匹配服务）'))
+        }
+
+        case 'host_net_diag': {
+          if (!this.deps.hostOps) return fail('当前运行时未启用宿主机运维模块')
+          const checkProxy = bool(args.checkProxy, true)
+          const urls = args.urls !== undefined ? strArray(args.urls, 5) : undefined
+          return out(wrapUntrusted('host:net_diag', JSON.stringify(await this.deps.hostOps.netDiag({ checkProxy, ...(urls ? { urls } : {}) }), null, 2)))
+        }
+
+        case 'host_http_probe': {
+          if (!this.deps.hostOps) return fail('当前运行时未启用宿主机运维模块')
+          const url = str(args.url)
+          if (!url) return fail('缺少要探测的 url')
+          const method = optStr(args.method)
+          const timeoutSec = args.timeoutSec !== undefined ? int(args.timeoutSec, 10, 1, 30) : undefined
+          const followRedirects = typeof args.followRedirects === 'boolean' ? args.followRedirects : undefined
+          const useProxy = typeof args.useProxy === 'boolean' ? args.useProxy : undefined
+          const rawHeaders = args.headers && typeof args.headers === 'object' && !Array.isArray(args.headers)
+            ? Object.fromEntries(Object.entries(args.headers as Record<string, unknown>).filter(([, v]) => typeof v === 'string').map(([k, v]) => [k, String(v)]))
+            : undefined
+          const probe = await this.deps.hostOps.httpProbe({
+            url,
+            ...(method ? { method } : {}),
+            ...(rawHeaders ? { headers: rawHeaders } : {}),
+            ...(timeoutSec !== undefined ? { timeoutSec } : {}),
+            ...(followRedirects !== undefined ? { followRedirects } : {}),
+            ...(useProxy !== undefined ? { useProxy } : {}),
+          })
+          return out(wrapUntrusted('host:http_probe', JSON.stringify(probe, null, 2)), { ok: probe.ok })
+        }
+
+        case 'proxy_status': {
+          if (!this.deps.hostOps) return fail('当前运行时未启用宿主机运维模块')
+          return out(await this.deps.hostOps.proxyStatus())
+        }
+
         case 'host_exec': {
           if (!this.deps.hostOps) return fail('当前运行时未启用宿主机运维模块')
           const command = str(args.command)
           if (!command) return fail('缺少要执行的宿主机命令 command')
           const cwd = optStr(args.cwd)
-          const timeoutSec = int(args.timeoutSec, 60, 5, 300)
+          const timeoutSec = int(args.timeoutSec, 90, 5, 600)
+          const useProxy = typeof args.useProxy === 'boolean' ? args.useProxy : undefined
           const gated = needConfirm(
             `在宿主机执行命令${cwd ? `（目录 ${cwd}）` : ''}：${command.slice(0, 140)}`,
-            { command, ...(cwd ? { cwd } : {}), timeoutSec },
+            { command, ...(cwd ? { cwd } : {}), timeoutSec, ...(useProxy !== undefined ? { useProxy } : {}) },
           )
           if (gated) return gated
-          const r = await this.deps.hostOps.exec(command, { ...(cwd ? { cwd } : {}), timeoutSec })
-          const execOk = r.code === 0 && !r.timedOut
+          const r = await this.deps.hostOps.exec(command, { ...(cwd ? { cwd } : {}), timeoutSec, ...(useProxy !== undefined ? { useProxy } : {}) })
+          const inspected = inspectCommandOutput(r.out, r.code, r.timedOut)
+          const execOk = inspected.ok
           this.deps.onAudit?.({
             kind: 'director.host_exec',
             level: execOk ? 'info' : 'warn',
-            text: `总控执行宿主机命令（退出码 ${r.code}）：${command.slice(0, 80)}`,
-            data: { code: r.code, timedOut: Boolean(r.timedOut), sessionId: ctx.session.id },
+            text: `总控执行宿主机命令（退出码 ${r.code}${inspected.partialFailure ? '，检测到输出失败项' : ''}）：${command.slice(0, 80)}`,
+            data: { code: r.code, timedOut: Boolean(r.timedOut), partialFailure: inspected.partialFailure, sessionId: ctx.session.id },
           })
+          const partialNotice = inspected.partialFailure
+            ? `⚠️ 命令虽返回退出码 0，但输出中检测到失败项（${inspected.reasons.join('；')}），已标记为失败，请主动排查修复并重新验证。\n`
+            : ''
           return out(
-            wrapUntrusted('host:exec', `退出码：${r.code}${r.timedOut ? '（已超时中止）' : ''}\n${r.out || '（无输出）'}`),
+            wrapUntrusted('host:exec', `${partialNotice}退出码：${r.code}${r.timedOut ? '（已超时中止）' : ''}\n${r.out || '（无输出）'}`),
             { ok: execOk },
           )
+        }
+
+        case 'host_write_file': {
+          if (!this.deps.hostOps) return fail('当前运行时未启用宿主机运维模块')
+          const targetPath = str(args.path)
+          const content = typeof args.content === 'string' ? args.content : undefined
+          if (!targetPath || content === undefined) return fail('缺少文件路径 path 或写入内容 content')
+          const append = bool(args.append, false)
+          const mkdir = typeof args.mkdir === 'boolean' ? args.mkdir : true
+          const gated = needConfirm(
+            `${append ? '追加' : '写入'}宿主机文件 ${targetPath}（${Buffer.byteLength(content, 'utf8')} 字节）`,
+            { path: targetPath, content, append, mkdir },
+          )
+          if (gated) return gated
+          const res = this.deps.hostOps.writeFile(targetPath, content, { append, mkdir })
+          if (!res.ok) return fail(res.error)
+          this.deps.onAudit?.({
+            kind: 'director.host_write_file',
+            level: 'info',
+            text: `总控${append ? '追加' : '写入'}宿主机文件 ${res.path}（${res.bytes} 字节）`,
+            data: { path: res.path, bytes: res.bytes, append, sessionId: ctx.session.id },
+          })
+          return out(res)
+        }
+
+        case 'host_edit_file': {
+          if (!this.deps.hostOps) return fail('当前运行时未启用宿主机运维模块')
+          const targetPath = str(args.path)
+          const target = typeof args.target === 'string' ? args.target : ''
+          const replacement = typeof args.replacement === 'string' ? args.replacement : undefined
+          if (!targetPath || !target || replacement === undefined) return fail('缺少 path / target / replacement')
+          const replaceAll = bool(args.replaceAll, false)
+          const gated = needConfirm(`编辑宿主机文件 ${targetPath}`, { path: targetPath, target, replacement, replaceAll })
+          if (gated) return gated
+          const res = this.deps.hostOps.editFile(targetPath, target, replacement, { replaceAll })
+          if (!res.ok) return fail(res.error)
+          this.deps.onAudit?.({
+            kind: 'director.host_edit_file',
+            level: 'info',
+            text: `总控修改宿主机文件 ${res.path}（替换 ${res.replacements} 处）`,
+            data: { path: res.path, replacements: res.replacements, sessionId: ctx.session.id },
+          })
+          return out(res)
+        }
+
+        case 'host_kill_process': {
+          if (!this.deps.hostOps) return fail('当前运行时未启用宿主机运维模块')
+          const pid = int(args.pid, 0, 1, 4_194_304)
+          if (pid <= 1) return fail('缺少合法的目标进程 PID（必须 > 1）')
+          const signal = optStr(args.signal) ?? 'SIGTERM'
+          const gated = needConfirm(`向宿主机进程 ${pid} 发送信号 ${signal}`, { pid, signal }, { destructive: true })
+          if (gated) return gated
+          const res = this.deps.hostOps.killProcess(pid, signal)
+          this.deps.onAudit?.({
+            kind: 'director.host_kill',
+            level: res.ok ? 'info' : 'warn',
+            text: `总控终止宿主机进程 ${pid} (${signal})：${res.ok ? '成功' : '失败'}`,
+            data: { pid, signal, ok: res.ok, sessionId: ctx.session.id },
+          })
+          return out(res, { ok: res.ok })
+        }
+
+        case 'proxy_control': {
+          if (!this.deps.hostOps) return fail('当前运行时未启用宿主机运维模块')
+          const rawOp = str(args.op)
+          if (!['set_mode', 'select_node', 'test_delay', 'restart'].includes(rawOp)) {
+            return fail('op 仅支持 set_mode / select_node / test_delay / restart')
+          }
+          const op = rawOp as 'set_mode' | 'select_node' | 'test_delay' | 'restart'
+          const mode = optStr(args.mode)
+          const group = optStr(args.group)
+          const node = optStr(args.node)
+          const url = optStr(args.url)
+          const gated = needConfirm(`控制宿主机 FlClash / Mihomo 代理：${op}${mode ? `(${mode})` : group ? `(${group} -> ${node ?? ''})` : ''}`, {
+            op, ...(mode ? { mode } : {}), ...(group ? { group } : {}), ...(node ? { node } : {}), ...(url ? { url } : {}),
+          })
+          if (gated) return gated
+          const res = await this.deps.hostOps.proxyControl({
+            op,
+            ...(mode ? { mode } : {}),
+            ...(group ? { group } : {}),
+            ...(node ? { node } : {}),
+            ...(url ? { url } : {}),
+          })
+          return out(res, { ok: res.ok })
+        }
+
+        case 'ssh_exec': {
+          const name = str(args.name)
+          const command = str(args.command)
+          if (!name || !command) return fail('缺少 SSH 连接名 name 或命令 command')
+          const conn = this.deps.options.get().ssh.connections.find(c => c.name === name)
+          if (!conn) return fail(`找不到名为「${name}」的 SSH 连接，请先用 ssh_list 核对或用 ssh_manage 添加`)
+          const keyText = this.deps.readSshKey?.(conn.name)
+          if (!keyText) return fail(`未找到 SSH 连接「${conn.name}」的私钥（请在密钥库或连接中心配置）`)
+          const timeoutSec = int(args.timeoutSec, 60, 5, 300)
+          const gated = needConfirm(`通过 SSH 连接「${conn.name}」(${conn.user}@${conn.host}:${conn.port}) 执行：${command.slice(0, 120)}`, {
+            name: conn.name, command, timeoutSec,
+          })
+          if (gated) return gated
+
+          const stageDir = mkdtempSync(join(tmpdir(), 'sa-director-ssh-'))
+          try {
+            const keyPath = join(stageDir, 'id_key')
+            const khPath = join(stageDir, 'known_hosts')
+            writeFileSync(keyPath, keyText.endsWith('\n') ? keyText : `${keyText}\n`, { mode: 0o600 })
+            writeFileSync(khPath, conn.knownHosts || '', { mode: 0o600 })
+            const sshArgs = [
+              '-i', keyPath,
+              '-p', String(conn.port),
+              '-o', 'BatchMode=yes',
+              '-o', 'ConnectTimeout=15',
+              '-o', conn.knownHosts.trim() ? 'StrictHostKeyChecking=yes' : 'StrictHostKeyChecking=accept-new',
+              '-o', `UserKnownHostsFile=${khPath}`,
+              `${conn.user}@${conn.host}`,
+              command,
+            ]
+            const r = await defaultHostRunner('ssh', sshArgs, { timeoutMs: timeoutSec * 1000 })
+            const inspected = inspectCommandOutput(r.out, r.code, r.timedOut)
+            const execOk = inspected.ok
+            this.deps.onAudit?.({
+              kind: 'director.ssh_exec',
+              level: execOk ? 'info' : 'warn',
+              text: `总控 SSH(${conn.name}) 执行（退出码 ${r.code}${inspected.partialFailure ? '，检测到失败项' : ''}）：${command.slice(0, 70)}`,
+              data: { connection: conn.name, code: r.code, timedOut: Boolean(r.timedOut), partialFailure: inspected.partialFailure, sessionId: ctx.session.id },
+            })
+            const partialNotice = inspected.partialFailure
+              ? `⚠️ 远端命令虽返回退出码 0，但输出中检测到失败项（${inspected.reasons.join('；')}），已标记为失败。\n`
+              : ''
+            return out(
+              wrapUntrusted(`ssh:${conn.name}`, `${partialNotice}退出码：${r.code}${r.timedOut ? '（已超时中止）' : ''}\n${r.out || '（无输出）'}`),
+              { ok: execOk },
+            )
+          } finally {
+            try { rmSync(stageDir, { recursive: true, force: true }) } catch { /* ignore */ }
+          }
         }
 
         case 'service_control': {
@@ -1004,7 +1209,7 @@ export class DirectorToolExecutor {
           const op = (rawAct === 'start' || rawAct === 'stop' || rawAct === 'restart') ? rawAct : ''
           const scope = str(args.scope) === 'system' ? 'system' as const : 'user' as const
           if (!unit || !op) return fail('缺少 unit 或合法的操作 op (start/stop/restart)')
-          const gated = needConfirm(`对宿主机 ${scope === 'system' ? '系统' : '用户'}服务 ${unit} 执行 ${op}`, { unit, op, scope })
+          const gated = needConfirm(`对宿主机 ${scope === 'system' ? '系统' : '用户'}服务 ${unit} 执行 ${op}`, { unit, op, scope }, { destructive: op === 'stop' })
           if (gated) return gated
           const r = await this.deps.hostOps.serviceControl(unit, op, scope)
           this.deps.onAudit?.({
@@ -1028,7 +1233,7 @@ export class DirectorToolExecutor {
             : op === 'prune_containers'
               ? '清理宿主机所有已停止 Podman 容器（podman container prune -f）'
               : `对 Podman 容器 ${target} 执行 ${op}`
-          const gated = needConfirm(desc, { op, ...(target ? { target } : {}) })
+          const gated = needConfirm(desc, { op, ...(target ? { target } : {}) }, { destructive: op !== 'stop' })
           if (gated) return gated
           const r = await this.deps.hostOps.podmanAction(op, target)
           return out({ ok: r.code === 0, code: r.code, output: r.out.trim() }, { ok: r.code === 0 })
@@ -1097,6 +1302,7 @@ export class DirectorToolExecutor {
                 secrets,
                 ...(goal ? { goal } : {}),
               },
+              { destructive: true },
             )
             if (gated) return gated
           }
@@ -1403,6 +1609,33 @@ export class DirectorToolExecutor {
             mirrors,
           })
           return out({ ok: true, job, message: `已开始后台构建 Pi ${version}（${job.image}），可用 pi_status 查看进度` })
+        }
+
+        case 'project_github_sync': {
+          if (!this.deps.projects) return fail('未启用项目库模块')
+          const projectId = optStr(args.projectId)
+          const existing = projectId ? this.deps.projects.get(projectId) : undefined
+          if (projectId && !existing) return fail(`找不到项目 ${projectId}`)
+          const repo = optStr(args.repo) ?? existing?.githubRepo
+          if (!repo) return fail('缺少要同步的 GitHub 仓库（repo，例如 owner/repo）')
+          const branch = optStr(args.branch) ?? existing?.githubBranch ?? optStr(this.deps.options.get().github.defaultBase)
+          const name = optStr(args.name)
+          const token = this.deps.githubToken?.()
+          const result = await this.deps.projects.syncFromGithub({
+            repo,
+            ...(branch ? { branch } : {}),
+            ...(name ? { name } : {}),
+            ...(projectId ? { projectId } : {}),
+            ...(token ? { token } : {}),
+          }, id => {
+            const t = this.deps.host.ticket(id)
+            return t !== undefined && t.status !== 'ended'
+          })
+          return out({
+            ok: true,
+            ...result,
+            message: `${result.created ? '已从 GitHub 新增并导入项目' : '已从 GitHub 拉取更新项目'} ${result.repo}@${result.branch}（${result.commit.slice(0, 8)}，共 ${result.files} 个文件）`,
+          })
         }
 
         case 'devenv_build': {
@@ -1717,7 +1950,7 @@ export class DirectorToolExecutor {
           if (!requestId || !decision) return fail('缺少 requestId 或合法的 decision (grant/deny)')
           const reqItem = this.deps.host.secretRequests().find(r => r.id === requestId)
           const label = reqItem ? `密钥 ${reqItem.name}（工单「${reqItem.ticketTitle}」）` : `申请 ${requestId}`
-          const gated = needConfirm(`${decision === 'grant' ? '批准授予' : '拒绝'}${label}`, { requestId, decision })
+          const gated = needConfirm(`${decision === 'grant' ? '批准授予' : '拒绝'}${label}`, { requestId, decision }, { destructive: true })
           if (gated) return gated
           this.deps.host.decideSecretRequest(requestId, decision)
           return out({ ok: true, requestId, decision, message: decision === 'grant' ? `已批准授权 ${label}` : `已拒绝 ${label}` })
@@ -1733,6 +1966,7 @@ export class DirectorToolExecutor {
           const gated = needConfirm(
             `永久删除工单 ${title}${deleteWorkspace ? '及工作区文件' : ''}${force ? '（如在运行将强停）' : ''}`,
             { ticketId, force, deleteWorkspace },
+            { destructive: true },
           )
           if (gated) return gated
           const res = this.deps.host.deleteTicket(ticketId, { force, deleteWorkspace })
@@ -1747,6 +1981,7 @@ export class DirectorToolExecutor {
             const gated = needConfirm(
               `清理 ${olderThanDays} 天前已结束的 ${preview.entries.length} 个工单工作区（预计释放 ${(preview.freedBytes / 1024 / 1024).toFixed(1)} MB）`,
               { olderThanDays, dryRun: false },
+              { destructive: true },
             )
             if (gated) return gated
           }
@@ -1757,7 +1992,7 @@ export class DirectorToolExecutor {
         case 'platform_set_paused': {
           if (typeof args.paused !== 'boolean') return fail('缺少布尔值 paused')
           const paused = args.paused
-          const gated = needConfirm(paused ? '全局暂停平台接单（暂停后新任务将不启动）' : '恢复平台全局接单', { paused })
+          const gated = needConfirm(paused ? '全局暂停平台接单（暂停后新任务将不启动）' : '恢复平台全局接单', { paused }, { destructive: true })
           if (gated) return gated
           const res = this.deps.host.setPaused(paused)
           return out({ ok: true, ...res })
@@ -1784,7 +2019,7 @@ export class DirectorToolExecutor {
           const projectId = str(args.projectId)
           if (!projectId) return fail('缺少 projectId')
           const proj = this.deps.projects.get(projectId)
-          const gated = needConfirm(`永久删除项目库中的项目「${proj?.name ?? projectId}」(${projectId})`, { projectId })
+          const gated = needConfirm(`永久删除项目库中的项目「${proj?.name ?? projectId}」(${projectId})`, { projectId }, { destructive: true })
           if (gated) return gated
           const ok = this.deps.projects.delete(projectId)
           return out({ ok, projectId, ...(ok ? {} : { error: `未找到或无法删除项目 ${projectId}` }) }, { ok: Boolean(ok) })
@@ -1796,7 +2031,7 @@ export class DirectorToolExecutor {
           const snapshot = str(args.snapshot)
           if (!projectId || !/^[0-9a-f]{7,40}$/.test(snapshot)) return fail('缺少 projectId 或快照编号 snapshot 不合法')
           const proj = this.deps.projects.get(projectId)
-          const gated = needConfirm(`把项目「${proj?.name ?? projectId}」的原件恢复到快照 ${snapshot.slice(0, 8)}（恢复前会自动再拍一张快照）`, { projectId, snapshot })
+          const gated = needConfirm(`把项目「${proj?.name ?? projectId}」的原件恢复到快照 ${snapshot.slice(0, 8)}（恢复前会自动再拍一张快照）`, { projectId, snapshot }, { destructive: true })
           if (gated) return gated
           const restored = await this.deps.projects.restoreSnapshot(projectId, snapshot, id => {
             const t = this.deps.host.ticket(id)
@@ -1819,6 +2054,7 @@ export class DirectorToolExecutor {
           const gated = needConfirm(
             `永久删除项目「${proj?.name ?? projectId}」的历史快照 ${snapshot.slice(0, 8)}${snapMsg}（不影响当前项目文件，但删除后无法再恢复到此版本）`,
             { projectId, snapshot },
+            { destructive: true },
           )
           if (gated) return gated
           const deleted = await this.deps.projects.deleteSnapshot(projectId, snapshot, id => {
@@ -1834,7 +2070,7 @@ export class DirectorToolExecutor {
           if (!bookId) return fail('缺少 bookId')
           let name = bookId
           try { name = this.deps.novels.summary(bookId).title } catch { /* ignore */ }
-          const gated = needConfirm(`永久删除小说「${name}」(${bookId})及全部章节`, { bookId })
+          const gated = needConfirm(`永久删除小说「${name}」(${bookId})及全部章节`, { bookId }, { destructive: true })
           if (gated) return gated
           this.deps.novels.deleteBook(bookId)
           return out({ ok: true, bookId })
@@ -1848,6 +2084,7 @@ export class DirectorToolExecutor {
           const gated = needConfirm(
             `批量永久删除 ${ids.length} 张工单（${ids.slice(0, 5).join('、')}${ids.length > 5 ? '…' : ''}）${deleteWorkspace ? '及工作区文件' : ''}${force ? '（运行中将强停）' : ''}`,
             { ids, force, deleteWorkspace },
+            { destructive: true },
           )
           if (gated) return gated
           return out(this.deps.host.deleteTickets(ids, { force, deleteWorkspace }))
@@ -1860,6 +2097,7 @@ export class DirectorToolExecutor {
           const gated = needConfirm(
             `修改工单 ${ticketId} 可用的密钥授权为：[${secrets.join(', ') || '清空全部'}]`,
             { ticketId, secrets },
+            { destructive: true },
           )
           if (gated) return gated
           return out(this.deps.host.setTicketSecrets(ticketId, secrets))
@@ -1869,7 +2107,7 @@ export class DirectorToolExecutor {
           const orphans = this.deps.host.orphans()
           const ids = args.ids !== undefined ? strArray(args.ids, 200) : orphans.items.map(e => e.id)
           if (ids.length === 0) return out({ ok: true, deleted: [], freedBytes: 0, message: '当前没有可清理的孤儿目录' })
-          const gated = needConfirm(`永久删除 ${ids.length} 个孤儿工作区目录（${ids.slice(0, 5).join('、')}${ids.length > 5 ? '…' : ''}）`, { ids })
+          const gated = needConfirm(`永久删除 ${ids.length} 个孤儿工作区目录（${ids.slice(0, 5).join('、')}${ids.length > 5 ? '…' : ''}）`, { ids }, { destructive: true })
           if (gated) return gated
           return out(this.deps.host.cleanupOrphans(ids))
         }
@@ -1887,7 +2125,7 @@ export class DirectorToolExecutor {
           if (!this.deps.piVersions) return fail('未启用 Pi 版本管理模块')
           const image = str(args.image)
           if (!image) return fail('缺少要删除的 Pi 镜像名 image')
-          const gated = needConfirm(`永久删除本机 Pi 镜像 ${image}`, { image })
+          const gated = needConfirm(`永久删除本机 Pi 镜像 ${image}`, { image }, { destructive: true })
           if (gated) return gated
           return out(await this.deps.piVersions.remove(image))
         }
@@ -1905,7 +2143,7 @@ export class DirectorToolExecutor {
           if (!this.deps.devEnv) return fail('未启用开发环境管理模块')
           const image = str(args.image)
           if (!image) return fail('缺少要删除的开发镜像名 image')
-          const gated = needConfirm(`永久删除本机开发镜像 ${image}`, { image })
+          const gated = needConfirm(`永久删除本机开发镜像 ${image}`, { image }, { destructive: true })
           if (gated) return gated
           return out(await this.deps.devEnv.removeDevImage(image))
         }
@@ -1940,7 +2178,7 @@ export class DirectorToolExecutor {
 
         case 'wechat_qr_logout': {
           if (!this.deps.host.logoutWechatIlink) return fail('当前运行时不支持解绑个人微信插件')
-          const gated = needConfirm('断开当前个人微信插件（iLink）绑定并清除登录凭据', {})
+          const gated = needConfirm('断开当前个人微信插件（iLink）绑定并清除登录凭据', {}, { destructive: true })
           if (gated) return gated
           await this.deps.host.logoutWechatIlink()
           this.deps.events.add({ kind: 'settings.changed', level: 'info', text: '总控助手断开了个人微信插件绑定', data: { section: 'wechat', by: 'director' } })
@@ -1962,7 +2200,7 @@ export class DirectorToolExecutor {
             if (!name) return fail('缺少要删除的 SSH 连接名 name')
             const ssh = this.deps.options.get().ssh
             if (!ssh.connections.some(c => c.name === name)) return fail(`找不到 SSH 连接：${name}`)
-            const gated = needConfirm(`永久删除 SSH 连接「${name}」及其私钥`, { op, name })
+            const gated = needConfirm(`永久删除 SSH 连接「${name}」及其私钥`, { op, name }, { destructive: true })
             if (gated) return gated
             const updated = this.deps.options.update('ssh', { ...ssh, connections: ssh.connections.filter(c => c.name !== name) })
             const secret = keySecretName(name)
@@ -2005,7 +2243,7 @@ export class DirectorToolExecutor {
           const name = str(args.name)
           if (!name || !/^[A-Z][A-Z0-9_]{0,63}$/.test(name)) return fail('密钥名称不合法（仅允许大写字母、数字和下划线，且以大写字母开头）')
           if (op === 'delete') {
-            const gated = needConfirm(`永久删除密钥「${name}」并撤销所有工单对该密钥的授权`, { op, name })
+            const gated = needConfirm(`永久删除密钥「${name}」并撤销所有工单对该密钥的授权`, { op, name }, { destructive: true })
             if (gated) return gated
             return out(this.deps.host.deleteSecret(name))
           }
@@ -2017,6 +2255,7 @@ export class DirectorToolExecutor {
             const gated = needConfirm(
               `${op === 'create' ? '新增' : '更新'}密钥「${name}」${description ? `（${description}）` : ''}（明文绝不回显）`,
               { op, name, ...(value !== undefined ? { value } : {}), ...(description !== undefined ? { description } : {}) },
+              { destructive: true },
             )
             if (gated) return gated
             if (op === 'create') return out(this.deps.host.createSecret({ name, value: value!, ...(description ? { description } : {}) }))
@@ -2031,7 +2270,7 @@ export class DirectorToolExecutor {
           if (!engagementId) return fail('缺少 engagementId')
           const detail = this.deps.pentest.getEngagement(engagementId)
           const label = detail ? `「${detail.name}」(${engagementId})` : engagementId
-          const gated = needConfirm(`永久删除安全/防御项目 ${label} 及其全部发现、资产与执行记录`, { engagementId })
+          const gated = needConfirm(`永久删除安全/防御项目 ${label} 及其全部发现、资产与执行记录`, { engagementId }, { destructive: true })
           if (gated) return gated
           const deleted = this.deps.pentest.deleteEngagement(engagementId)
           return out({ ok: deleted, engagementId, ...(deleted ? {} : { error: `未找到或无法删除安全项目 ${engagementId}` }) }, { ok: Boolean(deleted) })
@@ -2058,7 +2297,7 @@ export class DirectorToolExecutor {
             const highRisk = this.deps.plugins.findDirectorHighRisk(toolName)
             if (highRisk) {
               const summary = highRisk.handler.summary(args)
-              const gated = needConfirm(summary, args)
+              const gated = needConfirm(summary, args, { destructive: true })
               if (gated) return gated
               const execRes = await highRisk.handler.execute(args, pCtx)
               const execOk = !(execRes && typeof execRes === 'object' && 'ok' in execRes && (execRes as { ok?: unknown }).ok === false)

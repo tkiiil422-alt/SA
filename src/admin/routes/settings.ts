@@ -87,7 +87,7 @@ const OrphanCleanupSchema = z.object({
 
 const READ_ONLY_SECRET_FLAGS = [
   'appSecretSet', 'verificationTokenSet', 'encryptKeySet', 'tokenSet', 'passwordSet',
-  'corpSecretSet', 'callbackTokenSet', 'encodingAesKeySet', 'webhookUrlSet', 'bridgeTokenSet', 'ilinkRelayTokenSet',
+  'corpSecretSet', 'callbackTokenSet', 'encodingAesKeySet', 'webhookUrlSet', 'bridgeTokenSet', 'ilinkRelayTokenSet', 'controllerSecretSet',
 ] as const
 const READ_ONLY_MODEL_FLAGS = ['apiKeySet', 'apiKeyTail'] as const
 
@@ -329,6 +329,34 @@ export async function handleSettingsAndSystemRoutes(deps: AdminRouteDeps, { req,
       return true
     }
     sendJson(res, 404, { error: 'not_found', message: '没有这个接口。' })
+    return true
+  }
+
+  if (route === '/settings/proxy') {
+    if (method === 'GET') { sendJson(res, 200, store.getPublic().proxy); return true }
+    if (method === 'PUT') {
+      const body = withoutReadOnlySecrets(await parseJsonBody(req))
+      const raw = (typeof body === 'object' && body !== null && !Array.isArray(body) ? { ...(body as Record<string, unknown>) } : {}) as Record<string, unknown>
+      const clearSecret = raw.clearControllerSecret === true
+      delete raw.clearControllerSecret
+      let updated
+      try {
+        updated = store.updateProxy(clearSecret ? { ...raw, controllerSecret: '' } : raw)
+        if (clearSecret && store.get().proxy.controllerSecret !== '') {
+          updated = store.update('proxy', { ...store.get().proxy, controllerSecret: '' })
+        }
+      } catch (error) {
+        if (error instanceof OptionsError) { invalid(res, error.issues); return true }
+        throw error
+      }
+      finishSettings(res, 'proxy', updated.changed)
+      return true
+    }
+    sendJson(res, 404, { error: 'not_found', message: '没有这个接口。' })
+    return true
+  }
+  if (route === '/settings/proxy/test' && method === 'POST') {
+    sendJson(res, 200, host.testProxy ? await host.testProxy() : { ok: false, message: '当前运行时未启用代理检测。' })
     return true
   }
 

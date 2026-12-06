@@ -81,6 +81,7 @@ export class GithubClient {
         ...init,
         headers: {
           accept: 'application/vnd.github+json',
+          'user-agent': 'superagent/0.1',
           authorization: `Bearer ${this.token}`,
           'x-github-api-version': '2022-11-28',
           ...(init.body === undefined ? {} : { 'content-type': 'application/json' }),

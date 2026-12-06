@@ -23,6 +23,7 @@ const BASE_QUERY_ACTIONS = [
 
 const BASE_SUBSYSTEM_ACTIONS = [
   'pi_build', 'devenv_build', 'devenv_repack',
+  'project_github_sync',
   'council_start', 'council_cancel', 'council_commit',
   'novel_open', 'novel_start_arc', 'novel_edit_chapter', 'novel_canon_patch', 'novel_chapter_undo', 'novel_mark_read',
   'fanqie_check', 'fanqie_bind', 'fanqie_sync',
@@ -149,22 +150,24 @@ export function buildDirectorToolDefinitions(plugins?: PluginRegistry): readonly
     },
     {
       name: 'host_ops',
-      description: '宿主机与容器运维管理。只读动作（host_inspect/host_logs/host_files/host_read_file/podman_ps/podman_images/podman_logs/service_status）直接执行；写与运维动作（host_exec 执行宿主机命令、service_control 启停重启服务、podman_action 停删清理容器或镜像）自动触发代码级二次确认。',
+      description: '宿主机、容器、网络代理与远程 SSH 系统级全能运维。只读巡检/诊断动作（host_inspect/host_logs/host_files/host_read_file/host_processes/service_list/service_status/host_net_diag/host_http_probe/podman_ps/podman_images/podman_logs/proxy_status）始终直接执行；变更/执行动作（host_exec 执行宿主机命令/host_write_file/host_edit_file/host_kill_process/service_control/podman_action/proxy_control/ssh_exec）根据当前系统自主权限策略直接执行或触发确认。',
       parameters: {
         type: 'object',
         properties: {
           action: {
             type: 'string',
             enum: [
-              'host_inspect', 'host_logs', 'host_files', 'host_read_file',
-              'podman_ps', 'podman_images', 'podman_logs', 'service_status',
-              'host_exec', 'service_control', 'podman_action',
+              'host_inspect', 'host_logs', 'host_files', 'host_read_file', 'host_processes',
+              'service_status', 'service_list', 'host_net_diag', 'host_http_probe',
+              'podman_ps', 'podman_images', 'podman_logs', 'proxy_status',
+              'host_exec', 'host_write_file', 'host_edit_file', 'host_kill_process',
+              'service_control', 'podman_action', 'proxy_control', 'ssh_exec',
             ],
-            description: '主机运维动作名',
+            description: '主机系统级运维动作名',
           },
           params_json: {
             type: 'string',
-            description: '参数 JSON 对象字符串（无参数传 "{}"），例如 {"command":"df -h","timeoutSec":30} 或 {"unit":"superagent.service","action":"restart"}',
+            description: '参数 JSON 对象字符串（无参数传 "{}"），例如 {"command":"df -h","timeoutSec":60} 或 {"path":"~/note.txt","content":"..."} 或 {"url":"http://127.0.0.1:8787/api/health"}',
           },
         },
         required: ['action', 'params_json'],
@@ -172,7 +175,7 @@ export function buildDirectorToolDefinitions(plugins?: PluginRegistry): readonly
     },
     {
       name: 'high_risk_action',
-      description: '【需代码级二次确认】控制台高危与全局变更操作：审批密钥申请、增改删密钥、修改工单密钥授权、删除/批量删除工单、清理旧工作区或孤儿目录、全局暂停/恢复接单、修改全局预算、修改任意控制台设置分区（settings_update）、管理 SSH 连接（ssh_manage）、切换或删除 Pi/开发镜像、删除/回滚/删快照项目、删除小说、删除安全/防御项目及插件高危操作。',
+      description: '控制台管理、配置热更新与高权限维护操作：审批密钥申请、增改删密钥、修改工单密钥授权、删除/批量删除工单、清理旧工作区或孤儿目录、全局暂停/恢复接单、修改全局预算、修改任意控制台设置分区（settings_update，含 proxy 代理设置）、管理 SSH 连接（ssh_manage）、切换或删除 Pi/开发镜像、删除/回滚/删快照项目、删除小说、删除安全/防御项目及插件高危操作。根据当前自主权限设置自动直行或触发确认。',
       parameters: {
         type: 'object',
         properties: {

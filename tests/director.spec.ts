@@ -2570,4 +2570,254 @@ describe('director service, tools, high-risk confirmation & wechat bridge', () =
     refDirector.close()
     director.close()
   })
+
+  it('recovers from mid-stream SSE socket stalls via streamIdleTimeoutMs and retries on a fresh connection', async () => {
+    let attempts = 0
+    const seenConnHeaders: Array<string | undefined> = []
+    const hungResponses: Array<import('node:http').ServerResponse> = []
+    const server = createServer((req, res) => {
+      attempts += 1
+      seenConnHeaders.push(req.headers.connection)
+      res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' })
+      if (attempts === 1) {
+        res.write('data: {"choices":[{"delta":{"content":"前半段卡住"}}]}\n\n')
+        hungResponses.push(res)
+        return
+      }
+      res.end('data: {"choices":[{"delta":{"content":"重连成功"}}]}\n\ndata: [DONE]\n\n')
+    })
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', () => resolve()))
+    try {
+      const addr = server.address() as { port: number }
+      const target = {
+        api: 'openai-completions' as const,
+        baseUrl: `http://127.0.0.1:${addr.port}/v1`,
+        apiKey: 'sk-test-stream-idle',
+      }
+      const req = {
+        model: 'gpt-test',
+        system: 'sys',
+        messages: [{ role: 'user' as const, content: 'hi' }],
+        tools: [],
+        maxTokens: 128,
+      }
+      const res = await callToolModel(target, req, {
+        timeoutMs: 300_000,
+        stream: true,
+        firstByteTimeoutMs: 60_000,
+        streamIdleTimeoutMs: 120,
+        maxRetries: 2,
+        retryDelayMs: 20,
+      })
+      expect(res.ok).toBe(true)
+      expect(res.text).toBe('重连成功')
+      expect(attempts).toBe(2)
+      expect(seenConnHeaders[1]).toBe('close')
+
+      // 当 maxRetries=0 时，中途断流应返回清晰的分片中断文案
+      attempts = 0
+      const failRes = await callToolModel(target, req, {
+        timeoutMs: 300_000,
+        stream: true,
+        firstByteTimeoutMs: 60_000,
+        streamIdleTimeoutMs: 100,
+        maxRetries: 0,
+      })
+      expect(failRes.ok).toBe(false)
+      expect(failRes.error).toContain('上游流式响应中断')
+    } finally {
+      for (const r of hungResponses) { try { r.destroy() } catch { /* ignore */ } }
+      await new Promise<void>(resolve => server.close(() => resolve()))
+    }
+  })
+
+  it('serves /状态 out-of-band while busy and lets /停止 abort an in-flight turn immediately without auto-resume', async () => {
+    const env = setup()
+    env.options.update('director', { ...env.options.get().director, debounceMs: 0 })
+    const qqSent: Array<{ to: string; text: string }> = []
+    let startedResolve: (() => void) | undefined
+    const turnStarted = new Promise<void>(resolve => { startedResolve = resolve })
+    let seenSignal: AbortSignal | undefined
+    let callCount = 0
+
+    const director = new DirectorService({
+      host: env.fake.host,
+      options: env.options,
+      ledger: env.ledger,
+      events: env.events,
+      store: env.store,
+      redact: env.redact,
+      qqWorkingAckMs: 0,
+      sendQq: async input => { qqSent.push({ to: input.to, text: input.text }) },
+      callTool: async (_target, _req, opts) => {
+        callCount += 1
+        if (callCount === 1) {
+          seenSignal = opts.signal
+          startedResolve?.()
+          return await new Promise(resolve => {
+            if (opts.signal?.aborted) {
+              resolve({ ok: false, status: 0, text: '', toolCalls: [], latencyMs: 5, error: '模型调用已中止' })
+              return
+            }
+            opts.signal?.addEventListener('abort', () => {
+              resolve({ ok: false, status: 0, text: '', toolCalls: [], latencyMs: 10, error: '模型调用已中止' })
+            }, { once: true })
+          })
+        }
+        return { ok: true, status: 200, text: '恢复正常响应', toolCalls: [], latencyMs: 5 }
+      },
+    })
+
+    // 1. 发起一轮会挂起等待模型响应的任务
+    director.handleQqInbound({ from: 'qq_stuck_u', chatId: 'qq_stuck_u', messageId: 'm_1', text: '同步三个仓库' })
+    await turnStarted
+
+    // 2. 在旧任务仍阻塞时发送 /状态，必须带外即时返回而不排队等待
+    director.handleQqInbound({ from: 'qq_stuck_u', chatId: 'qq_stuck_u', messageId: 'm_2', text: '/状态' })
+    await new Promise(r => setTimeout(r, 40))
+    expect(qqSent.some(m => m.text.includes('正在处理中') && m.text.includes('/停止'))).toBe(true)
+
+    // 3. 发送 /停止，立即触发 signal 中止并释放队列
+    director.handleQqInbound({ from: 'qq_stuck_u', chatId: 'qq_stuck_u', messageId: 'm_3', text: '/停止' })
+    await director.drain()
+    expect(seenSignal?.aborted).toBe(true)
+    expect(qqSent.some(m => m.text.includes('已发送中止信号'))).toBe(true)
+    expect(qqSent.some(m => m.text.includes('已按你的操作中止本轮推理'))).toBe(true)
+    expect(qqSent.some(m => m.text.includes('自动重试'))).toBe(false)
+
+    // 4. 队列解除后新消息可正常完成
+    director.handleQqInbound({ from: 'qq_stuck_u', chatId: 'qq_stuck_u', messageId: 'm_4', text: '现在正常了吗' })
+    await director.drain()
+    expect(qqSent.some(m => m.text.includes('恢复正常响应'))).toBe(true)
+
+    director.close()
+  })
+
+  it('tracks session busy state, aborts hung tools cleanly, and aborts SSE turns on client res close', async () => {
+    const env = setup()
+    let toolStartedResolve: (() => void) | undefined
+    const toolStarted = new Promise<void>(resolve => { toolStartedResolve = resolve })
+    const neverEndingToolHost = {
+      exec: async () => await new Promise<never>(() => {}),
+      serviceControl: async () => ({ ok: true, out: '' }),
+      serviceStatus: async () => ({ code: 0, out: '' }),
+      podmanAction: async () => ({ code: 0, out: '' }),
+      inspect: async () => ({}),
+      logs: async () => ({ code: 0, out: '' }),
+      files: async () => [],
+      readFile: async () => ({ ok: true, text: '', totalLines: 0, truncated: false }),
+      podmanPs: async () => ({ code: 0, out: '' }),
+      podmanImages: async () => ({ code: 0, out: '' }),
+      podmanLogs: async () => ({ code: 0, out: '' }),
+    } as any
+
+    // 验证当 host_exec 工具内部调用进入 hang 前的确认流或直接耗时操作挂起时，abortSession 可立刻中断并保住工具配对
+    let phase: 'tool' | 'hung_model' | 'normal' = 'tool'
+    let sseSignal: AbortSignal | undefined
+    let sseStartedResolve: (() => void) | undefined
+    const sseStarted = new Promise<void>(resolve => { sseStartedResolve = resolve })
+
+    const director = new DirectorService({
+      host: env.fake.host,
+      options: env.options,
+      ledger: env.ledger,
+      events: env.events,
+      store: env.store,
+      redact: env.redact,
+      hostOps: neverEndingToolHost,
+      callTool: async (_target, req, opts) => {
+        if (phase === 'tool') {
+          if (req.messages.some(m => m.role === 'tool')) {
+            return { ok: true, status: 200, text: '工具异常收口', toolCalls: [], latencyMs: 5 }
+          }
+          // 先触发一个 read 工具或阻塞型慢调用：直接调用 platform_query 只读不会阻塞，测试中我们改测 host_read_file 挂起
+          setTimeout(() => toolStartedResolve?.(), 10)
+          return {
+            ok: true,
+            status: 200,
+            latencyMs: 5,
+            text: '',
+            toolCalls: [{ id: 'tc_hang_1', name: 'host_ops', arguments: { action: 'service_status', params_json: '{"unit":"superagent.service"}' } }],
+          }
+        }
+        if (phase === 'hung_model') {
+          sseSignal = opts.signal
+          sseStartedResolve?.()
+          return await new Promise(resolve => {
+            if (opts.signal?.aborted) {
+              resolve({ ok: false, status: 0, text: '', toolCalls: [], latencyMs: 5, error: '模型调用已中止' })
+              return
+            }
+            opts.signal?.addEventListener('abort', () => {
+              resolve({ ok: false, status: 0, text: '', toolCalls: [], latencyMs: 5, error: '模型调用已中止' })
+            }, { once: true })
+          })
+        }
+        return { ok: true, status: 200, text: '恢复可用', toolCalls: [], latencyMs: 5 }
+      },
+    })
+
+    // 挂起 serviceStatus 模拟慢工具
+    neverEndingToolHost.serviceStatus = async () => await new Promise<never>(() => {})
+    const sess = env.store.getOrCreateSession('web', 'web_u1')
+    const turnPromise = director.chat({ channel: 'web', userId: 'web_u1', text: '查一下宿主机服务' })
+    await toolStarted
+    await new Promise(r => setTimeout(r, 30))
+
+    // 执行中 busy 必须为 true，且同会话并发发起新消息应被保护而非双写 LLM 历史
+    expect(director.getSessionDetail(sess.id)?.busy).toBe(true)
+    const concurrentRes = await director.chat({ channel: 'web', userId: 'web_u1', text: '重复点一次' })
+    expect(concurrentRes.reply).toContain('仍在执行中')
+
+    // 主动中止：必须立即从挂起工具退出、busy 恢复 false、且保证 tool_use 与 tool_result 成对落库
+    expect(director.abortSession(sess.id)).toBe(true)
+    const turnRes = await turnPromise
+    expect(turnRes.reply).toContain('中止')
+    expect(director.getSessionDetail(sess.id)?.busy).toBe(false)
+    const msgs = env.store.recentMessages(sess.id, 20)
+    expect(msgs.some(m => m.role === 'tool' && m.toolCallId === 'tc_hang_1')).toBe(true)
+
+    // 验证真实 HTTP /api/director/chat/stream：首包输出 : ok，客户端提前 abort 时通过 res.on('close') 中止后端推理
+    phase = 'hung_model'
+    const auth = new AdminAuth({ stateDir: env.dir })
+    auth.init()
+    const api = createAdminApi({
+      host: env.fake.host,
+      auth,
+      options: env.options,
+      ledger: env.ledger,
+      events: env.events,
+      cliToken: 'tok-sse',
+      director,
+    })
+    const srv = createServer((req, res) => { void api(req, res) })
+    await new Promise<void>(resolve => srv.listen(0, '127.0.0.1', () => resolve()))
+    try {
+      const port = (srv.address() as { port: number }).port
+      const ctl = new AbortController()
+      const resp = await fetch(`http://127.0.0.1:${port}/api/director/chat/stream`, {
+        method: 'POST',
+        headers: { authorization: 'Bearer tok-sse', 'content-type': 'application/json' },
+        body: JSON.stringify({ text: '测试流式断连', channel: 'web', userId: 'web_u1' }),
+        signal: ctl.signal,
+      })
+      expect(resp.status).toBe(200)
+      const reader = resp.body!.getReader()
+      const firstChunk = new TextDecoder().decode((await reader.read()).value)
+      expect(firstChunk).toContain(': ok')
+      await sseStarted
+      ctl.abort()
+      await new Promise(r => setTimeout(r, 80))
+      expect(sseSignal?.aborted).toBe(true)
+      expect(director.getSessionDetail(sess.id)?.busy).toBe(false)
+
+      // 断连清理完毕后下一轮恢复正常
+      phase = 'normal'
+      const nextTurn = await director.chat({ channel: 'web', userId: 'web_u1', text: '再试一次' })
+      expect(nextTurn.reply).toBe('恢复可用')
+    } finally {
+      await new Promise<void>(resolve => srv.close(() => resolve()))
+      director.close()
+    }
+  })
 })

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { DEV_REPO, DevEnvError, DevEnvService, pickRecommendedDev, selfTestScript } from '../src/executor/dev-env.ts'
+import { DEV_REPO, DevEnvError, DevEnvService, inspectHostToolchain, pickRecommendedDev, selfTestScript } from '../src/executor/dev-env.ts'
 import { PI_REPO, type Runner } from '../src/executor/pi-versions.ts'
 
 const until = async (cond: () => boolean) => {
@@ -7,14 +7,21 @@ const until = async (cond: () => boolean) => {
 }
 
 describe('DevEnvService', () => {
-  it('checks ssh, ssh-agent, patch, rsync and optional features in selfTestScript', () => {
+  it('checks ssh, ssh-agent, ssh-keygen, scp, patch, rsync and optional features in selfTestScript', () => {
     const script = selfTestScript(['browser', 'dbserver'])
     expect(script).toContain('ssh')
     expect(script).toContain('ssh-agent')
+    expect(script).toContain('ssh-keygen')
+    expect(script).toContain('scp')
     expect(script).toContain('patch')
     expect(script).toContain('rsync')
     expect(script).toContain('/opt/playwright')
     expect(script).toContain('redis-server')
+
+    const tc = inspectHostToolchain()
+    expect(Array.isArray(tc.tools)).toBe(true)
+    expect(tc.tools.some(t => t.name === 'ssh')).toBe(true)
+    expect(tc.tools.some(t => t.name === 'git')).toBe(true)
   })
 
   it('prefers non-probe rich dev image as recommendedDev when active Pi image has no dev base', () => {

@@ -12,9 +12,10 @@
  * the current packages, repack an existing dev image with a newer Pi version in ~20s without re-downloading gigabytes
  * of toolchains, and the Pi version page can automatically inherit the current dev base when upgrading Pi.
  */
-import { existsSync, lstatSync, mkdirSync, readdirSync, rmSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { accessSync, constants, existsSync, lstatSync, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { delimiter, join } from 'node:path'
 import { defaultRunner, parsePiVersion, PI_REPO, type Runner } from './pi-versions.ts'
 
 export const DEV_REPO = 'localhost/superagent-dev'
@@ -90,6 +91,22 @@ export interface SharedEnvView {
   tools: string[]
 }
 
+export interface HostToolStatusView {
+  name: string
+  label: string
+  category: 'ssh' | 'vcs' | 'search' | 'runtime' | 'container'
+  available: boolean
+  path?: string
+}
+
+export interface HostToolchainView {
+  sshDirExists: boolean
+  sshConfigExists: boolean
+  sshDirSecure: boolean
+  gitGithubProxy?: string
+  tools: HostToolStatusView[]
+}
+
 export interface DevStatusView {
   /** The image new tickets start with. */
   image: string
@@ -103,6 +120,7 @@ export interface DevStatusView {
   imagesError?: string
   available: { features: readonly DevFeature[] }
   shared?: SharedEnvView
+  hostTools?: HostToolchainView
   job?: DevJobView
 }
 
@@ -139,7 +157,7 @@ export function selfTestScript(features: readonly string[]): string {
     'pnpm --version >/dev/null && echo "pnpm ok"',
     'tsx --version >/dev/null && echo "tsx ok"',
     'touch "$HOME/.probe" && echo "home writable"',
-    'for c in curl wget jq zip unzip make patch sqlite3 psql mysql redis-cli ssh ssh-agent rsync git rg; do command -v "$c" >/dev/null || { echo "missing $c"; exit 1; }; done',
+    'for c in curl wget jq zip unzip make patch sqlite3 psql mysql redis-cli ssh ssh-agent ssh-keygen scp rsync git rg; do command -v "$c" >/dev/null || { echo "missing $c"; exit 1; }; done',
     'echo "tools ok"',
   ]
   if (features.includes('go')) lines.push('go version')
@@ -264,6 +282,97 @@ export function cleanSharedCache(cacheDir: string, bucket: string): { cleaned: s
   return { cleaned, freedBytes }
 }
 
+const HOST_TOOL_SPECS: Array<{ name: string; label: string; category: HostToolStatusView['category'] }> = [
+  { name: 'ssh', label: 'OpenSSH 客户端', category: 'ssh' },
+  { name: 'ssh-keygen', label: 'SSH 密钥工具', category: 'ssh' },
+  { name: 'ssh-keyscan', label: '主机指纹扫描', category: 'ssh' },
+  { name: 'scp', label: 'SCP 传输', category: 'ssh' },
+  { name: 'rsync', label: 'Rsync 增量同步', category: 'ssh' },
+  { name: 'git', label: 'Git 版本控制', category: 'vcs' },
+  { name: 'gh', label: 'GitHub CLI', category: 'vcs' },
+  { name: 'rg', label: 'Ripgrep 搜索', category: 'search' },
+  { name: 'fd', label: 'Fd 文件查找', category: 'search' },
+  { name: 'jq', label: 'JQ JSON 处理', category: 'search' },
+  { name: 'curl', label: 'cURL', category: 'runtime' },
+  { name: 'wget', label: 'Wget', category: 'runtime' },
+  { name: 'python3', label: 'Python 3', category: 'runtime' },
+  { name: 'uv', label: 'uv (Python 包管理)', category: 'runtime' },
+  { name: 'node', label: 'Node.js', category: 'runtime' },
+  { name: 'pnpm', label: 'pnpm', category: 'runtime' },
+  { name: 'sqlite3', label: 'SQLite3', category: 'runtime' },
+  { name: 'tmux', label: 'tmux', category: 'runtime' },
+  { name: 'podman', label: 'Podman 容器引擎', category: 'container' },
+]
+
+function resolveExecutable(cmd: string, extraDirs: readonly string[]): string | undefined {
+  const pathDirs = (process.env.PATH ?? '').split(delimiter).filter(Boolean)
+  const searchDirs = [...new Set([...extraDirs, ...pathDirs])]
+  const exts = process.platform === 'win32' ? ['', '.exe', '.cmd'] : ['']
+  for (const dir of searchDirs) {
+    for (const ext of exts) {
+      const candidate = join(dir, `${cmd}${ext}`)
+      try {
+        const st = statSync(candidate)
+        if (!st.isFile()) continue
+        if (process.platform !== 'win32') accessSync(candidate, constants.X_OK)
+        return candidate
+      } catch { /* not executable */ }
+    }
+  }
+  return undefined
+}
+
+/** 只读巡检宿主机 SSH 配置、GitHub 代理设置与常见开发运维工具就绪状态（绝不读取任何私钥正文）。 */
+export function inspectHostToolchain(homeDir = homedir(), toolsDir = join(homeDir, 'superagent-tools')): HostToolchainView {
+  const sshDir = join(homeDir, '.ssh')
+  const sshDirExists = existsSync(sshDir)
+  const sshConfigExists = existsSync(join(sshDir, 'config'))
+  let sshDirSecure = false
+  if (sshDirExists) {
+    if (process.platform === 'win32') {
+      sshDirSecure = true
+    } else {
+      try {
+        sshDirSecure = (statSync(sshDir).mode & 0o077) === 0
+      } catch {
+        sshDirSecure = false
+      }
+    }
+  }
+  let gitGithubProxy: string | undefined
+  try {
+    const out = execFileSync('git', ['config', '--global', '--get', 'http.https://github.com.proxy'], {
+      timeout: 2000,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).toString('utf8').trim()
+    if (out) gitGithubProxy = out
+  } catch { /* 未设置代理时退出码为 1 */ }
+
+  const extraDirs = [
+    join(homeDir, '.local', 'bin'),
+    join(toolsDir, 'bin'),
+    '/usr/local/bin',
+  ]
+  const tools = HOST_TOOL_SPECS.map(spec => {
+    const found = resolveExecutable(spec.name, extraDirs)
+    return {
+      name: spec.name,
+      label: spec.label,
+      category: spec.category,
+      available: Boolean(found),
+      ...(found ? { path: found } : {}),
+    }
+  })
+
+  return {
+    sshDirExists,
+    sshConfigExists,
+    sshDirSecure,
+    ...(gitGithubProxy ? { gitGithubProxy } : {}),
+    tools,
+  }
+}
+
 export class DevEnvService {
   private readonly run: Runner
   private readonly now: () => Date
@@ -343,6 +452,7 @@ export class DevEnvService {
     const hasBase = Boolean(base && base.startsWith(`${DEV_REPO}:`))
     const recommendedDev = !hasBase ? pickRecommendedDev(devList.items) : undefined
     const shared = inspectSharedEnv(this.resolveCacheDir(), this.resolveToolsDir())
+    const hostTools = inspectHostToolchain(homedir(), this.resolveToolsDir())
     return {
       image,
       ...(hasBase ? { base } : {}),
@@ -353,6 +463,7 @@ export class DevEnvService {
       ...(devList.error ? { imagesError: devList.error } : {}),
       available: { features: DEV_FEATURES },
       shared,
+      hostTools,
       ...(this.job ? { job: { ...this.job, log: [...this.job.log] } } : {}),
     }
   }

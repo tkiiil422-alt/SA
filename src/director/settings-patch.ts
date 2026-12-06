@@ -28,7 +28,7 @@ import { LIMITS } from '../limits.ts'
 import type { PendingAction } from './store.ts'
 
 export const ALL_SETTINGS_SECTIONS = [
-  'executor', 'models', 'budget', 'director', 'policy',
+  'executor', 'models', 'budget', 'director', 'proxy', 'policy',
   'feishu', 'qq', 'email', 'wechat', 'github',
   'preview', 'projects', 'novel', 'collab', 'council', 'goal', 'web', 'ssh',
 ] as const
@@ -36,11 +36,11 @@ export const ALL_SETTINGS_SECTIONS = [
 export type DirectorSettingsSection = (typeof ALL_SETTINGS_SECTIONS)[number]
 
 const SENSITIVE_KEY_RE = /(secret|token|password|apikey|api_key|privatekey|private_key|webhookurl|encryptkey|aeskey|exakey|cookie)/i
-const NON_SECRET_SUFFIX_RE = /(set|tail|clear)$/i
+const NON_SECRET_SUFFIX_RE = /(set|tail|clear|clearcontrollersecret)$/i
 
 const READ_ONLY_SECRET_FLAGS = [
   'appSecretSet', 'verificationTokenSet', 'encryptKeySet', 'tokenSet', 'passwordSet',
-  'corpSecretSet', 'callbackTokenSet', 'encodingAesKeySet', 'webhookUrlSet', 'bridgeTokenSet', 'ilinkRelayTokenSet',
+  'corpSecretSet', 'callbackTokenSet', 'encodingAesKeySet', 'webhookUrlSet', 'bridgeTokenSet', 'ilinkRelayTokenSet', 'controllerSecretSet',
   'exaKeySet',
 ] as const
 
@@ -883,6 +883,18 @@ export async function applySettingsPatch(
     const updated = options.update('ssh', { ...cur, ...patch })
     recordAudit(updated.changed)
     return { ok: true, section, changed: updated.changed, current: options.getPublic().ssh }
+  }
+
+  if (section === 'proxy') {
+    const clean = stripReadOnlyFlags(patch)
+    const clearSecret = clean.clearControllerSecret === true
+    delete clean.clearControllerSecret
+    let updated = options.updateProxy(clearSecret ? { ...clean, controllerSecret: '' } : clean)
+    if (clearSecret && options.get().proxy.controllerSecret !== '') {
+      updated = options.update('proxy', { ...options.get().proxy, controllerSecret: '' })
+    }
+    recordAudit(updated.changed)
+    return { ok: true, section, changed: updated.changed, current: options.getPublic().proxy }
   }
 
   // executor / budget / preview / projects 等普通分区

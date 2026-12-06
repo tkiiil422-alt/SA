@@ -1,5 +1,5 @@
 import { createRoot } from 'react-dom/client'
-import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react'
+import { Suspense, lazy, useEffect, useMemo, useRef, useState, type ComponentType } from 'react'
 import { API, get, post, put, del } from './api'
 import { usePoll, ago, money } from './hooks'
 import { useSteps, type Step } from './useSteps'
@@ -12,14 +12,59 @@ import { ContractCard, DeliveryReceiptCard, TicketDiffReviewPanel } from './tick
 import type { PluginDescriptor } from '../../src/shared/api-types.ts'
 import './style.css'
 
-const Fanqie = lazy(() => import('./fanqie').then(m => ({ default: m.Fanqie })))
-const PiVersions = lazy(() => import('./pi').then(m => ({ default: m.PiVersions })))
-const DevEnv = lazy(() => import('./devenv').then(m => ({ default: m.DevEnv })))
-const Pentest = lazy(() => import('./pentest').then(m => ({ default: m.Pentest })))
-const Defense = lazy(() => import('./defense').then(m => ({ default: m.Defense })))
-const Director = lazy(() => import('./director').then(m => ({ default: m.Director })))
-const MemoryPage = lazy(() => import('./memory').then(m => ({ default: m.MemoryPage })))
-const SchedulerPage = lazy(() => import('./scheduler').then(m => ({ default: m.SchedulerPage })))
+const CHUNK_LOAD_ERR_RE = /ChunkLoadError|Failed to fetch dynamically imported module|Importing a module script failed|Loading chunk/i
+
+/** 节流自动刷新一次，应对发版后旧页面或旧预加载分片触发的 404。 */
+function reloadOnceOnStaleAsset(): boolean {
+  try {
+    const last = Number(sessionStorage.getItem('sa-chunk-reload-at') || '0')
+    if (!last || Date.now() - last > 15_000) {
+      sessionStorage.setItem('sa-chunk-reload-at', String(Date.now()))
+      location.reload()
+      return true
+    }
+  } catch { /* 忽略无 sessionStorage 环境 */ }
+  return false
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('vite:preloadError', ev => {
+    ev.preventDefault()
+    reloadOnceOnStaleAsset()
+  })
+  window.addEventListener('error', ev => {
+    const el = ev.target as HTMLElement | null
+    if (!el || (el.tagName !== 'SCRIPT' && el.tagName !== 'LINK')) return
+    const url = (el as HTMLScriptElement).src || (el as HTMLLinkElement).href || ''
+    if (url.includes('/assets/')) reloadOnceOnStaleAsset()
+  }, true)
+}
+
+/** 懒加载页面分片，遇到控制台刚发版导致的旧分片 404 时限流自动刷新一次自愈。 */
+function lazyWithRetry<T extends ComponentType<any>>(loader: () => Promise<{ default: T }>) {
+  return lazy(async () => {
+    try {
+      return await loader()
+    } catch (err: any) {
+      const msg = String(err?.message || err || '')
+      if (CHUNK_LOAD_ERR_RE.test(msg)) {
+        if (reloadOnceOnStaleAsset()) {
+          return await new Promise<{ default: T }>(() => {})
+        }
+      }
+      throw err
+    }
+  })
+}
+
+const Fanqie = lazyWithRetry(() => import('./fanqie').then(m => ({ default: m.Fanqie })))
+const PiVersions = lazyWithRetry(() => import('./pi').then(m => ({ default: m.PiVersions })))
+const DevEnv = lazyWithRetry(() => import('./devenv').then(m => ({ default: m.DevEnv })))
+const Pentest = lazyWithRetry(() => import('./pentest').then(m => ({ default: m.Pentest })))
+const Defense = lazyWithRetry(() => import('./defense').then(m => ({ default: m.Defense })))
+const Director = lazyWithRetry(() => import('./director').then(m => ({ default: m.Director })))
+const MemoryPage = lazyWithRetry(() => import('./memory').then(m => ({ default: m.MemoryPage })))
+const SchedulerPage = lazyWithRetry(() => import('./scheduler').then(m => ({ default: m.SchedulerPage })))
 
 const useHash = () => {
   const [h, set] = useState(location.hash || '#/director')

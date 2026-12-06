@@ -17,14 +17,15 @@ USER root
 # The dev image already carries these; a plain base gets the essentials Pi & SSH/patch workflows need.
 RUN set -eux; \
   if ! command -v git >/dev/null || ! command -v rg >/dev/null || ! command -v python3 >/dev/null \
-     || ! command -v ssh >/dev/null || ! command -v patch >/dev/null || ! command -v rsync >/dev/null; then \
+     || ! command -v ssh >/dev/null || ! command -v patch >/dev/null || ! command -v rsync >/dev/null \
+     || ! command -v sqlite3 >/dev/null || ! command -v unzip >/dev/null; then \
     if [ -n "$APT_MIRROR" ] && [ -f /etc/apt/sources.list.d/debian.sources ]; then \
       sed -i "s|deb.debian.org|$APT_MIRROR|g" /etc/apt/sources.list.d/debian.sources; \
     fi; \
     apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 update; \
     apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 install -y --no-install-recommends \
       ca-certificates git less procps python3 ripgrep \
-      curl jq patch openssh-client rsync; \
+      curl wget jq patch unzip zip sqlite3 openssh-client rsync; \
     rm -rf /var/lib/apt/lists/*; \
   fi
 

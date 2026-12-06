@@ -139,40 +139,281 @@ function RecentSent({ onPick }: { onPick: (t: string) => void }) {
 
 /* ---------- 项目 ---------- */
 const PSTATUS: Record<string, string> = { uploading: '上传中', extracting: '解压中', ready: '可用', failed: '失败' }
+const PSOURCE: Record<string, string> = { github: 'GitHub 同步', local: '本地同步', upload: '压缩包上传' }
+
 export function Projects() {
   const { d, err, reload } = usePoll<any>('api/projects', 5000)
+  const ghSources = usePoll<any>('api/projects/github-sources', 30000)
+  const [sourceMode, setSourceMode] = useState<'upload' | 'github'>('upload')
   const [file, setFile] = useState<File | null>(null)
   const [name, setName] = useState('')
   const [prog, setProg] = useState<[number, number] | null>(null)
+  const [ghRepo, setGhRepo] = useState('')
+  const [ghBranch, setGhBranch] = useState('')
+  const [ghName, setGhName] = useState('')
+  const [branchSeeded, setBranchSeeded] = useState(false)
+  const [syncingId, setSyncingId] = useState('')
+  const [bindTarget, setBindTarget] = useState<{ id: string; name: string; repo: string; branch: string } | null>(null)
   const { busy, run } = useAction()
   const items: any[] = d?.items || []
+  const presetRepos: string[] = ghSources.d?.repos || []
+  const tokenSet = Boolean(ghSources.d?.tokenSet)
+
+  useEffect(() => {
+    if (!branchSeeded && ghSources.d?.defaultBase) {
+      setGhBranch(ghSources.d.defaultBase)
+      setBranchSeeded(true)
+    }
+  }, [ghSources.d?.defaultBase, branchSeeded])
+
   const upload = () => file && run(async () => {
     setProg([0, file.size])
     await uploadProject(file, name, (a, b) => setProg([a, b]))
     setFile(null); setName('')
   }, '上传完成，正在解压', () => { setProg(null); reload() }).then(ok => { if (!ok) setProg(null) })
+
+  const syncNewFromGithub = () => {
+    const repo = ghRepo.trim()
+    if (!repo) return
+    void run(async () => {
+      setSyncingId('__new__')
+      try {
+        const res = await post('api/projects/github-sync', {
+          repo,
+          ...(ghBranch.trim() ? { branch: ghBranch.trim() } : {}),
+          ...(ghName.trim() ? { name: ghName.trim() } : {}),
+        })
+        setGhRepo('')
+        setGhName('')
+        toast(`已从 GitHub 同步 ${res.repo}@${res.branch}（${String(res.commit || '').slice(0, 8)}，${res.files} 个文件）`)
+      } finally {
+        setSyncingId('')
+      }
+    }, undefined, reload)
+  }
+
+  const syncExisting = (p: any) => {
+    void run(async () => {
+      setSyncingId(p.id)
+      try {
+        const res = await post(`api/projects/${encodeURIComponent(p.id)}/sync`, {})
+        toast(`已拉取更新「${p.name}」：${res.repo}@${res.branch}（${String(res.commit || '').slice(0, 8)}）`)
+      } finally {
+        setSyncingId('')
+      }
+    }, undefined, reload)
+  }
+
+  const submitBindSync = () => {
+    if (!bindTarget || !bindTarget.repo.trim()) return
+    const target = bindTarget
+    void run(async () => {
+      setSyncingId(target.id)
+      try {
+        const res = await post(`api/projects/${encodeURIComponent(target.id)}/sync`, {
+          repo: target.repo.trim(),
+          ...(target.branch.trim() ? { branch: target.branch.trim() } : {}),
+        })
+        setBindTarget(null)
+        toast(`已绑定并同步「${target.name}」：${res.repo}@${res.branch}（${String(res.commit || '').slice(0, 8)}）`)
+      } finally {
+        setSyncingId('')
+      }
+    }, undefined, reload)
+  }
+
+  const removeProject = async (p: any) => {
+    const ok = await confirmAction(`删除项目「${p.name || p.id}」？已有任务工作区副本不受影响，但项目库中的代码和快照历史将被永久清除。`, {
+      title: '删除项目',
+      danger: true,
+      okLabel: '确认删除',
+    })
+    if (!ok) return
+    void run(() => del(`api/projects/${encodeURIComponent(p.id)}`), '已删除', reload)
+  }
+
   return <><h1>项目</h1>
     <div className="card">
-      <h2>上传项目压缩包</h2>
-      <input type="file" accept=".zip,.tar,.tgz,.tar.gz" onChange={e => setFile(e.target.files?.[0] || null)} />
-      <label className="field">项目名（可选）<input value={name} onChange={e => setName(e.target.value)} placeholder={file?.name.replace(/\.(zip|tgz|tar\.gz|tar)$/i, '') || ''} /></label>
-      {prog && <div className="bar"><span style={{ width: `${Math.round(prog[0] / Math.max(1, prog[1]) * 100)}%` }} /></div>}
-      {prog && <p className="meta">{bytes(prog[0])} / {bytes(prog[1])}</p>}
-      <button className="primary" disabled={busy || !file} onClick={upload}>{busy ? '上传中…' : '上传'}</button>
+      <div className="headrow" style={{ marginBottom: 10 }}>
+        <h2>添加项目代码</h2>
+        <span className="meta">手动选择上传压缩包或从 GitHub 同步</span>
+      </div>
+      <Tabs
+        value={sourceMode}
+        onChange={v => setSourceMode(v === 'github' ? 'github' : 'upload')}
+        items={[['upload', '上传压缩包'], ['github', '从 GitHub 同步']]}
+      />
+
+      {sourceMode === 'upload' ? (
+        <div style={{ marginTop: 12 }}>
+          <input type="file" accept=".zip,.tar,.tgz,.tar.gz" onChange={e => setFile(e.target.files?.[0] || null)} />
+          <label className="field">项目名（可选）<input value={name} onChange={e => setName(e.target.value)} placeholder={file?.name.replace(/\.(zip|tgz|tar\.gz|tar)$/i, '') || ''} /></label>
+          {prog && <div className="bar"><span style={{ width: `${Math.round(prog[0] / Math.max(1, prog[1]) * 100)}%` }} /></div>}
+          {prog && <p className="meta">{bytes(prog[0])} / {bytes(prog[1])}</p>}
+          <button className="primary" disabled={busy || !file} onClick={upload}>{busy ? '上传中…' : '上传'}</button>
+        </div>
+      ) : (
+        <div style={{ marginTop: 12 }}>
+          {presetRepos.length > 0 && (
+            <div className="field">
+              <span>已配置的 GitHub 仓库（点一下快速填入）</span>
+              <div className="actions" style={{ marginTop: 6 }}>
+                {presetRepos.map(r => (
+                  <button
+                    key={r}
+                    type="button"
+                    className={ghRepo.trim().toLowerCase() === r.toLowerCase() ? 'primary small' : 'small'}
+                    disabled={busy}
+                    onClick={() => setGhRepo(r)}
+                  >
+                    {r}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+          <label className="field">
+            <span>GitHub 仓库（owner/repo 或完整 GitHub 链接）</span>
+            <input
+              className="mono"
+              value={ghRepo}
+              onChange={e => setGhRepo(e.target.value)}
+              placeholder="例如：owner/repo 或 https://github.com/owner/repo"
+            />
+          </label>
+          <div className="grid2">
+            <label className="field">
+              <span>分支（留空拉取默认分支）</span>
+              <input
+                className="mono"
+                value={ghBranch}
+                onChange={e => setGhBranch(e.target.value)}
+                placeholder={ghSources.d?.defaultBase || 'main'}
+              />
+            </label>
+            <label className="field">
+              <span>项目显示名（可选）</span>
+              <input
+                value={ghName}
+                onChange={e => setGhName(e.target.value)}
+                placeholder={ghRepo.trim().split('/').pop()?.replace(/\.git$/i, '') || '默认取仓库名'}
+              />
+            </label>
+          </div>
+          <p className="meta" style={{ marginBottom: 10 }}>
+            {tokenSet
+              ? '✅ 已配置 GitHub 访问令牌（支持拉取私有与公开仓库）'
+              : 'ℹ️ 当前未配置 GitHub 令牌（支持公开仓库；如需私有仓库可前往 '}
+            {!tokenSet && <a href="#/settings/github">设置 → GitHub</a>}
+            {!tokenSet && ' 填写 PAT 令牌）'}
+          </p>
+          <button
+            className="primary"
+            disabled={busy || syncingId === '__new__' || !ghRepo.trim()}
+            onClick={syncNewFromGithub}
+          >
+            {syncingId === '__new__' ? '正在同步仓库…' : '从 GitHub 同步到项目库'}
+          </button>
+        </div>
+      )}
     </div>
+
     <Loading d={d} err={err} />
     {items.map(p => <div className="row" key={p.id}>
-      <b>{p.name || p.id}</b>
-      <span className="meta">{PSTATUS[p.status] || p.status} · {p.files ?? 0} 个文件 · {bytes(p.bytes)} · {ago(p.createdAt)}</span>
+      <div className="headrow">
+        <b>{p.name || p.id}</b>
+        <span className="tag" data-tone={p.sourceType === 'github' ? 'run' : undefined}>
+          {p.sourceType === 'github' && p.githubRepo
+            ? `GitHub · ${p.githubRepo}${p.githubBranch ? `@${p.githubBranch}` : ''}`
+            : (PSOURCE[p.sourceType] || '压缩包上传')}
+        </span>
+      </div>
+      <span className="meta">
+        {PSTATUS[p.status] || p.status} · {p.files ?? 0} 个文件 · {bytes(p.bytes)}
+        {p.lastCommit ? ` · 提交 ${String(p.lastCommit).slice(0, 8)}` : ''}
+        {p.lastSyncedAt ? ` · 同步于 ${ago(p.lastSyncedAt)}` : ` · 创建于 ${ago(p.createdAt)}`}
+      </span>
       {p.error && <span className="warn">{p.error}</span>}
       <span className="actions">
+        {p.status === 'ready' && p.sourceType === 'github' && (
+          <button
+            className="primary"
+            disabled={busy || syncingId === p.id}
+            onClick={() => syncExisting(p)}
+          >
+            {syncingId === p.id ? '同步中…' : '拉取更新'}
+          </button>
+        )}
+        {p.status === 'ready' && p.sourceType !== 'github' && (
+          <button
+            disabled={busy}
+            onClick={() => setBindTarget({
+              id: p.id,
+              name: p.name || p.id,
+              repo: presetRepos[0] || '',
+              branch: ghSources.d?.defaultBase || 'main',
+            })}
+          >
+            绑定 GitHub 同步
+          </button>
+        )}
         {p.status === 'ready' && <a className="btn" href={`#/new?project=${encodeURIComponent(p.id)}&mode=worktree`}>隔离分支发任务</a>}
         {p.status === 'ready' && <a className="btn" href={`#/new?project=${encodeURIComponent(p.id)}&mode=direct`}>直接改原件</a>}
-        <button className="ghost danger" disabled={busy} onClick={() => { if (confirm(`删除项目「${p.name}」？`)) run(() => del(`api/projects/${encodeURIComponent(p.id)}`), '已删除', reload) }}>删除</button>
+        <button className="ghost danger" disabled={busy} onClick={() => void removeProject(p)}>删除</button>
       </span>
       {p.status === 'ready' && <ProjectSnapshots id={p.id} name={p.name} />}
     </div>)}
-    {d && !items.length && <Empty>还没有项目。上传一个压缩包，发任务时就能带上它。</Empty>}</>
+    {d && !items.length && <Empty>还没有项目。上传一个压缩包或从 GitHub 同步仓库，发任务时就能带上它。</Empty>}
+
+    {bindTarget && (
+      <Sheet title={`为项目「${bindTarget.name}」绑定 GitHub 同步`} onClose={() => setBindTarget(null)}>
+        <p className="meta" style={{ marginBottom: 10 }}>绑定后可一键从 GitHub 拉取最新代码覆盖原件，系统会在更新前自动拍摄快照支持随时回滚。</p>
+        {presetRepos.length > 0 && (
+          <div className="actions" style={{ marginBottom: 10 }}>
+            {presetRepos.map(r => (
+              <button
+                key={r}
+                type="button"
+                className={bindTarget.repo.trim().toLowerCase() === r.toLowerCase() ? 'primary small' : 'small'}
+                onClick={() => setBindTarget({ ...bindTarget, repo: r })}
+              >
+                {r}
+              </button>
+            ))}
+          </div>
+        )}
+        <label className="field">
+          <span>GitHub 仓库（owner/repo 或链接）</span>
+          <input
+            className="mono"
+            value={bindTarget.repo}
+            onChange={e => setBindTarget({ ...bindTarget, repo: e.target.value })}
+            placeholder="owner/repo"
+          />
+        </label>
+        <label className="field">
+          <span>分支（留空使用默认分支）</span>
+          <input
+            className="mono"
+            value={bindTarget.branch}
+            onChange={e => setBindTarget({ ...bindTarget, branch: e.target.value })}
+            placeholder="main"
+          />
+        </label>
+        <div className="actions dialog__actions">
+          <button type="button" onClick={() => setBindTarget(null)}>取消</button>
+          <button
+            type="button"
+            className="primary"
+            disabled={busy || !bindTarget.repo.trim()}
+            onClick={submitBindSync}
+          >
+            {syncingId === bindTarget.id ? '同步中…' : '绑定并拉取最新代码'}
+          </button>
+        </div>
+      </Sheet>
+    )}
+  </>
 }
 /** 项目原件的快照历史：「直接修改原件」的任务前后、每次同步都会拍一张，可查看差异、回滚或删除旧快照。 */
 function ProjectSnapshots({ id, name }: { id: string; name: string }) {

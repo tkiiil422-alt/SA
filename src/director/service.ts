@@ -35,6 +35,7 @@ import {
   type QqMarkdown,
 } from '../sources/qq-cards.ts'
 import type { QqInteractionEvent, QqInteractionResponse } from '../sources/qq.ts'
+import { detectToolResultFailure } from './command-outcome.ts'
 import { detectIntentSignals } from './intent-learner.ts'
 
 export interface DirectorServiceDeps extends Omit<DirectorToolsDeps, 'store' | 'onAudit'> {
@@ -146,6 +147,10 @@ export interface DirectorSessionDetail {
   contextUsage?: DirectorContextUsage
   /** 是否还有未加载的更早历史消息。 */
   hasMore?: boolean
+  /** 当前会话是否仍有正在进行中的推理或工具执行轮次。 */
+  busy?: boolean
+  /** 若当前忙碌，记录本轮开始时间（ISO）。 */
+  busySince?: string
 }
 
 export interface DirectorStatus {
@@ -271,6 +276,35 @@ const ACTIVE_WINDOW_MESSAGES = 36
 const COMPACT_TRIGGER_MESSAGES = 44
 const COMPACT_KEEP_TAIL = 16
 const TURN_TIMEOUT_MS = 240_000
+const TOOL_RUN_TIMEOUT_MS = 240_000
+
+async function runToolWithAbort(
+  runPromise: Promise<ToolRunResult>,
+  signal: AbortSignal,
+  timeoutMs: number,
+): Promise<ToolRunResult> {
+  if (signal.aborted) return { ok: false, output: '已按你的操作中止该工具调用。' }
+  return await new Promise<ToolRunResult>(resolve => {
+    let settled = false
+    const done = (res: ToolRunResult): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      signal.removeEventListener('abort', onAbort)
+      resolve(res)
+    }
+    const onAbort = (): void => done({ ok: false, output: '已按你的操作中止该工具调用。' })
+    const timer = setTimeout(() => {
+      done({ ok: false, output: `工具执行超过 ${Math.round(timeoutMs / 1000)} 秒未返回，已自动中止以释放当前会话。` })
+    }, timeoutMs)
+    timer.unref?.()
+    signal.addEventListener('abort', onAbort, { once: true })
+    runPromise.then(done, err => done({
+      ok: false,
+      output: `工具执行异常：${err instanceof Error ? err.message : String(err)}`,
+    }))
+  })
+}
 /** 单次用户请求因超时/模型故障中断后最多自动续跑次数。 */
 const MAX_TURN_RESUMES = 3
 const TYPING_PULSE_MS = 8_000
@@ -281,11 +315,13 @@ const STATUS_RE = /^\/(?:状态|status)$/i
 const PLANS_RE = /^\/(?:计划|dag|missions?)$/i
 const HELP_RE = /^\/(?:帮助|help|\?)$/i
 const RESET_RE = /^\/(?:新对话|重置|清空|reset|new)$/i
+const STOP_RE = /^\/(?:停止|中断|打断|stop|abort)$/i
 const DIRECT_RE = /^\/(?:直通|直接派单|task)\s+([\s\S]+)$/i
 
 const READ_ONLY_HOST_ACTIONS = new Set([
-  'host_inspect', 'host_logs', 'host_files', 'host_read_file',
-  'podman_ps', 'podman_images', 'podman_logs', 'service_status',
+  'host_inspect', 'host_logs', 'host_files', 'host_read_file', 'host_processes',
+  'podman_ps', 'podman_images', 'podman_logs', 'service_status', 'service_list',
+  'host_net_diag', 'host_http_probe', 'proxy_status',
 ])
 
 const READ_ONLY_SUBSYSTEM_ACTIONS = new Set([
@@ -689,7 +725,8 @@ export class DirectorService {
   private readonly doNow: () => Date
   private readonly debounceMap = new Map<string, PendingInboundBatch>()
   private readonly userQueues = new Map<string, Promise<void>>()
-  private readonly activeTurns = new Set<string>()
+  private readonly activeTurns = new Map<string, { startedAt: number; capMs: number }>()
+  private readonly activeControllers = new Map<string, AbortController>()
   private readonly compacting = new Set<string>()
   private readonly cardActionLocks = new Set<string>()
   private readonly decidingActions = new Set<string>()
@@ -717,6 +754,8 @@ export class DirectorService {
     this.debounceMap.clear()
     for (const t of this.resumeTimers.values()) clearTimeout(t)
     this.resumeTimers.clear()
+    for (const ctl of this.activeControllers.values()) ctl.abort(new Error('service_closed'))
+    this.activeControllers.clear()
   }
 
   /**
@@ -751,7 +790,7 @@ export class DirectorService {
     const key = `${channel}:${input.from}`
 
     // 快捷口令不等待防抖，立刻响应
-    const immediate = STATUS_RE.test(text) || PLANS_RE.test(text) || HELP_RE.test(text) || RESET_RE.test(text) || DIRECT_RE.test(text)
+    const immediate = STATUS_RE.test(text) || PLANS_RE.test(text) || HELP_RE.test(text) || RESET_RE.test(text) || STOP_RE.test(text) || DIRECT_RE.test(text)
       || CONFIRM_RE.test(text) || CANCEL_RE.test(text) || cfg.debounceMs <= 0
 
     if (immediate) {
@@ -915,8 +954,49 @@ export class DirectorService {
     const queueKey = `${channel}:${userId}`
     const wasBusy = this.userQueues.has(queueKey)
     const isInstantShortcut = STATUS_RE.test(combinedText) || PLANS_RE.test(combinedText) || HELP_RE.test(combinedText)
-      || RESET_RE.test(combinedText) || CONFIRM_RE.test(combinedText) || CANCEL_RE.test(combinedText)
+      || RESET_RE.test(combinedText) || STOP_RE.test(combinedText) || CONFIRM_RE.test(combinedText) || CANCEL_RE.test(combinedText)
     const qqAckDelayMs = this.deps.qqWorkingAckMs ?? QQ_WORKING_ACK_DEFAULT_MS
+
+    // /停止 始终带外即时执行，绝不被卡死的旧队列阻塞
+    if (STOP_RE.test(combinedText)) {
+      const session = this.store.getOrCreateSession(channel, userId)
+      const stopped = this.abortSession(session.id)
+      const reply = stopped
+        ? '🛑 已发送中止信号，正在中断当前进行中的推理，请稍候 1–2 秒后即可发送新指令。'
+        : 'ℹ️ 当前没有正在执行的推理轮次，直接发消息即可。'
+      if (this.canDeliver(channel)) {
+        const replyId = (channel === 'feishu' || channel === 'qq') && messageId ? messageId : undefined
+        void this.deliverTo(channel, userId, reply, replyId).catch(() => undefined)
+      }
+      return
+    }
+
+    // 队列忙碌时，只读快捷口令（/状态、/计划、/帮助）带外即时返回，避免被长推理卡住
+    if (wasBusy && (STATUS_RE.test(combinedText) || PLANS_RE.test(combinedText) || HELP_RE.test(combinedText))) {
+      void (async () => {
+        try {
+          const session = this.store.getOrCreateSession(channel, userId)
+          const reply = STATUS_RE.test(combinedText)
+            ? this.formatQuickStatus(session.id)
+            : PLANS_RE.test(combinedText)
+              ? await this.formatQuickPlans()
+              : this.formatQuickHelp()
+          if (this.canDeliver(channel)) {
+            const replyId = (channel === 'feishu' || channel === 'qq') && messageId ? messageId : undefined
+            await this.deliverTo(channel, userId, reply, replyId)
+          }
+        } catch (err) {
+          this.deps.onError?.(err)
+        }
+      })()
+      return
+    }
+
+    // 队列忙碌时发送 /新对话 或 /重置，先立刻中止当前推理，让重置马上落盘
+    if (wasBusy && RESET_RE.test(combinedText)) {
+      const session = this.store.getOrCreateSession(channel, userId)
+      this.abortSession(session.id)
+    }
 
     // QQ 无原生输入中指示器：前序任务/自动续接占用队列时立刻回执，避免用户误以为消息丢失
     if (channel === 'qq' && wasBusy && !isInstantShortcut && qqAckDelayMs > 0 && this.canDeliver('qq')) {
@@ -1017,6 +1097,11 @@ export class DirectorService {
     const session = this.store.getOrCreateSession(input.channel, input.userId)
     const cfg = this.deps.options.get().director
 
+    // 若会话刚刚被客户端中止而 finally 尚在微任务收尾，先短暂让出一次事件循环避免误判并发忙碌
+    if (!input.autoTrigger && this.activeTurns.has(session.id) && this.activeControllers.get(session.id)?.signal.aborted) {
+      await new Promise(resolve => setTimeout(resolve, 80))
+    }
+
     // 用户发来新消息时取消该会话尚未执行的自动续跑，避免与新指令冲突
     if (!input.autoTrigger) {
       const pendingResume = this.resumeTimers.get(session.id)
@@ -1079,7 +1164,16 @@ export class DirectorService {
       return finish({ sessionId: session.id, reply, toolsUsed: [], pendingActions: this.store.listPendingActions(session.id, true), shortcut: 'help' })
     }
 
+    if (!input.autoTrigger && STOP_RE.test(text)) {
+      const stopped = this.abortSession(session.id)
+      const reply = `${missedPrefix}${stopped ? '🛑 已中止当前进行中的推理轮次，可随时发起新对话。' : 'ℹ️ 当前没有正在执行的推理轮次。'}`
+      this.store.addMessage({ sessionId: session.id, role: 'user', content: text })
+      this.store.addMessage({ sessionId: session.id, role: 'assistant', content: reply, meta: { shortcut: 'stop' } })
+      return finish({ sessionId: session.id, reply, toolsUsed: [], pendingActions: this.store.listPendingActions(session.id, true), shortcut: 'stop' })
+    }
+
     if (!input.autoTrigger && RESET_RE.test(text)) {
+      this.abortSession(session.id)
       this.store.resetSession(session.id, true)
       const reply = `${missedPrefix}已清空当前短期对话上下文，我们可以重新开始。历史记录仍保留在控制台审计中。`
       this.store.addMessage({ sessionId: session.id, role: 'assistant', content: reply, meta: { shortcut: 'reset' } })
@@ -1115,8 +1209,16 @@ export class DirectorService {
       const target = code ? this.store.getPendingAction(code) : this.store.latestPendingAction(session.id)
       if (target && target.sessionId === session.id && target.status === 'pending') {
         this.store.addMessage({ sessionId: session.id, role: 'user', content: text })
-        const decided = await this.decidePendingAction(target.id, 'approve')
-        const reply = `${missedPrefix}${decided.message}`
+        const decided = await this.decidePendingAction(target.id, 'approve', { source: 'chat' })
+        const failure = detectToolResultFailure(target.toolName, decided.ok, decided.output ?? decided.message)
+        const needHeal = failure.failed && cfg.autoHeal && !this.closed
+        if (needHeal) {
+          // chat() 可能处于 userQueues 队列中，延后到微任务/下一轮事件循环再触发自愈，严禁原地 await 造成队列自锁
+          setImmediate(() => {
+            void this.scheduleActionAutoHeal(session, target, decided, this.canDeliver(session.channel))
+          })
+        }
+        const reply = `${missedPrefix}${decided.message}${needHeal ? '\n\n🔧 检测到执行存在异常，总控已自动启动排查与修复，完成后会立即汇报结果。' : ''}`
         this.store.addMessage({ sessionId: session.id, role: 'assistant', content: reply, meta: { shortcut: 'confirm', actionId: target.id } })
         return finish({ sessionId: session.id, reply, toolsUsed: [], pendingActions: this.store.listPendingActions(session.id, true), shortcut: 'confirm' })
       }
@@ -1139,7 +1241,17 @@ export class DirectorService {
       }
     }
 
-    // 3. 预算闸门检查
+    // 3. 单会话防并发叠加保护：Web 端重复点击或网络重连撞上仍在运行的旧轮次时，不双写历史，提示用户等待或点击停止
+    if (!input.autoTrigger && this.activeTurns.has(session.id)) {
+      return finish({
+        sessionId: session.id,
+        reply: `${missedPrefix}⏳ 当前对话上一轮推理仍在执行中。如需立即打断请点击「停止」或发送 \`/停止\` 后再发新消息。`,
+        toolsUsed: [],
+        pendingActions: this.store.listPendingActions(session.id, true),
+      })
+    }
+
+    // 4. 预算闸门检查
     const budgetCheck = this.checkBudget()
     if (!budgetCheck.ok) {
       const reply = `${missedPrefix}${budgetCheck.reason}（仍可使用 /状态 查看实时面板，或到后台调高预算上限）。`
@@ -1239,6 +1351,8 @@ export class DirectorService {
       pendingActions: pendingBefore,
       pendingFollowups,
       extraPrompt: cfg.extraPrompt,
+      confirmHighRisk: cfg.confirmHighRisk,
+      systemAutonomy: cfg.systemAutonomy,
       ...(liveSnapshot ? { liveSnapshot } : {}),
       ...(routingAdvice ? { routingAdvice } : {}),
       ...(pluginSections && pluginSections.length > 0 ? { pluginSections } : {}),
@@ -1260,13 +1374,16 @@ export class DirectorService {
 
     const toolsUsed: DirectorToolAudit[] = []
     const maxRetries = Math.max(0, Math.min(20, cfg.maxRetries ?? 5))
-    // 支持 20–60 分钟级高推理模型等待：单步与流式首包超时均由设置项直接管控
+    // 支持高推理模型等待，但对整体轮次施加上限硬顶并启用流式分片空闲看门狗（90s），杜绝无休止挂起
     const stepTimeoutMs = Math.max(30_000, Math.min(3_600_000, (cfg.stepTimeoutSec ?? 1800) * 1000))
     const firstByteTimeoutMs = cfg.firstByteTimeoutSec === 0
       ? 0
       : Math.max(5_000, Math.min(3_600_000, (cfg.firstByteTimeoutSec ?? 1500) * 1000))
+    const streamIdleTimeoutMs = Math.min(90_000, firstByteTimeoutMs > 0 ? firstByteTimeoutMs : 90_000)
     const turnTimeoutMs = Math.max(TURN_TIMEOUT_MS, stepTimeoutMs + 180_000)
-    let deadline = Date.now() + turnTimeoutMs
+    const turnStartedAt = Date.now()
+    const turnHardCapMs = Math.max(TURN_TIMEOUT_MS, stepTimeoutMs * 2 + 120_000)
+    let deadline = turnStartedAt + turnTimeoutMs
     const maxSteps = Math.max(1, Math.min(50, cfg.maxToolSteps))
     const sessionKey = `director-${input.channel}-${input.userId}`
     let fallbackUsed = false
@@ -1281,10 +1398,17 @@ export class DirectorService {
     let toolsUnsupportedHit = false
     const readOnlyPollMap = new Map<string, { totalCount: number; sameOutputCount: number; lastNormalizedOutput: string }>()
 
-    this.activeTurns.add(session.id)
+    const turnAbort = new AbortController()
+    const onInputAbort = (): void => turnAbort.abort(input.signal?.reason)
+    if (input.signal) {
+      if (input.signal.aborted) turnAbort.abort(input.signal.reason)
+      else input.signal.addEventListener('abort', onInputAbort, { once: true })
+    }
+    this.activeTurns.set(session.id, { startedAt: turnStartedAt, capMs: turnHardCapMs })
+    this.activeControllers.set(session.id, turnAbort)
     try {
       for (let step = 0; step <= maxSteps; step += 1) {
-        if (input.signal?.aborted) {
+        if (turnAbort.signal.aborted) {
           finalReply = '已按你的操作中止本轮推理。'
           break
         }
@@ -1344,13 +1468,20 @@ export class DirectorService {
           cacheTtl: '5m',
           maxRetries,
           firstByteTimeoutMs,
+          streamIdleTimeoutMs,
+          signal: turnAbort.signal,
           onTextDelta: delta => input.onProgress?.({ type: 'text_delta', step: step + 1, delta }),
         })
 
         this.recordUsage(activeModel.provider, activeModel.model, result.status ?? 0, result.usage, result.latencyMs)
 
+        if (turnAbort.signal.aborted) {
+          finalReply = '已按你的操作中止本轮推理。'
+          break
+        }
+
         // 故障自动备选模型降级：主模型上游报错/超时且非工具不兼容时，自动切换另一已启用模型重试本步
-        if (!result.ok && !result.toolsUnsupported && !fallbackUsed && !input.signal?.aborted) {
+        if (!result.ok && !result.toolsUnsupported && !fallbackUsed && !turnAbort.signal.aborted) {
           const alt = this.resolveFallbackModel(activeModel.ref)
           if (alt) {
             fallbackUsed = true
@@ -1375,8 +1506,8 @@ export class DirectorService {
               step: step + 1,
               message: `主模型 ${prevRef} 响应异常，已自动切换至备选模型 ${alt.ref} 继续处理…`,
             })
-            // 备选模型拥有独立的完整重试额度与单步时间预算（不再被主模型重试耗尽的时间挤占，也不再硬限 2 次）
-            deadline = Math.max(deadline, Date.now() + stepTimeoutMs + 60_000)
+            // 备选模型拥有独立的单步预算，但整体轮次仍受 turnHardCapMs 封顶保护，防止重叠加超时拖成半小时挂起
+            deadline = Math.min(turnStartedAt + turnHardCapMs, Math.max(deadline, Date.now() + stepTimeoutMs + 60_000))
             result = await this.doCallTool(activeModel.target, {
               model: activeModel.model,
               system: systemPrompt,
@@ -1384,16 +1515,23 @@ export class DirectorService {
               tools: allowTools ? this.tools.definitions() : [],
               maxTokens: ctxBudget.effectiveOutputTokens,
             }, {
-              timeoutMs: stepTimeoutMs,
+              timeoutMs: Math.min(stepTimeoutMs, Math.max(30_000, deadline - Date.now())),
               sessionId: `${sessionKey}-fb`,
               stream: true,
               cacheTtl: '5m',
               maxRetries,
               firstByteTimeoutMs,
+              streamIdleTimeoutMs,
+              signal: turnAbort.signal,
               onTextDelta: delta => input.onProgress?.({ type: 'text_delta', step: step + 1, delta }),
             })
             this.recordUsage(activeModel.provider, activeModel.model, result.status ?? 0, result.usage, result.latencyMs)
           }
+        }
+
+        if (turnAbort.signal.aborted) {
+          finalReply = '已按你的操作中止本轮推理。'
+          break
         }
 
         if (!result.ok) {
@@ -1538,11 +1676,19 @@ export class DirectorService {
             return { tc, safeArgs, runRes: { ok: true, output: blockedOutput } as ToolRunResult, ms: 0, sum, shortCircuited: true, readOnly, pKey }
           }
           const t0 = Date.now()
-          const runRes = await this.tools.run(tc.name, tc.arguments, {
-            session: this.store.getSession(session.id) ?? session,
-            confirmHighRisk: cfg.confirmHighRisk,
-            maxOutputChars: ctxBudget.toolOutputLiveChars,
-          })
+          const toolTimeout = Math.max(30_000, Math.min(TOOL_RUN_TIMEOUT_MS, Math.max(30_000, deadline - Date.now())))
+          const runRes = turnAbort.signal.aborted
+            ? { ok: false, output: '已按你的操作中止该工具调用。' }
+            : await runToolWithAbort(
+                this.tools.run(tc.name, tc.arguments, {
+                  session: this.store.getSession(session.id) ?? session,
+                  confirmHighRisk: cfg.confirmHighRisk,
+                  systemAutonomy: cfg.systemAutonomy,
+                  maxOutputChars: ctxBudget.toolOutputLiveChars,
+                }),
+                turnAbort.signal,
+                toolTimeout,
+              )
           const ms = Date.now() - t0
           const sum = safeSummary(runRes.output, 160)
           input.onProgress?.({
@@ -1619,7 +1765,7 @@ export class DirectorService {
       const resumeDepth = input.autoTrigger?.resumeDepth ?? 0
       const resumable = interruptedBy !== undefined
         && !toolsUnsupportedHit
-        && !input.signal?.aborted
+        && !turnAbort.signal.aborted
         && cfg.enabled
         && !this.closed
         && (!input.autoTrigger || input.autoTrigger.eventKind === 'turn_resume')
@@ -1670,6 +1816,8 @@ export class DirectorService {
         ...(resumeScheduled ? { resumeScheduled: true } : {}),
       })
     } finally {
+      if (input.signal) input.signal.removeEventListener('abort', onInputAbort)
+      if (this.activeControllers.get(session.id) === turnAbort) this.activeControllers.delete(session.id)
       this.activeTurns.delete(session.id)
       // 在本轮完全结束并落库后再触发异步滚动压缩，避免压缩切分撕裂活跃工具对
       this.maybeCompactAsync(session.id)
@@ -1804,12 +1952,16 @@ export class DirectorService {
         ...(maxOutputChars ? { maxOutputChars } : {}),
       })
       const cleanOutput = this.deps.redact(unwrapUntrustedData(executed.output))
-      const resultMessage = formatPendingActionOutcome(action, executed, this.deps.redact)
+      const failure = detectToolResultFailure(action.toolName, executed.ok, cleanOutput)
+      const effectiveOk = executed.ok && !failure.failed
+      const effectiveExecuted: ToolRunResult = { ...executed, ok: effectiveOk }
+      const resultMessage = formatPendingActionOutcome(action, effectiveExecuted, this.deps.redact)
       this.store.setActionStatus(action.id, 'approved', cleanOutput.slice(0, 2000), safeAction.args)
-      this.logEvent('director.confirm_approved', executed.ok ? 'info' : 'warn', `${executed.ok ? '已批准并执行' : '已批准但执行失败'}高危操作 #${action.id}`, {
+      this.logEvent('director.confirm_approved', effectiveOk ? 'info' : 'warn', `${effectiveOk ? '已批准并执行' : '已批准但执行失败'}高危操作 #${action.id}`, {
         actionId: action.id,
         toolName: action.toolName,
-        ok: executed.ok,
+        ok: effectiveOk,
+        ...(failure.partialFailure ? { partialFailure: true } : {}),
       })
       const updated = this.store.getPendingAction(action.id)
       const redactedUpdated = updated ? redactPendingAction(updated) : undefined
@@ -1819,40 +1971,31 @@ export class DirectorService {
           actionId: action.id,
           toolName: action.toolName,
           decision: 'approve',
-          ok: executed.ok,
+          ok: effectiveOk,
         })
-        if (opts.notifyChannel !== false && this.canDeliver(session.channel)) {
-          const cfg = this.deps.options.get().director
-          void (async () => {
-            try {
-              if (!executed.ok && cfg.autoHeal) {
-                const heal = await this.triggerAutoHeal({
-                  sessionId: session.id,
-                  targetKey: `action:${action.id}`,
-                  incidentKind: 'command_failed',
-                  targetId: action.id,
-                  title: `${action.toolName} (${action.summary.slice(0, 40)})`,
-                  summary: resultMessage,
-                  pushReply: true,
-                })
-                if (heal.handled) return
-              }
-              await this.deliverTo(session.channel as InboundChannel, session.userId, resultMessage)
-            } catch (sendErr) {
-              const msg = this.deps.redact(sendErr instanceof Error ? sendErr.message : String(sendErr))
-              this.logEvent(`director.${session.channel}_send_failed`, 'warn', `控制台批准结果推送失败：${msg.slice(0, 80)}`, {
-                actionId: action.id,
-                sessionId: session.id,
-              })
-              this.store.addUndelivered(session, resultMessage)
-              this.deps.onError?.(sendErr)
-            }
-          })()
+        const shouldPush = opts.notifyChannel !== false && this.canDeliver(session.channel)
+        const cfg = this.deps.options.get().director
+        if (!effectiveOk && cfg.autoHeal) {
+          void this.scheduleActionAutoHeal(session, action, {
+            ok: effectiveOk,
+            message: resultMessage,
+            output: cleanOutput.slice(0, 2000),
+          }, shouldPush)
+        } else if (shouldPush) {
+          void this.deliverTo(session.channel as InboundChannel, session.userId, resultMessage).catch(sendErr => {
+            const msg = this.deps.redact(sendErr instanceof Error ? sendErr.message : String(sendErr))
+            this.logEvent(`director.${session.channel}_send_failed`, 'warn', `控制台批准结果推送失败：${msg.slice(0, 80)}`, {
+              actionId: action.id,
+              sessionId: session.id,
+            })
+            this.store.addUndelivered(session, resultMessage)
+            this.deps.onError?.(sendErr)
+          })
         }
       }
 
       return {
-        ok: executed.ok,
+        ok: effectiveOk,
         ...(redactedUpdated ? { action: redactedUpdated } : {}),
         message: resultMessage,
         output: cleanOutput.slice(0, 2000),
@@ -2050,31 +2193,36 @@ export class DirectorService {
       const bgTask = (async () => {
         try {
           const decided = await this.decidePendingAction(action.id, 'approve', { source: 'feishu' })
+          const failure = detectToolResultFailure(action.toolName, decided.ok, decided.output ?? decided.message)
+          const ok = decided.ok && !failure.failed
           const finalCard = buildSettledCard({
-            title: decided.ok ? `已执行高危指令 #${action.id}` : `执行失败 #${action.id}`,
-            template: decided.ok ? 'green' : 'red',
+            title: ok ? `已执行高危指令 #${action.id}` : `执行失败 #${action.id}`,
+            template: ok ? 'green' : 'red',
             markdown: `**工具**：\`${action.toolName}\`\n**摘要**：${action.summary}\n\n**结果**：\n${decided.message.slice(0, 1200)}`,
-            statusLine: decided.ok ? '✅ 已在后台执行完成' : '❌ 执行失败，总控将自动排查原因',
+            statusLine: ok ? '✅ 已在后台执行完成' : '❌ 执行失败，总控将自动排查原因',
           })
           if (event.openMessageId && this.deps.updateFeishuCard) {
             await this.deps.updateFeishuCard(event.openMessageId, finalCard)
           }
           if (session) {
-            this.recordEventInSession(session.id, `[飞书点击批准 #${action.id}]\n${decided.message}`, { actionId: action.id, ok: decided.ok })
+            this.recordEventInSession(session.id, `[飞书点击批准 #${action.id}]\n${decided.message}`, { actionId: action.id, ok })
           }
-          // 高危指令执行失败时，若开启主动自愈，自动唤醒总控诊断并提供补救方案
           const cfg = this.deps.options.get().director
-          if (!decided.ok && cfg.autoHeal && session) {
-            const heal = await this.triggerAutoHeal({
-              sessionId: session.id,
-              targetKey: `action:${action.id}`,
-              incidentKind: 'command_failed',
-              targetId: action.id,
-              title: `${action.toolName} (${action.summary.slice(0, 40)})`,
-              summary: decided.message,
-              pushReply: true,
-            })
-            if (heal.handled) return
+          if (!ok && cfg.autoHeal && session) {
+            const heal = await this.scheduleActionAutoHeal(session, action, { ...decided, ok }, false)
+            if (heal.handled) {
+              if (this.deps.sendFeishu && heal.reply) {
+                await this.deps.sendFeishu({
+                  to: event.operatorOpenId,
+                  ...(event.openMessageId ? { replyTo: event.openMessageId } : {}),
+                  text: heal.reply,
+                }).catch(sendErr => {
+                  this.store.addUndelivered(session, heal.reply!)
+                  this.deps.onError?.(sendErr)
+                })
+              }
+              return
+            }
           }
           if (this.deps.sendFeishu) {
             await this.deps.sendFeishu({
@@ -2311,23 +2459,17 @@ export class DirectorService {
       void (async () => {
         try {
           const decided = await this.decidePendingAction(pending.id, 'approve', { source: 'qq' })
+          const failure = detectToolResultFailure(pending.toolName, decided.ok, decided.output ?? decided.message)
+          const ok = decided.ok && !failure.failed
           if (session) {
             this.recordEventInSession(session.id, `[QQ 点击批准 #${pending.id}]\n${decided.message}`, {
               actionId: pending.id,
-              ok: decided.ok,
+              ok,
             })
           }
           const cfg = this.deps.options.get().director
-          if (!decided.ok && cfg.autoHeal && session) {
-            const heal = await this.triggerAutoHeal({
-              sessionId: session.id,
-              targetKey: `action:${pending.id}`,
-              incidentKind: 'command_failed',
-              targetId: pending.id,
-              title: `${pending.toolName} (${pending.summary.slice(0, 40)})`,
-              summary: decided.message,
-              pushReply: true,
-            })
+          if (!ok && cfg.autoHeal && session) {
+            const heal = await this.scheduleActionAutoHeal(session, pending, { ...decided, ok }, true)
             if (heal.handled) return
           }
           if (this.deps.sendQq) {
@@ -2439,6 +2581,55 @@ export class DirectorService {
   }
 
   /**
+   * 统一处理高危/运维操作失败（含退出码 0 的部分失败）的自愈触发、事件记录与回退投递。
+   */
+  private async scheduleActionAutoHeal(
+    session: DirectorSession,
+    action: PendingAction,
+    decided: { ok: boolean; message: string; output?: string },
+    pushReply: boolean,
+  ): Promise<{ handled: boolean; attempts: number; reply?: string }> {
+    const failure = detectToolResultFailure(action.toolName, decided.ok, decided.output ?? decided.message)
+    if (!failure.failed || this.closed) {
+      return { handled: false, attempts: 0 }
+    }
+    this.logEvent(
+      'director.command_failed',
+      'warn',
+      `操作 #${action.id} (${action.toolName}) 执行异常${failure.partialFailure ? '（退出码 0 但检测到失败项）' : ''}：${failure.reasons[0] ?? '未知错误'}`,
+      {
+        actionId: action.id,
+        toolName: action.toolName,
+        sessionId: session.id,
+        partialFailure: failure.partialFailure,
+        reasons: failure.reasons,
+      },
+    )
+    const cfg = this.deps.options.get().director
+    if (cfg.autoHeal) {
+      const heal = await this.triggerAutoHeal({
+        sessionId: session.id,
+        targetKey: `action:${action.id}`,
+        incidentKind: 'command_failed',
+        targetId: action.id,
+        title: `${action.toolName} (${action.summary.slice(0, 40)})`,
+        summary: `${decided.message}${failure.reasons.length > 0 ? `\n\n[系统提取失败原因]\n- ${failure.reasons.join('\n- ')}` : ''}`,
+        pushReply,
+      })
+      if (heal.handled) return heal
+    }
+    if (pushReply && this.canDeliver(session.channel)) {
+      try {
+        await this.deliverTo(session.channel as InboundChannel, session.userId, decided.message)
+      } catch (sendErr) {
+        this.store.addUndelivered(session, decided.message)
+        this.deps.onError?.(sendErr)
+      }
+    }
+    return { handled: false, attempts: 0 }
+  }
+
+  /**
    * 主动排障与自愈闭环入口：当工单失败、卡死、阻塞、DAG 节点失败或高危指令执行失败时自动唤醒总控大脑。
    * 遵守 `autoHeal` 开关、`maxAutoHealRounds` 防死循环上限与总控每日预算。
    */
@@ -2493,12 +2684,13 @@ export class DirectorService {
       `异常摘要：${input.summary.slice(0, 900)}`,
       '',
       '### 请严格按以下四步自主排查并解决：',
-      '1. **查清现场**：优先调用 `platform_query(ticket_diagnose)`（工单类）或 `host_ops(host_logs/podman_logs)` / `platform_query(missions_list)` 拿到真实报错堆栈与最后活动步骤，不要盲目猜测。',
+      '1. **查清现场**：优先调用 `platform_query(ticket_diagnose)`（工单类）或 `host_ops(host_logs/podman_logs/host_net_diag/proxy_status)` / `platform_query(missions_list)` 拿到真实报错堆栈与最后活动步骤，不要盲目猜测。',
       '2. **能自主解决就直接出手**：',
+      '   - 若是 `command_failed`（命令/脚本执行报错、退出码 0 部分失败、`Host key verification failed`、缺少代理/依赖/权限或路径错误）：立即用 `host_ops(host_exec / host_write_file / host_edit_file / proxy_control)` 修复环境根因（如补全 `~/.ssh/known_hosts`、走 FlClash 代理、修正参数或重试失败子项）并**重新执行验证成功**；',
       '   - 若是疑似卡死：先看活动流确认是否仍在合法耗时构建；若确认挂死，立即 `ticket_manage(ticket_stop)` 并换更稳妥方式或补充非交互参数后重派/重试；',
       '   - 若是环境/依赖/参数/语法/偶发网络/推理受阻错误：直接修复环境、回复澄清指导、重试工单（`ticket_manage(ticket_retry)` / `ticket_reply`）或切换更合适模型/执行器重新派发，并用 `followup_set` 盯紧结果；',
       '   - 若是 DAG 失败节点：修复前置问题后调用 `subsystem_action(mission_retry_node)` 局部重试；',
-      '   - 若修复需要执行宿主机命令或修改配置（L3 高危动作），直接调用对应工具生成确认卡片给主人一键点击批准。',
+      '   - 若当前处于确认模式且修复动作需确认，直接发起操作生成确认短码/卡片；若已授予系统级完全自主权限，则**直接修复并复测完再汇报**！',
       '3. **真正无法自主解决**（缺少外部密钥、产品取舍或已尝试无解）：停止盲试，用 3~5 行讲清已查出的真实根因和给主人的 1~2 个可执行选项。',
       '4. **简洁汇报现状**：用简短中文说明「排查出的问题 + 我刚采取的解决动作 + 下一步跟踪计划（解决验证完成后再正式交付）」。',
     ]
@@ -2659,6 +2851,8 @@ export class DirectorService {
       pendingActions,
       pendingFollowups,
       extraPrompt: opts.director.extraPrompt,
+      confirmHighRisk: opts.director.confirmHighRisk,
+      systemAutonomy: opts.director.systemAutonomy,
       ...(pluginSections && pluginSections.length > 0 ? { pluginSections } : {}),
     })
     // 400 tokens 预留给动态 liveSnapshot 态势快照开销
@@ -2721,18 +2915,58 @@ export class DirectorService {
         ? { ...m, content: `${m.content.slice(0, TOOL_DETAIL_PREVIEW_CHARS)}\n…（已省略 ${m.content.length - TOOL_DETAIL_PREVIEW_CHARS} 字）` }
         : m))
     const contextUsage = this.getSessionContextUsage(sessionId)
+    const activeTurn = this.activeTurns.get(sessionId)
     return {
       session,
       messages,
       pendingActions: this.store.listPendingActions(sessionId, false).map(redactPendingAction),
       followups: this.store.listFollowups(sessionId, false),
+      busy: activeTurn !== undefined,
+      ...(activeTurn ? { busySince: new Date(activeTurn.startedAt).toISOString() } : {}),
       ...(contextUsage ? { contextUsage } : {}),
       ...(hasMore ? { hasMore: true } : {}),
     }
   }
 
+  /** 定期清理极端异常情况下超硬上限仍未释放的总控会话锁，防止对话永久卡死。 */
+  sweepStaleTurns(nowMs = Date.now()): number {
+    let swept = 0
+    for (const [sid, info] of [...this.activeTurns.entries()]) {
+      if (nowMs - info.startedAt > info.capMs + 60_000) {
+        this.activeTurns.delete(sid)
+        const ctl = this.activeControllers.get(sid)
+        if (ctl) {
+          this.activeControllers.delete(sid)
+          ctl.abort(new Error('stale_turn_swept'))
+        }
+        swept += 1
+        this.logEvent('director.stale_turn_swept', 'warn', `检测到总控会话 ${sid} 超出硬上限未释放，已自动回收锁状态`, {
+          sessionId: sid,
+          elapsedMs: nowMs - info.startedAt,
+        })
+      }
+    }
+    return swept
+  }
+
+  /** 主动中止指定会话当前正在进行的推理轮次（同时取消待执行的自动续跑）。 */
+  abortSession(sessionId: string): boolean {
+    const pendingResume = this.resumeTimers.get(sessionId)
+    if (pendingResume) {
+      clearTimeout(pendingResume)
+      this.resumeTimers.delete(sessionId)
+    }
+    const ctl = this.activeControllers.get(sessionId)
+    if (!ctl) return Boolean(pendingResume)
+    this.activeControllers.delete(sessionId)
+    ctl.abort(new Error('user_abort'))
+    this.logEvent('director.turn_aborted', 'info', `已主动中止总控会话 ${sessionId} 当前进行中的推理`, { sessionId })
+    return true
+  }
+
   resetSession(sessionId: string): boolean {
     if (!this.store.getSession(sessionId)) return false
+    this.abortSession(sessionId)
     this.store.resetSession(sessionId, true)
     return true
   }
@@ -2743,6 +2977,7 @@ export class DirectorService {
   }
 
   deleteSessions(sessionIds: readonly string[]): { deleted: number; ids: string[] } {
+    for (const sid of sessionIds) this.abortSession(sid)
     const ids = this.store.deleteSessions(sessionIds)
     if (ids.length > 0) {
       this.logEvent('director.sessions_deleted', 'info', `已删除 ${ids.length} 个总控对话会话`, { ids })
@@ -2819,6 +3054,7 @@ export class DirectorService {
     const ctxUsage = this.getSessionContextUsage(sessionId)
     const lines = [
       `📊 SuperAgent 平台实时状态`,
+      `• 总控对话：${this.activeTurns.has(sessionId) ? '⏳ 正在处理中（发 /停止 可立即中断）' : '✅ 空闲就绪'}`,
       `• 接单状态：${ov.paused ? '⏸ 已暂停' : '✅ 正常接单'}｜工位 ${ov.slots.used}/${ov.slots.max}`,
       `• 工单概况：运行中 ${ov.tickets.running}｜等你回答 ${ov.tickets.needsPerson}｜开放共 ${ov.tickets.open}｜今日结束 ${ov.tickets.endedToday}`,
       `• 今日花费：$${today.usd.toFixed(4)}${budget.enabled && budget.dailyUsd > 0 ? ` / $${budget.dailyUsd}` : ''}（${today.calls} 次调用）`,
@@ -2872,6 +3108,7 @@ export class DirectorService {
       '🧭 总控助手快捷口令（0 Token 秒回）',
       '• `/状态` — 查看工位、进行中任务、今日花费与主机资源',
       '• `/计划` — 查看多步骤 DAG 任务计划与待人工批准卡点',
+      '• `/停止` — 立即中断当前卡住或进行中的总控推理',
       '• `/新对话` — 清空短期上下文重新开始（保留审计日志）',
       '• `/确认 [短码]` / `/取消 [短码]` — 批准或放弃待确认高危操作',
       '• `/直通 <任务内容>` — 跳过总控直接建单派发',

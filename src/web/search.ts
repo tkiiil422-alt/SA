@@ -50,6 +50,8 @@ export interface WebSearchDeps {
   /** Books one search on the ticket's ledger. */
   book(entry: CallBooking): void
   fetch?: typeof fetch
+  /** 专用于 Exa 外网检索的可选代理 Fetch；未提供时回落到 `fetch`。 */
+  exaFetch?: typeof fetch
   now?: () => number
 }
 
@@ -203,6 +205,7 @@ const retryAfter = (value: string | null, now: number): number | undefined => {
 
 export class WebSearchService {
   private readonly fetcher: typeof fetch
+  private readonly exaFetcher: typeof fetch
   private readonly now: () => number
   private readonly cache = new Map<string, { at: number; outcome: SearchOutcome }>()
   private readonly cooldown = new Map<BackendId, number>()
@@ -211,6 +214,7 @@ export class WebSearchService {
 
   constructor(private readonly deps: WebSearchDeps) {
     this.fetcher = deps.fetch ?? fetch
+    this.exaFetcher = deps.exaFetch ?? this.fetcher
     this.now = deps.now ?? Date.now
     deps.db.exec('CREATE TABLE IF NOT EXISTS web_usage (ticket_id TEXT NOT NULL, kind TEXT NOT NULL, count INTEGER NOT NULL, PRIMARY KEY (ticket_id, kind))')
     this.countGet = deps.db.prepare('SELECT count FROM web_usage WHERE ticket_id = ? AND kind = ?')
@@ -279,7 +283,7 @@ export class WebSearchService {
     if (settings.exaKey) url.searchParams.set('exaApiKey', settings.exaKey)
     let status = 0
     try {
-      const response = await this.fetcher(url, {
+      const response = await this.exaFetcher(url, {
         method: 'POST',
         signal: AbortSignal.timeout(25_000),
         headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },

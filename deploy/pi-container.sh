@@ -47,6 +47,24 @@ MCP_PORT="$(port_of "$SA_MCP_URL")"
 # reachable through the admin proxy but never from the LAN. SA_PREVIEW_PORTS is a comma list from the runtime; only
 # integers in the allowed range are used, and SA_PI_NETWORK still overrides the whole network specification.
 PASTA_OPTIONS="--no-map-gw,-T,$GATEWAY_PORT,-T,$MCP_PORT"
+PROXY_ENV=()
+if [[ -n "${SA_PROXY_PORT:-}" && "${SA_PROXY_PORT}" =~ ^[0-9]+$ ]] && (( SA_PROXY_PORT >= 1 && SA_PROXY_PORT <= 65535 )); then
+  # 仅按数据面端口转发宿主机代理（如 FlClash/Mihomo 7890），绝不转发 9090 控制端口，继续保持 --no-map-gw 隔离
+  PASTA_OPTIONS+=",-T,$SA_PROXY_PORT"
+fi
+if [[ -n "${SA_PROXY_URL:-}" ]]; then
+  NO_PROXY_VAL="${SA_NO_PROXY:-127.0.0.1,localhost,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,.local}"
+  PROXY_ENV=(
+    --env "HTTP_PROXY=$SA_PROXY_URL"
+    --env "HTTPS_PROXY=$SA_PROXY_URL"
+    --env "ALL_PROXY=$SA_PROXY_URL"
+    --env "http_proxy=$SA_PROXY_URL"
+    --env "https_proxy=$SA_PROXY_URL"
+    --env "all_proxy=$SA_PROXY_URL"
+    --env "NO_PROXY=$NO_PROXY_VAL"
+    --env "no_proxy=$NO_PROXY_VAL"
+  )
+fi
 PREVIEW_ENV=()
 if [[ -n "${SA_PREVIEW_PORTS:-}" ]]; then
   PREVIEW_FORWARD=0
@@ -179,6 +197,7 @@ exec podman run \
   --env SA_GATEWAY_URL \
   "${SECRET_ENV[@]}" \
   "${PREVIEW_ENV[@]}" \
+  "${PROXY_ENV[@]}" \
   "${SSH_ENV[@]}" \
   "$IMAGE" \
   "${ENTRY[@]}" \

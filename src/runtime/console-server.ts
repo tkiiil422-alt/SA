@@ -48,20 +48,92 @@ export function createConsoleServer(opts: CreateConsoleServerOptions): AdminServ
     req.url = (req.url ?? '/').slice(prefix.length) || '/'
     try { return consoleHandler(req, res) } finally { req.url = original }
   }
+  const RESERVED_SPA_PREFIXES = new Set(['api', 'assets', 'p', 'feishu', 'wechat', 'qq'])
+  const LEGACY_MOUNT_PREFIXES = new Set(['next', 'legacy', 'sa'])
+  // 仅对明确属于静态资源、编译产物或敏感后缀的路径不做 SPA 跳转，避免把 `/projects/my.repo`、`/tickets/v1.2` 等合法业务路径误判为文件 404
+  const STATIC_OR_SENSITIVE_EXT_RE = /\.(?:js|mjs|cjs|css|map|html?|svg|png|jpe?g|gif|webp|ico|woff2?|ttf|eot|otf|json|xml|txt|webmanifest|pdf|zip|tar|gz|tgz|bz2|xz|sqlite|sqlite3|db|env|key|pem|crt|log|bak|sh|ts|tsx)$/i
+  const redirectRelative = (res: ServerResponse, location: string): boolean => {
+    res.writeHead(302, { location, 'cache-control': 'no-store' })
+    res.end()
+    return true
+  }
+  /** 将直接刷新/书签访问的非静态文件 SPA 路径（如 /director、/settings/director、/projects/my.repo、/sa/）按相对层级 302 归位到 hash 路由，彻底避免刷新 404 且不放行任何路径穿越或缺失静态文件。 */
+  const trySpaFallbackRedirect = (req: IncomingMessage, res: ServerResponse): boolean => {
+    const method = (req.method ?? 'GET').toUpperCase()
+    if (method !== 'GET' && method !== 'HEAD') return false
+    const rawUrl = req.url ?? '/'
+    const qIdx = rawUrl.indexOf('?')
+    const rawPath = qIdx === -1 ? rawUrl : rawUrl.slice(0, qIdx)
+    const rawQuery = qIdx === -1 ? '' : rawUrl.slice(qIdx)
+    if (!rawPath || rawPath === '/' || rawPath.startsWith('//')) return false
+    // 任何潜在穿越、编码分隔符、反斜杠、NUL、冒号直接交还静态处理器严格 404
+    if (rawPath.includes('..') || rawPath.includes('\\') || rawPath.includes('\0') || rawPath.includes(':') || /%(?:2e|2f|5c|00)/i.test(rawPath)) {
+      return false
+    }
+    let decoded: string
+    try { decoded = decodeURIComponent(rawPath) } catch { return false }
+    if (decoded.includes('\\') || decoded.includes('\0') || decoded.includes(':')) return false
+    const segments = decoded.split('/').filter(Boolean)
+    if (segments.length === 0 || segments.some(s => s === '.' || s === '..')) return false
+    const lastSeg = segments[segments.length - 1]!
+    // 含明确静态资源/敏感文件扩展名的路径、隐藏点文件（如 /.env）或 /assets/* 交由静态文件处理器返回 200 或严格 404
+    if (segments[0] === 'assets' || lastSeg.startsWith('.') || STATIC_OR_SENSITIVE_EXT_RE.test(lastSeg)) return false
+
+    const innerSlashes = rawPath.slice(1).split('/').length - 1
+    const up = innerSlashes === 0 ? './' : '../'.repeat(innerSlashes)
+    const first = segments[0]!
+    // 兼容部分 IM/浏览器把 `#` 编码成 `%23` 发出 `/%23/projects` 或直连时带出 `#` 段的情况
+    if (first === '#') {
+      const rest = segments.slice(1)
+      if (rest.length === 0) return redirectRelative(res, `${up}${rawQuery}`)
+      if (RESERVED_SPA_PREFIXES.has(rest[0]!)) return false
+      const encodedRest = rest.map(encodeURIComponent).join('/')
+      return redirectRelative(res, `${up}#/${encodedRest}${rawQuery}`)
+    }
+    if (LEGACY_MOUNT_PREFIXES.has(first)) {
+      const rest = segments.slice(1)
+      if (rest.length === 0) return redirectRelative(res, `${up}${rawQuery}`)
+      if (RESERVED_SPA_PREFIXES.has(rest[0]!)) return false
+      const encodedRest = rest.map(encodeURIComponent).join('/')
+      return redirectRelative(res, `${up}#/${encodedRest}${rawQuery}`)
+    }
+    if (RESERVED_SPA_PREFIXES.has(first)) return false
+    const encodedPath = segments.map(encodeURIComponent).join('/')
+    return redirectRelative(res, `${up}#/${encodedPath}${rawQuery}`)
+  }
 
   return createAdminServer({
     api,
     staticHandler: (req, res) => {
-      const path = (req.url ?? '/').split('?')[0] ?? '/'
-      // 统一使用新版 React 控制台；旧 /legacy 与 /next 入口做 302 跳转兼容历史书签。
-      if (path === '/legacy' || path === '/next') { res.writeHead(302, { location: './' }); res.end(); return true }
-      if (path === '/legacy/' || path === '/next/') { res.writeHead(302, { location: '../' }); res.end(); return true }
+      const rawUrl = req.url ?? '/'
+      const path = rawUrl.split('?')[0] ?? '/'
+      const method = (req.method ?? 'GET').toUpperCase()
+      // 浏览器自动请求的 /favicon.ico 复用内置 favicon.svg，消除控制台 404 噪音
+      if ((method === 'GET' || method === 'HEAD') && (path === '/favicon.ico' || path === '/next/favicon.ico' || path === '/sa/favicon.ico')) {
+        const original = req.url
+        req.url = '/favicon.svg'
+        try { return consoleHandler(req, res) } finally { req.url = original }
+      }
+      // 兼容 iPhone 微信（MicroMessenger）等内置浏览器刷新 hash URL 时把 `#/...` 直接带入 HTTP 请求行：
+      // 绝不做 302 重定向（否则客户端再次带裸 `#` 请求会死循环），直接返回 200 index.html，前端保留当前 location.hash
+      const hashIdx = rawUrl.indexOf('#')
+      if ((method === 'GET' || method === 'HEAD') && hashIdx > 0) {
+        const beforeHash = rawUrl.slice(0, hashIdx)
+        if (beforeHash === '/' || beforeHash.startsWith('/?')) {
+          const original = req.url
+          req.url = '/'
+          try { return consoleHandler(req, res) } finally { req.url = original }
+        }
+      }
+      // 统一使用新版 React 控制台；旧 /legacy、/next、/sa 入口及直接刷新 SPA 路径做安全 302 归位
+      if (trySpaFallbackRedirect(req, res)) return true
       if (path.startsWith('/next/')) return mounted('/next', req, res)
+      if (path.startsWith('/sa/')) return mounted('/sa', req, res)
       return consoleHandler(req, res)
     },
     callbacks: async (req, res) => {
-      const mount = /^\/next(\/api(?:\/|$|\?))/.exec(req.url ?? '')
-      if (mount) req.url = (req.url ?? '').slice(5)
+      const mount = /^\/(next|sa)(\/api(?:\/|$|\?))/.exec(req.url ?? '')
+      if (mount) req.url = (req.url ?? '').slice(mount[1]!.length + 1)
       if (await previewProxy(req, res)) return true
       const url = new URL(req.url ?? '/', 'http://admin.invalid')
       if (url.pathname === '/feishu/events') {

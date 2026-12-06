@@ -10,13 +10,26 @@ import type { DatabaseSync, StatementSync } from 'node:sqlite'
 export type ProjectStatus = 'uploading' | 'extracting' | 'ready' | 'failed'
 /** 项目工作区挂载模式：`copy` 独立副本、`direct` 直接改原件、`worktree` Git 并发隔离分支。 */
 export type ProjectMode = 'copy' | 'direct' | 'worktree'
+/** 项目来源类型：网页压缩包上传、GitHub 同步、宿主机本地导入。 */
+export type ProjectSourceType = 'upload' | 'github' | 'local'
 
 const parseMode = (raw?: string): ProjectMode => (raw === 'direct' ? 'direct' : raw === 'worktree' ? 'worktree' : 'copy')
+const parseSourceType = (raw?: string | null, sourceName?: string): ProjectSourceType => {
+  if (raw === 'github' || raw === 'local' || raw === 'upload') return raw
+  if (sourceName?.startsWith('github:')) return 'github'
+  if (sourceName === 'local-sync') return 'local'
+  return 'upload'
+}
 
 export interface ProjectRecord {
   id: string
   name: string
   sourceName: string
+  sourceType?: ProjectSourceType
+  githubRepo?: string
+  githubBranch?: string
+  lastSyncedAt?: string
+  lastCommit?: string
   archiveBytes: number
   files: number
   bytes: number
@@ -32,6 +45,11 @@ CREATE TABLE IF NOT EXISTS projects (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
   source_name TEXT NOT NULL,
+  source_type TEXT NOT NULL DEFAULT 'upload',
+  github_repo TEXT,
+  github_branch TEXT,
+  last_synced_at TEXT,
+  last_commit TEXT,
   archive_bytes INTEGER NOT NULL DEFAULT 0,
   files INTEGER NOT NULL DEFAULT 0,
   bytes INTEGER NOT NULL DEFAULT 0,
@@ -57,6 +75,11 @@ interface Row {
   id: string
   name: string
   source_name: string
+  source_type?: string | null
+  github_repo?: string | null
+  github_branch?: string | null
+  last_synced_at?: string | null
+  last_commit?: string | null
   archive_bytes: number
   files: number
   bytes: number
@@ -75,10 +98,19 @@ function toRecord(row: Row): ProjectRecord {
   } catch {
     warnings = []
   }
+  const sourceType = parseSourceType(
+    row.source_type === 'upload' && row.source_name === 'local-sync' ? undefined : row.source_type,
+    row.source_name,
+  )
   return {
     id: row.id,
     name: row.name,
     sourceName: row.source_name,
+    sourceType,
+    ...(row.github_repo ? { githubRepo: row.github_repo } : {}),
+    ...(row.github_branch ? { githubBranch: row.github_branch } : {}),
+    ...(row.last_synced_at ? { lastSyncedAt: row.last_synced_at } : {}),
+    ...(row.last_commit ? { lastCommit: row.last_commit } : {}),
     archiveBytes: Number(row.archive_bytes),
     files: Number(row.files),
     bytes: Number(row.bytes),
@@ -110,6 +142,20 @@ export class ProjectStore {
   constructor(db: DatabaseSync) {
     this.db = db
     db.exec(SCHEMA)
+    // 兼容旧版 SQLite 数据库：增量补齐 GitHub 同步元数据列与工单模式列
+    const projectCols = db.prepare('PRAGMA table_info(projects)').all() as { name: string }[]
+    const missingProjectCols: Array<[string, string]> = [
+      ['source_type', "TEXT NOT NULL DEFAULT 'upload'"],
+      ['github_repo', 'TEXT'],
+      ['github_branch', 'TEXT'],
+      ['last_synced_at', 'TEXT'],
+      ['last_commit', 'TEXT'],
+    ]
+    for (const [col, def] of missingProjectCols) {
+      if (!projectCols.some(c => c.name === col)) {
+        db.exec(`ALTER TABLE projects ADD COLUMN ${col} ${def}`)
+      }
+    }
     // Older databases predate the per-ticket mode: add the column with the old behaviour (`copy`) as default.
     for (const table of ['pending_projects', 'ticket_projects']) {
       const columns = db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]
@@ -118,14 +164,18 @@ export class ProjectStore {
       }
     }
     this.insertRow = db.prepare(`
-      INSERT INTO projects (id, name, source_name, archive_bytes, files, bytes, status, error, warnings_json, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO projects (
+        id, name, source_name, source_type, github_repo, github_branch, last_synced_at, last_commit,
+        archive_bytes, files, bytes, status, error, warnings_json, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `)
     this.selectRow = db.prepare('SELECT * FROM projects WHERE id = ?')
     this.selectAll = db.prepare('SELECT * FROM projects ORDER BY created_at DESC')
     this.updateRow = db.prepare(`
       UPDATE projects SET
-        name = ?, files = ?, bytes = ?, status = ?, error = ?, warnings_json = ?, updated_at = ?
+        name = ?, source_name = ?, source_type = ?, github_repo = ?, github_branch = ?,
+        last_synced_at = ?, last_commit = ?, files = ?, bytes = ?, status = ?, error = ?,
+        warnings_json = ?, updated_at = ?
       WHERE id = ?
     `)
     this.deleteRow = db.prepare('DELETE FROM projects WHERE id = ?')
@@ -146,10 +196,16 @@ export class ProjectStore {
   }
 
   insert(record: ProjectRecord): void {
+    const resolvedSourceType = record.sourceType ?? parseSourceType(undefined, record.sourceName)
     this.insertRow.run(
       record.id,
       record.name,
       record.sourceName,
+      resolvedSourceType,
+      record.githubRepo ?? null,
+      record.githubBranch ?? null,
+      record.lastSyncedAt ?? null,
+      record.lastCommit ?? null,
       record.archiveBytes,
       record.files,
       record.bytes,
@@ -163,6 +219,12 @@ export class ProjectStore {
 
   update(id: string, patch: {
     name?: string
+    sourceName?: string
+    sourceType?: ProjectSourceType
+    githubRepo?: string | null
+    githubBranch?: string | null
+    lastSyncedAt?: string | null
+    lastCommit?: string | null
     files?: number
     bytes?: number
     status?: ProjectStatus
@@ -174,6 +236,12 @@ export class ProjectStore {
     if (current === undefined) return
     this.updateRow.run(
       patch.name ?? current.name,
+      patch.sourceName ?? current.sourceName,
+      patch.sourceType ?? current.sourceType ?? parseSourceType(undefined, patch.sourceName ?? current.sourceName),
+      patch.githubRepo === undefined ? (current.githubRepo ?? null) : patch.githubRepo,
+      patch.githubBranch === undefined ? (current.githubBranch ?? null) : patch.githubBranch,
+      patch.lastSyncedAt === undefined ? (current.lastSyncedAt ?? null) : patch.lastSyncedAt,
+      patch.lastCommit === undefined ? (current.lastCommit ?? null) : patch.lastCommit,
       patch.files ?? current.files,
       patch.bytes ?? current.bytes,
       patch.status ?? current.status,

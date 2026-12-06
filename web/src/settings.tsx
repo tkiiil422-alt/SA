@@ -668,15 +668,28 @@ function NovelForm({ f, set }: FormProps) {
   </>
 }
 
+const DIRECTOR_AUTONOMY_OPTS: [string, string][] = [
+  ['full', '完全自主：授予系统级全能力，直接执行宿主机/代理/SSH/配置/运维操作（推荐已信任主人会话）'],
+  ['confirm_destructive', '分级自主：运维排障、写改文件、代理与配置改动直接执行；仅不可逆删除/密钥管理确认'],
+  ['confirm_all', '严格确认：全部高危与宿主机变更操作均生成确认短码/卡片等待批准'],
+]
+
 function DirectorForm({ f, set }: FormProps) {
   const opts = useModelOptions()
   return <>
-    <Group title="总控 AI 助手（Director）" hint="接管微信、飞书与控制台多轮对话：读取全平台运行数据、理解需求后自动派发任务、主动盯盘自愈并闭环汇报。">
+    <Group title="总控 AI 助手（Director）" hint="接管微信、飞书、QQ 与控制台多轮对话：读取全平台运行数据、理解需求后自动派发任务、主动盯盘自愈并闭环汇报。">
       <Check label="启用总控助手" hint="关闭后微信与飞书私聊消息将自动退回旧版直通工单模式" v={f.enabled ?? true} set={v => set({ enabled: v })} />
       <RefSelect label="总控专用模型" hint="建议选择工具调用（Function Calling）稳定且响应快的模型；留空则跟随默认执行模型" nullLabel="跟随默认执行模型" v={f.model ?? null} options={opts} set={v => set({ model: v })} />
       <Select label="主动汇报范围（微信 / 飞书）" v={f.notifyScope || 'all'} set={v => set({ notifyScope: v })} options={DIRECTOR_NOTIFY_OPTS} />
       <Check label="复杂完工报告由总控 AI 润色提炼" hint="开启后超过 400 字的工单报告会自动整理成手机端易读的 3–5 条要点" v={f.summarizeReports ?? true} set={v => set({ summarizeReports: v })} />
-      <Check label="高危操作代码级二次确认（强烈建议开启）" hint="执行宿主机命令/服务启停/容器清理、修改控制台设置、切换/删除 Pi 或开发镜像、删除工单/项目/书籍、清理工作区或审批密钥前，必须经你明确确认" v={f.confirmHighRisk ?? true} set={v => set({ confirmHighRisk: v })} />
+      <Select
+        label="系统级自主权限模式"
+        hint="控制总控操作宿主机、进程、文件、SSH、FlClash 代理与系统配置的审批策略（仍始终保护敏感凭据原文不泄露）"
+        v={f.systemAutonomy || (f.confirmHighRisk === false ? 'full' : 'confirm_all')}
+        options={DIRECTOR_AUTONOMY_OPTS}
+        set={v => set({ systemAutonomy: v, confirmHighRisk: v !== 'full' })}
+      />
+      <Check label="高危操作代码级二次确认" hint="开启时按上方权限模式拦截待确认操作；关闭则等价于授予完整系统级自主权限" v={f.confirmHighRisk ?? true} set={v => set({ confirmHighRisk: v, ...(v === false ? { systemAutonomy: 'full' } : f.systemAutonomy === 'full' ? { systemAutonomy: 'confirm_all' } : {}) })} />
       <Check label="飞书交互式按钮卡片一键确认" hint="开启后，高危操作确认、DAG 节点审批、密钥申请与故障升级在飞书端均以可点击按钮卡片发出，点一下即可直接执行（仍保留 /确认 短码兜底）" v={f.feishuInteractiveCards ?? true} set={v => set({ feishuInteractiveCards: v })} />
     </Group>
     <Group title="主动盯盘与故障自愈闭环" hint="后台看门狗平时 0 Token 低开销巡检；发现工单失败、卡死、阻塞或高危命令出错时，自动唤醒总控排查解决并在验证完成后汇报，同时沉淀避坑经验到长期记忆。">
@@ -704,9 +717,29 @@ function DirectorForm({ f, set }: FormProps) {
   </>
 }
 
+function ProxyForm({ f, set }: FormProps) {
+  return <>
+    <Group title="宿主机网络代理（FlClash / Mihomo）" hint="让平台 GitHub API、项目仓库同步、宿主机运维命令、Pi 执行容器及联网搜索自动复用宿主机 Clash/Mihomo 代理端口。">
+      <Check label="启用全链路代理分流" hint="开启后按下方作用域与直连白名单（noProxy）自动走代理" v={f.enabled ?? false} set={v => set({ enabled: v })} />
+      <div className="cols">
+        <Text label="混合/HTTP 代理地址" hint="宿主机 FlClash / Mihomo 默认 http://127.0.0.1:7890" mono v={f.url ?? 'http://127.0.0.1:7890'} set={v => set({ url: v })} />
+        <Text label="Mihomo 控制器地址（可选）" hint="用于查询节点/切换模式/测速，默认 http://127.0.0.1:9090" mono v={f.controllerUrl ?? 'http://127.0.0.1:9090'} set={v => set({ controllerUrl: v })} />
+      </div>
+      <Secret label="控制器密钥（Secret，可选）" isSet={f.controllerSecretSet} v={f.controllerSecret} set={v => set({ controllerSecret: v })} />
+      <Area label="直连绕过名单（NO_PROXY，逗号分隔）" hint="支持主机名、域名后缀（.local）和 IPv4 CIDR（192.168.0.0/16）" rows={3} v={f.noProxy ?? ''} set={v => set({ noProxy: v })} />
+    </Group>
+    <Group title="代理作用域" hint="可按模块精细控制是否经过代理；本地回环与内网网段始终直连。">
+      <Check label="GitHub（仓库连通测试、同步拉取代码与自动创建 PR）" v={f.applyToGithub ?? true} set={v => set({ applyToGithub: v })} />
+      <Check label="总控宿主机命令（host_exec 默认注入 HTTP_PROXY / HTTPS_PROXY）" v={f.applyToHostExec ?? true} set={v => set({ applyToHostExec: v })} />
+      <Check label="Pi Worker 执行容器（pasta 仅安全转发代理端口，绝不暴露控制器端口）" v={f.applyToContainers ?? true} set={v => set({ applyToContainers: v })} />
+      <Check label="联网搜索后端（Exa MCP 出站请求）" v={f.applyToWebSearch ?? true} set={v => set({ applyToWebSearch: v })} />
+    </Group>
+  </>
+}
+
 /* ---------- 保存前清理 ---------- */
-const READ_ONLY = /^(appSecretSet|verificationTokenSet|encryptKeySet|tokenSet|passwordSet|apiKeySet|apiKeyTail|exaKeySet|corpSecretSet|callbackTokenSet|encodingAesKeySet|webhookUrlSet|bridgeTokenSet|_new)$/
-const WRITE_ONLY = /^(appSecret|verificationToken|encryptKey|token|password|apiKey|exaKey|corpSecret|callbackToken|encodingAesKey|webhookUrl|bridgeToken)$/
+const READ_ONLY = /^(appSecretSet|verificationTokenSet|encryptKeySet|tokenSet|passwordSet|apiKeySet|apiKeyTail|exaKeySet|corpSecretSet|callbackTokenSet|encodingAesKeySet|webhookUrlSet|bridgeTokenSet|ilinkRelayTokenSet|controllerSecretSet|_new)$/
+const WRITE_ONLY = /^(appSecret|verificationToken|encryptKey|token|password|apiKey|exaKey|corpSecret|callbackToken|encodingAesKey|webhookUrl|bridgeToken|ilinkRelayToken|controllerSecret)$/
 function clean(v: any): any {
   if (Array.isArray(v)) return v.map(clean)
   if (!v || typeof v !== 'object') return v
@@ -723,6 +756,7 @@ function clean(v: any): any {
 /* ---------- 分区目录 ---------- */
 const SECTIONS: { key: string; label: string; desc: string; form?: (p: FormProps) => JSX.Element; test?: boolean }[] = [
   { key: 'director', label: '总控助手', desc: '微信总控 AI、专用模型、主动汇报与高危确认', form: DirectorForm },
+  { key: 'proxy', label: '网络代理', desc: 'FlClash / Mihomo 宿主机代理、节点控制器与分流策略', form: ProxyForm, test: true },
   { key: 'budget', label: '费用上限', desc: '一张任务、一天最多花多少', form: BudgetForm },
   { key: 'models', label: '模型', desc: 'AI 服务商、默认模型、开工前分析', form: ModelsForm },
   { key: 'policy', label: '受理规则', desc: '哪些消息会被接、谁能下指令', form: PolicyForm },

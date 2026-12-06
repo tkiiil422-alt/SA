@@ -12,6 +12,7 @@ import type { OptionsStore } from '../admin/options.ts'
 import type { EventLog } from '../ledger/events.ts'
 import type { PluginRegistry } from '../plugins/registry.ts'
 import type { DirectorBridge } from './bridge.ts'
+import type { HostOpsService } from './host-ops.ts'
 
 export interface DirectorWatchdogDeps {
   bridge: DirectorBridge
@@ -20,6 +21,8 @@ export interface DirectorWatchdogDeps {
   events: EventLog
   activity?: Pick<ActivityLog, 'list'>
   plugins?: PluginRegistry
+  hostOps?: Pick<HostOpsService, 'proxyStatus' | 'serviceControl'>
+  sweepDirector?: () => number
   /** 巡检周期（毫秒），默认 60_000；测试中可手动调用 `tick()` 而不依赖真实定时器。 */
   intervalMs?: number
   now?: () => Date
@@ -47,6 +50,7 @@ interface MissionBrief {
 const DEFAULT_INTERVAL_MS = 60_000
 const STALL_COOLDOWN_MS = 10 * 60_000
 const DISK_ALERT_COOLDOWN_MS = 6 * 60 * 60_000
+const PROXY_ALERT_COOLDOWN_MS = 15 * 60_000
 const MAX_MILESTONES_PER_TICKET = 2
 
 export class DirectorWatchdog {
@@ -59,6 +63,8 @@ export class DirectorWatchdog {
   private readonly missionApprovalSent = new Set<string>()
   private readonly missionFailedNotified = new Set<string>()
   private diskAlertUntil = 0
+  private proxyAlertUntil = 0
+  private proxyFailStreak = 0
 
   constructor(private readonly deps: DirectorWatchdogDeps) {
     this.doNow = deps.now ?? (() => new Date())
@@ -87,9 +93,11 @@ export class DirectorWatchdog {
     this.ticking = true
     try {
       const nowMs = this.doNow().getTime()
+      this.deps.sweepDirector?.()
       await this.checkOpenTickets(nowMs, cfg.stallMinutes ?? 8, cfg.milestoneMinutes ?? 5)
       await this.checkMissions()
       await this.checkHostHealth(nowMs)
+      await this.checkProxyHealth(nowMs)
       this.pruneCaches(nowMs)
     } catch (error) {
       this.deps.onError?.(error)
@@ -231,6 +239,60 @@ export class DirectorWatchdog {
           summary: `当前主机磁盘剩余仅 ${ov.host.diskFreeGb.toFixed(2)} GB，可能影响容器启动或任务产出。你可以让我执行清理旧镜像/孤儿工作区。`,
         })
       }
+    } catch { /* best effort */ }
+  }
+
+  private async checkProxyHealth(nowMs: number): Promise<void> {
+    if (!this.deps.hostOps || nowMs < this.proxyAlertUntil) return
+    const opts = this.deps.options.get()
+    if (!opts.proxy.enabled) return
+    try {
+      let res = await this.deps.hostOps.proxyStatus()
+      if (res.ok) {
+        this.proxyFailStreak = 0
+        return
+      }
+      // 节点瞬时抖动容错：首次失败后等待 2s 即时复检一次，通过则不误报
+      this.proxyFailStreak += 1
+      await new Promise(r => setTimeout(r, 2_000))
+      const immediateRecheck = await this.deps.hostOps.proxyStatus().catch(() => undefined)
+      if (immediateRecheck?.ok) {
+        this.proxyFailStreak = 0
+        return
+      }
+      if (immediateRecheck) res = immediateRecheck
+
+      this.proxyAlertUntil = nowMs + PROXY_ALERT_COOLDOWN_MS
+      let healed = false
+      const controllerUp = Boolean(res.details?.controllerReachable)
+      // 仅当控制面也不可达（core 确实掉线）时才尝试重启 systemd mihomo.service，避免 FlClash 托管模式下无效重启
+      if (opts.director.autoHeal && !controllerUp) {
+        const restarted = await this.deps.hostOps.serviceControl('mihomo.service', 'restart', 'user').catch(() => ({ ok: false, out: '' }))
+        if (restarted.ok) {
+          await new Promise(r => setTimeout(r, 2_000))
+          const recheck = await this.deps.hostOps.proxyStatus().catch(() => ({ ok: false }))
+          healed = recheck.ok
+          if (healed) this.proxyFailStreak = 0
+        }
+      }
+      try {
+        this.deps.events.add({
+          kind: 'proxy.unhealthy',
+          level: healed ? 'info' : 'warn',
+          text: healed
+            ? '检测到宿主机代理异常，看门狗已自动重启 mihomo.service 并恢复连通'
+            : `检测到宿主机代理不可达（${opts.proxy.url}）`,
+          data: { url: opts.proxy.url, healed, controllerReachable: controllerUp, streak: this.proxyFailStreak },
+        })
+      } catch { /* best effort */ }
+      await this.deps.bridge.notify({
+        kind: 'host.alert',
+        alertKey: 'proxy_unhealthy',
+        title: healed ? '宿主机代理已自动恢复' : '宿主机代理连接异常',
+        summary: healed
+          ? `检测到代理 ${opts.proxy.url} 一度中断，看门狗已自动重启 mihomo.service 并确认恢复正常。`
+          : `宿主机代理 ${opts.proxy.url} 连续复检不可达（${res.message}），请检查 FlClash / mihomo.service 或节点可用性。`,
+      })
     } catch { /* best effort */ }
   }
 

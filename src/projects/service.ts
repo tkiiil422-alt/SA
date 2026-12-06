@@ -5,6 +5,7 @@
  * client can resume after a crash or a dropped connection. Extraction runs one project at a time in the background, and
  * `finish` returns before it starts. Nothing from an archive is executed.
  */
+import { spawn } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
 import { createWriteStream, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, statfsSync, truncateSync, writeFileSync } from 'node:fs'
 import type { IncomingMessage } from 'node:http'
@@ -16,12 +17,12 @@ import { extractArchive, ExtractError, type ExtractLimits, type ExtractResult } 
 import { ProjectHistory, type ChangeSummary, type DeleteSnapshotResult, type Snapshot } from './history.ts'
 import { materializeProject, writeAgentsFile } from './materialize.ts'
 import { buildProfile, type ProjectProfile } from './profile.ts'
-import { ProjectStore, type ProjectMode, type ProjectRecord, type ProjectStatus } from './store.ts'
+import { ProjectStore, type ProjectMode, type ProjectRecord, type ProjectSourceType, type ProjectStatus } from './store.ts'
 import { TicketReviewStore } from './review-store.ts'
 import { commitWorktreeChanges, inspectTicketDiff, mergeWorktreeBranch, prepareWorktree, pushWorktreeBranch } from './worktree.ts'
 import type { TicketDiffResponse, TicketReviewComment, TicketReviewState } from '../shared/api-types.ts'
 
-export type { ProjectMode } from './store.ts'
+export type { ProjectMode, ProjectSourceType } from './store.ts'
 export type { ChangeSummary, DeleteSnapshotResult, Snapshot } from './history.ts'
 
 /** The chunk size the console and the CLI use. */
@@ -64,6 +65,11 @@ export interface ProjectListItem {
   id: string
   name: string
   status: ProjectStatus
+  sourceType: ProjectSourceType
+  githubRepo?: string
+  githubBranch?: string
+  lastSyncedAt?: string
+  lastCommit?: string
   files: number
   bytes: number
   createdAt: string
@@ -77,6 +83,31 @@ export interface ProjectDetail extends ProjectListItem {
   warnings: string[]
   progress: { done: number; total: number }
   profile?: ProjectProfile
+}
+
+export type GitRunner = (
+  args: readonly string[],
+  opts: { cwd: string; env?: Record<string, string>; timeoutMs?: number },
+) => Promise<{ code: number; stdout: string; stderr: string }>
+
+export interface GithubSyncInput {
+  repo: string
+  branch?: string
+  name?: string
+  projectId?: string
+  token?: string
+  proxy?: string
+}
+
+export interface GithubSyncResult {
+  projectId: string
+  created: boolean
+  repo: string
+  branch: string
+  commit: string
+  files: number
+  bytes: number
+  lastSyncedAt: string
 }
 
 export interface TicketProjectView {
@@ -122,6 +153,125 @@ export interface ProjectServiceOptions {
   now?: () => Date
   /** Test hook: stable ids. */
   idFactory?: (prefix: 'u_' | 'p_') => string
+  /** Test hook: injectable git CLI runner for GitHub sync tests. */
+  gitRunner?: GitRunner
+  /** 动态代理环境变量提供器（由运行期 `options.proxy` 注入）。 */
+  proxyEnv?: () => Record<string, string>
+}
+
+const GITHUB_SEG_RE = /^[A-Za-z0-9._-]{1,100}$/
+const GIT_BRANCH_RE = /^[A-Za-z0-9._/-]{1,120}$/
+
+/**
+ * 规范化 GitHub 仓库地址或简写（支持 `owner/repo`、`https://github.com/owner/repo(.git)`、`git@github.com:owner/repo(.git)`），
+ * 严格拒绝非 GitHub 地址、路径穿越与命令行参数注入。
+ */
+export function normalizeGithubRepo(raw: string): { slug: string; cloneUrl: string; defaultName: string } {
+  const input = raw.trim()
+  if (!input || input.startsWith('-') || /\s/.test(input) || input.includes('\\') || input.includes('\0')) {
+    throw new AdminError('invalid', 'GitHub 仓库格式不合法，请输入 owner/repo 或 GitHub 仓库链接。', 400)
+  }
+  let pathPart = input
+  if (/^https?:\/\//i.test(input)) {
+    let url: URL
+    try { url = new URL(input) } catch {
+      throw new AdminError('invalid', 'GitHub 仓库链接格式有误。', 400)
+    }
+    if (url.hostname.toLowerCase() !== 'github.com' || url.username || url.password) {
+      throw new AdminError('invalid', '目前仅支持同步 github.com 仓库地址，且链接中不能包含凭据。', 400)
+    }
+    pathPart = url.pathname.replace(/^\/+/, '')
+  } else if (/^git@github\.com:/i.test(input)) {
+    pathPart = input.slice('git@github.com:'.length)
+  } else if (input.includes('://') || input.includes(':')) {
+    throw new AdminError('invalid', '仅支持 owner/repo、https://github.com/... 或 git@github.com:... 格式。', 400)
+  }
+
+  pathPart = pathPart.replace(/\/+$/, '').replace(/\.git$/i, '')
+  const parts = pathPart.split('/').filter(Boolean)
+  if (parts.length !== 2) {
+    throw new AdminError('invalid', '请填写完整的 GitHub 仓库名（例如 owner/repo 或 https://github.com/owner/repo）。', 400)
+  }
+  const [owner, repo] = parts as [string, string]
+  const validSeg = (s: string): boolean => GITHUB_SEG_RE.test(s) && !s.startsWith('-') && !s.startsWith('.') && !s.endsWith('.') && !s.includes('..')
+  if (!validSeg(owner) || !validSeg(repo)) {
+    throw new AdminError('invalid', 'GitHub 仓库所有者或仓库名包含非法字符。', 400)
+  }
+  const slug = `${owner}/${repo}`
+  return {
+    slug,
+    cloneUrl: `https://github.com/${slug}.git`,
+    defaultName: repo,
+  }
+}
+
+function defaultGitRunner(
+  args: readonly string[],
+  opts: { cwd: string; env?: Record<string, string>; timeoutMs?: number },
+): Promise<{ code: number; stdout: string; stderr: string }> {
+  const maxBytes = 16 * 1024 * 1024
+  const timeoutMs = opts.timeoutMs ?? 120_000
+  return new Promise(resolve => {
+    const child = spawn('git', [...args], {
+      cwd: opts.cwd,
+      windowsHide: true,
+      detached: process.platform !== 'win32',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0', ...(opts.env ?? {}) },
+    })
+    const outChunks: Buffer[] = []
+    const errChunks: Buffer[] = []
+    let outLen = 0
+    let errLen = 0
+    let timedOut = false
+    let settled = false
+
+    const killGroup = (): void => {
+      if (child.pid === undefined) return
+      if (process.platform !== 'win32') {
+        try {
+          process.kill(-child.pid, 'SIGKILL')
+          return
+        } catch { /* fall back to direct child kill */ }
+      }
+      try { child.kill('SIGKILL') } catch { /* ignore */ }
+    }
+
+    const timer = setTimeout(() => {
+      timedOut = true
+      killGroup()
+    }, timeoutMs)
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      if (outLen < maxBytes) {
+        const slice = chunk.subarray(0, maxBytes - outLen)
+        outChunks.push(slice)
+        outLen += slice.length
+      }
+    })
+    child.stderr?.on('data', (chunk: Buffer) => {
+      if (errLen < maxBytes) {
+        const slice = chunk.subarray(0, maxBytes - errLen)
+        errChunks.push(slice)
+        errLen += slice.length
+      }
+    })
+
+    const finish = (code: number, fallbackErr?: string): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      const stdout = Buffer.concat(outChunks).toString('utf8')
+      const rawStderr = Buffer.concat(errChunks).toString('utf8') || fallbackErr || ''
+      const stderr = timedOut && !/timed out/i.test(rawStderr)
+        ? `git operation timed out: ${rawStderr}`
+        : rawStderr
+      resolve({ code: timedOut ? (code || 124) : code, stdout, stderr })
+    }
+
+    child.on('error', err => finish(1, err.message))
+    child.on('close', code => finish(code ?? 1))
+  })
 }
 
 const describeError = (error: unknown): string => error instanceof Error ? error.message : String(error)
@@ -145,6 +295,8 @@ export class ProjectService {
   private readonly extractLimits: Partial<ExtractLimits>
   private readonly now: () => Date
   private readonly idFactory: (prefix: 'u_' | 'p_') => string
+  private readonly gitRunner: GitRunner
+  private readonly proxyEnv: (() => Record<string, string>) | undefined
 
   private readonly queue: string[] = []
   private running = false
@@ -156,6 +308,8 @@ export class ProjectService {
   private readonly writing = new Set<string>()
   /** Project ids currently rewriting snapshot history (restore/delete); concurrent mutations are refused with 409. */
   private readonly historyMutating = new Set<string>()
+  /** 正在同步的 GitHub 仓库或项目 ID 锁，防止并发覆盖冲突。 */
+  private readonly syncing = new Set<string>()
   private readonly timers: NodeJS.Timeout[] = []
 
   constructor(options: ProjectServiceOptions) {
@@ -166,6 +320,8 @@ export class ProjectService {
     this.extractLimits = options.extractLimits ?? {}
     this.now = options.now ?? (() => new Date())
     this.idFactory = options.idFactory ?? randomId
+    this.gitRunner = options.gitRunner ?? defaultGitRunner
+    this.proxyEnv = options.proxyEnv
     mkdirSync(this.uploadsDir, { recursive: true, mode: 0o700 })
     this.store = new ProjectStore(options.db)
     this.reviews = new TicketReviewStore(options.db)
@@ -509,6 +665,7 @@ export class ProjectService {
       id: projectId,
       name,
       sourceName: meta.name,
+      sourceType: 'upload',
       archiveBytes: meta.size,
       files: 0,
       bytes: 0,
@@ -616,6 +773,11 @@ export class ProjectService {
       id: record.id,
       name: record.name,
       status: record.status,
+      sourceType: record.sourceType ?? 'upload',
+      ...(record.githubRepo ? { githubRepo: record.githubRepo } : {}),
+      ...(record.githubBranch ? { githubBranch: record.githubBranch } : {}),
+      ...(record.lastSyncedAt ? { lastSyncedAt: record.lastSyncedAt } : {}),
+      ...(record.lastCommit ? { lastCommit: record.lastCommit } : {}),
       files: record.files,
       bytes: record.bytes,
       createdAt: record.createdAt,
@@ -640,6 +802,11 @@ export class ProjectService {
       id: record.id,
       name: record.name,
       status: record.status,
+      sourceType: record.sourceType ?? 'upload',
+      ...(record.githubRepo ? { githubRepo: record.githubRepo } : {}),
+      ...(record.githubBranch ? { githubBranch: record.githubBranch } : {}),
+      ...(record.lastSyncedAt ? { lastSyncedAt: record.lastSyncedAt } : {}),
+      ...(record.lastCommit ? { lastCommit: record.lastCommit } : {}),
       files: record.files,
       bytes: record.bytes,
       createdAt: record.createdAt,
@@ -954,11 +1121,11 @@ export class ProjectService {
     const now = this.now().toISOString()
     if (created) {
       this.store.insert({
-        id: projectId, name, sourceName: 'local-sync', archiveBytes: 0, files, bytes,
+        id: projectId, name, sourceName: 'local-sync', sourceType: 'local', archiveBytes: 0, files, bytes,
         status: 'ready', warnings: [], createdAt: now, updatedAt: now,
       })
     } else {
-      this.store.update(projectId, { name, files, bytes, status: 'ready', error: null, warnings: [], updatedAt: now })
+      this.store.update(projectId, { name, sourceName: 'local-sync', sourceType: 'local', files, bytes, status: 'ready', error: null, warnings: [], updatedAt: now })
     }
     try {
       await history.snapshot(`同步本地代码（${now}）`)
@@ -966,6 +1133,287 @@ export class ProjectService {
       // History is best effort.
     }
     return { projectId, created, files, bytes }
+  }
+
+  /**
+   * 从 GitHub 同步仓库到系统项目库（支持新建项目或覆盖/拉取更新已有项目）。
+   * 若传入 `token`，仅通过临时 `http.extraheader` 参数传给 `git`，绝不写入磁盘配置或任何日志与报错文案。
+   */
+  async syncFromGithub(
+    input: GithubSyncInput,
+    isOpen: (ticketId: string) => boolean = () => false,
+  ): Promise<GithubSyncResult> {
+    const parsedRepo = normalizeGithubRepo(input.repo)
+    const requestedBranch = input.branch?.trim() || undefined
+    if (requestedBranch !== undefined && (!GIT_BRANCH_RE.test(requestedBranch) || requestedBranch.startsWith('-') || requestedBranch.includes('..') || requestedBranch.includes('\\'))) {
+      throw new AdminError('invalid', '分支名格式不合法。', 400)
+    }
+
+    let projectId = input.projectId
+    let created = false
+    let existingRecord: ProjectRecord | undefined
+    if (projectId !== undefined) {
+      if (!PROJECT_ID.test(projectId)) throw new AdminError('invalid', '项目编号不合法。', 400)
+      existingRecord = this.store.get(projectId)
+      if (existingRecord === undefined) throw new AdminError('invalid', '找不到这个项目。', 400)
+      if (existingRecord.status !== 'ready') throw new AdminError('invalid', '项目还在准备中或已失败，不能同步。', 400)
+      const busy = this.directTickets(projectId).filter(isOpen)
+      if (busy.length > 0) throw new AdminError('conflict', `任务 ${busy.join('、')} 正在直接修改这个项目，结束后再同步。`, 409)
+    }
+
+    const lockKey = projectId !== undefined ? `id:${projectId}` : `repo:${parsedRepo.slug.toLowerCase()}`
+    if (this.syncing.has(lockKey)) {
+      throw new AdminError('conflict', '该仓库正在同步中，请稍候完成再试。', 409)
+    }
+    this.syncing.add(lockKey)
+
+    const token = input.token?.trim() || undefined
+    const scrub = (msg: string): string => (token ? msg.split(token).join('***') : msg)
+    // 通过 GIT_CONFIG_* 环境变量临时注入请求头与 HTTP/1.1 稳定性参数，绝不在 CLI 参数或磁盘 .git/config 中暴露令牌
+    const gitConfigs: Array<[string, string]> = []
+    if (token) {
+      gitConfigs.push(['http.extraheader', `AUTHORIZATION: basic ${Buffer.from(`x-access-token:${token}`, 'utf8').toString('base64')}`])
+    }
+    gitConfigs.push(
+      ['http.version', 'HTTP/1.1'],
+      ['http.lowSpeedLimit', '1000'],
+      ['http.lowSpeedTime', '45'],
+    )
+    const gitConfigEnv: Record<string, string> = {
+      GIT_CONFIG_COUNT: String(gitConfigs.length),
+    }
+    gitConfigs.forEach(([k, v], idx) => {
+      gitConfigEnv[`GIT_CONFIG_KEY_${idx}`] = k
+      gitConfigEnv[`GIT_CONFIG_VALUE_${idx}`] = v
+    })
+    const gitEnv: Record<string, string> = {
+      GIT_TERMINAL_PROMPT: '0',
+      ...(this.proxyEnv?.() ?? {}),
+      ...(input.proxy?.trim()
+        ? {
+            HTTP_PROXY: input.proxy.trim(),
+            HTTPS_PROXY: input.proxy.trim(),
+            ALL_PROXY: input.proxy.trim(),
+            http_proxy: input.proxy.trim(),
+            https_proxy: input.proxy.trim(),
+            all_proxy: input.proxy.trim(),
+          }
+        : {}),
+      ...gitConfigEnv,
+    }
+
+    const translateGitError = (rawErr: string): string => {
+      const cleaned = scrub(rawErr).trim()
+      if (/Authentication failed|could not read Username|401|403|Permission to .* denied|The requested URL returned error: 40[13]/i.test(cleaned)) {
+        return `GitHub 鉴权失败，请检查令牌是否正确且具备读取 ${parsedRepo.slug} 的权限`
+      }
+      if (/Remote branch .* not found|Repository not found|not found|404/i.test(cleaned)) {
+        return `找不到 GitHub 仓库 ${parsedRepo.slug}${requestedBranch ? ` 的分支 ${requestedBranch}` : ''}（若是私有仓请先在「连接中心 → GitHub」配置访问令牌）`
+      }
+      if (/timed out|Could not resolve host|Failed to connect|Connection reset|EOF/i.test(cleaned)) {
+        return `连接 GitHub 超时或网络受阻（${cleaned.slice(0, 120)}），请检查宿主机网络或 GitHub 代理配置`
+      }
+      return `同步 GitHub 仓库失败：${cleaned.slice(0, 200) || '未知 Git 错误'}`
+    }
+
+    const importsRoot = join(this.root, '.imports')
+    mkdirSync(importsRoot, { recursive: true, mode: 0o755 })
+    let stagingDir: string | undefined
+
+    try {
+      const name = (input.name?.trim() || existingRecord?.name || parsedRepo.defaultName).slice(0, 120)
+
+      if (projectId !== undefined) {
+        const projectDir = join(this.root, projectId)
+        const tree = join(projectDir, 'tree')
+        const history = this.history(projectId)
+        if (existsSync(tree)) {
+          try {
+            await history.snapshot(`同步 GitHub (${parsedRepo.slug}) 前的状态`)
+          } catch {
+            // 快照尽力而为，不阻断拉取更新
+          }
+        }
+
+        let inPlaceOk = false
+        if (existsSync(join(tree, '.git'))) {
+          const checkGit = await this.gitRunner(['rev-parse', '--is-inside-work-tree'], { cwd: tree, env: gitEnv, timeoutMs: 15_000 })
+          if (checkGit.code === 0) {
+            const hasOrigin = await this.gitRunner(['remote', 'get-url', 'origin'], { cwd: tree, env: gitEnv, timeoutMs: 10_000 })
+            if (hasOrigin.code === 0) {
+              await this.gitRunner(['remote', 'set-url', 'origin', parsedRepo.cloneUrl], { cwd: tree, env: gitEnv, timeoutMs: 10_000 })
+            } else {
+              await this.gitRunner(['remote', 'add', 'origin', parsedRepo.cloneUrl], { cwd: tree, env: gitEnv, timeoutMs: 10_000 })
+            }
+            const fetchArgs = [
+              'fetch', '--prune', '--depth', '1', 'origin',
+              ...(requestedBranch ? [`+${requestedBranch}:refs/remotes/origin/${requestedBranch}`] : []),
+            ]
+            const fetched = await this.gitRunner(fetchArgs, { cwd: tree, env: gitEnv, timeoutMs: 300_000 })
+            if (fetched.code !== 0) {
+              throw new AdminError('bad_gateway', translateGitError(fetched.stderr || fetched.stdout), 502)
+            }
+            let targetBranch = requestedBranch
+            if (!targetBranch) {
+              const sym = await this.gitRunner(['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD'], { cwd: tree, env: gitEnv, timeoutMs: 10_000 })
+              if (sym.code === 0 && sym.stdout.trim().startsWith('origin/')) {
+                targetBranch = sym.stdout.trim().slice('origin/'.length)
+              } else {
+                const cur = await this.gitRunner(['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: tree, env: gitEnv, timeoutMs: 10_000 })
+                const curName = cur.stdout.trim()
+                targetBranch = curName && curName !== 'HEAD' ? curName : 'main'
+              }
+            }
+            const targetRef = targetBranch ? `refs/remotes/origin/${targetBranch}` : 'FETCH_HEAD'
+            let revRes = await this.gitRunner(['rev-parse', '--verify', targetRef], { cwd: tree, env: gitEnv, timeoutMs: 10_000 })
+            if (revRes.code !== 0 && targetRef !== 'FETCH_HEAD') {
+              revRes = await this.gitRunner(['rev-parse', '--verify', 'FETCH_HEAD'], { cwd: tree, env: gitEnv, timeoutMs: 10_000 })
+            }
+            const targetSha = revRes.code === 0 ? revRes.stdout.trim() : 'FETCH_HEAD'
+            const checkout = await this.gitRunner(['checkout', '-B', targetBranch, targetSha], { cwd: tree, env: gitEnv, timeoutMs: 30_000 })
+            if (checkout.code !== 0) {
+              throw new AdminError('bad_gateway', translateGitError(checkout.stderr || checkout.stdout), 502)
+            }
+            await this.gitRunner(['reset', '--hard', targetSha], { cwd: tree, env: gitEnv, timeoutMs: 30_000 })
+            await this.gitRunner(['clean', '-fd'], { cwd: tree, env: gitEnv, timeoutMs: 30_000 })
+            inPlaceOk = true
+          }
+        }
+
+        if (!inPlaceOk) {
+          stagingDir = join(importsRoot, `gh-${randomBytes(5).toString('hex')}`)
+          const cloneArgs = [
+            'clone', '--depth', '1', '--single-branch',
+            ...(requestedBranch ? ['--branch', requestedBranch] : []),
+            '--', parsedRepo.cloneUrl, stagingDir,
+          ]
+          const cloned = await this.gitRunner(cloneArgs, { cwd: importsRoot, env: gitEnv, timeoutMs: 300_000 })
+          if (cloned.code !== 0) {
+            throw new AdminError('bad_gateway', translateGitError(cloned.stderr || cloned.stdout), 502)
+          }
+          const limits = this.limits()
+          const counts = countTree(stagingDir)
+          if (counts.files > limits.maxFiles) {
+            throw new AdminError('too_large', `仓库文件数（${counts.files}）超过系统上限 ${limits.maxFiles}。`, 413)
+          }
+          if (counts.bytes > limits.maxExtractMb * MIB) {
+            throw new AdminError('too_large', `仓库大小超过 ${limits.maxExtractMb} MB 上限。`, 413)
+          }
+          mkdirSync(projectDir, { recursive: true, mode: 0o755 })
+          const old = `${tree}.old-${Date.now()}`
+          if (existsSync(tree)) renameSync(tree, old)
+          try {
+            renameSync(stagingDir, tree)
+            stagingDir = undefined
+          } catch (error) {
+            if (existsSync(old)) renameSync(old, tree)
+            throw new AdminError('internal', `同步替换项目目录失败：${describeError(error).slice(0, 200)}`, 500)
+          }
+          rmSync(old, { recursive: true, force: true })
+        }
+
+        const revHead = await this.gitRunner(['rev-parse', 'HEAD'], { cwd: tree, env: gitEnv, timeoutMs: 10_000 })
+        const branchHead = await this.gitRunner(['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: tree, env: gitEnv, timeoutMs: 10_000 })
+        const commit = revHead.stdout.trim()
+        const resolvedBranch = (branchHead.code === 0 && branchHead.stdout.trim() && branchHead.stdout.trim() !== 'HEAD')
+          ? branchHead.stdout.trim()
+          : (requestedBranch || 'main')
+        const { files, bytes } = countTree(tree)
+        try {
+          writeFileSync(join(projectDir, PROFILE_FILE), `${JSON.stringify(buildProfile(tree))}\n`)
+        } catch { /* profile 非关键 */ }
+        const now = this.now().toISOString()
+        this.store.update(projectId, {
+          name,
+          sourceName: `github:${parsedRepo.slug}`,
+          sourceType: 'github',
+          githubRepo: parsedRepo.slug,
+          githubBranch: resolvedBranch,
+          lastSyncedAt: now,
+          lastCommit: commit,
+          files,
+          bytes,
+          status: 'ready',
+          error: null,
+          warnings: [],
+          updatedAt: now,
+        })
+        try {
+          await history.snapshot(`同步 GitHub (${parsedRepo.slug}@${resolvedBranch} ${commit.slice(0, 8)})`)
+        } catch { /* 快照尽力而为 */ }
+        return { projectId, created: false, repo: parsedRepo.slug, branch: resolvedBranch, commit, files, bytes, lastSyncedAt: now }
+      }
+
+      // 新建 GitHub 同步项目
+      stagingDir = join(importsRoot, `gh-${randomBytes(5).toString('hex')}`)
+      const cloneArgs = [
+        'clone', '--depth', '1', '--single-branch',
+        ...(requestedBranch ? ['--branch', requestedBranch] : []),
+        '--', parsedRepo.cloneUrl, stagingDir,
+      ]
+      const cloned = await this.gitRunner(cloneArgs, { cwd: importsRoot, env: gitEnv, timeoutMs: 300_000 })
+      if (cloned.code !== 0) {
+        throw new AdminError('bad_gateway', translateGitError(cloned.stderr || cloned.stdout), 502)
+      }
+      const limits = this.limits()
+      const { files, bytes } = countTree(stagingDir)
+      if (files > limits.maxFiles) {
+        throw new AdminError('too_large', `仓库文件数（${files}）超过系统上限 ${limits.maxFiles}。`, 413)
+      }
+      if (bytes > limits.maxExtractMb * MIB) {
+        throw new AdminError('too_large', `仓库大小超过 ${limits.maxExtractMb} MB 上限。`, 413)
+      }
+      const revHead = await this.gitRunner(['rev-parse', 'HEAD'], { cwd: stagingDir, env: gitEnv, timeoutMs: 10_000 })
+      const branchHead = await this.gitRunner(['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: stagingDir, env: gitEnv, timeoutMs: 10_000 })
+      const commit = revHead.stdout.trim()
+      const resolvedBranch = (branchHead.code === 0 && branchHead.stdout.trim() && branchHead.stdout.trim() !== 'HEAD')
+        ? branchHead.stdout.trim()
+        : (requestedBranch || 'main')
+
+      projectId = this.idFactory('p_')
+      while (existsSync(join(this.root, projectId)) || this.store.get(projectId) !== undefined) {
+        projectId = this.idFactory('p_')
+      }
+      created = true
+      const projectDir = join(this.root, projectId)
+      const tree = join(projectDir, 'tree')
+      mkdirSync(projectDir, { recursive: true, mode: 0o755 })
+      try {
+        renameSync(stagingDir, tree)
+        stagingDir = undefined
+      } catch (error) {
+        rmSync(projectDir, { recursive: true, force: true })
+        throw new AdminError('internal', `写入项目目录失败：${describeError(error).slice(0, 200)}`, 500)
+      }
+      try {
+        writeFileSync(join(projectDir, PROFILE_FILE), `${JSON.stringify(buildProfile(tree))}\n`)
+      } catch { /* profile 非关键 */ }
+      const now = this.now().toISOString()
+      this.store.insert({
+        id: projectId,
+        name,
+        sourceName: `github:${parsedRepo.slug}`,
+        sourceType: 'github',
+        githubRepo: parsedRepo.slug,
+        githubBranch: resolvedBranch,
+        lastSyncedAt: now,
+        lastCommit: commit,
+        archiveBytes: 0,
+        files,
+        bytes,
+        status: 'ready',
+        warnings: [],
+        createdAt: now,
+        updatedAt: now,
+      })
+      try {
+        await this.history(projectId).snapshot(`首次同步 GitHub (${parsedRepo.slug}@${resolvedBranch} ${commit.slice(0, 8)})`)
+      } catch { /* 快照尽力而为 */ }
+      return { projectId, created, repo: parsedRepo.slug, branch: resolvedBranch, commit, files, bytes, lastSyncedAt: now }
+    } finally {
+      this.syncing.delete(lockKey)
+      if (stagingDir) rmSync(stagingDir, { recursive: true, force: true })
+    }
   }
 
   private history(projectId: string): ProjectHistory {

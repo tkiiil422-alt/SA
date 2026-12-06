@@ -13,6 +13,19 @@ const ProjectImportSchema = z.object({
   projectId: z.string().regex(/^p_[A-Za-z0-9]{1,32}$/, '项目编号不合法').optional(),
 }).strict()
 
+const ProjectGithubSyncSchema = z.object({
+  repo: z.string().trim().min(1, '请填写 GitHub 仓库名或链接').max(300),
+  branch: z.string().trim().max(120).optional(),
+  name: z.string().trim().max(120).optional(),
+  projectId: z.string().regex(/^p_[A-Za-z0-9]{1,32}$/, '项目编号不合法').optional(),
+}).strict()
+
+const ProjectSyncExistingSchema = z.object({
+  repo: z.string().trim().min(1, '请填写 GitHub 仓库名或链接').max(300).optional(),
+  branch: z.string().trim().max(120).optional(),
+  name: z.string().trim().max(120).optional(),
+}).strict()
+
 const ProjectRestoreSchema = z.object({
   snapshot: z.string().regex(/^[0-9a-f]{7,40}$/, '快照编号不合法'),
 }).strict()
@@ -108,6 +121,40 @@ export async function handleProjectsRoutes(deps: AdminRouteDeps, { req, res, url
     return ticket !== undefined && ticket.status !== 'ended'
   }
 
+  if (route === '/projects/github-sources' && method === 'GET') {
+    const gh = deps.store.getPublic().github
+    sendJson(res, 200, {
+      enabled: gh.enabled,
+      repos: gh.repos,
+      defaultBase: gh.defaultBase,
+      tokenSet: deps.host.githubTokenSet(),
+    })
+    return true
+  }
+
+  if (route === '/projects/github-sync' && method === 'POST') {
+    const parsed = ProjectGithubSyncSchema.safeParse(await parseJsonBody(req))
+    if (!parsed.success) { invalid(res, issuesOf(parsed.error)); return true }
+    const token = deps.githubToken?.()
+    const result = await requireProjects(deps).syncFromGithub({
+      repo: parsed.data.repo,
+      ...(parsed.data.branch ? { branch: parsed.data.branch } : {}),
+      ...(parsed.data.name ? { name: parsed.data.name } : {}),
+      ...(parsed.data.projectId ? { projectId: parsed.data.projectId } : {}),
+      ...(token ? { token } : {}),
+    }, ticketIsOpen)
+    try {
+      events.add({
+        kind: 'project.github_synced',
+        level: 'info',
+        text: `${result.created ? '从 GitHub 新增项目' : '从 GitHub 同步更新项目'}：${result.repo}@${result.branch}（${result.commit.slice(0, 8)}）`,
+        data: { ...result },
+      })
+    } catch { /* 审计失败不影响结果 */ }
+    sendJson(res, 200, { ok: true, ...result })
+    return true
+  }
+
   if (route === '/projects/import' && method === 'POST') {
     const parsed = ProjectImportSchema.safeParse(await parseJsonBody(req))
     if (!parsed.success) { invalid(res, issuesOf(parsed.error)); return true }
@@ -116,6 +163,42 @@ export async function handleProjectsRoutes(deps: AdminRouteDeps, { req, res, url
       name: parsed.data.name,
       ...(parsed.data.projectId === undefined ? {} : { projectId: parsed.data.projectId }),
     }, ticketIsOpen)
+    sendJson(res, 200, { ok: true, ...result })
+    return true
+  }
+
+  const projectSyncMatch = /^\/projects\/([^/]+)\/sync$/.exec(route)
+  if (projectSyncMatch !== null && method === 'POST') {
+    const id = decodeSegment(projectSyncMatch[1] ?? '')
+    if (id === undefined) { sendJson(res, 400, { error: 'invalid_path', message: '项目编号不合法。' }); return true }
+    const service = requireProjects(deps)
+    const detail = service.get(id)
+    if (detail === undefined) { sendJson(res, 404, { error: 'not_found', message: '找不到这个项目。' }); return true }
+    const rawBody = await parseJsonBody(req).catch(() => ({}))
+    const parsed = ProjectSyncExistingSchema.safeParse(rawBody)
+    if (!parsed.success) { invalid(res, issuesOf(parsed.error)); return true }
+    const repo = parsed.data.repo ?? detail.githubRepo
+    if (!repo) {
+      sendJson(res, 400, { error: 'invalid', message: '该项目尚未绑定 GitHub 仓库，请先指定 owner/repo。' })
+      return true
+    }
+    const branch = parsed.data.branch ?? detail.githubBranch
+    const token = deps.githubToken?.()
+    const result = await service.syncFromGithub({
+      projectId: id,
+      repo,
+      ...(branch ? { branch } : {}),
+      ...(parsed.data.name ? { name: parsed.data.name } : {}),
+      ...(token ? { token } : {}),
+    }, ticketIsOpen)
+    try {
+      events.add({
+        kind: 'project.github_synced',
+        level: 'info',
+        text: `从 GitHub 同步更新项目 ${detail.name}：${result.repo}@${result.branch}（${result.commit.slice(0, 8)}）`,
+        data: { ...result },
+      })
+    } catch { /* 审计失败不影响结果 */ }
     sendJson(res, 200, { ok: true, ...result })
     return true
   }

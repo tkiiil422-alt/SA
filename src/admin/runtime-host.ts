@@ -30,6 +30,7 @@ import type { Settings } from '../policy.ts'
 import { createBackup as writeBackup, listBackups } from './backup.ts'
 import { Vault, VaultError } from './vault.ts'
 import { GithubClient } from './github.ts'
+import { createProxyFetch, probeMihomoProxy } from '../net/proxy-fetch.ts'
 import type { TicketLinks } from './links.ts'
 import type { PreviewStore } from './preview.ts'
 import type { ProjectService } from '../projects/service.ts'
@@ -1021,7 +1022,17 @@ export function createRuntimeAdminHost(deps: RuntimeAdminDeps): AdminHost {
         // A value that cannot be decrypted is treated as missing; the message says to fill the token again.
       }
       if (token === '') return { ok: false, message: '请先填写 GitHub 令牌。' }
-      return new GithubClient({ apiBase: config.apiBase, token, repos: config.repos }).testConnection()
+      const githubFetch = createProxyFetch(() => {
+        const proxy = deps.options.get().proxy
+        return proxy.enabled && proxy.applyToGithub ? proxy : undefined
+      })
+      return new GithubClient({ apiBase: config.apiBase, token, repos: config.repos, fetch: githubFetch }).testConnection()
+    },
+
+    async testProxy() {
+      const proxy = deps.options.get().proxy
+      const result = await probeMihomoProxy(proxy)
+      return { ok: result.ok, message: result.message, details: result.details as unknown as Record<string, unknown> }
     },
 
     emailPasswordSet(): boolean {

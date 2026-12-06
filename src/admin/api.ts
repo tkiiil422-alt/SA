@@ -75,6 +75,7 @@ export interface CreateAdminApiOptions {
   goals?: Pick<GoalService, 'view' | 'set' | 'cancel' | 'brief' | 'buildReceipt' | 'recordEvidence' | 'listEvidences'>
   contracts?: ContractStore
   createTicketPr?: (ticketId: string, input: { repo: string; head: string; base?: string; title: string; body: string }) => Promise<{ ok: true; url: string; number: number } | { ok: false; message: string }>
+  githubToken?: () => string | undefined
   pentest?: PentestService
   director?: DirectorService
   /** 子系统插件注册中心（记忆、技能、定时调度及未来扩展插件）。 */
@@ -122,6 +123,7 @@ const SECTION_NAMES: Record<SettingsSection, string> = {
   web: '搜索设置',
   ssh: 'SSH 连接',
   director: '总控助手',
+  proxy: '网络代理',
 }
 
 function noteFor(section: SettingsSection, changed: string[], paused?: boolean): string {
@@ -145,6 +147,7 @@ function noteFor(section: SettingsSection, changed: string[], paused?: boolean):
     case 'collab': return '协作设置已保存；任务下一次启动执行者时按新角色和上限执行，正在进行的这一轮不受影响。'
     case 'goal': return '目标设置已保存；之后设定的目标按新的默认上限，判定模型和命令超时从下一次检查起生效。'
     case 'ssh': return 'SSH 连接已保存；任务下一次启动执行者时生效。'
+    case 'proxy': return '代理设置已保存；GitHub、宿主机命令、联网搜索立即生效，容器任务从下一次启动执行者时生效。'
     case 'web': return '搜索设置已保存；后端顺序和额度立即生效，开关从任务下一次启动执行者时生效。'
     case 'policy': return '受理规则已保存；新收到的消息按新规则判断，正在运行的任务不受影响。'
     case 'pause': return paused ? '已暂停接单；新任务会留在队列里，恢复后才会开始。' : '已恢复接单，新任务会正常受理。'
@@ -306,6 +309,7 @@ export function createAdminApi(options: CreateAdminApiOptions): AdminApi {
     ...(options.goals ? { goals: options.goals } : {}),
     ...(options.contracts ? { contracts: options.contracts } : {}),
     ...(options.createTicketPr ? { createTicketPr: options.createTicketPr } : {}),
+    ...(options.githubToken ? { githubToken: options.githubToken } : {}),
     ...(options.pentest ? { pentest: options.pentest } : {}),
     ...(options.director ? { director: options.director } : {}),
     ...(plugins ? { plugins } : {}),
@@ -506,6 +510,9 @@ export function createAdminApi(options: CreateAdminApiOptions): AdminApi {
       if (await moduleHandler(deps, routeReq)) return
     }
 
+    if (!process.env.VITEST) {
+      console.warn(`superagentd: [404:api] ${method} ${url.pathname}`)
+    }
     sendJson(res, 404, { error: 'not_found', message: '没有这个接口。' })
   }
 

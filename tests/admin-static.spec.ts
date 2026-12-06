@@ -57,11 +57,16 @@ describe('static handler', () => {
     const response = await fetch(`${base}/`)
     expect(response.status).toBe(200)
     expect(response.headers.get('content-type')).toBe('text/html; charset=utf-8')
-    expect(response.headers.get('cache-control')).toBe('no-cache')
+    expect(response.headers.get('cache-control')).toBe('no-store, no-cache, must-revalidate, max-age=0')
+    expect(response.headers.get('pragma')).toBe('no-cache')
+    expect(response.headers.get('etag')).toBeNull()
     expect(response.headers.get('x-content-type-options')).toBe('nosniff')
     expect(response.headers.get('x-frame-options')).toBe('DENY')
     expect(response.headers.get('content-security-policy')).toBe("default-src 'self'; style-src 'self' 'unsafe-inline'")
     expect(await response.text()).toContain('<title>后台</title>')
+
+    const revalidated = await fetch(`${base}/`, { headers: { 'if-none-match': '"any-stale-tag"' } })
+    expect(revalidated.status).toBe(200)
   })
 
   it('serves JavaScript and CSS without caching, and other types with their MIME', async () => {
@@ -71,6 +76,9 @@ describe('static handler', () => {
     const js = await fetch(`${base}/app.js`)
     expect(js.headers.get('content-type')).toBe('text/javascript; charset=utf-8')
     expect(js.headers.get('cache-control')).toBe('no-cache')
+    const jsEtag = js.headers.get('etag')
+    expect(jsEtag).toBeTruthy()
+    expect((await fetch(`${base}/app.js`, { headers: { 'if-none-match': jsEtag! } })).status).toBe(304)
 
     const css = await fetch(`${base}/style.css`)
     expect(css.headers.get('content-type')).toBe('text/css; charset=utf-8')

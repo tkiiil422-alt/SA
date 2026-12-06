@@ -96,6 +96,17 @@ export async function handleDirectorRoutes(deps: AdminRouteDeps, { req, res, url
     sendJson(res, 200, out)
     return true
   }
+  const dirAbortMatch = /^\/director\/sessions\/([^/]+)\/abort$/.exec(route)
+  if (dirAbortMatch !== null && method === 'POST') {
+    const sid = decodeSegment(dirAbortMatch[1] ?? '')
+    if (!sid || !requireDirector(deps).store.getSession(sid)) {
+      sendJson(res, 404, { error: 'not_found', message: '找不到这个总控会话。' })
+      return true
+    }
+    const aborted = requireDirector(deps).abortSession(sid)
+    sendJson(res, 200, { ok: true, aborted })
+    return true
+  }
   const dirResetMatch = /^\/director\/sessions\/([^/]+)\/reset$/.exec(route)
   if (dirResetMatch !== null && method === 'POST') {
     const sid = decodeSegment(dirResetMatch[1] ?? '')
@@ -152,13 +163,35 @@ export async function handleDirectorRoutes(deps: AdminRouteDeps, { req, res, url
       connection: 'keep-alive',
     })
     res.flushHeaders?.()
+    try { res.write(': ok\n\n') } catch { /* 忽略已关闭连接 */ }
     const writeEvent = (ev: unknown): void => {
       if (res.writableEnded || res.destroyed) return
-      res.write(`event: progress\ndata: ${JSON.stringify(ev)}\n\n`)
+      try {
+        res.write(`event: progress\ndata: ${JSON.stringify(ev)}\n\n`)
+      } catch {
+        abort.abort(new Error('sse_write_failed'))
+      }
     }
     const abort = new AbortController()
-    const onClose = (): void => abort.abort()
-    req.on('close', onClose)
+    const onClose = (): void => {
+      if (!res.writableEnded) abort.abort(new Error('client_disconnected'))
+    }
+    const heartbeat = setInterval(() => {
+      if (res.writableEnded || res.destroyed) {
+        clearInterval(heartbeat)
+        onClose()
+        return
+      }
+      try {
+        res.write(': keepalive\n\n')
+      } catch {
+        clearInterval(heartbeat)
+        abort.abort(new Error('sse_keepalive_failed'))
+      }
+    }, 15_000)
+    heartbeat.unref?.()
+    res.on('close', onClose)
+    req.on('aborted', onClose)
     try {
       const resChat = await svc.chat({
         ...parsed.data,
@@ -169,7 +202,9 @@ export async function handleDirectorRoutes(deps: AdminRouteDeps, { req, res, url
     } catch (error) {
       writeEvent({ type: 'error', message: error instanceof Error ? error.message : String(error) })
     } finally {
-      req.off('close', onClose)
+      clearInterval(heartbeat)
+      res.off('close', onClose)
+      req.off('aborted', onClose)
       if (!res.writableEnded) res.end()
     }
     return true

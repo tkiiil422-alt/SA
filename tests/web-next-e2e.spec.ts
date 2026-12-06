@@ -1,5 +1,7 @@
 /** 统一 React 控制台挂载与实时步骤流 E2E 验证（旧版 legacy 前端已下线）。 */
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { request as httpRequest } from 'node:http'
+import { connect as netConnect } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -30,6 +32,7 @@ describe('unified React console mount', () => {
 
     const root = await fetch(`${base}/`, { headers: { 'accept-encoding': 'gzip' } })
     expect(root.status).toBe(200)
+    expect(root.headers.get('cache-control')).toContain('no-store')
     const html = await root.text()
     expect(html).toContain('id="root"')
     const asset = /src="\.\/(assets\/[^"]+\.js)"/.exec(html)?.[1]
@@ -40,7 +43,97 @@ describe('unified React console mount', () => {
     expect((await fetch(`${base}/legacy`, { redirect: 'manual' })).status).toBe(302)
     expect((await fetch(`${base}/legacy/`, { redirect: 'manual' })).status).toBe(302)
     expect((await fetch(`${base}/legacy/../state.sqlite`)).status).toBe(404)
+    expect((await fetch(`${base}/%2e%2e/state.sqlite`)).status).toBe(404)
+    const rawTraversalStatus = await new Promise<number>((resolve, reject) => {
+      const target = new URL(base)
+      const req = httpRequest({ hostname: target.hostname, port: target.port, path: '/%2e%2e/secret', method: 'GET' }, res => {
+        res.resume()
+        resolve(res.statusCode ?? 0)
+      })
+      req.on('error', reject)
+      req.end()
+    })
+    expect(rawTraversalStatus).toBe(404)
+    expect((await fetch(`${base}/state.sqlite`)).status).toBe(404)
+    expect((await fetch(`${base}/.env`)).status).toBe(404)
+    expect((await fetch(`${base}/missing.html`)).status).toBe(404)
+    expect((await fetch(`${base}/missing.txt`)).status).toBe(404)
+    expect((await fetch(`${base}/assets/does-not-exist.js`)).status).toBe(404)
+    expect((await fetch(`${base}/p/nonexistent`)).status).toBe(404)
     expect((await fetch(`${base}/next/api/me`)).status).toBe(401)
+    expect((await fetch(`${base}/sa/api/me`)).status).toBe(401)
+
+    // 带点号的业务路由（如仓库名/版本号）必须正确触发 SPA 归位而非误判为静态文件 404
+    const rDotRepo = await fetch(`${base}/projects/my.repo`, { redirect: 'manual' })
+    expect(rDotRepo.status).toBe(302)
+    expect(rDotRepo.headers.get('location')).toBe('../#/projects/my.repo')
+
+    const rDotTicket = await fetch(`${base}/tickets/v1.2`, { redirect: 'manual' })
+    expect(rDotTicket.status).toBe(302)
+    expect(rDotTicket.headers.get('location')).toBe('../#/tickets/v1.2')
+
+    // 直接刷新非 hash 路由或历史前缀书签时，302 相对归位到对应 hash 路由，不再出现 404
+    const rDirector = await fetch(`${base}/director`, { redirect: 'manual' })
+    expect(rDirector.status).toBe(302)
+    expect(rDirector.headers.get('location')).toBe('./#/director')
+
+    // 兼容把 # 编码为 %23 的外部链接 `/%23/projects`
+    const rEncodedHash = await fetch(`${base}/%23/projects`, { redirect: 'manual' })
+    expect(rEncodedHash.status).toBe(302)
+    expect(rEncodedHash.headers.get('location')).toBe('../#/projects')
+
+    // 兼容微信内置浏览器等刷新 hash URL 时将裸 `#` 直接写入 HTTP 请求行：直接返回 200 index.html，避免 302 死循环或 400
+    const baseParsed = new URL(base)
+    const sendRawHashReq = (rawTarget: string) => new Promise<{ statusLine: string; body: string }>((resolve, reject) => {
+      const sock = netConnect(Number(baseParsed.port), baseParsed.hostname, () => {
+        sock.write(`GET ${rawTarget} HTTP/1.1\r\nHost: ${baseParsed.host}\r\nConnection: close\r\n\r\n`)
+      })
+      const chunks: Buffer[] = []
+      sock.on('data', c => chunks.push(c))
+      sock.on('error', reject)
+      sock.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8')
+        const [head = '', ...rest] = text.split('\r\n\r\n')
+        resolve({ statusLine: head.split('\r\n')[0] ?? '', body: rest.join('\r\n\r\n') })
+      })
+    })
+    for (const rawTarget of ['/#/projects', '/#', '/?from=singlemessage#/projects']) {
+      const res = await sendRawHashReq(rawTarget)
+      expect(res.statusLine).toMatch(/^HTTP\/1\.1 200\b/)
+      expect(res.body).toContain('id="root"')
+    }
+
+    const rNested = await fetch(`${base}/settings/director?tab=model`, { redirect: 'manual' })
+    expect(rNested.status).toBe(302)
+    expect(rNested.headers.get('location')).toBe('../#/settings/director?tab=model')
+
+    const rTrailing = await fetch(`${base}/tickets/t_123/`, { redirect: 'manual' })
+    expect(rTrailing.status).toBe(302)
+    expect(rTrailing.headers.get('location')).toBe('../../#/tickets/t_123')
+
+    const rSaRoot = await fetch(`${base}/sa/`, { redirect: 'manual' })
+    expect(rSaRoot.status).toBe(302)
+    expect(rSaRoot.headers.get('location')).toBe('../')
+
+    const rSaSub = await fetch(`${base}/sa/director`, { redirect: 'manual' })
+    expect(rSaSub.status).toBe(302)
+    expect(rSaSub.headers.get('location')).toBe('../#/director')
+
+    const rNextSub = await fetch(`${base}/next/director`, { redirect: 'manual' })
+    expect(rNextSub.status).toBe(302)
+    expect(rNextSub.headers.get('location')).toBe('../#/director')
+
+    const rLegacySub = await fetch(`${base}/legacy/tickets/t_99`, { redirect: 'manual' })
+    expect(rLegacySub.status).toBe(302)
+    expect(rLegacySub.headers.get('location')).toBe('../../#/tickets/t_99')
+
+    const rFollowed = await fetch(`${base}/director`)
+    expect(rFollowed.status).toBe(200)
+    expect(await rFollowed.text()).toContain('id="root"')
+
+    const rFavicon = await fetch(`${base}/favicon.ico`)
+    expect(rFavicon.status).toBe(200)
+    expect(rFavicon.headers.get('content-type')).toContain('image/svg+xml')
 
     const token = readFileSync(join(stateDir, 'cli-token'), 'utf8').trim()
     const auth = { authorization: `Bearer ${token}` }

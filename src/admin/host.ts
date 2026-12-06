@@ -559,7 +559,7 @@ export interface BackupsResult {
   items: BackupItemView[]
 }
 
-export type SettingsSection = 'policy' | 'executor' | 'models' | 'budget' | 'pause' | 'feishu' | 'qq' | 'preview' | 'projects' | 'github' | 'email' | 'wechat' | 'council' | 'novel' | 'collab' | 'goal' | 'web' | 'ssh' | 'director'
+export type SettingsSection = 'policy' | 'executor' | 'models' | 'budget' | 'pause' | 'feishu' | 'qq' | 'preview' | 'projects' | 'github' | 'email' | 'wechat' | 'council' | 'novel' | 'collab' | 'goal' | 'web' | 'ssh' | 'director' | 'proxy'
 
 /** Extra notification after a settings write succeeded and was persisted. */
 export interface AdminSettingsChange {
@@ -671,6 +671,9 @@ export interface AdminHost {
 
   /** Check the GitHub token against `/user` and each whitelisted repository; never throws, never reports the token. */
   testGithub(): Promise<GithubTestResultView>
+
+  /** 探测宿主机 FlClash / Mihomo 控制器状态与代理出口连通性，不暴露敏感信息。 */
+  testProxy?(): Promise<{ ok: boolean; message: string; details?: Record<string, unknown> }>
 
   /** Whether the vault holds `GMAIL_APP_PASSWORD`; the password itself is never returned. */
   emailPasswordSet(): boolean

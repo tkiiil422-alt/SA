@@ -35,6 +35,22 @@ interface SharedEnvInfo {
   tools: string[]
 }
 
+interface HostToolStatusInfo {
+  name: string
+  label: string
+  category: string
+  available: boolean
+  path?: string
+}
+
+interface HostToolchainInfo {
+  sshDirExists: boolean
+  sshConfigExists: boolean
+  sshDirSecure: boolean
+  gitGithubProxy?: string
+  tools: HostToolStatusInfo[]
+}
+
 /* ---------- 开发环境：执行者容器里预装的工具链与跨任务共享缓存 ---------- */
 export function DevEnv() {
   const s = usePoll<any>('api/devenv/status', 5000)
@@ -43,6 +59,7 @@ export function DevEnv() {
   const job = d?.job
   const building = job?.state === 'running'
   const shared: SharedEnvInfo | undefined = d?.shared
+  const hostTools: HostToolchainInfo | undefined = d?.hostTools
   const [packages, setPackages] = useState('')
   const [features, setFeatures] = useState<string[]>([])
   const [mirrors, setMirrors] = useState(true)
@@ -211,6 +228,36 @@ export function DevEnv() {
             </div>
           </div>
         )}
+      </section>}
+
+      {hostTools && <section className="card" aria-label="宿主机 SSH 与常用 CLI 工具">
+        <div className="headrow">
+          <div>
+            <h2>宿主机 SSH 与常用工具链</h2>
+            <p className="meta">
+              检查宿主机 OpenSSH 配置、GitHub 访问代理与常用开发工具就绪情况。容器工单 SSH 连接请在
+              {' '}<a href="#/connections">连接中心 → SSH</a> 配置。
+            </p>
+          </div>
+          <div className="actions">
+            <span className="tag" data-tone={hostTools.sshDirSecure && hostTools.sshConfigExists ? 'run' : 'human'}>
+              {hostTools.sshDirSecure ? 'SSH ~/.ssh 权限安全 (700)' : hostTools.sshDirExists ? '~/.ssh 权限待加固' : '未初始化 ~/.ssh'}
+            </span>
+            {hostTools.gitGithubProxy && <span className="tag" data-tone="run">GitHub 代理：{hostTools.gitGithubProxy}</span>}
+          </div>
+        </div>
+        <div className="env-toollist" style={{ marginTop: 10 }}>
+          {hostTools.tools.map(t => (
+            <code
+              key={t.name}
+              className="env-tool"
+              title={t.path ? `${t.label}：${t.path}` : `${t.label}：未安装`}
+              style={t.available ? undefined : { opacity: 0.45 }}
+            >
+              {t.available ? '✓' : '✗'} {t.name}
+            </code>
+          ))}
+        </div>
       </section>}
 
       <div className="card">

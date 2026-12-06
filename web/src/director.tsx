@@ -138,6 +138,7 @@ interface SessionDetailState {
   followups?: PendingFollowup[]
   contextUsage?: DirectorContextUsageView
   hasMore?: boolean
+  busy?: boolean
 }
 
 interface PendingTurn {
@@ -164,6 +165,7 @@ function detailSignature(res: SessionDetailState | null, limit: number): string 
     last?.content.length ?? 0,
     actSig,
     fwSig,
+    res.busy ? 1 : 0,
     res.contextUsage?.usedTokens ?? 0,
   ].join('|')
 }
@@ -750,17 +752,18 @@ export function Director() {
     }
     detailLimitRef.current = detailLimit
     void loadDetail(selectedId, detailLimit, false)
+    const intervalMs = detail?.busy && !sending ? 3000 : 8000
     const t = setInterval(() => {
       if (!document.hidden && !sendingRef.current) {
         void loadDetail(selectedId, detailLimitRef.current, false)
       }
-    }, 8000)
+    }, intervalMs)
     return () => {
       clearInterval(t)
       detailAbortRef.current?.abort()
       if (detailAbortRef.current) detailAbortRef.current = null
     }
-  }, [selectedId, detailLimit, loadDetail])
+  }, [selectedId, detailLimit, detail?.busy, sending, loadDetail])
 
   useEffect(() => () => {
     abortRef.current?.abort()
@@ -879,6 +882,7 @@ export function Director() {
   }
 
   const stopSending = useCallback(() => {
+    const sid = selectedId || activeSession?.id
     abortRef.current?.abort()
     abortRef.current = null
     if (streamRafRef.current !== null) {
@@ -889,8 +893,22 @@ export function Director() {
     setSending(false)
     setStreamEvents([])
     setPendingTurn(null)
-    toast('已中止当前推理')
-  }, [])
+    if (sid) {
+      void post(`api/director/sessions/${encodeURIComponent(sid)}/abort`, {}).catch(() => undefined)
+      setTimeout(() => { void loadDetail(sid, detailLimitRef.current, true) }, 400)
+    }
+    toast('已发送中止信号')
+  }, [selectedId, activeSession?.id, loadDetail])
+
+  const abortRemoteBusy = useCallback(async () => {
+    const sid = selectedId || activeSession?.id
+    if (!sid) return
+    await run(async () => {
+      await post(`api/director/sessions/${encodeURIComponent(sid)}/abort`, {})
+      await loadDetail(sid, detailLimitRef.current, true)
+      sessionsPoll.reload()
+    }, '已中止后台进行中的推理')
+  }, [selectedId, activeSession?.id, run, loadDetail, sessionsPoll.reload])
 
   const sendMessage = useCallback(async (text: string): Promise<boolean> => {
     const clean = text.trim()
@@ -923,6 +941,7 @@ export function Director() {
 
     const ctl = new AbortController()
     abortRef.current = ctl
+    const fallbackSid = selectedId || activeSession?.id || ''
 
     const processChunk = (chunk: string): any => {
       const dataLine = chunk.split(/\r?\n/).find(l => l.startsWith('data:'))
@@ -958,8 +977,29 @@ export function Director() {
       return undefined
     }
 
+    // 服务端每 15 秒发送 : keepalive 注释，连续 55 秒没有任何字节即判定前端流假死并同步真实状态
+    const SSE_IDLE_TIMEOUT_MS = 55_000
+    const readWithIdleTimeout = async (reader: ReadableStreamDefaultReader<Uint8Array>) => {
+      let timer: ReturnType<typeof setTimeout> | undefined
+      try {
+        return await Promise.race([
+          reader.read(),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => {
+              const err = new Error('连接长时间未收到心跳或数据，正在同步最新对话记录…') as Error & { code?: string }
+              err.code = 'SSE_IDLE_TIMEOUT'
+              reject(err)
+            }, SSE_IDLE_TIMEOUT_MS)
+          }),
+        ])
+      } finally {
+        if (timer !== undefined) clearTimeout(timer)
+      }
+    }
+
     try {
       let finalResult: any = null
+      let usedSse = false
       const resp = await fetch(API('api/director/chat/stream'), {
         method: 'POST',
         credentials: 'same-origin',
@@ -974,27 +1014,40 @@ export function Director() {
       }
 
       if (resp.ok && resp.body && (resp.headers.get('content-type') || '').includes('text/event-stream')) {
+        usedSse = true
         const reader = resp.body.getReader()
         const decoder = new TextDecoder()
         let buf = ''
-        while (true) {
-          const { done, value } = await reader.read()
-          if (done) break
-          buf += decoder.decode(value, { stream: true })
-          const chunks = buf.split(/\r?\n\r?\n/)
-          buf = chunks.pop() ?? ''
-          for (const chunk of chunks) {
-            const doneRes = processChunk(chunk)
+        try {
+          while (true) {
+            const { done, value } = await readWithIdleTimeout(reader)
+            if (done) break
+            buf += decoder.decode(value, { stream: true })
+            const chunks = buf.split(/\r?\n\r?\n/)
+            buf = chunks.pop() ?? ''
+            for (const chunk of chunks) {
+              const doneRes = processChunk(chunk)
+              if (doneRes) finalResult = doneRes
+            }
+          }
+          buf += decoder.decode()
+          if (buf.trim()) {
+            const doneRes = processChunk(buf)
             if (doneRes) finalResult = doneRes
           }
-        }
-        buf += decoder.decode()
-        if (buf.trim()) {
-          const doneRes = processChunk(buf)
-          if (doneRes) finalResult = doneRes
+        } catch (readErr) {
+          void reader.cancel(readErr).catch(() => undefined)
+          throw readErr
         }
       } else {
         finalResult = await post('api/director/chat', payload)
+      }
+
+      if (usedSse && !finalResult && !ctl.signal.aborted) {
+        if (fallbackSid) await loadDetail(fallbackSid, detailLimitRef.current, true)
+        sessionsPoll.reload()
+        toast('流式连接意外中断，已刷新会话记录；如尚未生成回复可重试', true)
+        return false
       }
 
       if (streamRafRef.current !== null) {
@@ -1022,7 +1075,15 @@ export function Director() {
       return true
     } catch (e: any) {
       if (e?.name === 'AbortError') return true
+      if (e?.code === 'SSE_IDLE_TIMEOUT') {
+        ctl.abort()
+        if (fallbackSid) await loadDetail(fallbackSid, detailLimitRef.current, true)
+        sessionsPoll.reload()
+        toast(e.message, true)
+        return false
+      }
       toast(e?.message || '发送失败', true)
+      if (fallbackSid) void loadDetail(fallbackSid, detailLimitRef.current, true)
       return false
     } finally {
       if (abortRef.current === ctl) abortRef.current = null
@@ -1035,7 +1096,7 @@ export function Director() {
       setStreamEvents([])
       setPendingTurn(null)
     }
-  }, [activeSession?.channel, activeSession?.userId, syncChannel, loadDetail, sessionsPoll.reload, missionsPoll.reload])
+  }, [activeSession?.channel, activeSession?.userId, activeSession?.id, selectedId, syncChannel, loadDetail, sessionsPoll.reload, missionsPoll.reload])
 
   const pickSession = (id: string) => {
     if (id !== selectedId) {
@@ -1347,6 +1408,24 @@ export function Director() {
             </button>
           )}
           <a className="ghost small" href="#/settings/director" onClick={() => setChatMenuOpen(false)}>总控设置</a>
+        </div>
+      )}
+
+      {/* 刷新/重连后检测到后台仍有进行中推理时提示 */}
+      {!sending && detail?.busy && (
+        <div className="dir-pendingwrap" role="status" aria-live="polite">
+          <div className="dir-actcard">
+            <div className="dir-actmain">
+              <div className="dir-acthead">
+                <span className="dir__pulse" aria-hidden="true" />
+                <b>总控仍在后台处理消息中…</b>
+              </div>
+              <p>页面正在每 3 秒自动同步最新进展；如疑似卡住可直接点击右侧立即中止。</p>
+            </div>
+            <div className="dir-actbtns">
+              <button type="button" className="danger small" disabled={busy} onClick={() => void abortRemoteBusy()}>立即中止</button>
+            </div>
+          </div>
         </div>
       )}
 

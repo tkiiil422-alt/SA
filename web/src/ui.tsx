@@ -88,13 +88,15 @@ export class ErrorBoundary extends Component<{ children: ReactNode }, { error: E
   static getDerivedStateFromError(error: Error) { return { error } }
   render() {
     if (!this.state.error) return this.props.children
+    const msg = this.state.error.message || '渲染异常'
+    const isChunkErr = /ChunkLoadError|Failed to fetch dynamically imported module|Importing a module script failed|Loading chunk/i.test(msg)
     return <main className="errpage">
       <div className="card">
-        <h1>页面出了点问题</h1>
-        <p className="meta">{this.state.error.message || '渲染异常'}</p>
+        <h1>{isChunkErr ? '控制台版本已更新' : '页面出了点问题'}</h1>
+        <p className="meta">{isChunkErr ? '控制台刚刚发布了新版本，请点击刷新加载最新资源。' : msg}</p>
         <div className="actions">
-          <button className="primary" onClick={() => { this.setState({ error: null }); location.hash = '#/today' }}>回到首页</button>
-          <button onClick={() => location.reload()}>刷新页面</button>
+          <button className={isChunkErr ? 'primary' : undefined} onClick={() => location.reload()}>刷新页面</button>
+          <button className={isChunkErr ? undefined : 'primary'} onClick={() => { this.setState({ error: null }); location.hash = '#/today' }}>回到首页</button>
         </div>
       </div>
     </main>

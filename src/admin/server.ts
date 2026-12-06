@@ -26,7 +26,19 @@ export interface AdminServer {
   close(): Promise<void>
 }
 
-function sendNotFound(res: ServerResponse): void {
+function safeLogPath(rawUrl: string | undefined): string {
+  try {
+    return new URL(rawUrl ?? '/', 'http://admin.invalid').pathname
+  } catch {
+    return String(rawUrl ?? '/').split('?')[0]?.slice(0, 160) || '/'
+  }
+}
+
+function sendNotFound(res: ServerResponse, req?: IncomingMessage): void {
+  if (!process.env.VITEST && req) {
+    const ref = req.headers.referer ? ` referer=${safeLogPath(String(req.headers.referer))}` : ''
+    console.warn(`superagentd: [404:server] ${req.method ?? 'GET'} ${safeLogPath(req.url)}${ref}`)
+  }
   if (res.headersSent) {
     if (!res.writableEnded) res.destroy()
     return
@@ -51,7 +63,7 @@ export function createAdminServer(options: AdminServerOptions): AdminServer {
     if (callbacks && await callbacks(req, res)) return
     if (await api(req, res)) return
     if (staticHandler(req, res)) return
-    sendNotFound(res)
+    sendNotFound(res, req)
   }
 
   const server = createServer((req, res) => {
@@ -74,6 +86,17 @@ export function createAdminServer(options: AdminServerOptions): AdminServer {
   })
   // 取消 Node 默认 5 分钟请求总超时，避免长推理 SSE 对话被服务端提前掐断
   server.requestTimeout = 0
+  server.on('clientError', (err, socket) => {
+    const code = (err as NodeJS.ErrnoException).code
+    if (!process.env.VITEST && code !== 'ECONNRESET') {
+      console.warn(`superagentd: [400:clientError] ${code || 'ERR'} ${err.message}`)
+    }
+    if (socket.writable) {
+      socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n')
+    } else {
+      socket.destroy()
+    }
+  })
 
   return {
     listen: () => new Promise((resolve, reject) => {
