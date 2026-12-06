@@ -56,8 +56,8 @@ export function agentsFileText(withProject: boolean, mode: 'copy' | 'direct' | '
       '## 阅读大项目的规则',
       '',
       '- 先看 `/workspace/project/README*`、`package.json` / `pyproject.toml` / `go.mod` 等清单，再看目录结构。',
-      '- 用 `rg`、`find`、`ls` 按目录分批读取；禁止一次读取整个仓库，禁止把整个仓库塞进上下文。',
-      '- 需要全貌时先列目录，再按需打开文件；单次读取的文件总量保持小。',
+      '- 若本任务可用 `subagent` 工具，跨多目录/多模块摸底优先并行派 `scout`（侦察）收集路径、行号与要点，不要自己把大仓库塞进主上下文。',
+      '- 自己排查局部文件时，用 `rg`、`find`、`ls` 按目录分批读取；禁止一次读取整个仓库，单次读取的文件总量保持小。',
       '',
     )
   }

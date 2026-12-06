@@ -49,8 +49,8 @@ export function defaultCollabRoles(): CollabRoleDefaults[] {
     },
     {
       id: 'helper', name: '帮手', access: 'write', enabled: true, model: null,
-      description: '做边界清楚的机械改动：批量改名、补测试、改格式。可以改文件，一次只跑一个。',
-      prompt: '你是帮手：只改任务里点名的文件和范围，不做额外重构。做完列出改了哪些文件、每处改了什么、跑了什么验证以及结果。',
+      description: '做边界清楚的独立子任务：写/补测试并运行、实现独立模块或脚本、批量修改和改格式。可以改文件，一次只跑一个。',
+      prompt: '你是帮手：按任务说明在指定文件与范围内完成改动（如补写并跑通测试、实现独立模块/脚本、批量修改），不做范围外的额外重构。做完列出改了哪些文件、每处改了什么、跑了什么验证以及真实结果。',
     },
   ]
 }
@@ -111,6 +111,64 @@ export function collabFile(
       prompt: role.prompt,
     })),
   }
+}
+
+const shortModel = (model: string): string => {
+  const slash = model.indexOf('/')
+  return slash >= 0 ? model.slice(slash + 1) : model
+}
+
+const ACCESS_LABEL: Record<CollabAccess, string> = {
+  ask: '只回答，无工具',
+  read: '只读文件，无 bash',
+  shell: '只读，可跑查看/测试命令',
+  write: '可改文件，串行',
+}
+
+/**
+ * System prompt addendum appended when collaboration is enabled for a ticket, teaching the main worker when and how to
+ * delegate proactively through `subagent`. Returns undefined when no role is enabled.
+ */
+export function collabSystemPrompt(table: CollabFile): string | undefined {
+  if (table.roles.length === 0) return undefined
+  const ids = new Set(table.roles.map(role => role.id))
+  const workflow: string[] = []
+  if (ids.has('scout')) {
+    workflow.push('- **摸底与调研**：涉及 3 个以上文件、跨目录查找、全仓审计或并行查多个模块/外部资料时，优先用 `subagent` 并行派 `scout`（侦察）收集压缩结论（路径、行号、要点），避免把大段源码塞满主上下文；注意 `scout` 没有 bash，需要跑命令验证环境或测试不要派给它。')
+  }
+  if (ids.has('planner') || ids.has('advisor')) {
+    const parts: string[] = []
+    if (ids.has('planner')) parts.push('中大型功能/重构开工前派 `planner`（规划）出方案与风险清单')
+    if (ids.has('advisor')) parts.push('遇到难题、架构取舍或需要反方意见时问 `advisor`（顾问，把必要上下文写进 task）')
+    workflow.push(`- **方案与决策**：${parts.join('；')}。`)
+  }
+  if (ids.has('helper')) {
+    workflow.push('- **分工实施**：边界清楚的独立子任务（补写并运行测试、实现独立模块/脚本、批量修改）优先交给 `helper`（帮手）完成；可写角色一次只跑一个，不要同时和它改同一个文件。')
+  }
+  if (ids.has('reviewer')) {
+    workflow.push('- **交付前把关**：凡是修改了代码/配置或产出重要报告的复杂任务，在调 `sa_report` 报 `ready` 之前，**先派 `reviewer`（审查）用独立干净的上下文复核改动与验证结果**；发现问题先修再交，可显著减少目标验收被打回。')
+  }
+  if (workflow.length === 0) {
+    workflow.push('- 多步骤、跨模块或需独立复核的任务，优先按下方角色分工调用 `subagent` 并行或串联推进，主上下文专注拆解、决策与汇总。')
+  }
+  const roleLines = table.roles.map(role => {
+    const same = table.mainModel && role.model === table.mainModel ? '，同主模型' : ''
+    return `- \`${role.id}\`（${role.name}｜${ACCESS_LABEL[role.access]}｜模型：${shortModel(role.model)}${same}）：${role.description}`
+  })
+  const limitClause = table.maxCalls > 0
+    ? `最多调用 ${table.maxCalls} 次，同时最多并行 ${table.maxConcurrent} 个`
+    : `调用次数不限，同时最多并行 ${table.maxConcurrent} 个`
+  return [
+    '## 多模型协作（`subagent` 工具）',
+    '',
+    `你不是必须独自完成一切。本任务已开启多模型协作（当前主模型：${shortModel(table.mainModel)}，${limitClause}），请像技术负责人一样主动用 \`subagent\` 拆解与把关：`,
+    '',
+    ...workflow,
+    '- **克制边界**：只需一两步读改就能结束的简单任务直接自己做，不必强行派子代理；派发时 `task` 必须自包含（写清目标、路径、约束和期望返回格式），因为子代理看不到你的对话历史。',
+    '',
+    '可用角色：',
+    ...roleLines,
+  ].join('\n')
 }
 
 const AGENT_ID = /^[a-z0-9][a-z0-9-]{0,31}$/

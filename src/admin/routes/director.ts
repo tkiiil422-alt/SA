@@ -186,8 +186,9 @@ export async function handleDirectorRoutes(deps: AdminRouteDeps, { req, res, url
     if (!aid) { sendJson(res, 400, { error: 'invalid', message: '缺少操作短码。' }); return true }
     const parsed = DirectorActionDecideSchema.safeParse(await parseJsonBody(req))
     if (!parsed.success) { invalid(res, issuesOf(parsed.error)); return true }
-    const decided = await requireDirector(deps).decidePendingAction(aid, parsed.data.decision)
-    sendJson(res, decided.ok ? 200 : 400, decided)
+    const decided = await requireDirector(deps).decidePendingAction(aid, parsed.data.decision, { source: 'web', notifyChannel: true })
+    const httpStatus = decided.ok || (parsed.data.decision === 'approve' && decided.action?.status === 'approved') ? 200 : 400
+    sendJson(res, httpStatus, decided)
     return true
   }
   if (route === '/director/followups' && method === 'GET') {

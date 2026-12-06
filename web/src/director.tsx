@@ -168,6 +168,112 @@ function detailSignature(res: SessionDetailState | null, limit: number): string 
   ].join('|')
 }
 
+function extractQuickChoices(replyText: string): { label: string; text: string }[] {
+  const text = replyText.trim()
+  if (!text) return []
+  const allLines = text.split(/\r?\n/)
+  const tailLines = allLines.slice(-10).join('\n')
+  const tailHasQuestion = /(?:请回复|请选择|请拍板|请确认下一步|请决定|选一个|你可以选|选哪|怎么处理|确认下|走哪|哪条|哪个方案|哪种方案|选定后|倾向|打算怎么|需要我怎么|需要我.{1,36}吗[？?]|要不要.{1,36}[？?]|是否(?:需要|现在|直接).{1,36}[？?]|[？?]\s*$)/.test(tailLines)
+  if (/无需.{0,8}(?:回复|确认|干预|操作|处理)|(?:无需|不必|不用)你?(?:确认|回复|拍板)/.test(tailLines) && !tailHasQuestion) return []
+  if (/^[\[【]?定时巡检/.test(text) && !tailHasQuestion) return []
+  const isNoReplyLine = (line: string): boolean =>
+    /(?:无需|不用|不必|不需要).{0,6}(?:你|您)?(?:回复|确认|干预|操作|拍板)/.test(line)
+  const toItems = (rawItems: string[]): { label: string; text: string }[] => {
+    const out: string[] = []
+    for (const raw of rawItems) {
+      const item = raw.trim()
+      if (!item || item.startsWith('/')) continue
+      if (!out.includes(item)) out.push(item)
+    }
+    if (out.length === 1 && /\s*[/｜|]\s*/.test(out[0]!)) {
+      const split = out[0]!.split(/\s*[/｜|]\s*/).map(s => s.trim()).filter(s => s && !s.startsWith('/'))
+      if (split.length >= 2 && split.length <= 4) {
+        return split.map(q => ({ label: q.length <= 22 ? q : `${q.slice(0, 21)}…`, text: q }))
+      }
+    }
+    if (out.length < 2 || out.length > 4) return []
+    return out.map(q => ({ label: q.length <= 22 ? q : `${q.slice(0, 21)}…`, text: q }))
+  }
+  const tailHasChoiceHint = /(?:(?:请|可|直接)?(?:回复|选择|发送|点选)|请决定|选一个|你可以选|选哪|请拍板|请确认下一步|确认下|走哪|哪条|哪个方案|哪种方案|选定后|倾向|打算怎么|需要我怎么|需要我.{1,40}吗[？?]|要不要.{1,40}[？?]|是否(?:需要|现在|直接).{1,40}[？?])/.test(tailLines)
+
+  if (tailHasQuestion || tailHasChoiceHint) {
+    const nonEmpty = allLines.map(l => l.trim()).filter(Boolean)
+    const blockLines: string[][] = []
+    for (let i = nonEmpty.length - 1; i >= Math.max(0, nonEmpty.length - 6); i -= 1) {
+      const line = nonEmpty[i]!
+      if (isNoReplyLine(line)) break
+      const matches = [...line.matchAll(/[「『]([^「『」』\n]{1,48})[」』]/g)].map(m => m[1]!.trim())
+      if (matches.length === 0) break
+      const stripped = line
+        .replace(/^(?:[-•*·]\s*|(?:[1-4A-D][)）\.、]|[①②③④])\s*)/, '')
+        .replace(/[「『][^「『」』\n]{1,48}[」』]/g, '')
+        .replace(/(?:或者|还是|或|与|和)/g, '')
+        .replace(/[\s、,，。;；/｜|·•\-–—*`]+/g, '')
+      if (stripped.length > 0) break
+      blockLines.unshift(matches)
+    }
+    const blockChoices = toItems(blockLines.flat())
+    if (blockChoices.length >= 2) return blockChoices
+  }
+
+  if (tailHasChoiceHint) {
+    const quoted: string[] = []
+    for (const line of allLines.slice(-8)) {
+      if (isNoReplyLine(line)) continue
+      const matches = [...line.matchAll(/[「『]([^「『」』\n]{1,48})[」』]/g)].map(m => m[1]!.trim())
+      if (matches.length === 0) continue
+      const lineHasHint = /(?:(?:请|可|直接)?(?:回复|选择|发送|点选)|请决定|选一个|选哪|还是|或者|或|是否|确认下|走哪|哪条|哪个方案|哪种方案|选定后)/.test(line)
+      const isBulletOption = /^\s*(?:[-•*·]|[1-4A-D][)）\.、]|[①②③④])\s*[「『]/.test(line)
+      if (!lineHasHint && !isBulletOption && matches.length < 2) continue
+      for (const m of matches) {
+        if (!m || m.startsWith('/')) continue
+        if (!quoted.includes(m)) quoted.push(m)
+      }
+    }
+    const inlineChoices = toItems(quoted)
+    if (inlineChoices.length >= 2) return inlineChoices
+  }
+
+  const promptWindow = allLines.slice(-12).join('\n')
+  const hasPromptAsk = /(?:请选择|选一个|你可以选|选哪[一两]?个|以下.{0,6}方案|推荐.{0,6}方案|怎么处理|哪种方式|请确认下一步|你希望|请拍板|走哪)/.test(promptWindow)
+  if (hasPromptAsk) {
+    const candidates: { label: string; text: string }[] = []
+    const seen = new Set<string>()
+    for (const rawLine of allLines.slice(-12)) {
+      const line = rawLine.trim().replace(/\*\*/g, '')
+      const m = /^(?:[-•*]\s*)?(?:(?:方案|选项)\s*([A-D1-4])|([A-D])[)）\.、]|([1-4])[)）\.、]|[①②③④])\s*[：:.\-–—]?\s*(.+)$/.exec(line)
+      if (!m) continue
+      const idxMap: Record<string, string> = { '①': '1', '②': '2', '③': '3', '④': '4' }
+      const key = m[1] || m[2] || m[3] || idxMap[line[0] ?? ''] || ''
+      const body = (m[4] || '').split(/[（(：:—\-|｜]/)[0]!.trim()
+      if (!body || body.length > 28) continue
+      if (/^(?:已完成|已修复|已发送|已跳过|正常|无异常|检查完毕|已清理)/.test(body)) continue
+      const prefix = /^[A-D]$/.test(key) ? `方案${key}` : `选项${key}`
+      const label = body.length <= 16 ? `${prefix}：${body}` : `${prefix} · ${body.slice(0, 14)}…`
+      const sendText = `${prefix}（${body}）`
+      if (seen.has(prefix)) continue
+      seen.add(prefix)
+      candidates.push({ label, text: sendText })
+      if (candidates.length >= 4) break
+    }
+    if (candidates.length >= 2) return candidates
+  }
+
+  const lastNonEmpty = [...allLines].reverse().map(l => l.trim()).find(Boolean) ?? ''
+  if (
+    lastNonEmpty
+    && !/#[A-Z0-9]{4,8}\b/.test(tailLines)
+    && !/[哪什么怎么如何多少几谁]/.test(lastNonEmpty)
+    && /(?:需要我|要我|要不要我?|是否需要我?|是否现在|可以现在|现在就帮你|直接帮你).{2,42}(?:吗|可以吗|行吗|好吗)[？?]$/.test(lastNonEmpty)
+  ) {
+    return [
+      { label: '✅ 好的，执行', text: '好的，请执行' },
+      { label: '⏸️ 暂不需要', text: '暂不需要' },
+    ]
+  }
+  return []
+}
+
 interface MessageItemProps {
   m: DirMessage
   toolResultMap: Map<string, DirMessage>
@@ -1039,7 +1145,10 @@ export function Director() {
 
   const decideAction = (id: string, decision: 'approve' | 'reject') => run(async () => {
     const r = await post(`api/director/actions/${encodeURIComponent(id)}/decide`, { decision })
-    toast(r?.message || (decision === 'approve' ? '已批准执行' : '已拒绝'), !r?.ok)
+    const summaryLine = typeof r?.message === 'string' && r.message.trim()
+      ? r.message.trim().split(/\r?\n/)[0]!.slice(0, 120)
+      : (decision === 'approve' ? '已批准执行' : '已拒绝')
+    toast(summaryLine, !r?.ok)
   }, undefined, () => {
     sessionsPoll.reload()
     if (selectedId) void loadDetail(selectedId, detailLimitRef.current, true)
@@ -1362,6 +1471,28 @@ export function Director() {
                 onCopy={copyText}
               />
             ))}
+
+            {!sending && !pendingTurn && !manageMsgs && (() => {
+              const lastVisible = visibleMessages[visibleMessages.length - 1]
+              if (!lastVisible || lastVisible.role !== 'assistant' || !lastVisible.content) return null
+              const choices = extractQuickChoices(lastVisible.content)
+              if (choices.length < 2) return null
+              return (
+                <div className="dir-choices" role="group" aria-label="快捷选择回复">
+                  {choices.map(c => (
+                    <button
+                      key={c.text}
+                      type="button"
+                      className="dir-choice"
+                      disabled={sending || busy}
+                      onClick={() => { void sendMessage(c.text) }}
+                    >
+                      {c.label}
+                    </button>
+                  ))}
+                </div>
+              )
+            })()}
 
             {pendingTurn && (
               <>

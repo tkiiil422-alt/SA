@@ -969,6 +969,28 @@ main.login {
   cursor: pointer;
 }
 .dir-copy:hover { background: var(--elev); color: var(--ink); }
+.dir-choices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+.dir-choice {
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--elev);
+  color: var(--ink);
+  font-size: .82rem;
+  line-height: 1.35;
+  cursor: pointer;
+  transition: border-color .15s, background .15s, color .15s;
+}
+.dir-choice:hover:not(:disabled) {
+  border-color: var(--accent, #2563eb);
+  background: color-mix(in srgb, var(--accent, #2563eb) 10%, var(--elev));
+}
+.dir-choice:disabled { opacity: .55; cursor: not-allowed; }
 
 /* Collapsible Tool Execution Trace */
 .dir-trace {

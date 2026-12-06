@@ -339,7 +339,7 @@ export const CollabRoleSchema = z.object({
 export const CollabSchema = z.object({
   enabled: z.boolean(),
   maxConcurrent: z.number().int('必须是整数').min(1, '至少 1 个').max(4, '最多 4 个'),
-  maxCalls: z.number().int('必须是整数').min(1, '至少 1 次').max(200, '最多 200 次'),
+  maxCalls: z.number().int('必须是整数').min(0, '不能小于 0（0 表示不限）').max(200, '最多 200 次'),
   roles: z.array(CollabRoleSchema).max(12, '最多 12 个角色'),
 }).strict().superRefine((collab, ctx) => {
   const ids = new Set<string>()
@@ -1176,7 +1176,7 @@ export function defaultOptions(env: NodeJS.ProcessEnv): Options {
     collab: {
       enabled: true,
       maxConcurrent: 2,
-      maxCalls: 20,
+      maxCalls: 0,
       roles: defaultCollabRoles(),
     },
     goal: {

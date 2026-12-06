@@ -82,6 +82,8 @@ export interface DirectorServiceDeps extends Omit<DirectorToolsDeps, 'store' | '
   callPlain?: typeof callModel
   now?: () => Date
   onError?: (error: unknown) => void
+  /** QQ 长耗时对话自动回执延迟（毫秒，默认 12000，设 0 关闭）。 */
+  qqWorkingAckMs?: number
 }
 
 export interface DirectorChatInput {
@@ -580,6 +582,105 @@ function parseQqTarget(userId: string): { to: string; chatType: 'c2c' | 'group' 
   return { to: userId, chatType: 'c2c' }
 }
 
+function unwrapUntrustedData(raw: string): string {
+  const trimmed = raw.trim()
+  const m = /^\[UNTRUSTED_DATA:[^\]]+\]\r?\n([\s\S]*?)\r?\n\[\/UNTRUSTED_DATA\]$/i.exec(trimmed)
+  return (m ? m[1]! : trimmed).trim()
+}
+
+function truncateHeadTail(text: string, maxChars = 600): string {
+  const clean = text.trim()
+  if (clean.length <= maxChars) return clean
+  const headLen = Math.floor(maxChars * 0.35)
+  const tailLen = maxChars - headLen - 20
+  const omitted = clean.length - headLen - tailLen
+  return `${clean.slice(0, headLen).trimEnd()}\n…（中间省略 ${omitted} 字符）…\n${clean.slice(-tailLen).trimStart()}`
+}
+
+/** 将高危工具执行的原始返回值整理为面向主人的准确、可读结果说明（绝不丢弃退出码、报错与关键输出）。 */
+function formatPendingActionOutcome(
+  action: PendingAction,
+  executed: ToolRunResult,
+  redact: (text: string) => string,
+): string {
+  const rawClean = redact(unwrapUntrustedData(executed.output))
+  const details: string[] = []
+
+  if (rawClean) {
+    let parsed: Record<string, unknown> | undefined
+    if (rawClean.startsWith('{') && rawClean.endsWith('}')) {
+      try {
+        const obj = JSON.parse(rawClean) as unknown
+        if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+          parsed = obj as Record<string, unknown>
+        }
+      } catch { /* fallback to plain text */ }
+    }
+
+    if (parsed) {
+      if (typeof parsed.error === 'string' && parsed.error.trim()) {
+        details.push(`• 错误原因：${parsed.error.trim()}`)
+      }
+      if (typeof parsed.message === 'string' && parsed.message.trim()) {
+        details.push(`• 执行说明：${parsed.message.trim()}`)
+      }
+      if (typeof parsed.ticketId === 'string' && parsed.ticketId.trim()) {
+        details.push(`• 关联工单：${parsed.ticketId.trim()}`)
+      }
+      if (typeof parsed.section === 'string' && parsed.section.trim()) {
+        details.push(`• 配置分区：${parsed.section.trim()}`)
+      }
+      if (Array.isArray(parsed.changed)) {
+        const changed = parsed.changed.map(v => String(v)).filter(Boolean)
+        details.push(`• 变更项：${changed.length > 0 ? changed.slice(0, 12).join('、') : '无实际变更'}`)
+      }
+      if (Array.isArray(parsed.deleted)) {
+        details.push(`• 已删除：${parsed.deleted.length} 项`)
+      }
+      if (typeof parsed.freedBytes === 'number' && Number.isFinite(parsed.freedBytes)) {
+        details.push(`• 释放空间：${(parsed.freedBytes / 1024 / 1024).toFixed(2)} MB`)
+      }
+      if (typeof parsed.paused === 'boolean') {
+        details.push(`• 平台接单状态：${parsed.paused ? '已暂停' : '已恢复接单'}`)
+      }
+      if (typeof parsed.image === 'string' && parsed.image.trim()) {
+        details.push(`• 镜像：${parsed.image.trim()}`)
+      }
+      if (typeof parsed.name === 'string' && parsed.name.trim() && (action.toolName === 'ssh_manage' || action.toolName === 'secret_manage')) {
+        details.push(`• 目标对象：${parsed.name.trim()}`)
+      }
+      if (typeof parsed.code === 'number' && Number.isFinite(parsed.code)) {
+        details.push(`• 退出码：${parsed.code}`)
+      }
+      const cmdOut = typeof parsed.output === 'string'
+        ? parsed.output.trim()
+        : typeof parsed.out === 'string'
+          ? parsed.out.trim()
+          : ''
+      if (cmdOut) {
+        details.push(`• 返回输出：\n${truncateHeadTail(cmdOut, 480)}`)
+      }
+      if (details.length === 0) {
+        details.push(truncateHeadTail(rawClean, 480))
+      }
+    } else {
+      details.push(truncateHeadTail(rawClean, 600))
+    }
+  }
+
+  const body = details.length > 0
+    ? details.join('\n')
+    : (executed.ok ? '操作已成功完成（命令无额外输出）。' : '操作执行失败且未返回详细日志，请检查控制台事件记录。')
+
+  if (!executed.ok) {
+    return `❌ 执行失败 #${action.id}（${action.toolName}）：${action.summary}\n【执行结果】\n${body}`
+  }
+  return `✅ 已执行 #${action.id}（${action.toolName}）：${action.summary}\n【执行结果】\n${body}`
+}
+
+const QQ_WORKING_ACK_DEFAULT_MS = 12_000
+const QQ_QUEUE_ACK_COOLDOWN_MS = 15_000
+
 export class DirectorService {
   readonly store: DirectorStore
   readonly tools: DirectorToolExecutor
@@ -591,6 +692,8 @@ export class DirectorService {
   private readonly activeTurns = new Set<string>()
   private readonly compacting = new Set<string>()
   private readonly cardActionLocks = new Set<string>()
+  private readonly decidingActions = new Set<string>()
+  private readonly qqAckSentAt = new Map<string, number>()
   private readonly resumeTimers = new Map<string, ReturnType<typeof setTimeout>>()
   private closed = false
 
@@ -795,26 +898,72 @@ export class DirectorService {
     await this.deps.sendFeishu({ to: userId, text, ...(replyTo ? { replyTo } : {}) })
   }
 
-  /** 从本轮工具审计中提取新生成的待确认高危操作列表，用于在飞书附带一键点击确认卡片。 */
+  /** 从本轮工具审计或回复正文中提取需要附带一键确认按钮的待确认高危操作列表（含本轮新建及回复中点名催办的未决短码）。 */
   private createdActionsOf(res: DirectorChatResult): PendingAction[] {
     const ids = new Set(res.toolsUsed.map(t => t.pendingActionId).filter((v): v is string => Boolean(v)))
+    if (res.reply && res.pendingActions.length > 0) {
+      for (const m of res.reply.matchAll(/#([A-Z0-9]{4,8})\b/gi)) {
+        const ref = m[1]?.toUpperCase()
+        if (ref) ids.add(ref)
+      }
+    }
     if (ids.size === 0) return []
-    return res.pendingActions.filter(a => ids.has(a.id) && a.status === 'pending')
+    return res.pendingActions.filter(a => ids.has(a.id.toUpperCase()) && a.status === 'pending')
   }
 
   private enqueueTurn(channel: InboundChannel, userId: string, chatId: string, messageId: string, combinedText: string): void {
     const queueKey = `${channel}:${userId}`
+    const wasBusy = this.userQueues.has(queueKey)
+    const isInstantShortcut = STATUS_RE.test(combinedText) || PLANS_RE.test(combinedText) || HELP_RE.test(combinedText)
+      || RESET_RE.test(combinedText) || CONFIRM_RE.test(combinedText) || CANCEL_RE.test(combinedText)
+    const qqAckDelayMs = this.deps.qqWorkingAckMs ?? QQ_WORKING_ACK_DEFAULT_MS
+
+    // QQ 无原生输入中指示器：前序任务/自动续接占用队列时立刻回执，避免用户误以为消息丢失
+    if (channel === 'qq' && wasBusy && !isInstantShortcut && qqAckDelayMs > 0 && this.canDeliver('qq')) {
+      const nowMs = Date.now()
+      const lastAck = this.qqAckSentAt.get(queueKey) ?? 0
+      if (nowMs - lastAck >= QQ_QUEUE_ACK_COOLDOWN_MS) {
+        this.qqAckSentAt.set(queueKey, nowMs)
+        const target = parseQqTarget(userId)
+        void this.deps.sendQq?.({
+          to: target.to,
+          chatType: target.chatType,
+          ...(messageId ? { replyTo: messageId } : {}),
+          text: '⏳ 已收到你的消息，上一条处理完成后会立刻为你跟进，请稍候…',
+        }).catch(() => undefined)
+      }
+    }
+
     const prev = this.userQueues.get(queueKey) ?? Promise.resolve()
     const next = prev.catch(() => undefined).then(async () => {
       if (this.closed) return
       const typing = channel === 'wechat' ? this.deps.sendWechatTyping : undefined
       let pulse: ReturnType<typeof setInterval> | undefined
+      let qqWorkingTimer: ReturnType<typeof setTimeout> | undefined
       if (typing) {
         void typing(userId).catch(() => undefined)
         pulse = setInterval(() => {
           void typing(userId).catch(() => undefined)
         }, TYPING_PULSE_MS)
         pulse.unref?.()
+      }
+      // QQ 长耗时轮次兜底回执：若思考或工具调用超过 12 秒尚未收口，发送一次轻量受理提示
+      if (channel === 'qq' && !isInstantShortcut && qqAckDelayMs > 0 && this.canDeliver('qq')) {
+        const target = parseQqTarget(userId)
+        qqWorkingTimer = setTimeout(() => {
+          if (this.closed) return
+          const nowMs = Date.now()
+          const lastAck = this.qqAckSentAt.get(queueKey) ?? 0
+          if (nowMs - lastAck < QQ_QUEUE_ACK_COOLDOWN_MS) return
+          this.qqAckSentAt.set(queueKey, nowMs)
+          void this.deps.sendQq?.({
+            to: target.to,
+            chatType: target.chatType,
+            ...(messageId ? { replyTo: messageId } : {}),
+            text: '⏳ 已收到，总控正在查询与整理回复，请稍候…',
+          }).catch(() => undefined)
+        }, qqAckDelayMs)
+        qqWorkingTimer.unref?.()
       }
       const label = CHANNEL_LABEL[channel]
       try {
@@ -824,6 +973,7 @@ export class DirectorService {
           text: combinedText,
           ...(channel === 'wechat' ? { wechatMeta: { chatId, messageId } } : {}),
         })
+        if (qqWorkingTimer) { clearTimeout(qqWorkingTimer); qqWorkingTimer = undefined }
         if (res.reply && this.canDeliver(channel)) {
           try {
             const replyId = (channel === 'feishu' || channel === 'qq') && messageId ? messageId : undefined
@@ -848,6 +998,7 @@ export class DirectorService {
             .catch(() => undefined)
         }
       } finally {
+        if (qqWorkingTimer) clearTimeout(qqWorkingTimer)
         if (pulse) clearInterval(pulse)
         if (typing) {
           void typing(userId, 2).catch(() => undefined)
@@ -1598,47 +1749,117 @@ export class DirectorService {
     await task
   }
 
-  /** 批准或拒绝一条待确认的高危操作（供微信口令与后台按钮共用）。 */
-  async decidePendingAction(actionId: string, decision: 'approve' | 'reject'): Promise<{ ok: boolean; action?: PendingAction; message: string }> {
-    const action = this.store.getPendingAction(actionId)
-    if (!action) return { ok: false, message: `找不到待确认操作 #${actionId}。` }
-    const safeAction = redactPendingAction(action)
-    if (action.status !== 'pending') {
-      const label = action.status === 'expired' ? '已过期' : action.status === 'approved' ? '已批准执行过' : '已取消'
-      return { ok: false, action: safeAction, message: `操作 #${action.id} ${label}，无需重复操作。` }
+  /** 批准或拒绝一条待确认的高危操作（供微信/QQ/飞书口令、交互按钮与后台页面共用）。 */
+  async decidePendingAction(
+    actionId: string,
+    decision: 'approve' | 'reject',
+    opts?: { source?: 'chat' | 'qq' | 'feishu' | 'web'; notifyChannel?: boolean },
+  ): Promise<{ ok: boolean; action?: PendingAction; message: string; output?: string }> {
+    const lockId = actionId.trim().toUpperCase()
+    if (this.decidingActions.has(lockId)) {
+      return { ok: false, message: `操作 #${lockId} 正在执行中，请稍候不要重复确认。` }
     }
-    const session = this.store.getSession(action.sessionId)
-    if (!session) return { ok: false, action: safeAction, message: '所属会话不存在。' }
+    this.decidingActions.add(lockId)
+    try {
+      const action = this.store.getPendingAction(actionId)
+      if (!action) return { ok: false, message: `找不到待确认操作 #${actionId}。` }
+      const safeAction = redactPendingAction(action)
+      if (action.status !== 'pending') {
+        const label = action.status === 'expired' ? '已过期' : action.status === 'approved' ? '已批准执行过' : '已取消'
+        return { ok: false, action: safeAction, message: `操作 #${action.id} ${label}，无需重复操作。` }
+      }
+      const session = this.store.getSession(action.sessionId)
+      if (!session) return { ok: false, action: safeAction, message: '所属会话不存在。' }
 
-    if (decision === 'reject') {
-      this.store.setActionStatus(action.id, 'rejected', '用户已取消', safeAction.args)
-      this.logEvent('director.confirm_rejected', 'info', `已取消高危操作 #${action.id}`, { actionId: action.id, toolName: action.toolName })
+      if (decision === 'reject') {
+        this.store.setActionStatus(action.id, 'rejected', '用户已取消', safeAction.args)
+        this.logEvent('director.confirm_rejected', 'info', `已取消高危操作 #${action.id}`, { actionId: action.id, toolName: action.toolName })
+        const updated = this.store.getPendingAction(action.id)
+        const rejectMsg = `已取消操作 #${action.id}（${action.summary}）。`
+        if (opts?.source === 'web') {
+          this.recordEventInSession(session.id, `[控制台拒绝取消 #${action.id}] ${rejectMsg}`, {
+            actionId: action.id,
+            toolName: action.toolName,
+            decision: 'reject',
+            ok: true,
+          })
+          if (opts.notifyChannel !== false && this.canDeliver(session.channel)) {
+            void this.deliverTo(session.channel, session.userId, `🚫 ${rejectMsg}`).catch(err => {
+              this.store.addUndelivered(session, `🚫 ${rejectMsg}`)
+              this.deps.onError?.(err)
+            })
+          }
+        }
+        return { ok: true, ...(updated ? { action: redactPendingAction(updated) } : {}), message: rejectMsg }
+      }
+
+      const approvedBudget = this.resolveModel()
+      const maxOutputChars = approvedBudget
+        ? computeDirectorContextBudget(approvedBudget, this.deps.options.get().director).toolOutputLiveChars
+        : undefined
+      const executed = await this.tools.run(action.toolName, action.args, {
+        session,
+        confirmHighRisk: false,
+        bypassConfirm: true,
+        ...(maxOutputChars ? { maxOutputChars } : {}),
+      })
+      const cleanOutput = this.deps.redact(unwrapUntrustedData(executed.output))
+      const resultMessage = formatPendingActionOutcome(action, executed, this.deps.redact)
+      this.store.setActionStatus(action.id, 'approved', cleanOutput.slice(0, 2000), safeAction.args)
+      this.logEvent('director.confirm_approved', executed.ok ? 'info' : 'warn', `${executed.ok ? '已批准并执行' : '已批准但执行失败'}高危操作 #${action.id}`, {
+        actionId: action.id,
+        toolName: action.toolName,
+        ok: executed.ok,
+      })
       const updated = this.store.getPendingAction(action.id)
-      return { ok: true, ...(updated ? { action: redactPendingAction(updated) } : {}), message: `已取消操作 #${action.id}（${action.summary}）。` }
-    }
+      const redactedUpdated = updated ? redactPendingAction(updated) : undefined
 
-    const approvedBudget = this.resolveModel()
-    const maxOutputChars = approvedBudget
-      ? computeDirectorContextBudget(approvedBudget, this.deps.options.get().director).toolOutputLiveChars
-      : undefined
-    const executed = await this.tools.run(action.toolName, action.args, {
-      session,
-      confirmHighRisk: false,
-      bypassConfirm: true,
-      ...(maxOutputChars ? { maxOutputChars } : {}),
-    })
-    this.store.setActionStatus(action.id, 'approved', executed.output.slice(0, 1000), safeAction.args)
-    this.logEvent('director.confirm_approved', 'info', `已批准并执行高危操作 #${action.id}`, {
-      actionId: action.id,
-      toolName: action.toolName,
-      ok: executed.ok,
-    })
-    const updated = this.store.getPendingAction(action.id)
-    const redactedUpdated = updated ? redactPendingAction(updated) : undefined
-    if (!executed.ok) {
-      return { ok: false, ...(redactedUpdated ? { action: redactedUpdated } : {}), message: `已确认执行 #${action.id}，但执行失败：${safeSummary(executed.output, 220)}` }
+      if (opts?.source === 'web') {
+        this.recordEventInSession(session.id, `[控制台批准执行 #${action.id}]\n${resultMessage}`, {
+          actionId: action.id,
+          toolName: action.toolName,
+          decision: 'approve',
+          ok: executed.ok,
+        })
+        if (opts.notifyChannel !== false && this.canDeliver(session.channel)) {
+          const cfg = this.deps.options.get().director
+          void (async () => {
+            try {
+              if (!executed.ok && cfg.autoHeal) {
+                const heal = await this.triggerAutoHeal({
+                  sessionId: session.id,
+                  targetKey: `action:${action.id}`,
+                  incidentKind: 'command_failed',
+                  targetId: action.id,
+                  title: `${action.toolName} (${action.summary.slice(0, 40)})`,
+                  summary: resultMessage,
+                  pushReply: true,
+                })
+                if (heal.handled) return
+              }
+              await this.deliverTo(session.channel as InboundChannel, session.userId, resultMessage)
+            } catch (sendErr) {
+              const msg = this.deps.redact(sendErr instanceof Error ? sendErr.message : String(sendErr))
+              this.logEvent(`director.${session.channel}_send_failed`, 'warn', `控制台批准结果推送失败：${msg.slice(0, 80)}`, {
+                actionId: action.id,
+                sessionId: session.id,
+              })
+              this.store.addUndelivered(session, resultMessage)
+              this.deps.onError?.(sendErr)
+            }
+          })()
+        }
+      }
+
+      return {
+        ok: executed.ok,
+        ...(redactedUpdated ? { action: redactedUpdated } : {}),
+        message: resultMessage,
+        output: cleanOutput.slice(0, 2000),
+      }
+    } finally {
+      this.decidingActions.delete(lockId)
     }
-    return { ok: true, ...(redactedUpdated ? { action: redactedUpdated } : {}), message: `✅ 已执行 #${action.id}：${action.summary}` }
   }
 
   /** 将后台事件注入指定会话上下文，供后续对话连贯理解。 */
@@ -1804,7 +2025,11 @@ export class DirectorService {
       }
 
       if (val.decision === 'reject') {
-        const res = await this.decidePendingAction(action.id, 'reject')
+        const res = await this.decidePendingAction(action.id, 'reject', { source: 'feishu' })
+        const rejSession = this.store.getSession(action.sessionId)
+        if (rejSession) {
+          this.recordEventInSession(rejSession.id, `[飞书点击拒绝 #${action.id}] ${res.message}`, { actionId: action.id, ok: res.ok })
+        }
         return {
           toast: { type: res.ok ? 'info' : 'error', content: res.message.slice(0, 80) },
           card: {
@@ -1824,18 +2049,18 @@ export class DirectorService {
       const session = this.store.getSession(action.sessionId)
       const bgTask = (async () => {
         try {
-          const decided = await this.decidePendingAction(action.id, 'approve')
+          const decided = await this.decidePendingAction(action.id, 'approve', { source: 'feishu' })
           const finalCard = buildSettledCard({
             title: decided.ok ? `已执行高危指令 #${action.id}` : `执行失败 #${action.id}`,
             template: decided.ok ? 'green' : 'red',
-            markdown: `**工具**：\`${action.toolName}\`\n**摘要**：${action.summary}\n\n**结果**：${decided.message.slice(0, 1200)}`,
+            markdown: `**工具**：\`${action.toolName}\`\n**摘要**：${action.summary}\n\n**结果**：\n${decided.message.slice(0, 1200)}`,
             statusLine: decided.ok ? '✅ 已在后台执行完成' : '❌ 执行失败，总控将自动排查原因',
           })
           if (event.openMessageId && this.deps.updateFeishuCard) {
             await this.deps.updateFeishuCard(event.openMessageId, finalCard)
           }
           if (session) {
-            this.recordEventInSession(session.id, `[飞书点击批准 #${action.id}] ${decided.message}`, { actionId: action.id, ok: decided.ok })
+            this.recordEventInSession(session.id, `[飞书点击批准 #${action.id}]\n${decided.message}`, { actionId: action.id, ok: decided.ok })
           }
           // 高危指令执行失败时，若开启主动自愈，自动唤醒总控诊断并提供补救方案
           const cfg = this.deps.options.get().director
@@ -1856,7 +2081,10 @@ export class DirectorService {
               to: event.operatorOpenId,
               ...(event.openMessageId ? { replyTo: event.openMessageId } : {}),
               text: decided.message,
-            }).catch(() => undefined)
+            }).catch(sendErr => {
+              if (session) this.store.addUndelivered(session, decided.message)
+              this.deps.onError?.(sendErr)
+            })
           }
         } catch (err) {
           this.deps.onError?.(err)
@@ -2067,7 +2295,14 @@ export class DirectorService {
         return { code: 1, replyText: `操作 #${pending.id} ${stWord}，无需重复点击。` }
       }
       if (action.decision === 'reject') {
-        const res = await this.decidePendingAction(pending.id, 'reject')
+        const res = await this.decidePendingAction(pending.id, 'reject', { source: 'qq' })
+        const rejSession = this.store.getSession(pending.sessionId)
+        if (rejSession) {
+          this.recordEventInSession(rejSession.id, `[QQ 点击拒绝 #${pending.id}] ${res.message}`, {
+            actionId: pending.id,
+            ok: res.ok,
+          })
+        }
         return { code: res.ok ? 0 : 1, replyText: `🚫 已拒绝高危操作 #${pending.id}：${res.message}` }
       }
 
@@ -2075,9 +2310,9 @@ export class DirectorService {
       const session = this.store.getSession(pending.sessionId)
       void (async () => {
         try {
-          const decided = await this.decidePendingAction(pending.id, 'approve')
+          const decided = await this.decidePendingAction(pending.id, 'approve', { source: 'qq' })
           if (session) {
-            this.recordEventInSession(session.id, `[QQ 点击批准 #${pending.id}] ${decided.message}`, {
+            this.recordEventInSession(session.id, `[QQ 点击批准 #${pending.id}]\n${decided.message}`, {
               actionId: pending.id,
               ok: decided.ok,
             })
@@ -2096,11 +2331,21 @@ export class DirectorService {
             if (heal.handled) return
           }
           if (this.deps.sendQq) {
-            await this.deps.sendQq({
-              to: target.to,
-              chatType: target.chatType,
-              text: formatTextForQq(`${decided.ok ? '✅' : '❌'} 高危指令 #${pending.id} ${decided.ok ? '已执行完成' : '执行失败'}：\n${decided.message}`),
-            }).catch(() => undefined)
+            try {
+              await this.deps.sendQq({
+                to: target.to,
+                chatType: target.chatType,
+                text: formatTextForQq(decided.message),
+              })
+            } catch (sendErr) {
+              const msg = this.deps.redact(sendErr instanceof Error ? sendErr.message : String(sendErr))
+              this.logEvent('director.qq_send_failed', 'warn', `QQ 高危执行结果回传失败：${msg.slice(0, 80)}`, {
+                actionId: pending.id,
+                sessionId: pending.sessionId,
+              })
+              if (session) this.store.addUndelivered(session, decided.message)
+              this.deps.onError?.(sendErr)
+            }
           }
         } catch (err) {
           this.deps.onError?.(err)
@@ -2108,7 +2353,7 @@ export class DirectorService {
           this.cardActionLocks.delete(lockKey)
         }
       })()
-      return { code: 0, replyText: `⏳ 已批准 #${pending.id}（${pending.toolName}），正在后台执行，完成后会第一时间发给你结果。` }
+      return { code: 0, replyText: `⏳ 已批准 #${pending.id}（${pending.toolName}），正在后台执行，完成后会第一时间发给你准确执行结果。` }
     }
 
     this.cardActionLocks.add(lockKey)

@@ -208,29 +208,64 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
 
 function looksLikeRichPermissionDenied(status: number, bodyText: string): boolean {
   if (status >= 500) return false
-  return /304057|40054005|11292|50040|not allowed|no permission|无权限|未开通|不支持/i.test(bodyText)
+  if (looksLikeMsgSeqDuplicate(status, bodyText) || looksLikePassiveRefInvalid(status, bodyText)) return false
+  return /304057|11292|50040|not allowed|no permission|无权限|未开通|权限不足|无权使用/i.test(bodyText)
+}
+
+function looksLikeMsgSeqDuplicate(status: number, bodyText: string): boolean {
+  if (status < 400 || status >= 500) return false
+  return /40054005|msgseq|msg_seq|消息被去重|duplicate/i.test(bodyText)
+}
+
+function looksLikePassiveRefInvalid(status: number, bodyText: string): boolean {
+  if (status < 400 || status >= 500) return false
+  return /304023|304045|304046|304050|(?:msg_id|event_id).{0,24}(?:expired|invalid|timeout|not found|limit)|被动消息.{0,16}(?:过期|上限|超限|次数)|reach.{0,12}limit|exceed.{0,12}limit/i.test(bodyText)
 }
 
 function looksLikeRichPayloadError(status: number, bodyText: string): boolean {
   if (status < 400 || status >= 500) return false
-  return /markdown|keyboard|template|param|invalid|length|content|format|参数|过长|不合法/i.test(bodyText)
+  if (looksLikeMsgSeqDuplicate(status, bodyText) || looksLikePassiveRefInvalid(status, bodyText)) return false
+  return /markdown|keyboard|template|param|invalid|length|content|format|url|link|domain|不支持|参数|过长|不合法/i.test(bodyText)
 }
 
-function sanitizeQqMarkdownContent(raw: string, maxLen = 1800): string {
-  return raw
+function formatAttachmentsSummary(raw: unknown): string {
+  if (!Array.isArray(raw) || raw.length === 0) return ''
+  const parts: string[] = []
+  for (const item of raw.slice(0, 5)) {
+    if (!item || typeof item !== 'object') continue
+    const obj = item as Record<string, unknown>
+    const filename = typeof obj.filename === 'string' ? obj.filename.trim() : ''
+    const contentType = typeof obj.content_type === 'string' ? obj.content_type.trim() : ''
+    const size = typeof obj.size === 'number' && Number.isFinite(obj.size) ? obj.size : 0
+    const sizeText = size > 0
+      ? (size >= 1024 * 1024 ? `${(size / 1024 / 1024).toFixed(1)} MB` : `${Math.max(1, Math.round(size / 1024))} KB`)
+      : ''
+    const meta = [contentType, sizeText].filter(Boolean).join('，')
+    parts.push(`${filename || '未命名附件'}${meta ? `（${meta}）` : ''}`)
+  }
+  if (parts.length === 0) return ''
+  return `[收到 QQ 附件：${parts.join('、')}；当前通道暂无法直接下载二进制附件正文，如需处理请粘贴文本或提供宿主机路径]`
+}
+
+function sanitizeQqMarkdownContent(raw: string, maxLen = 1800, neutralizeUrls = false): string {
+  let out = raw
     .replace(/<([^>\n]{1,40})>/g, '‹$1›')
     .replace(/[<>]/g, '')
-    .trim()
-    .slice(0, maxLen)
+  if (neutralizeUrls) {
+    out = out.replace(/https?:\/\//gi, m => m.replace('://', '∶//'))
+  }
+  return out.trim().slice(0, maxLen)
 }
 
 export class QqSource {
   private readonly doFetch: typeof fetch
   private readonly tokenUrl: string
   private tokenCache?: { value: string; expiresAtMs: number; key: string }
-  private passiveReplyMap = new Map<string, { kind: 'msg_id' | 'event_id'; id: string; expiresAt: number; seq: number }>()
+  private passiveReplyMap = new Map<string, { kind: 'msg_id' | 'event_id'; id: string; expiresAt: number }>()
+  private passiveSeqMap = new Map<string, { seq: number; expiresAt: number }>()
   private ws?: QqWsLike
   private heartbeatTimer?: ReturnType<typeof setInterval>
+  private heartbeatAcked = true
   private reconnectTimer?: ReturnType<typeof setTimeout>
   private generation = 0
   private lastSeq: number | null = null
@@ -496,11 +531,25 @@ export class QqSource {
 
     if (typeof pkt.s === 'number') this.lastSeq = pkt.s
 
+    if (pkt.op === 11) {
+      // Heartbeat ACK：确认当前长连接存活，避免假在线
+      this.heartbeatAcked = true
+      return
+    }
+
     if (pkt.op === 10) {
       const interval = Math.max(5_000, Number(pkt.d?.heartbeat_interval ?? 41_250))
       if (this.heartbeatTimer) clearInterval(this.heartbeatTimer)
+      this.heartbeatAcked = true
       this.heartbeatTimer = setInterval(() => {
         if (gen !== this.generation || sock.readyState !== 1) return
+        if (!this.heartbeatAcked) {
+          this.emit({ kind: 'qq.ws', level: 'warn', text: 'QQ 长连接心跳超时未收到 ACK，主动断开并重连' })
+          this.closeSocketOnly()
+          this.scheduleReconnect(gen, 1_000)
+          return
+        }
+        this.heartbeatAcked = false
         try { sock.send(JSON.stringify({ op: 1, d: this.lastSeq })) } catch { /* ignore */ }
       }, interval)
       this.heartbeatTimer.unref?.()
@@ -629,7 +678,9 @@ export class QqSource {
     if (eventType === 'C2C_MESSAGE_CREATE') {
       const from = String(d?.author?.user_openid || d?.author?.id || '').trim()
       const msgId = String(d?.id || '').trim()
-      const text = String(d?.content || '').trim()
+      const rawText = String(d?.content || '').trim()
+      const attachNote = formatAttachmentsSummary(d?.attachments)
+      const text = [rawText, attachNote].filter(Boolean).join('\n')
       if (!from || !text) return
       if (!this.isSenderAllowed(cfg, from)) return
       if (msgId) this.rememberPassiveRef(`c2c:${from}`, 'msg_id', msgId)
@@ -649,7 +700,9 @@ export class QqSource {
       const from = String(d?.author?.member_openid || d?.author?.id || '').trim()
       const groupId = String(d?.group_openid || '').trim()
       const msgId = String(d?.id || '').trim()
-      const text = String(d?.content || '').replace(/<@![^>]+>\s*/g, '').trim()
+      const rawText = String(d?.content || '').replace(/<@![^>]+>\s*/g, '').trim()
+      const attachNote = formatAttachmentsSummary(d?.attachments)
+      const text = [rawText, attachNote].filter(Boolean).join('\n')
       if (!from || !groupId || !text) return
       if (!this.isSenderAllowed(cfg, from)) return
       if (msgId) this.rememberPassiveRef(`group:${groupId}`, 'msg_id', msgId)
@@ -728,17 +781,23 @@ export class QqSource {
   }
 
   private rememberPassiveRef(targetKey: string, kind: 'msg_id' | 'event_id', id: string): void {
-    const existing = this.passiveReplyMap.get(targetKey)
-    this.passiveReplyMap.set(targetKey, {
-      kind,
-      id,
-      expiresAt: Date.now() + PASSIVE_MSG_TTL_MS,
-      seq: existing && existing.kind === kind && existing.id === id ? existing.seq : 0,
+    const now = Date.now()
+    const expiresAt = now + PASSIVE_MSG_TTL_MS
+    this.passiveReplyMap.set(targetKey, { kind, id, expiresAt })
+    const seqKey = `${targetKey}|${kind}|${id}`
+    const existingSeq = this.passiveSeqMap.get(seqKey)
+    this.passiveSeqMap.set(seqKey, {
+      seq: existingSeq && existingSeq.expiresAt > now ? existingSeq.seq : 0,
+      expiresAt,
     })
     if (this.passiveReplyMap.size > 200) {
-      const now = Date.now()
       for (const [k, v] of this.passiveReplyMap) {
         if (v.expiresAt <= now) this.passiveReplyMap.delete(k)
+      }
+    }
+    if (this.passiveSeqMap.size > 400) {
+      for (const [k, v] of this.passiveSeqMap) {
+        if (v.expiresAt <= now) this.passiveSeqMap.delete(k)
       }
     }
   }
@@ -747,17 +806,52 @@ export class QqSource {
     targetKey: string,
     explicitReplyTo?: string,
   ): { kind: 'msg_id' | 'event_id'; id: string; seq: number } | undefined {
-    const existing = this.passiveReplyMap.get(targetKey)
+    const now = Date.now()
+    const latest = this.passiveReplyMap.get(targetKey)
+    const latestValid = latest && latest.expiresAt > now ? latest : undefined
+
+    let chosen: { kind: 'msg_id' | 'event_id'; id: string; expiresAt: number } | undefined
     if (explicitReplyTo) {
-      if (!existing || existing.kind !== 'msg_id' || existing.id !== explicitReplyTo) {
-        const next = { kind: 'msg_id' as const, id: explicitReplyTo, expiresAt: Date.now() + PASSIVE_MSG_TTL_MS, seq: 1 }
-        this.passiveReplyMap.set(targetKey, next)
-        return { kind: next.kind, id: next.id, seq: next.seq }
+      const seqKey = `${targetKey}|msg_id|${explicitReplyTo}`
+      const tracked = this.passiveSeqMap.get(seqKey)
+      if (tracked && tracked.expiresAt > now) {
+        chosen = { kind: 'msg_id', id: explicitReplyTo, expiresAt: tracked.expiresAt }
+      } else if (!tracked && !latestValid) {
+        const expiresAt = now + PASSIVE_MSG_TTL_MS
+        chosen = { kind: 'msg_id', id: explicitReplyTo, expiresAt }
+        this.passiveReplyMap.set(targetKey, chosen)
+        this.passiveSeqMap.set(seqKey, { seq: 0, expiresAt })
+      } else if (latestValid) {
+        chosen = latestValid
       }
+    } else if (latestValid) {
+      chosen = latestValid
     }
-    if (!existing || existing.expiresAt <= Date.now()) return undefined
-    existing.seq += 1
-    return { kind: existing.kind, id: existing.id, seq: existing.seq }
+
+    if (!chosen) return undefined
+    const seqKey = `${targetKey}|${chosen.kind}|${chosen.id}`
+    const prev = this.passiveSeqMap.get(seqKey)
+    const seq = (prev && prev.expiresAt > now ? prev.seq : 0) + 1
+    this.passiveSeqMap.set(seqKey, { seq, expiresAt: chosen.expiresAt })
+    return { kind: chosen.kind, id: chosen.id, seq }
+  }
+
+  private bumpPassiveSeq(targetKey: string, kind: 'msg_id' | 'event_id', id: string, currentSeq: number): number {
+    const now = Date.now()
+    const seqKey = `${targetKey}|${kind}|${id}`
+    const prev = this.passiveSeqMap.get(seqKey)
+    const nextSeq = Math.max(prev && prev.expiresAt > now ? prev.seq : 0, currentSeq) + 1
+    const expiresAt = prev && prev.expiresAt > now ? prev.expiresAt : now + PASSIVE_MSG_TTL_MS
+    this.passiveSeqMap.set(seqKey, { seq: nextSeq, expiresAt })
+    return nextSeq
+  }
+
+  private invalidatePassiveRef(targetKey: string, kind: 'msg_id' | 'event_id', id: string): void {
+    this.passiveSeqMap.delete(`${targetKey}|${kind}|${id}`)
+    const latest = this.passiveReplyMap.get(targetKey)
+    if (latest && latest.kind === kind && latest.id === id) {
+      this.passiveReplyMap.delete(targetKey)
+    }
   }
 
   /** 回应 QQ 按钮交互（3 秒内调用 PUT /interactions/{interaction_id} 消除客户端 loading）。 */
@@ -806,6 +900,9 @@ export class QqSource {
       const passive = this.nextPassiveRef(targetKey, i === 0 ? input.replyTo : undefined)
 
       if (isLast && canTryRich) {
+        const keyboardObj = input.keyboard
+          ? (cfg.keyboardTemplateId ? { id: cfg.keyboardTemplateId, ...input.keyboard } : input.keyboard)
+          : undefined
         const richPayload: Record<string, unknown> = {}
         if (input.markdown) {
           richPayload.msg_type = 2
@@ -819,35 +916,34 @@ export class QqSource {
             params: [{ key: 'content', values: [partText] }],
           }
         } else {
+          const mdSource = parts.length === 1 ? formatTextForQq(input.text, { markdownMode: true }) : partText
           richPayload.msg_type = 2
-          richPayload.markdown = { content: sanitizeQqMarkdownContent(formatTextForQq(input.text, { markdownMode: true }), 1800) }
+          richPayload.markdown = { content: sanitizeQqMarkdownContent(mdSource, 1800) }
         }
-        if (input.keyboard) {
-          richPayload.keyboard = cfg.keyboardTemplateId
-            ? { id: cfg.keyboardTemplateId, ...input.keyboard }
-            : input.keyboard
+        if (keyboardObj) {
+          richPayload.keyboard = keyboardObj
         }
         if (passive) {
           richPayload[passive.kind] = passive.id
           richPayload.msg_seq = passive.seq
         }
-        let richRes = await this.postMessageWithRetry(cfg, path, richPayload, true)
+        let richRes = await this.postMessageWithRetry(cfg, path, richPayload, true, targetKey)
         if (richRes.status === 'sent') {
           this.sentCount += 1
           continue
         }
-        // 格式/长度校验失败时：先用极简安全 Markdown + 原按钮重试一次，避免因特殊符号导致按钮白白丢失；
-        // 且绝不因此触发全局 10 分钟按钮冷却期。
-        if (richRes.status === 'payload_fallback' && input.keyboard && !cfg.markdownTemplateId) {
+        // 格式/长度/URL 校验失败时：用极简安全 Markdown（中和原始 URL 与尖括号）+ 原按钮重试一次，
+        // 避免因特殊符号/外链导致按钮白白丢失；且绝不因此触发全局 10 分钟按钮冷却期。
+        if (richRes.status === 'payload_fallback' && keyboardObj && !cfg.markdownTemplateId) {
           const retryPassive = this.nextPassiveRef(targetKey)
-          const safeContent = sanitizeQqMarkdownContent(partText, 1200) || '请点击下方按钮操作'
+          const safeContent = sanitizeQqMarkdownContent(partText, 1000, true) || '请点击下方按钮操作'
           const retryPayload: Record<string, unknown> = {
             msg_type: 2,
             markdown: { content: safeContent },
-            keyboard: cfg.keyboardTemplateId ? { id: cfg.keyboardTemplateId, ...input.keyboard } : input.keyboard,
+            keyboard: keyboardObj,
             ...(retryPassive ? { [retryPassive.kind]: retryPassive.id, msg_seq: retryPassive.seq } : {}),
           }
-          richRes = await this.postMessageWithRetry(cfg, path, retryPayload, true)
+          richRes = await this.postMessageWithRetry(cfg, path, retryPayload, true, targetKey)
           if (richRes.status === 'sent') {
             this.sentCount += 1
             continue
@@ -873,7 +969,7 @@ export class QqSource {
           content: partText,
           ...(fallbackPassive ? { [fallbackPassive.kind]: fallbackPassive.id, msg_seq: fallbackPassive.seq } : {}),
         }
-        await this.postMessageWithRetry(cfg, path, plainPayload, false)
+        await this.postMessageWithRetry(cfg, path, plainPayload, false, targetKey)
         this.sentCount += 1
         continue
       }
@@ -883,7 +979,7 @@ export class QqSource {
         content: partText,
         ...(passive ? { [passive.kind]: passive.id, msg_seq: passive.seq } : {}),
       }
-      await this.postMessageWithRetry(cfg, path, plainPayload, false)
+      await this.postMessageWithRetry(cfg, path, plainPayload, false, targetKey)
       this.sentCount += 1
     }
   }
@@ -893,21 +989,57 @@ export class QqSource {
     path: string,
     payload: Record<string, unknown>,
     allowRichFallback: boolean,
+    targetKey: string,
   ): Promise<{ status: 'sent' } | { status: 'perm_fallback'; detail: string } | { status: 'payload_fallback'; detail: string }> {
     const url = `${resolveApiBase(cfg)}${path}`
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      const token = await this.getAccessToken(attempt > 0)
+    const body: Record<string, unknown> = { ...payload }
+    let refreshedToken = false
+    let forceRefreshNext = false
+    let seqRetries = 0
+    let droppedPassive = false
+
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const token = await this.getAccessToken(forceRefreshNext)
+      forceRefreshNext = false
       const res = await this.doFetch(url, {
         method: 'POST',
         headers: {
           authorization: `QQBot ${token}`,
           'content-type': 'application/json',
         },
-        body: JSON.stringify(payload),
+        body: JSON.stringify(body),
       })
       if (res.ok) return { status: 'sent' }
       const txt = await res.text().catch(() => '')
-      if (res.status === 401 && attempt === 0) continue
+      if (res.status === 401 && !refreshedToken) {
+        refreshedToken = true
+        forceRefreshNext = true
+        continue
+      }
+      const passiveKind: 'msg_id' | 'event_id' | undefined = typeof body.msg_id === 'string'
+        ? 'msg_id'
+        : typeof body.event_id === 'string'
+          ? 'event_id'
+          : undefined
+      const passiveId = passiveKind ? String(body[passiveKind]) : ''
+
+      // 40054005 去重报错：递增 msg_seq 重试，绝不误判为按钮无权限
+      if (passiveKind && passiveId && seqRetries < 2 && looksLikeMsgSeqDuplicate(res.status, txt)) {
+        seqRetries += 1
+        const curSeq = typeof body.msg_seq === 'number' && Number.isFinite(body.msg_seq) ? body.msg_seq : 1
+        body.msg_seq = this.bumpPassiveSeq(targetKey, passiveKind, passiveId, curSeq)
+        continue
+      }
+      // 被动凭证过期或达到回复次数上限：清除该凭证并改为无 msg_id 主动消息重发一次
+      if (passiveKind && passiveId && !droppedPassive && looksLikePassiveRefInvalid(res.status, txt)) {
+        droppedPassive = true
+        this.invalidatePassiveRef(targetKey, passiveKind, passiveId)
+        delete body.msg_id
+        delete body.event_id
+        delete body.msg_seq
+        continue
+      }
+
       const detail = scrub(txt.slice(0, 180), cfg, token)
       if (allowRichFallback && looksLikeRichPermissionDenied(res.status, txt)) {
         return { status: 'perm_fallback', detail }
@@ -917,6 +1049,6 @@ export class QqSource {
       }
       throw new Error(`发送 QQ 消息失败（HTTP ${res.status}）：${detail}`)
     }
-    throw new Error('发送 QQ 消息鉴权失败')
+    throw new Error('发送 QQ 消息重试耗尽')
   }
 }

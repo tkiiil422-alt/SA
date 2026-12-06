@@ -2429,4 +2429,145 @@ describe('director service, tools, high-risk confirmation & wechat bridge', () =
     ])
     director.close()
   })
+
+  it('reports accurate execution output/failure for approved high-risk commands, prevents duplicate execution, syncs web approval to QQ, attaches referenced pending buttons, and sends QQ working ack on slow turns', async () => {
+    const env = setup()
+    env.options.update('director', { ...env.options.get().director, debounceMs: 0, autoHeal: false })
+    env.options.update('qq', {
+      enabled: true,
+      mode: 'ws',
+      appId: '1020001',
+      appSecret: 'QQ_SEC',
+      sandbox: false,
+      allowedUsers: ['qq_u2'],
+      interactiveButtons: true,
+      markdownTemplateId: '',
+      keyboardTemplateId: '',
+    })
+
+    const qqSent: { to: string; text: string; replyTo?: string; keyboard?: unknown }[] = []
+    let execCount = 0
+    let nextExecResult = { code: 1, out: 'patch: hunk #1 FAILED at 42\nerror: file mismatch', timedOut: false }
+    let callIdx = 0
+
+    const hostOps = {
+      exec: async (_cmd: string) => {
+        execCount += 1
+        await new Promise(r => setTimeout(r, 25))
+        return nextExecResult
+      },
+      serviceControl: async () => ({ ok: true, out: 'restarted' }),
+      serviceStatus: async () => ({ code: 0, out: 'active (running)' }),
+      podmanAction: async () => ({ code: 0, out: '' }),
+      inspect: async () => ({}),
+      logs: async () => ({ code: 0, out: '' }),
+      files: async () => [],
+      readFile: async () => ({ ok: true, text: '', totalLines: 0, truncated: false }),
+      podmanPs: async () => ({ code: 0, out: '' }),
+      podmanImages: async () => ({ code: 0, out: '' }),
+      podmanLogs: async () => ({ code: 0, out: '' }),
+    } as any
+
+    const director = new DirectorService({
+      host: env.fake.host,
+      options: env.options,
+      ledger: env.ledger,
+      events: env.events,
+      store: env.store,
+      redact: env.redact,
+      hostOps,
+      qqWorkingAckMs: 40,
+      sendQq: async input => { qqSent.push(input) },
+      callTool: async () => {
+        callIdx += 1
+        if (callIdx === 1) {
+          // 模拟长耗时思考，触发 QQ 兜底回执
+          await new Promise(r => setTimeout(r, 90))
+          return { ok: true, status: 200, latencyMs: 90, text: '排查完成，未见异常。', toolCalls: [] }
+        }
+        return { ok: true, status: 200, latencyMs: 5, text: '提醒：待确认高危命令仍在排队，请批准 #ACTREF1。', toolCalls: [] }
+      },
+    })
+
+    // 1. 长耗时 QQ 对话自动发送受理回执，随后发送正式回复
+    director.handleQqInbound({ from: 'qq_u2', chatId: 'qq_u2', messageId: 'm_slow_1', text: '帮我查下日志' })
+    await director.drain()
+    expect(qqSent.some(m => m.text.includes('正在查询与整理回复'))).toBe(true)
+    expect(qqSent.some(m => m.text.includes('排查完成'))).toBe(true)
+
+    const qqSession = env.store.getOrCreateSession('qq', 'qq_u2')
+
+    // 2. 高危 host_exec 退出码非 0 时，decidePendingAction 必须返回 ok:false 并附带真实退出码与错误输出
+    const failAct = env.store.createPendingAction({
+      sessionId: qqSession.id,
+      toolName: 'host_exec',
+      args: { command: 'patch -p1 < fix.diff' },
+      summary: '在宿主机执行补丁命令',
+    })
+    const [r1, r2] = await Promise.all([
+      director.decidePendingAction(failAct.id, 'approve', { source: 'web', notifyChannel: true }),
+      director.decidePendingAction(failAct.id, 'approve', { source: 'web', notifyChannel: true }),
+    ])
+    // 并发双击仅执行一次
+    expect(execCount).toBe(1)
+    expect(r1.ok).toBe(false)
+    expect(r1.message).toContain('执行失败')
+    expect(r1.message).toContain('退出码：1')
+    expect(r1.message).toContain('hunk #1 FAILED')
+    expect(r2.ok).toBe(false)
+    expect(r2.message).toMatch(/正在执行中|已批准执行过/)
+
+    // 3. 控制台批准成功时返回准确输出、写入会话历史并异步回传 QQ
+    nextExecResult = { code: 0, out: 'Removed /etc/systemd/user/timers.target.wants/projects-auto-sync.timer.\nunit disabled ok', timedOut: false }
+    const okAct = env.store.createPendingAction({
+      sessionId: qqSession.id,
+      toolName: 'host_exec',
+      args: { command: 'systemctl --user disable --now projects-auto-sync.timer' },
+      summary: '停用自动同步定时器',
+    })
+    const beforeQq = qqSent.length
+    const rOk = await director.decidePendingAction(okAct.id, 'approve', { source: 'web', notifyChannel: true })
+    await new Promise(r => setTimeout(r, 40))
+    expect(rOk.ok).toBe(true)
+    expect(rOk.message).toContain('已执行')
+    expect(rOk.message).toContain('退出码：0')
+    expect(rOk.message).toContain('unit disabled ok')
+    const sessDetail = director.getSessionDetail(qqSession.id)!
+    expect(sessDetail.messages.some(m => m.role === 'event' && m.content.includes(`控制台批准执行 #${okAct.id}`) && m.content.includes('unit disabled ok'))).toBe(true)
+    expect(qqSent.slice(beforeQq).some(m => m.text.includes('unit disabled ok'))).toBe(true)
+
+    // 4. 回复中点名引用未决旧短码 #ID 时，QQ 仍自动附带一键批准/拒绝按钮
+    const refAct = env.store.createPendingAction({
+      sessionId: qqSession.id,
+      toolName: 'host_exec',
+      args: { command: 'echo ok' },
+      summary: '测试旧短码按钮附带',
+    })
+    const refDirector = new DirectorService({
+      host: env.fake.host,
+      options: env.options,
+      ledger: env.ledger,
+      events: env.events,
+      store: env.store,
+      redact: env.redact,
+      qqWorkingAckMs: 0,
+      sendQq: async input => { qqSent.push(input) },
+      callTool: async () => ({
+        ok: true,
+        status: 200,
+        latencyMs: 5,
+        text: `此前发起的操作 #${refAct.id} 尚未确认，可直接点按钮批准。`,
+        toolCalls: [],
+      }),
+    })
+    const beforeRef = qqSent.length
+    refDirector.handleQqInbound({ from: 'qq_u2', chatId: 'qq_u2', messageId: 'm_ref_1', text: '刚刚那个确认呢' })
+    await refDirector.drain()
+    const refMsg = qqSent.slice(beforeRef).find(m => m.keyboard !== undefined)
+    expect(refMsg).toBeDefined()
+    expect(refMsg?.text).toContain(`#${refAct.id}`)
+
+    refDirector.close()
+    director.close()
+  })
 })

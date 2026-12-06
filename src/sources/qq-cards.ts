@@ -334,64 +334,123 @@ export function extractQqChoiceButtons(replyText: string): { label: string; text
   if (!text) return []
 
   const allLines = text.split(/\r?\n/)
-  const tailLines = allLines.slice(-8).join('\n')
-  const tailHasQuestion = /(?:请回复|请选择|请拍板|请确认下一步|请决定|选哪|怎么处理|确认下|走哪|哪条|哪个方案|哪种方案|选定后|倾向|打算怎么|需要我怎么|是否需要[^。\n]*[？?]|[？?]\s*$)/.test(tailLines)
+  const tailLines = allLines.slice(-10).join('\n')
+  const tailHasQuestion = /(?:请回复|请选择|请拍板|请确认下一步|请决定|选一个|你可以选|选哪|怎么处理|确认下|走哪|哪条|哪个方案|哪种方案|选定后|倾向|打算怎么|需要我怎么|需要我.{1,36}吗[？?]|要不要.{1,36}[？?]|是否(?:需要|现在|直接).{1,36}[？?]|[？?]\s*$)/.test(tailLines)
   // 定时巡检报告或明确说明"无需回复/干预"的状态汇报，若末尾没有真实二选一提问，绝不强行生成交互按钮
-  if (/无需.{0,8}(?:回复|确认|干预|操作|处理)|(?:无需|不必|不用)你(?:确认|回复|拍板)/.test(tailLines) && !tailHasQuestion) {
+  if (/无需.{0,8}(?:回复|确认|干预|操作|处理)|(?:无需|不必|不用)你?(?:确认|回复|拍板)/.test(tailLines) && !tailHasQuestion) {
     return []
   }
   if (/^[\[【]?定时巡检/.test(text) && !tailHasQuestion) {
     return []
   }
 
-  // 1. 优先识别末尾提示行里的「动作A」「动作B」并列候选（支持同行“或/还是”分隔，也支持独立换行排列的选项行）
-  const tailHasChoiceHint = /(?:(?:请|可|直接)?(?:回复|选择|发送|点选)|请决定|选哪|请拍板|请确认下一步|确认下|走哪|哪条|哪个方案|哪种方案|选定后|倾向|打算怎么|需要我怎么)/.test(tailLines)
+  const isNoReplyLine = (line: string): boolean =>
+    /(?:无需|不用|不必|不需要).{0,6}(?:你|您)?(?:回复|确认|干预|操作|拍板)/.test(line)
+
+  const toChoiceItems = (rawItems: string[]): { label: string; text: string }[] => {
+    const out: string[] = []
+    for (const raw of rawItems) {
+      const item = raw.trim()
+      if (!item || item.startsWith('/')) continue
+      if (!out.includes(item)) out.push(item)
+    }
+    if (out.length === 1 && /\s*[/｜|]\s*/.test(out[0]!)) {
+      const split = out[0]!.split(/\s*[/｜|]\s*/).map(s => s.trim()).filter(s => s && !s.startsWith('/'))
+      if (split.length >= 2 && split.length <= 4) {
+        return split.map(q => ({ label: q.length <= 16 ? q : `${q.slice(0, 15)}…`, text: q }))
+      }
+    }
+    if (out.length < 2 || out.length > 4) return []
+    return out.map(q => ({
+      label: q.length <= 16 ? q : `${q.slice(0, 15)}…`,
+      text: q,
+    }))
+  }
+
+  const tailHasChoiceHint = /(?:(?:请|可|直接)?(?:回复|选择|发送|点选)|请决定|选一个|你可以选|选哪|请拍板|请确认下一步|确认下|走哪|哪条|哪个方案|哪种方案|选定后|倾向|打算怎么|需要我怎么|需要我.{1,40}吗[？?]|要不要.{1,40}[？?]|是否(?:需要|现在|直接).{1,40}[？?])/.test(tailLines)
+
+  // 1A. 优先识别末尾连续的独立选项行（支持单行多引号「A」「B」，也支持每行一条的列表项 • 「A」\n• 「B」），
+  //     避免把正文叙述句里的引号误抓成选项。
+  if (tailHasQuestion || tailHasChoiceHint) {
+    const nonEmpty = allLines.map(l => l.trim()).filter(Boolean)
+    const blockLines: string[][] = []
+    for (let i = nonEmpty.length - 1; i >= Math.max(0, nonEmpty.length - 6); i -= 1) {
+      const line = nonEmpty[i]!
+      if (isNoReplyLine(line)) break
+      const matches = [...line.matchAll(/[「『]([^「『」』\n]{1,48})[」』]/g)].map(m => m[1]!.trim())
+      if (matches.length === 0) break
+      const stripped = line
+        .replace(/^(?:[-•*·]\s*|(?:[1-4A-D][)）\.、]|[①②③④])\s*)/, '')
+        .replace(/[「『][^「『」』\n]{1,48}[」』]/g, '')
+        .replace(/(?:或者|还是|或|与|和)/g, '')
+        .replace(/[\s、,，。;；/｜|·•\-–—*`]+/g, '')
+      if (stripped.length > 0) break
+      blockLines.unshift(matches)
+    }
+    const blockChoices = toChoiceItems(blockLines.flat())
+    if (blockChoices.length >= 2) return blockChoices
+  }
+
+  // 1B. 识别末尾提示行内嵌的「动作A」「动作B」并列候选（如 `请回复「批准继续」或「先暂停」。`）
   if (tailHasChoiceHint) {
     const quoted: string[] = []
-    for (const line of allLines.slice(-6)) {
-      if (/无需|不用|不必|不需要/.test(line)) continue
-      const matches = [...line.matchAll(/[「『]([^「『」』\n]{1,28})[」』]/g)].map(m => m[1]!.trim())
-      const lineHasHint = /(?:(?:请|可|直接)?(?:回复|选择|发送|点选)|请决定|选哪|还是|或者|是否|确认下|走哪|哪条|哪个方案|哪种方案|选定后)/.test(line)
-      if (!lineHasHint && matches.length < 2) continue
+    for (const line of allLines.slice(-8)) {
+      if (isNoReplyLine(line)) continue
+      const matches = [...line.matchAll(/[「『]([^「『」』\n]{1,48})[」』]/g)].map(m => m[1]!.trim())
+      if (matches.length === 0) continue
+      const lineHasHint = /(?:(?:请|可|直接)?(?:回复|选择|发送|点选)|请决定|选一个|选哪|还是|或者|或|是否|确认下|走哪|哪条|哪个方案|哪种方案|选定后)/.test(line)
+      const isBulletOption = /^\s*(?:[-•*·]|[1-4A-D][)）\.、]|[①②③④])\s*[「『]/.test(line)
+      if (!lineHasHint && !isBulletOption && matches.length < 2) continue
       for (const m of matches) {
         if (!m || m.startsWith('/')) continue
         if (!quoted.includes(m)) quoted.push(m)
       }
     }
-    if (quoted.length >= 2 && quoted.length <= 4) {
-      return quoted.map(q => ({
-        label: q.length <= 14 ? q : `${q.slice(0, 13)}…`,
-        text: q,
-      }))
-    }
+    const inlineChoices = toChoiceItems(quoted)
+    if (inlineChoices.length >= 2) return inlineChoices
   }
 
-  // 2. 识别列表形选项（仅当末尾 10 行附近出现明确选择引导词时触发，避免把长巡检清单误变成按钮）
+  // 2. 识别列表形选项（仅当末尾 12 行附近出现明确选择引导词时触发，避免把长巡检清单误变成按钮）
   const promptWindow = allLines.slice(-12).join('\n')
-  const hasPromptAsk = /(?:请选择|选哪[一两]?个|以下.{0,6}方案|推荐.{0,6}方案|怎么处理|哪种方式|请确认下一步|你希望|请拍板)/.test(promptWindow)
-  if (!hasPromptAsk) return []
-
-  const candidates: { label: string; text: string }[] = []
-  const seen = new Set<string>()
-  for (const rawLine of allLines.slice(-12)) {
-    const line = rawLine.trim().replace(/\*\*/g, '')
-    const m = /^(?:[-•*]\s*)?(?:(?:方案|选项)\s*([A-D1-4])|([A-D])[)）\.、]|([1-4])[)）\.、]|[①②③④])\s*[：:.\-–—]?\s*(.+)$/.exec(line)
-    if (!m) continue
-    const idxMap: Record<string, string> = { '①': '1', '②': '2', '③': '3', '④': '4' }
-    const key = m[1] || m[2] || m[3] || idxMap[line[0] ?? ''] || ''
-    const body = (m[4] || '').split(/[（(：:—\-|｜]/)[0]!.trim()
-    if (!body || body.length > 24) continue
-    if (/^(?:已完成|已修复|已发送|已跳过|正常|无异常|检查完毕|已清理)/.test(body)) continue
-    const prefix = /^[A-D]$/.test(key) ? `方案${key}` : `选项${key}`
-    const label = body.length <= 10 ? `${prefix}：${body}` : `${prefix} · ${body.slice(0, 8)}`
-    const sendText = `${prefix}（${body}）`
-    if (seen.has(prefix)) continue
-    seen.add(prefix)
-    candidates.push({ label, text: sendText })
-    if (candidates.length >= 4) break
+  const hasPromptAsk = /(?:请选择|选一个|你可以选|选哪[一两]?个|以下.{0,6}方案|推荐.{0,6}方案|怎么处理|哪种方式|请确认下一步|你希望|请拍板|走哪)/.test(promptWindow)
+  if (hasPromptAsk) {
+    const candidates: { label: string; text: string }[] = []
+    const seen = new Set<string>()
+    for (const rawLine of allLines.slice(-12)) {
+      const line = rawLine.trim().replace(/\*\*/g, '')
+      const m = /^(?:[-•*]\s*)?(?:(?:方案|选项)\s*([A-D1-4])|([A-D])[)）\.、]|([1-4])[)）\.、]|[①②③④])\s*[：:.\-–—]?\s*(.+)$/.exec(line)
+      if (!m) continue
+      const idxMap: Record<string, string> = { '①': '1', '②': '2', '③': '3', '④': '4' }
+      const key = m[1] || m[2] || m[3] || idxMap[line[0] ?? ''] || ''
+      const body = (m[4] || '').split(/[（(：:—\-|｜]/)[0]!.trim()
+      if (!body || body.length > 28) continue
+      if (/^(?:已完成|已修复|已发送|已跳过|正常|无异常|检查完毕|已清理)/.test(body)) continue
+      const prefix = /^[A-D]$/.test(key) ? `方案${key}` : `选项${key}`
+      const label = body.length <= 10 ? `${prefix}：${body}` : `${prefix} · ${body.slice(0, 8)}`
+      const sendText = `${prefix}（${body}）`
+      if (seen.has(prefix)) continue
+      seen.add(prefix)
+      candidates.push({ label, text: sendText })
+      if (candidates.length >= 4) break
+    }
+    if (candidates.length >= 2) return candidates
   }
 
-  return candidates.length >= 2 ? candidates : []
+  // 3. 兜底识别末尾明确的是/否确认问句（如「需要我直接帮你执行吗？」），排除开放式疑问词与高危确认短码提示
+  const lastNonEmpty = [...allLines].reverse().map(l => l.trim()).find(Boolean) ?? ''
+  if (
+    lastNonEmpty
+    && !/#[A-Z0-9]{4,8}\b/.test(tailLines)
+    && !/[哪什么怎么如何多少几谁]/.test(lastNonEmpty)
+    && /(?:需要我|要我|要不要我?|是否需要我?|是否现在|可以现在|现在就帮你|直接帮你).{2,42}(?:吗|可以吗|行吗|好吗)[？?]$/.test(lastNonEmpty)
+  ) {
+    return [
+      { label: '✅ 好的，执行', text: '好的，请执行' },
+      { label: '⏸️ 暂不需要', text: '暂不需要' },
+    ]
+  }
+
+  return []
 }
 
 /** 1. 高危操作二次确认消息（直接点按钮批准/拒绝）。 */

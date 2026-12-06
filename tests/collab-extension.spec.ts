@@ -8,7 +8,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import register, {
-  childArgs, childEnv, createCollabTool, readConfig, takeCalls, toolDescription,
+  childArgs, childEnv, createCollabTool, readConfig, systemPrompt, takeCalls, toolDescription, toolPromptGuidelines, toolPromptSnippet,
   type CollabConfig, type CollabRole, type SubagentParams, type ToolDefinition, type ToolResult,
 } from '../deploy/pi-ext/collab.ts'
 
@@ -71,7 +71,7 @@ describe('collab extension helpers', () => {
       roles: [{ id: 'a', name: 'A', access: 'read', model: 'm' }, { id: 'b', name: 'B', access: 'root', model: 'm' }, { id: 3 }],
       maxConcurrent: 99, maxCalls: 0,
     }))
-    expect(readConfig(dir)).toMatchObject({ mainModel: '', maxConcurrent: 8, maxCalls: 20, secretNames: [], roles: [{ id: 'a', description: '', prompt: '' }] })
+    expect(readConfig(dir)).toMatchObject({ mainModel: '', maxConcurrent: 8, maxCalls: 0, secretNames: [], roles: [{ id: 'a', description: '', prompt: '' }] })
     expect(readConfig(dir)?.roles).toHaveLength(1)
     rmSync(join(dir, 'collab.json'))
     expect(readConfig(dir)).toBeUndefined()
@@ -103,16 +103,50 @@ describe('collab extension helpers', () => {
   })
 
   it('describes every role and the limits to the main worker', () => {
-    const text = toolDescription(config({ maxCalls: 7, maxConcurrent: 3 }))
+    const cfg = config({ maxCalls: 7, maxConcurrent: 3 })
+    const text = toolDescription(cfg)
     for (const id of ['scout', 'reviewer', 'advisor', 'helper']) expect(text).toContain(`- ${id}（`)
+    expect(text).toContain('当前主模型：main')
+    expect(text).toContain('模型：scout-model')
     expect(text).toContain('最多调用 7 次')
     expect(text).toContain('同时最多跑 3 个')
   })
 
-  it('counts calls per ticket across calls', () => {
+  it('exposes Pi 1.7+ promptSnippet and promptGuidelines adapted to enabled roles', () => {
+    const full = createCollabTool(config({ roles: [...config().roles, role('planner', 'read')] }))
+    expect(full.promptSnippet).toContain('scout(')
+    expect(full.promptSnippet).toContain('planner(')
+    expect(full.promptGuidelines?.some(rule => rule.includes('scout'))).toBe(true)
+    expect(full.promptGuidelines?.some(rule => rule.includes('planner') && rule.includes('advisor'))).toBe(true)
+    expect(full.promptGuidelines?.some(rule => rule.includes('helper'))).toBe(true)
+    expect(full.promptGuidelines?.some(rule => rule.includes('reviewer'))).toBe(true)
+
+    const custom = createCollabTool(config({ roles: [role('custom', 'read')] }))
+    expect(toolPromptSnippet(config({ roles: [role('custom', 'read')] }))).toContain('custom(custom)')
+    expect(custom.promptGuidelines).toHaveLength(2)
+    expect(custom.promptGuidelines?.[0]).toContain('subagent')
+
+    const empty = createCollabTool(config({ roles: [] }))
+    expect(empty.promptSnippet).toBeTruthy()
+    expect(toolPromptGuidelines(config({ roles: [] }))).toEqual([])
+    expect(empty.promptGuidelines).toBeUndefined()
+  })
+
+  it('guides file/shell roles to use session tools on the container cwd instead of an external sandbox', () => {
+    const helperPrompt = systemPrompt(role('helper', 'write'), '/workspace')
+    expect(helperPrompt).toContain('/workspace')
+    expect(helperPrompt).toContain('read、grep、find、ls、bash、edit、write')
+    expect(helperPrompt).toContain('/working_dir')
+    const askPrompt = systemPrompt(role('advisor', 'ask'), '/workspace')
+    expect(askPrompt).not.toContain('/working_dir')
+  })
+
+  it('counts calls per ticket across calls, allowing unlimited calls when max is 0', () => {
     expect(takeCalls(dir, 2, 3)).toEqual({ ok: true, used: 2 })
     expect(takeCalls(dir, 2, 3)).toEqual({ ok: false, used: 2 })
     expect(takeCalls(dir, 1, 3)).toEqual({ ok: true, used: 3 })
+    expect(takeCalls(dir, 5, 0)).toEqual({ ok: true, used: 8 })
+    expect(toolDescription(config({ maxCalls: 0 }))).toContain('调用次数不限')
   })
 })
 

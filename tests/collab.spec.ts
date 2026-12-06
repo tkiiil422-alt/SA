@@ -3,7 +3,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { describe, expect, it } from 'vitest'
 import { OptionsSchema, defaultOptions } from '../src/admin/options.ts'
 import { ActivityLog, delegationSummary } from '../src/executor/activity.ts'
-import { CollabChoices, collabFile, defaultCollabRoles, splitAgentToken, type CollabRoleDefaults, type CollabSettings } from '../src/executor/collab.ts'
+import { CollabChoices, collabFile, collabSystemPrompt, defaultCollabRoles, splitAgentToken, type CollabRoleDefaults, type CollabSettings } from '../src/executor/collab.ts'
 import { Ledger } from '../src/ledger/ledger.ts'
 
 const role = (id: string, over: Partial<CollabRoleDefaults> = {}): CollabRoleDefaults => ({
@@ -15,7 +15,7 @@ describe('collaboration roles', () => {
     const roles = defaultCollabRoles()
     expect(roles.map(r => r.id)).toEqual(['scout', 'planner', 'reviewer', 'advisor', 'helper'])
     expect(Object.fromEntries(roles.map(r => [r.id, r.access]))).toEqual({ scout: 'read', planner: 'read', reviewer: 'shell', advisor: 'ask', helper: 'write' })
-    expect(OptionsSchema.parse(defaultOptions({})).collab).toMatchObject({ enabled: true, maxConcurrent: 2, maxCalls: 20 })
+    expect(OptionsSchema.parse(defaultOptions({})).collab).toMatchObject({ enabled: true, maxConcurrent: 2, maxCalls: 0 })
   })
 
   it('refuses duplicate role ids and out-of-range limits', () => {
@@ -42,6 +42,29 @@ describe('collaboration roles', () => {
       ['reviewer', 'sa-main/m1', 'shell'],
       ['advisor', 'sa-main/m1', 'ask'],
     ])
+  })
+
+  it('builds a collaboration system prompt addendum with role models and omits it when no role is enabled', () => {
+    const settings: CollabSettings = {
+      enabled: true, maxConcurrent: 2, maxCalls: 12,
+      roles: defaultCollabRoles().map(r => r.id === 'scout'
+        ? { ...r, model: { provider: 'g3', model: 'fast' } }
+        : r.id === 'reviewer' ? { ...r, model: { provider: 'g3', model: 'strong' } } : r),
+    }
+    const table = collabFile(settings, () => true, { provider: 'g3', model: 'main' }, [])
+    const prompt = collabSystemPrompt(table)
+    expect(prompt).toBeDefined()
+    expect(prompt).toContain('## 多模型协作（`subagent` 工具）')
+    expect(prompt).toContain('当前主模型：main')
+    expect(prompt).toContain('最多调用 12 次')
+    expect(prompt).toContain('模型：fast')
+    expect(prompt).toContain('模型：strong')
+    expect(prompt).toContain('同主模型')
+    expect(prompt).toContain('先派 `reviewer`')
+    const unlimited = collabSystemPrompt({ ...table, maxCalls: 0 })
+    expect(unlimited).toContain('调用次数不限')
+    expect(unlimited).not.toContain('最多调用')
+    expect(collabSystemPrompt({ ...table, roles: [] })).toBeUndefined()
   })
 
   it('splits a sub-agent token into the ticket token and its role', () => {

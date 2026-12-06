@@ -186,7 +186,7 @@ describe('defaultOptions', () => {
         maxActiveBooks: 1,
         extraBanned: [],
       },
-      collab: { enabled: true, maxConcurrent: 2, maxCalls: 20, roles: defaultCollabRoles() },
+      collab: { enabled: true, maxConcurrent: 2, maxCalls: 0, roles: defaultCollabRoles() },
       goal: { maxRounds: 8, maxUsd: 3, maxHours: 6, commandTimeoutSec: 600, judge: null },
       web: { enabled: true, backends: ['exa', 'gemini', 'claude'], exaKey: '', claudeModel: null, geminiModel: null, maxSearches: 40, maxFetches: 100 },
       ssh: { allTickets: true, connections: [] },

@@ -572,7 +572,7 @@ function CollabForm({ f, set }: FormProps) {
       <Check label="启用协作" hint="关掉后，之后启动的任务不再能叫子代理" v={f.enabled} set={v => set({ enabled: v })} />
       <div className="cols">
         <Num label="同时最多跑几个子代理" hint="1–4，容器只有 1 核时建议 2" step={1} min={1} max={4} v={f.maxConcurrent} set={v => set({ maxConcurrent: v })} />
-        <Num label="每张任务最多调用几次" hint="1–200，按子代理的次数算" step={1} min={1} max={200} v={f.maxCalls} set={v => set({ maxCalls: v })} />
+        <Num label="每张任务最多调用几次" hint="0 表示不限（推荐）；填 1–200 则按子代理次数设上限" step={1} min={0} max={200} v={f.maxCalls} set={v => set({ maxCalls: v })} />
       </div>
     </Group>
     <Group title="角色" hint="主 AI 按说明决定叫谁。模型选“跟随任务自己的模型”时，用这张任务正在用的模型。">

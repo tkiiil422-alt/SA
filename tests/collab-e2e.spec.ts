@@ -64,7 +64,7 @@ function apiFor(runtime: Runtime) {
   }
 }
 
-interface LaunchEnv { token: string; mcp: string; gateway: string; dir: string; image: string }
+interface LaunchEnv { token: string; mcp: string; gateway: string; dir: string; image: string; args?: string[] }
 const launches = (file: string): LaunchEnv[] =>
   existsSync(file) ? readFileSync(file, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line) as LaunchEnv) : []
 async function waitFor<T>(read: () => T | undefined, ms = 10_000): Promise<T> {
@@ -108,7 +108,7 @@ describe('collaboration through the runtime', () => {
     // Settings: on by default with five roles; a role on a missing model is refused field by field.
     const current = await api('/settings/collab')
     expect(current.status).toBe(200)
-    expect(current.json).toMatchObject({ enabled: true, maxConcurrent: 2, maxCalls: 20 })
+    expect(current.json).toMatchObject({ enabled: true, maxConcurrent: 2, maxCalls: 0 })
     const roles: { id: string }[] = current.json.roles
     expect(roles.map(role => role.id)).toEqual(['scout', 'planner', 'reviewer', 'advisor', 'helper'])
     const withScout = (model: { provider: string; model: string }) => roles.map((role, index) => index === 0 ? { ...role, model } : role)
@@ -131,6 +131,9 @@ describe('collaboration through the runtime', () => {
       scout: 'sa-default/glm-5.3-flash', planner: 'sa-default/deepseek-v4.1-flash', reviewer: 'sa-default/deepseek-v4.1-flash',
       advisor: 'sa-default/deepseek-v4.1-flash', helper: 'sa-default/deepseek-v4.1-flash',
     })
+    const promptIndex = (launch.args ?? []).findIndex((arg, i, arr) => arg === '--append-system-prompt' && (arr[i + 1] ?? '').includes('## 多模型协作'))
+    expect(promptIndex).toBeGreaterThanOrEqual(0)
+    expect(launch.args?.[promptIndex + 1]).toContain('模型：glm-5.3-flash')
 
     // Gateway: the suffixed token works on the same ticket, with its own upstream session, and is booked per role.
     const chat = async (token: string, model: string): Promise<number> => {
@@ -174,10 +177,11 @@ describe('collaboration through the runtime', () => {
     const off = await api('/tickets', { method: 'POST', body: { text: '再写个 world.py', collab: false } })
     expect(off.status, off.text).toBe(200)
     const offId: string = off.json.ticketId
-    await waitFor(() => launches(envLog).find(item => item.dir.endsWith(offId)))
+    const offLaunch = await waitFor(() => launches(envLog).find(item => item.dir.endsWith(offId)))
     const offDir = join(runtime.stateDir, 'pi-config', offId)
     expect(existsSync(join(offDir, 'models.json'))).toBe(true)
     expect(existsSync(join(offDir, 'collab.json'))).toBe(false)
     expect(existsSync(join(offDir, 'extensions', 'sa-collab'))).toBe(false)
+    expect((offLaunch.args ?? []).some(arg => arg.includes('## 多模型协作'))).toBe(false)
   }, 40_000)
 })

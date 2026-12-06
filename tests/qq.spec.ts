@@ -138,6 +138,52 @@ describe('QQ formatter, choice extraction and action codec', () => {
       { label: '方案B：全仓脚本同步', text: '方案B：全仓脚本同步' },
       { label: '只先同步PX', text: '只先同步PX' },
     ])
+
+    // 实测总控回复形态 1：独立换行列表项（• 「...」）+ 超 28 字选项 + 「你可以选一个：」
+    const bulletChoices = [
+      '【建议操作】',
+      '需要我直接补齐吗？你可以选一个：',
+      '• 「写入 AGENTS.md + 项目记忆并推送 GitHub」',
+      '• 「只写入 AGENTS.md（暂不推远端）」',
+      '• 「只存进项目长期记忆，仓库看 DEPLOY-GUIDE.md 就够了」',
+    ].join('\n')
+    expect(extractQqChoiceButtons(bulletChoices).map(c => c.text)).toEqual([
+      '写入 AGENTS.md + 项目记忆并推送 GitHub',
+      '只写入 AGENTS.md（暂不推远端）',
+      '只存进项目长期记忆，仓库看 DEPLOY-GUIDE.md 就够了',
+    ])
+
+    // 实测总控回复形态 2：「需要我...吗？」且选项里含「不用改」不得被误过滤
+    const needMeChoices = [
+      '需要我直接帮你把现有节点改掉吗？',
+      '「把 oracle-arm-1 设为基准机」「保持主服做基准，不用改」',
+    ].join('\n')
+    expect(extractQqChoiceButtons(needMeChoices).map(c => c.text)).toEqual([
+      '把 oracle-arm-1 设为基准机',
+      '保持主服做基准，不用改',
+    ])
+
+    // 实测总控回复形态 3：正文带叙述性引号 + 末尾独立选项行（不得把正文引号混入选项）
+    const narrativePlusChoices = [
+      '【后续衔接】',
+      '目前自动续接只配了「验收通过 → 合并 main → 平滑上线生产」，未包含自动推 GitHub。需要我在上线验通后顺手把这版修复也推上去吗？',
+      '',
+      '「上线验通后自动推 GitHub」「先不推，等我确认」',
+    ].join('\n')
+    expect(extractQqChoiceButtons(narrativePlusChoices).map(c => c.text)).toEqual([
+      '上线验通后自动推 GitHub',
+      '先不推，等我确认',
+    ])
+
+    // 实测总控回复形态 4：明确是非确认问句自动生成「执行/暂不」按钮
+    const yesNoAsk = '已核查完毕，配置路径正确。需要我直接帮你应用并重启服务吗？'
+    expect(extractQqChoiceButtons(yesNoAsk)).toEqual([
+      { label: '✅ 好的，执行', text: '好的，请执行' },
+      { label: '⏸️ 暂不需要', text: '暂不需要' },
+    ])
+
+    // 开放式提问不应误生成是非按钮
+    expect(extractQqChoiceButtons('请告诉我你需要我先排查哪一个节点？')).toEqual([])
   })
 
   it('builds pending action & novel edit payloads with clickable keyboard buttons', () => {
@@ -424,6 +470,134 @@ describe('QqSource webhook, websocket, rich fallback and credential redaction', 
     // test() 错误时也严格脱敏
     const testOk = await qq.test()
     expect(testOk.ok).toBe(true)
+    qq.stop()
+  })
+
+  it('retries 40054005 duplicate msg_seq without banning buttons, preserves buttons on markdown payload error, and forwards attachment-only messages', async () => {
+    const cfg: QqConfig = {
+      enabled: true,
+      mode: 'ws',
+      appId: '102000099',
+      appSecret: 'SECRET_QQ_999',
+      sandbox: false,
+      apiBase: '',
+      allowedUsers: ['u_test'],
+      groupMode: 'mention',
+      routingMode: 'director',
+      interactiveButtons: true,
+      markdownTemplateId: '',
+      keyboardTemplateId: '',
+    }
+    const inbound: QqInboundMessage[] = []
+    const posts: { url: string; body: any }[] = []
+    let dupRemaining = 1
+
+    const fakeFetch: typeof fetch = (async (input: string | URL, init?: RequestInit) => {
+      const url = String(input)
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined
+      if (url.includes('getAppAccessToken')) {
+        return new Response(JSON.stringify({ access_token: 'TOK_TEST', expires_in: 7200 }), { status: 200 })
+      }
+      if (url.endsWith('/gateway')) {
+        return new Response(JSON.stringify({ url: 'wss://mock.qq.test/ws' }), { status: 200 })
+      }
+      if (url.includes('/v2/users/')) {
+        posts.push({ url, body })
+        if (dupRemaining > 0 && body?.msg_type === 2) {
+          dupRemaining -= 1
+          return new Response(JSON.stringify({ code: 40054005, err_code: 40054005, message: '消息被去重，请检查请求msgseq' }), { status: 400 })
+        }
+        if (body?.msg_type === 2 && typeof body?.markdown?.content === 'string' && body.markdown.content.includes('https://')) {
+          return new Response(JSON.stringify({ code: 40010001, message: 'markdown url invalid domain' }), { status: 400 })
+        }
+        return new Response(JSON.stringify({ id: 'ok_msg' }), { status: 200 })
+      }
+      return new Response('{}', { status: 200 })
+    }) as typeof fetch
+
+    const wsHandlers = new Map<string, ((ev: any) => void)[]>()
+    const fakeWs: QqWsLike = {
+      readyState: 1,
+      send() {},
+      close() {},
+      addEventListener(type, fn) {
+        const list = wsHandlers.get(type) ?? []
+        list.push(fn)
+        wsHandlers.set(type, list)
+      },
+    }
+    const emitWs = (pkt: unknown) => {
+      for (const fn of wsHandlers.get('message') ?? []) fn({ data: JSON.stringify(pkt) })
+    }
+
+    const qq = new QqSource({
+      config: () => cfg,
+      fetch: fakeFetch,
+      wsFactory: () => fakeWs,
+      onMessage: m => inbound.push(m),
+    })
+
+    await qq.start()
+    emitWs({ op: 0, s: 1, t: 'READY', d: { session_id: 's_dup' } })
+
+    // 1. 仅附件无正文消息不再静默丢弃
+    emitWs({
+      op: 0,
+      s: 2,
+      t: 'C2C_MESSAGE_CREATE',
+      d: {
+        id: 'm_att_1',
+        content: '',
+        attachments: [{ filename: 'error.log', content_type: 'text/plain', size: 4096 }],
+        author: { user_openid: 'u_test' },
+      },
+    })
+    expect(inbound).toHaveLength(1)
+    expect(inbound[0]?.text).toContain('error.log')
+
+    // 2. 40054005 去重报错自动递增 msg_seq 重试成功，绝不触发 10 分钟按钮禁用
+    const choicePayload = buildQqChoicePayload('请回复「继续」或「暂停」', [
+      { label: '继续', text: '继续' },
+      { label: '暂停', text: '暂停' },
+    ])
+    await qq.send({ to: 'u_test', chatType: 'c2c', replyTo: 'm_att_1', ...choicePayload })
+    expect(posts).toHaveLength(2)
+    expect(posts[0]?.body.msg_seq).toBe(1)
+    expect(posts[1]?.body.msg_seq).toBe(2)
+    expect(posts[1]?.body.msg_type).toBe(2)
+    expect(posts[1]?.body.keyboard).toBeDefined()
+    expect(qq.status().richDisabled).toBeUndefined()
+
+    // 3. 正文含未加白 URL 导致 Markdown 400 时，重试自动中和 URL 并保留按钮下发成功
+    const beforeMd = posts.length
+    await qq.send({
+      to: 'u_test',
+      chatType: 'c2c',
+      text: '详情见 https://example.test/x ，请点击按钮确认',
+      keyboard: choicePayload.keyboard,
+    })
+    const mdPosts = posts.slice(beforeMd)
+    expect(mdPosts).toHaveLength(2)
+    expect(mdPosts[1]?.body.msg_type).toBe(2)
+    expect(mdPosts[1]?.body.keyboard).toBeDefined()
+    expect(String(mdPosts[1]?.body.markdown?.content)).not.toContain('https://')
+    expect(qq.status().richDisabled).toBeUndefined()
+
+    // 4. 分段富文本最后一段只发最后一段内容，不重复拼接首段
+    const beforeSplit = posts.length
+    const longText = `${'首段唯一标记AAAA '.repeat(120)}\n\n${'尾段唯一标记ZZZZ '.repeat(30)}`
+    await qq.send({
+      to: 'u_test',
+      chatType: 'c2c',
+      text: longText,
+      keyboard: choicePayload.keyboard,
+    })
+    const splitPosts = posts.slice(beforeSplit)
+    expect(splitPosts.length).toBeGreaterThanOrEqual(2)
+    const lastRichContent = String(splitPosts.at(-1)?.body?.markdown?.content ?? '')
+    expect(lastRichContent).toContain('尾段唯一标记ZZZZ')
+    expect(lastRichContent).not.toContain('首段唯一标记AAAA')
+
     qq.stop()
   })
 })

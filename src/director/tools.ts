@@ -984,13 +984,17 @@ export class DirectorToolExecutor {
           )
           if (gated) return gated
           const r = await this.deps.hostOps.exec(command, { ...(cwd ? { cwd } : {}), timeoutSec })
+          const execOk = r.code === 0 && !r.timedOut
           this.deps.onAudit?.({
             kind: 'director.host_exec',
-            level: r.code === 0 ? 'info' : 'warn',
+            level: execOk ? 'info' : 'warn',
             text: `总控执行宿主机命令（退出码 ${r.code}）：${command.slice(0, 80)}`,
             data: { code: r.code, timedOut: Boolean(r.timedOut), sessionId: ctx.session.id },
           })
-          return out(wrapUntrusted('host:exec', `退出码：${r.code}${r.timedOut ? '（已超时中止）' : ''}\n${r.out || '（无输出）'}`))
+          return out(
+            wrapUntrusted('host:exec', `退出码：${r.code}${r.timedOut ? '（已超时中止）' : ''}\n${r.out || '（无输出）'}`),
+            { ok: execOk },
+          )
         }
 
         case 'service_control': {
@@ -1009,7 +1013,7 @@ export class DirectorToolExecutor {
             text: `总控操作宿主机服务 ${unit} (${op})：${r.ok ? '成功' : '失败'}`,
             data: { unit, op, scope, ok: r.ok, sessionId: ctx.session.id },
           })
-          return out(r)
+          return out(r, { ok: Boolean(r.ok) })
         }
 
         case 'podman_action': {
@@ -1027,7 +1031,7 @@ export class DirectorToolExecutor {
           const gated = needConfirm(desc, { op, ...(target ? { target } : {}) })
           if (gated) return gated
           const r = await this.deps.hostOps.podmanAction(op, target)
-          return out({ ok: r.code === 0, code: r.code, output: r.out.trim() })
+          return out({ ok: r.code === 0, code: r.code, output: r.out.trim() }, { ok: r.code === 0 })
         }
 
         // ==================== L2 任务派发与常规控制 ====================
@@ -1783,7 +1787,7 @@ export class DirectorToolExecutor {
           const gated = needConfirm(`永久删除项目库中的项目「${proj?.name ?? projectId}」(${projectId})`, { projectId })
           if (gated) return gated
           const ok = this.deps.projects.delete(projectId)
-          return out({ ok, projectId })
+          return out({ ok, projectId, ...(ok ? {} : { error: `未找到或无法删除项目 ${projectId}` }) }, { ok: Boolean(ok) })
         }
 
         case 'project_restore': {
@@ -2029,7 +2033,8 @@ export class DirectorToolExecutor {
           const label = detail ? `「${detail.name}」(${engagementId})` : engagementId
           const gated = needConfirm(`永久删除安全/防御项目 ${label} 及其全部发现、资产与执行记录`, { engagementId })
           if (gated) return gated
-          return out({ ok: this.deps.pentest.deleteEngagement(engagementId), engagementId })
+          const deleted = this.deps.pentest.deleteEngagement(engagementId)
+          return out({ ok: deleted, engagementId, ...(deleted ? {} : { error: `未找到或无法删除安全项目 ${engagementId}` }) }, { ok: Boolean(deleted) })
         }
 
         case 'plugins_list': {
@@ -2055,7 +2060,9 @@ export class DirectorToolExecutor {
               const summary = highRisk.handler.summary(args)
               const gated = needConfirm(summary, args)
               if (gated) return gated
-              return out(await highRisk.handler.execute(args, pCtx))
+              const execRes = await highRisk.handler.execute(args, pCtx)
+              const execOk = !(execRes && typeof execRes === 'object' && 'ok' in execRes && (execRes as { ok?: unknown }).ok === false)
+              return out(execRes, { ok: execOk })
             }
           }
           return fail(`未知工具：${toolName}`)

@@ -59,7 +59,7 @@ import { ActivityLog } from './executor/activity.ts'
 import { FanqieService } from './fanqie/service.ts'
 import { PiVersionService } from './executor/pi-versions.ts'
 import { DevEnvService } from './executor/dev-env.ts'
-import { CollabChoices, collabFile, splitAgentToken } from './executor/collab.ts'
+import { CollabChoices, collabFile, collabSystemPrompt, splitAgentToken } from './executor/collab.ts'
 import { GoalService, resolveGoal, type GoalSpec, type JudgeInput, type JudgeResult } from './goal/service.ts'
 import { WebSearchService, formatHits } from './web/search.ts'
 import { keySecretName, writeSshFiles } from './ssh/connections.ts'
@@ -1521,6 +1521,7 @@ export async function createRuntime(config: Config): Promise<Runtime> {
         // the names (never values) of the granted secrets, which roles that cannot write do not get. Off means neither.
         const collabDir = join(directory, 'extensions', 'sa-collab')
         const collabOptions = optionsStore.get().collab
+        let collabPromptArgs: string[] = []
         try {
           if (collabOptions.enabled && !collabChoices.isOff(ticket.origin.triggerId)) {
             mkdirSync(collabDir, { recursive: true })
@@ -1528,12 +1529,15 @@ export async function createRuntime(config: Config): Promise<Runtime> {
             const usable = (ref: ModelRef): boolean => findModel(optionsStore.get().models, ref, { enabledOnly: true }) !== undefined
             const table = collabFile(collabOptions, usable, picked.ref, secretEnv.names)
             writeFileSync(join(directory, 'collab.json'), `${JSON.stringify(table, null, 2)}\n`)
+            const collabPrompt = collabSystemPrompt(table)
+            if (collabPrompt) collabPromptArgs = ['--append-system-prompt', collabPrompt]
           } else {
             rmSync(collabDir, { recursive: true, force: true })
             rmSync(join(directory, 'collab.json'), { force: true })
           }
         } catch (error) {
           // Without its role table the extension registers nothing, so the ticket simply runs without helpers.
+          collabPromptArgs = []
           rmSync(join(directory, 'collab.json'), { force: true })
           console.error(`superagentd: collaboration setup failed: ${error instanceof Error ? error.message : String(error)}`)
         }
@@ -1603,7 +1607,7 @@ export async function createRuntime(config: Config): Promise<Runtime> {
         }
         return {
           command: config.launcher.command,
-          args: [...launchArgs(config.launcher.args, picked.ref, context.resume), ...forkArgs, ...goalArgs(ticket.id), ...pluginPromptArgs],
+          args: [...launchArgs(config.launcher.args, picked.ref, context.resume), ...forkArgs, ...goalArgs(ticket.id), ...collabPromptArgs, ...pluginPromptArgs],
           env: {
             ...config.launcher.env,
             // The console's Pi version page switches this; it wins over the config file so the switch takes effect.

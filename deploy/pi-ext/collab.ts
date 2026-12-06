@@ -31,6 +31,8 @@ export interface ToolDefinition {
   name: string
   label: string
   description: string
+  promptSnippet?: string
+  promptGuidelines?: string[]
   parameters: Record<string, unknown>
   execute(toolCallId: string, params: SubagentParams, signal?: AbortSignal, onUpdate?: OnUpdate, ctx?: { cwd?: string }): Promise<ToolResult>
 }
@@ -78,11 +80,12 @@ export function readConfig(dir: string = configDir()): CollabConfig | undefined 
     roles.push({ id, name, description: typeof description === 'string' ? description : '', access: access as Access, model, prompt: typeof prompt === 'string' ? prompt : '' })
   }
   const num = (value: unknown, fallback: number): number => typeof value === 'number' && Number.isFinite(value) && value >= 1 ? Math.floor(value) : fallback
+  const maxCalls = typeof raw.maxCalls === 'number' && Number.isFinite(raw.maxCalls) && raw.maxCalls >= 0 ? Math.floor(raw.maxCalls) : 0
   return {
     version: 1,
     mainModel: typeof raw.mainModel === 'string' ? raw.mainModel : '',
     maxConcurrent: Math.min(8, num(raw.maxConcurrent, 2)),
-    maxCalls: num(raw.maxCalls, 20),
+    maxCalls,
     secretNames: Array.isArray(raw.secretNames) ? raw.secretNames.filter((n): n is string => typeof n === 'string') : [],
     roles,
   }
@@ -113,34 +116,94 @@ export function childEnv(base: NodeJS.ProcessEnv, role: CollabRole, config: Coll
   return env
 }
 
-export function systemPrompt(role: CollabRole): string {
+export function systemPrompt(role: CollabRole, cwd?: string): string {
+  const toolHint = role.access === 'ask'
+    ? ''
+    : `工作区位于当前容器的 ${cwd || '/workspace'}。务必只通过本会话声明的工具（${TOOLS[role.access].join('、')}）访问文件或运行命令，切勿使用模型自带的外部沙箱目录（如 /working_dir）。`
   return [
     `你是 superagent 任务里的子代理，角色是「${role.name}」。主 AI 把下面这项工作交给你；你看不到它和用户的对话，只能依据任务说明和工作区里的文件。`,
     ACCESS_RULE[role.access],
+    toolHint,
     role.prompt.trim(),
     '完成后用中文给出最终结论。你的最后一条回复会原样交回主 AI，所以要完整、具体、可以直接使用。',
   ].filter(Boolean).join('\n\n')
 }
 
+const shortModel = (model: string): string => {
+  const slash = model.indexOf('/')
+  return slash >= 0 ? model.slice(slash + 1) : model
+}
+
+/** One-line summary placed in Pi 1.7+'s `<tools>` section (omitted if absent). */
+export function toolPromptSnippet(config: CollabConfig): string {
+  if (config.roles.length === 0) return '把子任务交给独立上下文的子代理（其他模型）执行并只交回结论'
+  const list = config.roles.map(role => `${role.id}(${role.name})`).join('、')
+  return `把子任务交给独立上下文的子代理（其他模型）并行侦察、规划、实施或独立审查，只交回结论；可用角色：${list}`
+}
+
+/** Concise usage rules appended to Pi 1.7+'s `<rules>` section when `subagent` is active. */
+export function toolPromptGuidelines(config: CollabConfig): string[] {
+  if (config.roles.length === 0) return []
+  const ids = new Set(config.roles.map(role => role.id))
+  const rules: string[] = []
+  if (ids.has('scout')) {
+    rules.push('需要跨多目录摸底、读 3 个以上文件或同时调研多个模块/外部资料时，优先用 subagent 并行派 scout（侦察）收集压缩结论，避免把大量源码塞进主上下文（注意 scout 无 bash）。')
+  }
+  if (ids.has('planner') && ids.has('advisor')) {
+    rules.push('涉及中大型改动设计、多方案权衡或难题排障时，先用 subagent 派 planner（规划）出方案或向 advisor（顾问）要第二意见。')
+  } else if (ids.has('planner')) {
+    rules.push('涉及中大型改动设计时，先用 subagent 派 planner（规划）出实现方案与风险清单。')
+  } else if (ids.has('advisor')) {
+    rules.push('遇到难题、方案取舍或需要第二意见时，用 subagent 问 advisor（顾问）。')
+  }
+  if (ids.has('helper')) {
+    rules.push('边界清楚的独立子任务（补写并运行测试、独立模块/脚本实现、批量修改）优先交给 subagent 的 helper（帮手）完成（可写角色一次只跑一个）。')
+  }
+  if (ids.has('reviewer')) {
+    rules.push('凡是修改了代码/配置或产出重要报告的复杂任务，在调 sa_report 报 ready 交付前，先用 subagent 派 reviewer（审查）用干净上下文独立复核改动与验证结果。')
+  }
+  if (rules.length === 0) {
+    rules.push('多步骤、跨模块或需独立复核的任务，优先按角色分工调用 subagent 协助推进，主上下文专注拆解、决策与汇总。')
+  }
+  rules.push('派给 subagent 的 task 必须自包含（目标、文件路径、约束和期望输出）；一两步能直接完成的简单任务直接自己做，不要强行派子代理。')
+  return rules
+}
+
 /** What the main worker reads about the tool: the modes, the limits and every role. */
 export function toolDescription(config: CollabConfig): string {
+  const ids = new Set(config.roles.map(role => role.id))
+  const hints: string[] = []
+  if (ids.has('scout')) hints.push('跨多目录/多文件摸底或并行调研 → 并行派 scout（只读无 bash，别让它跑命令）')
+  if (ids.has('planner')) hints.push('中大型改动开工前出方案 → 派 planner')
+  if (ids.has('helper')) hints.push('边界清楚的独立子任务（写/补测试、独立脚本或模块、批量修改）→ 派 helper（串行）')
+  if (ids.has('reviewer')) hints.push('改完代码/配置或重要报告交付前 → 派 reviewer 独立复核并跑验证')
+  if (ids.has('advisor')) hints.push('方案取舍、难题或第二意见 → 问 advisor（把必要上下文写进 task）')
+  const mainLine = config.mainModel ? `当前主模型：${shortModel(config.mainModel)}。` : ''
+  const limitLine = config.maxCalls > 0
+    ? `${mainLine}这张任务最多调用 ${config.maxCalls} 次，同时最多跑 ${config.maxConcurrent} 个；能改文件的角色一次只跑一个。`
+    : `${mainLine}子代理调用次数不限，同时最多并行跑 ${config.maxConcurrent} 个；能改文件的角色一次只跑一个。`
   return [
-    '把一项具体工作交给另一个模型（子代理）去做。它有独立的上下文，做完只把结论交回给你。',
+    '把一项具体工作交给另一个模型（子代理）去做。子代理有独立干净的上下文，不挤占你的主窗口，做完只把结论交回给你。',
     '用法三选一：单个 {agent, task}；并行 {tasks: [{agent, task}, …]}（最多 8 个）；串联 {chain: [{agent, task}, …]}，task 里的 {previous} 会换成上一步的结论。',
-    '子代理看不到你的对话：task 要写成自包含的说明，写清目标、相关文件路径、要交回什么。',
-    `这张任务最多调用 ${config.maxCalls} 次，同时最多跑 ${config.maxConcurrent} 个；能改文件的角色一次只跑一个。`,
-    '建议：大范围找代码先派侦察；交付前改过代码就派审查看一遍；难题或要第二意见时问顾问；边界清楚的机械改动交给帮手。',
+    '子代理看不到你的对话：task 要写成自包含的说明，写清目标、相关文件路径、约束条件和要交回什么。',
+    limitLine,
+    ...(hints.length > 0 ? [`何时主动使用（简单一两步能做完的小活自己做即可）：${hints.join('；')}。`] : []),
     '可用角色：',
-    ...config.roles.map(role => `- ${role.id}（${role.name}，${ACCESS_WORD[role.access]}）：${role.description}`),
+    ...config.roles.map(role => {
+      const modelTag = role.model
+        ? `，模型：${shortModel(role.model)}${config.mainModel && role.model === config.mainModel ? '（同主模型）' : ''}`
+        : ''
+      return `- ${role.id}（${role.name}，${ACCESS_WORD[role.access]}${modelTag}）：${role.description}`
+    }),
   ].join('\n')
 }
 
-/** Counts calls per ticket in the Pi config directory, which outlives one Pi process. */
+/** Counts calls per ticket in the Pi config directory, which outlives one Pi process. `max <= 0` means unlimited. */
 export function takeCalls(dir: string, count: number, max: number): { ok: boolean; used: number } {
   const file = join(dir, 'collab-usage.json')
   let used = 0
   try { used = Number((JSON.parse(readFileSync(file, 'utf8')) as { calls?: unknown }).calls) || 0 } catch { /* first call */ }
-  if (used + count > max) return { ok: false, used }
+  if (max > 0 && used + count > max) return { ok: false, used }
   try { writeFileSync(file, JSON.stringify({ calls: used + count })) } catch { /* counting is best effort */ }
   return { ok: true, used: used + count }
 }
@@ -198,7 +261,7 @@ export function runRole(role: CollabRole, task: string, config: CollabConfig, op
   if (opts.signal?.aborted) return Promise.resolve({ ...result, output: '已取消' })
   const dir = mkdtempSync(join(tmpdir(), 'sa-collab-'))
   const promptFile = join(dir, 'prompt.md')
-  writeFileSync(promptFile, systemPrompt(role), { mode: 0o600 })
+  writeFileSync(promptFile, systemPrompt(role, opts.cwd), { mode: 0o600 })
   const { command, args } = piCommand(childArgs(role, task, promptFile, webExtensionPath()))
   return new Promise<RunResult>(resolve => {
     let buffer = ''
@@ -289,10 +352,13 @@ const PARAMETERS: Record<string, unknown> = {
 export function createCollabTool(config: CollabConfig): ToolDefinition {
   const gate = new Gate(Math.max(1, config.maxConcurrent))
   const writeLock = new Gate(1)
+  const guidelines = toolPromptGuidelines(config)
   return {
     name: 'subagent',
     label: '协作',
     description: toolDescription(config),
+    promptSnippet: toolPromptSnippet(config),
+    ...(guidelines.length > 0 ? { promptGuidelines: guidelines } : {}),
     parameters: PARAMETERS,
     async execute(_toolCallId, params, signal, onUpdate, ctx) {
       const cfg = readConfig() ?? config
