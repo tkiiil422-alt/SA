@@ -463,6 +463,57 @@ export const ProxySchema = z.object({
   applyToWebSearch: z.boolean().default(true),
 }).strict()
 
+export const ExternalMcpServerSchema = z.object({
+  id: z.string().trim().min(1).max(64).regex(/^[A-Za-z0-9_-]+$/, 'MCP 服务编号仅支持字母、数字、下划线和连字符'),
+  name: z.string().trim().min(1, '请填写 MCP 服务名称').max(80),
+  transport: z.enum(['http', 'sse', 'stdio']).default('http'),
+  url: z.string().trim().max(500).default(''),
+  command: z.string().trim().max(300).default(''),
+  args: z.array(z.string().max(400)).max(40).default([]),
+  env: z.record(z.string().min(1).max(120), z.string().max(2000)).default({}),
+  headers: z.record(z.string().min(1).max(120), z.string().max(2000)).default({}),
+  enabled: z.boolean().default(true),
+  exposeToDirector: z.boolean().default(true),
+  exposeToWorkers: z.boolean().default(false),
+  timeoutMs: z.number().int().min(2_000).max(120_000).default(20_000),
+}).strict()
+
+export const McpSchema = z.object({
+  enabled: z.boolean().default(false),
+  servers: z.array(ExternalMcpServerSchema).max(40).default([]),
+}).strict()
+
+export const InboundWebhookRuleSchema = z.object({
+  id: z.string().trim().min(1).max(64).regex(/^[A-Za-z0-9_-]+$/, '规则编号仅支持字母、数字、下划线和连字符'),
+  name: z.string().trim().min(1, '请填写规则名称').max(80),
+  enabled: z.boolean().default(true),
+  kind: z.enum(['github', 'alert', 'generic']).default('generic'),
+  secret: z.string().max(500).default(''),
+  action: z.enum(['ticket', 'director']).default('director'),
+  projectId: z.string().trim().max(64).default(''),
+  repoFilter: z.string().trim().max(200).default(''),
+  triggerKeyword: z.string().trim().max(80).default('@superagent'),
+  promptPrefix: z.string().max(1000).default(''),
+}).strict()
+
+export const OutboundWebhookTargetSchema = z.object({
+  id: z.string().trim().min(1).max(64).regex(/^[A-Za-z0-9_-]+$/, '目标编号仅支持字母、数字、下划线和连字符'),
+  name: z.string().trim().min(1, '请填写目标名称').max(80),
+  enabled: z.boolean().default(true),
+  url: z.string().trim().max(500).refine(v => {
+    if (!v) return true
+    try { const u = new URL(v); return u.protocol === 'http:' || u.protocol === 'https:' } catch { return false }
+  }, '必须是有效的 http(s) 地址').default(''),
+  format: z.enum(['generic', 'dingtalk', 'wecom', 'feishu', 'slack']).default('generic'),
+  secret: z.string().max(500).default(''),
+  events: z.array(z.string().trim().min(1).max(80)).max(30).default(['ticket.ended', 'ticket.needs_person', 'director.confirm_requested']),
+}).strict()
+
+export const WebhooksSchema = z.object({
+  inbound: z.array(InboundWebhookRuleSchema).max(40).default([]),
+  outbound: z.array(OutboundWebhookTargetSchema).max(40).default([]),
+}).strict()
+
 export const OptionsSchema = z.object({
   executor: z.object({
     maxWorkers: z.number().int().min(1).max(8),
@@ -513,6 +564,14 @@ export const OptionsSchema = z.object({
     applyToHostExec: true,
     applyToContainers: true,
     applyToWebSearch: true,
+  }),
+  mcp: McpSchema.default({
+    enabled: false,
+    servers: [],
+  }),
+  webhooks: WebhooksSchema.default({
+    inbound: [],
+    outbound: [],
   }),
 }).strict().superRefine((options, ctx) => {
   // Model references are validated against the models section, which a per-section parse cannot see. A seat may reuse
@@ -577,6 +636,25 @@ export type WebOptions = z.infer<typeof WebSchema>
 export type DirectorOptions = z.infer<typeof DirectorSchema>
 export type ProxyOptions = z.infer<typeof ProxySchema>
 export type PublicProxy = Omit<ProxyOptions, 'controllerSecret'> & { controllerSecretSet: boolean }
+export type ExternalMcpServer = z.infer<typeof ExternalMcpServerSchema>
+export type McpOptions = z.infer<typeof McpSchema>
+export type PublicExternalMcpServer = Omit<ExternalMcpServer, 'headers' | 'env'> & {
+  headerKeys: string[]
+  envKeys: string[]
+}
+export type PublicMcp = {
+  enabled: boolean
+  servers: PublicExternalMcpServer[]
+}
+export type InboundWebhookRule = z.infer<typeof InboundWebhookRuleSchema>
+export type OutboundWebhookTarget = z.infer<typeof OutboundWebhookTargetSchema>
+export type WebhooksOptions = z.infer<typeof WebhooksSchema>
+export type PublicInboundWebhookRule = Omit<InboundWebhookRule, 'secret'> & { secretSet: boolean }
+export type PublicOutboundWebhookTarget = Omit<OutboundWebhookTarget, 'secret'> & { secretSet: boolean }
+export type PublicWebhooks = {
+  inbound: PublicInboundWebhookRule[]
+  outbound: PublicOutboundWebhookTarget[]
+}
 export type PublicWeb = Omit<WebOptions, 'exaKey'> & { exaKeySet: boolean }
 export type PublicFeishu = Omit<FeishuOptions, 'appSecret' | 'verificationToken' | 'encryptKey'> & {
   appSecretSet: boolean
@@ -604,6 +682,8 @@ export interface PublicOptions {
   ssh: Options['ssh']
   director: Options['director']
   proxy: PublicProxy
+  mcp: PublicMcp
+  webhooks: PublicWebhooks
 }
 
 function publicFeishu({ appSecret, verificationToken, encryptKey, ...rest }: FeishuOptions): PublicFeishu {
@@ -626,6 +706,30 @@ function publicProxy({ controllerSecret, ...rest }: ProxyOptions): PublicProxy {
   return {
     ...rest,
     controllerSecretSet: controllerSecret.length > 0,
+  }
+}
+
+function publicMcp(mcp: McpOptions): PublicMcp {
+  return {
+    enabled: mcp.enabled,
+    servers: mcp.servers.map(({ headers, env, ...rest }) => ({
+      ...clone(rest),
+      headerKeys: Object.keys(headers),
+      envKeys: Object.keys(env),
+    })),
+  }
+}
+
+function publicWebhooks(webhooks: WebhooksOptions): PublicWebhooks {
+  return {
+    inbound: webhooks.inbound.map(({ secret, ...rest }) => ({
+      ...clone(rest),
+      secretSet: secret.length > 0,
+    })),
+    outbound: webhooks.outbound.map(({ secret, ...rest }) => ({
+      ...clone(rest),
+      secretSet: secret.length > 0,
+    })),
   }
 }
 
@@ -660,7 +764,7 @@ export class OptionsError extends Error {
 
 type Listener = (section: OptionsSection, next: Options, changed: string[]) => void
 
-const SECTIONS: OptionsSection[] = ['executor', 'models', 'budget', 'feishu', 'qq', 'preview', 'projects', 'github', 'email', 'wechat', 'council', 'novel', 'collab', 'goal', 'web', 'ssh', 'director', 'proxy']
+const SECTIONS: OptionsSection[] = ['executor', 'models', 'budget', 'feishu', 'qq', 'preview', 'projects', 'github', 'email', 'wechat', 'council', 'novel', 'collab', 'goal', 'web', 'ssh', 'director', 'proxy', 'mcp', 'webhooks']
 
 function clone<T>(value: T): T {
   return structuredClone(value)
@@ -871,7 +975,7 @@ export class OptionsStore {
   }
 
   getPublic(): PublicOptions {
-    const { executor, models, budget, feishu, qq, preview, projects, github, email, wechat, council, novel, collab, goal, web, ssh, director, proxy } = this.current
+    const { executor, models, budget, feishu, qq, preview, projects, github, email, wechat, council, novel, collab, goal, web, ssh, director, proxy, mcp, webhooks } = this.current
     const { exaKey, ...webRest } = web
     return {
       feishu: publicFeishu(feishu),
@@ -899,6 +1003,8 @@ export class OptionsStore {
       ssh: clone(ssh),
       director: clone(director),
       proxy: publicProxy(proxy),
+      mcp: publicMcp(mcp),
+      webhooks: publicWebhooks(webhooks),
     }
   }
 
@@ -1070,6 +1176,67 @@ export class OptionsStore {
     }
     delete next.controllerSecretSet
     return this.update('proxy', next)
+  }
+
+  /** Replace the whole external MCP section. Write-only `headers`/`env` values keep stored values when omitted or empty. */
+  updateMcp(value: unknown): { changed: string[] } {
+    const input: Record<string, unknown> = isPlainObject(value) ? { ...value } : {}
+    const priorById = new Map(this.current.mcp.servers.map(s => [s.id, s]))
+    const rawServers = Array.isArray(input.servers) ? input.servers : this.current.mcp.servers
+    const mergeRecord = (incoming: unknown, existing: Record<string, string> | undefined): Record<string, string> => {
+      if (incoming === undefined) return existing ? { ...existing } : {}
+      if (!isPlainObject(incoming)) return {}
+      const out: Record<string, string> = {}
+      for (const [k, v] of Object.entries(incoming)) {
+        const key = k.trim()
+        if (!key) continue
+        const val = typeof v === 'string' ? v : ''
+        if (val === '' && existing && existing[key] !== undefined) {
+          out[key] = existing[key]
+        } else if (val !== '') {
+          out[key] = val
+        }
+      }
+      return out
+    }
+    const servers = rawServers.map(item => {
+      if (!isPlainObject(item)) return item
+      const copy: Record<string, unknown> = { ...item }
+      const prior = typeof copy.id === 'string' ? priorById.get(copy.id) : undefined
+      copy.headers = mergeRecord(copy.headers, prior?.headers)
+      copy.env = mergeRecord(copy.env, prior?.env)
+      delete copy.headerKeys
+      delete copy.envKeys
+      return copy
+    })
+    return this.update('mcp', {
+      enabled: input.enabled === undefined ? this.current.mcp.enabled : input.enabled,
+      servers,
+    })
+  }
+
+  /** Replace the whole webhooks section. Empty/omitted `secret` keeps the stored secret per rule/target id. */
+  updateWebhooks(value: unknown): { changed: string[] } {
+    const input: Record<string, unknown> = isPlainObject(value) ? { ...value } : {}
+    const priorIn = new Map(this.current.webhooks.inbound.map(r => [r.id, r]))
+    const priorOut = new Map(this.current.webhooks.outbound.map(t => [t.id, t]))
+    const inbound = (Array.isArray(input.inbound) ? input.inbound : this.current.webhooks.inbound).map(item => {
+      if (!isPlainObject(item)) return item
+      const copy: Record<string, unknown> = { ...item }
+      const prior = typeof copy.id === 'string' ? priorIn.get(copy.id) : undefined
+      if (copy.secret === undefined || copy.secret === '') copy.secret = prior?.secret ?? ''
+      delete copy.secretSet
+      return copy
+    })
+    const outbound = (Array.isArray(input.outbound) ? input.outbound : this.current.webhooks.outbound).map(item => {
+      if (!isPlainObject(item)) return item
+      const copy: Record<string, unknown> = { ...item }
+      const prior = typeof copy.id === 'string' ? priorOut.get(copy.id) : undefined
+      if (copy.secret === undefined || copy.secret === '') copy.secret = prior?.secret ?? ''
+      delete copy.secretSet
+      return copy
+    })
+    return this.update('webhooks', { inbound, outbound })
   }
 
   /** Register a change listener. Returns a function that removes it. */
@@ -1299,6 +1466,14 @@ export function defaultOptions(env: NodeJS.ProcessEnv): Options {
       applyToHostExec: true,
       applyToContainers: true,
       applyToWebSearch: true,
+    },
+    mcp: {
+      enabled: false,
+      servers: [],
+    },
+    webhooks: {
+      inbound: [],
+      outbound: [],
     },
   })
 }

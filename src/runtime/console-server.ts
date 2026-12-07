@@ -15,6 +15,7 @@ import { createStaticHandler } from '../admin/static.ts'
 import { createPreviewProxy, type PreviewStore } from '../admin/preview.ts'
 import type { AdminApi } from '../admin/api.ts'
 import type { OptionsStore } from '../admin/options.ts'
+import type { WebhookService } from '../admin/webhooks.ts'
 import type { FeishuSource } from '../sources/feishu.ts'
 import type { QqSource } from '../sources/qq.ts'
 import type { WechatSource } from '../sources/wechat.ts'
@@ -28,13 +29,14 @@ export interface CreateConsoleServerOptions {
   feishu: FeishuSource
   wechat: WechatSource
   qq?: QqSource
+  webhooks?: WebhookService
   port: number
   host?: string
 }
 
 /** 创建并装配控制台 HTTP 服务器（API + React 静态资源 + Preview + 通道回调）。 */
 export function createConsoleServer(opts: CreateConsoleServerOptions): AdminServer {
-  const { api, previews, optionsStore, workspaceRoot, feishu, wechat, qq, port, host = '127.0.0.1' } = opts
+  const { api, previews, optionsStore, workspaceRoot, feishu, wechat, qq, webhooks, port, host = '127.0.0.1' } = opts
   const consoleRoot = join(dirname(fileURLToPath(import.meta.url)), '..', 'admin', 'web-next')
   const previewProxy = createPreviewProxy({
     store: previews,
@@ -48,7 +50,7 @@ export function createConsoleServer(opts: CreateConsoleServerOptions): AdminServ
     req.url = (req.url ?? '/').slice(prefix.length) || '/'
     try { return consoleHandler(req, res) } finally { req.url = original }
   }
-  const RESERVED_SPA_PREFIXES = new Set(['api', 'assets', 'p', 'feishu', 'wechat', 'qq'])
+  const RESERVED_SPA_PREFIXES = new Set(['api', 'assets', 'p', 'feishu', 'wechat', 'qq', 'webhooks', 'github'])
   const LEGACY_MOUNT_PREFIXES = new Set(['next', 'legacy', 'sa'])
   // 仅对明确属于静态资源、编译产物或敏感后缀的路径不做 SPA 跳转，避免把 `/projects/my.repo`、`/tickets/v1.2` 等合法业务路径误判为文件 404
   const STATIC_OR_SENSITIVE_EXT_RE = /\.(?:js|mjs|cjs|css|map|html?|svg|png|jpe?g|gif|webp|ico|woff2?|ttf|eot|otf|json|xml|txt|webmanifest|pdf|zip|tar|gz|tgz|bz2|xz|sqlite|sqlite3|db|env|key|pem|crt|log|bak|sh|ts|tsx)$/i
@@ -147,6 +149,9 @@ export function createConsoleServer(opts: CreateConsoleServerOptions): AdminServ
       if (url.pathname === '/qq/events' && qq) {
         await qq.handleHttp(req, res)
         return true
+      }
+      if (webhooks && (url.pathname === '/github/events' || url.pathname.startsWith('/webhooks/'))) {
+        return await webhooks.handleHttp(req, res)
       }
       return false
     },

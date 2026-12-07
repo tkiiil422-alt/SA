@@ -9,11 +9,12 @@
 import type { AdminHost } from '../admin/host.ts'
 import { findModel, formatRef, parseRef, type DirectorOptions, type ModelRef, type OptionsStore } from '../admin/options.ts'
 import { callModel, detectDisguisedUpstreamError, type ModelTarget } from '../assessor/model-call.ts'
+import type { ModelHealthTracker } from '../gateway/health.ts'
 import { costOf } from '../gateway/pricing.ts'
 import type { Usage } from '../gateway/usage.ts'
 import type { EventLog } from '../ledger/events.ts'
 import type { Ledger } from '../ledger/ledger.ts'
-import { callToolModel, type AgentMessage, type ToolCall } from './llm.ts'
+import { callToolModel, type AgentMessage, type DirectorAttachment, type ToolCall } from './llm.ts'
 import { buildDirectorSystemPrompt } from './prompt.ts'
 import { routeTask } from './router.ts'
 import { redactPendingAction, redactToolCallArgs } from './settings-patch.ts'
@@ -83,6 +84,8 @@ export interface DirectorServiceDeps extends Omit<DirectorToolsDeps, 'store' | '
   callPlain?: typeof callModel
   now?: () => Date
   onError?: (error: unknown) => void
+  /** 模型健康追踪与熔断器（可选；接入后自动避开熔断模型并按多级备选降级）。 */
+  health?: ModelHealthTracker
   /** QQ 长耗时对话自动回执延迟（毫秒，默认 12000，设 0 关闭）。 */
   qqWorkingAckMs?: number
 }
@@ -91,6 +94,8 @@ export interface DirectorChatInput {
   channel: DirectorChannel
   userId: string
   text: string
+  /** 本轮附带的图片（base64 dataUrl）或文本/代码/日志附件。 */
+  attachments?: DirectorAttachment[]
   /** 仅用于 `/直通` 时的微信上下文透传。 */
   wechatMeta?: { chatId: string; messageId: string }
   /** 从控制台向微信/飞书会话发消息时，是否同步把总控回复推送到该通道。 */
@@ -1260,14 +1265,23 @@ export class DirectorService {
       return finish({ sessionId: session.id, reply, toolsUsed: [], pendingActions: this.store.listPendingActions(session.id, true) })
     }
 
-    // 4. 解析模型配置
-    const resolved = this.resolveModel()
+    // 4. 解析模型配置（优先尊重会话级模型覆盖，并参考健康熔断状态）
+    const resolved = this.resolveModel(session)
     if (!resolved) {
       const reply = `${missedPrefix}总控助手当前没有可用的模型，请先在后台「设置 → 模型 / 总控助手」启用至少一个模型服务商。`
       return finish({ sessionId: session.id, reply, toolsUsed: [], pendingActions: this.store.listPendingActions(session.id, true) })
     }
 
     // 5. 写入本轮触发消息并组装历史上下文
+    const incomingAttachments = (input.attachments ?? []).slice(0, 6)
+    const attachmentMeta = incomingAttachments.length > 0
+      ? incomingAttachments.map(att => ({
+        name: att.name,
+        mimeType: att.mimeType,
+        ...(typeof att.size === 'number' ? { size: att.size } : {}),
+        isImage: att.mimeType.startsWith('image/') && Boolean(att.dataUrl),
+      }))
+      : undefined
     if (input.autoTrigger) {
       this.store.addMessage({
         sessionId: session.id,
@@ -1287,8 +1301,17 @@ export class DirectorService {
         targetId: input.autoTrigger.targetId,
       })
     } else {
-      this.store.addMessage({ sessionId: session.id, role: 'user', content: text })
-      this.logEvent('director.message', 'info', `总控收到消息（${input.channel}）`, { sessionId: session.id, channel: input.channel })
+      this.store.addMessage({
+        sessionId: session.id,
+        role: 'user',
+        content: text,
+        ...(attachmentMeta ? { meta: { attachments: attachmentMeta } } : {}),
+      })
+      this.logEvent('director.message', 'info', `总控收到消息（${input.channel}）`, {
+        sessionId: session.id,
+        channel: input.channel,
+        ...(attachmentMeta ? { attachmentCount: attachmentMeta.length } : {}),
+      })
       // 0 Token 意图学习：识别用户显式偏好/红线/口径，自动沉淀到长期记忆，越用越懂主人
       if (this.deps.plugins) {
         const signals = detectIntentSignals(text)
@@ -1371,6 +1394,15 @@ export class DirectorService {
       ...(runtimeByteBudget ? { maxBytes: runtimeByteBudget } : {}),
       maxToolOutputChars: ctxBudget.toolOutputHistoryChars,
     })
+    if (incomingAttachments.length > 0) {
+      for (let i = conversation.length - 1; i >= 0; i -= 1) {
+        const msg = conversation[i]
+        if (msg && msg.role === 'user') {
+          conversation[i] = { ...msg, attachments: incomingAttachments }
+          break
+        }
+      }
+    }
 
     const toolsUsed: DirectorToolAudit[] = []
     const maxRetries = Math.max(0, Math.min(20, cfg.maxRetries ?? 5))
@@ -1386,7 +1418,7 @@ export class DirectorService {
     let deadline = turnStartedAt + turnTimeoutMs
     const maxSteps = Math.max(1, Math.min(50, cfg.maxToolSteps))
     const sessionKey = `director-${input.channel}-${input.userId}`
-    let fallbackUsed = false
+    const triedModels = new Set<string>([activeModel.ref])
     let autoShrunkForTruncation = false
     let startEmitted = false
     let lastPromptTokens: number | undefined
@@ -1474,58 +1506,73 @@ export class DirectorService {
         })
 
         this.recordUsage(activeModel.provider, activeModel.model, result.status ?? 0, result.usage, result.latencyMs)
+        if (!turnAbort.signal.aborted) {
+          this.deps.health?.record(activeModel.provider, activeModel.model, {
+            ok: result.ok,
+            status: result.status ?? 0,
+            latencyMs: result.latencyMs,
+            ...(result.error ? { error: result.error } : {}),
+          })
+        }
 
         if (turnAbort.signal.aborted) {
           finalReply = '已按你的操作中止本轮推理。'
           break
         }
 
-        // 故障自动备选模型降级：主模型上游报错/超时且非工具不兼容时，自动切换另一已启用模型重试本步
-        if (!result.ok && !result.toolsUnsupported && !fallbackUsed && !turnAbort.signal.aborted) {
-          const alt = this.resolveFallbackModel(activeModel.ref)
-          if (alt) {
-            fallbackUsed = true
-            const prevRef = activeModel.ref
-            activeModel = alt
-            ctxBudget = computeDirectorContextBudget(activeModel, cfg)
-            if (ctxBudget.maxPromptBytes > 0) {
-              const altBudget = Math.max(8_192, ctxBudget.maxPromptBytes - fixedPromptBytes)
-              runtimeByteBudget = runtimeByteBudget ? Math.min(runtimeByteBudget, altBudget) : altBudget
-            }
-            const altMessages = runtimeByteBudget
-              ? trimConversationToBudget(callMessages, runtimeByteBudget)
-              : callMessages
-            this.logEvent('director.model_fallback', 'warn', `总控主模型 ${prevRef} 调用异常，自动切换备选模型 ${alt.ref}`, {
-              sessionId: session.id,
-              from: prevRef,
-              to: alt.ref,
-              error: (result.error ?? '').slice(0, 120),
+        // 故障自动多级备选模型降级：主模型上游报错/超时且非工具不兼容时，自动跨健康服务商依次切换备选模型重试本步
+        while (!result.ok && !result.toolsUnsupported && triedModels.size < 4 && !turnAbort.signal.aborted) {
+          const alt = this.resolveFallbackModel(triedModels)
+          if (!alt) break
+          triedModels.add(alt.ref)
+          const prevRef = activeModel.ref
+          activeModel = alt
+          ctxBudget = computeDirectorContextBudget(activeModel, cfg)
+          if (ctxBudget.maxPromptBytes > 0) {
+            const altBudget = Math.max(8_192, ctxBudget.maxPromptBytes - fixedPromptBytes)
+            runtimeByteBudget = runtimeByteBudget ? Math.min(runtimeByteBudget, altBudget) : altBudget
+          }
+          const altMessages = runtimeByteBudget
+            ? trimConversationToBudget(callMessages, runtimeByteBudget)
+            : callMessages
+          this.logEvent('director.model_fallback', 'warn', `总控主模型 ${prevRef} 调用异常，自动切换备选模型 ${alt.ref}`, {
+            sessionId: session.id,
+            from: prevRef,
+            to: alt.ref,
+            error: (result.error ?? '').slice(0, 120),
+          })
+          input.onProgress?.({
+            type: 'thinking',
+            step: step + 1,
+            message: `主模型 ${prevRef} 响应异常，已自动切换至备选模型 ${alt.ref} 继续处理…`,
+          })
+          // 备选模型拥有独立的单步预算，但整体轮次仍受 turnHardCapMs 封顶保护，防止重叠加超时拖成半小时挂起
+          deadline = Math.min(turnStartedAt + turnHardCapMs, Math.max(deadline, Date.now() + stepTimeoutMs + 60_000))
+          result = await this.doCallTool(activeModel.target, {
+            model: activeModel.model,
+            system: systemPrompt,
+            messages: altMessages,
+            tools: allowTools ? this.tools.definitions() : [],
+            maxTokens: ctxBudget.effectiveOutputTokens,
+          }, {
+            timeoutMs: Math.min(stepTimeoutMs, Math.max(30_000, deadline - Date.now())),
+            sessionId: `${sessionKey}-fb-${triedModels.size}`,
+            stream: true,
+            cacheTtl: '5m',
+            maxRetries,
+            firstByteTimeoutMs,
+            streamIdleTimeoutMs,
+            signal: turnAbort.signal,
+            onTextDelta: delta => input.onProgress?.({ type: 'text_delta', step: step + 1, delta }),
+          })
+          this.recordUsage(activeModel.provider, activeModel.model, result.status ?? 0, result.usage, result.latencyMs)
+          if (!turnAbort.signal.aborted) {
+            this.deps.health?.record(activeModel.provider, activeModel.model, {
+              ok: result.ok,
+              status: result.status ?? 0,
+              latencyMs: result.latencyMs,
+              ...(result.error ? { error: result.error } : {}),
             })
-            input.onProgress?.({
-              type: 'thinking',
-              step: step + 1,
-              message: `主模型 ${prevRef} 响应异常，已自动切换至备选模型 ${alt.ref} 继续处理…`,
-            })
-            // 备选模型拥有独立的单步预算，但整体轮次仍受 turnHardCapMs 封顶保护，防止重叠加超时拖成半小时挂起
-            deadline = Math.min(turnStartedAt + turnHardCapMs, Math.max(deadline, Date.now() + stepTimeoutMs + 60_000))
-            result = await this.doCallTool(activeModel.target, {
-              model: activeModel.model,
-              system: systemPrompt,
-              messages: altMessages,
-              tools: allowTools ? this.tools.definitions() : [],
-              maxTokens: ctxBudget.effectiveOutputTokens,
-            }, {
-              timeoutMs: Math.min(stepTimeoutMs, Math.max(30_000, deadline - Date.now())),
-              sessionId: `${sessionKey}-fb`,
-              stream: true,
-              cacheTtl: '5m',
-              maxRetries,
-              firstByteTimeoutMs,
-              streamIdleTimeoutMs,
-              signal: turnAbort.signal,
-              onTextDelta: delta => input.onProgress?.({ type: 'text_delta', step: step + 1, delta }),
-            })
-            this.recordUsage(activeModel.provider, activeModel.model, result.status ?? 0, result.usage, result.latencyMs)
           }
         }
 
@@ -2964,6 +3011,29 @@ export class DirectorService {
     return true
   }
 
+  /** 为单个总控会话临时指定模型（格式 `provider/model`，传 `null` 恢复跟随全局设置）。 */
+  setSessionModelOverride(sessionId: string, modelRef: string | null): { ok: true; session: DirectorSession } | { ok: false; error: string } {
+    const existing = this.store.getSession(sessionId)
+    if (!existing) return { ok: false, error: '未找到指定会话' }
+    if (modelRef !== null && modelRef.trim() !== '') {
+      const parsed = parseRef(modelRef.trim())
+      if (!parsed) return { ok: false, error: '模型格式应为 provider/model' }
+      const found = findModel(this.deps.options.get().models, parsed, { enabledOnly: true })
+      if (!found) return { ok: false, error: `模型 ${modelRef} 未启用或不存在` }
+      const updated = this.store.setSessionModelOverride(sessionId, formatRef(parsed))!
+      this.logEvent('director.session_model_changed', 'info', `会话 ${sessionId} 临时切换模型为 ${formatRef(parsed)}`, { sessionId, model: formatRef(parsed) })
+      return { ok: true, session: updated }
+    }
+    const updated = this.store.setSessionModelOverride(sessionId, null)!
+    this.logEvent('director.session_model_changed', 'info', `会话 ${sessionId} 已恢复使用全局默认总控模型`, { sessionId, model: null })
+    return { ok: true, session: updated }
+  }
+
+  /** 按关键字检索所有总控会话的历史消息。 */
+  searchMessages(query: string, limit = 20) {
+    return this.store.searchMessages(query, limit)
+  }
+
   resetSession(sessionId: string): boolean {
     if (!this.store.getSession(sessionId)) return false
     this.abortSession(sessionId)
@@ -3174,14 +3244,17 @@ export class DirectorService {
     return lines.join('\n')
   }
 
-  private resolveModel(): { provider: string; model: string; ref: string; contextWindow: number; maxTokens: number; maxPromptKb: number; target: ModelTarget } | undefined {
+  private resolveModel(session?: DirectorSession): { provider: string; model: string; ref: string; contextWindow: number; maxTokens: number; maxPromptKb: number; target: ModelTarget } | undefined {
     const opts = this.deps.options.get()
-    const preferred: ModelRef = opts.director.model ?? opts.models.routing.worker
+    const overrideRaw = typeof session?.preferences?.modelOverride === 'string' ? session.preferences.modelOverride.trim() : ''
+    const overrideRef = overrideRaw ? parseRef(overrideRaw) : undefined
+    const preferred: ModelRef = overrideRef ?? opts.director.model ?? opts.models.routing.worker
     const found = findModel(opts.models, preferred, { enabledOnly: true })
+      ?? (opts.director.model ? findModel(opts.models, opts.director.model, { enabledOnly: true }) : undefined)
       ?? findModel(opts.models, opts.models.routing.worker, { enabledOnly: true })
     if (!found) return undefined
     const { provider, model } = found
-    return {
+    const primary = {
       provider: provider.id,
       model: model.id,
       ref: formatRef({ provider: provider.id, model: model.id }),
@@ -3195,12 +3268,23 @@ export class DirectorService {
         ...(provider.sessionHeader ? { sessionHeader: provider.sessionHeader } : {}),
       },
     }
+    // 若首选模型当前处于熔断期（且非用户显式手动覆盖），优先直接路由到健康的备选模型
+    if (!overrideRef && this.deps.health && !this.deps.health.isAvailable(primary.ref)) {
+      const healthy = this.resolveFallbackModel(new Set([primary.ref]), true)
+      if (healthy) return healthy
+    }
+    return primary
   }
 
-  /** 主总控模型上游故障时，优先跨服务商挑选可用模型兜底重试，规避单点网关故障；若无其他服务商则回落同服务商其他模型。 */
-  private resolveFallbackModel(excludeRef: string): { provider: string; model: string; ref: string; contextWindow: number; maxTokens: number; maxPromptKb: number; target: ModelTarget } | undefined {
+  /** 主总控模型上游故障或熔断时，优先跨服务商挑选健康可用模型兜底重试，规避单点网关故障；若无其他服务商则回落同服务商其他模型。 */
+  private resolveFallbackModel(
+    exclude: string | ReadonlySet<string>,
+    requireHealthyOnly = false,
+  ): { provider: string; model: string; ref: string; contextWindow: number; maxTokens: number; maxPromptKb: number; target: ModelTarget } | undefined {
     const opts = this.deps.options.get()
-    const excludeProvider = parseRef(excludeRef)?.provider
+    const excluded = typeof exclude === 'string' ? new Set([exclude]) : exclude
+    const firstExcluded = [...excluded][0]
+    const excludeProvider = firstExcluded ? parseRef(firstExcluded)?.provider : undefined
     const toTarget = (
       provider: (typeof opts.models.providers)[number],
       model: (typeof opts.models.providers)[number]['models'][number],
@@ -3220,9 +3304,15 @@ export class DirectorService {
       },
     })
 
-    const pick = (requireDiffProvider: boolean) => {
+    const isHealthy = (ref: string): boolean => !this.deps.health || this.deps.health.isAvailable(ref)
+
+    const pick = (requireDiffProvider: boolean, requireHealthy: boolean) => {
       const workerRef = formatRef(opts.models.routing.worker)
-      if (workerRef !== excludeRef && (!requireDiffProvider || opts.models.routing.worker.provider !== excludeProvider)) {
+      if (
+        !excluded.has(workerRef)
+        && (!requireDiffProvider || opts.models.routing.worker.provider !== excludeProvider)
+        && (!requireHealthy || isHealthy(workerRef))
+      ) {
         const w = findModel(opts.models, opts.models.routing.worker, { enabledOnly: true })
         if (w) return toTarget(w.provider, w.model, workerRef)
       }
@@ -3231,13 +3321,18 @@ export class DirectorService {
         if (requireDiffProvider && provider.id === excludeProvider) continue
         for (const model of provider.models) {
           const ref = formatRef({ provider: provider.id, model: model.id })
-          if (ref !== excludeRef) return toTarget(provider, model, ref)
+          if (excluded.has(ref)) continue
+          if (requireHealthy && !isHealthy(ref)) continue
+          return toTarget(provider, model, ref)
         }
       }
       return undefined
     }
 
-    return pick(true) ?? pick(false)
+    if (requireHealthyOnly) {
+      return pick(true, true) ?? pick(false, true)
+    }
+    return pick(true, true) ?? pick(false, true) ?? pick(true, false) ?? pick(false, false)
   }
 
   private directorTodayUsd(): number {

@@ -15,7 +15,11 @@ import { randomBytes } from 'node:crypto'
 import { chmodSync, closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
-import { createBackup, listBackups } from './admin/backup.ts'
+import { applyPendingRestoreIfAny, createBackup, listBackups } from './admin/backup.ts'
+import { ApiKeyStore } from './admin/api-keys.ts'
+import { WebhookService } from './admin/webhooks.ts'
+import { ModelHealthTracker } from './gateway/health.ts'
+import { ExternalMcpManager } from './mcp/external.ts'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { fileURLToPath } from 'node:url'
 import { Engine, UserError, canRetry, key, latestAssignment, latestReport, threadKey, ticketStage, waitsForPerson } from './core/index.ts'
@@ -225,6 +229,7 @@ export async function createRuntime(config: Config): Promise<Runtime> {
   const cleanup: (() => unknown)[] = []
 
   try {
+    applyPendingRestoreIfAny(stateDir)
     const repo = new SqliteRepositories(join(stateDir, 'state.sqlite'))
     cleanup.push(() => { if (repo.db.isOpen) repo.close() })
     // Pull-request links are durable beside the tickets; deleting a ticket removes its rows in the repository.
@@ -274,6 +279,9 @@ export async function createRuntime(config: Config): Promise<Runtime> {
 
     const ledger = new Ledger(repo.db)
     const events = new EventLog(repo.db)
+    const modelHealth = new ModelHealthTracker()
+    modelHealth.seedFromSqlite(repo.db)
+    const apiKeys = new ApiKeyStore(stateDir)
     // The vault owns encrypted values, per-ticket grants and AI requests; events carry names only.
     const vault = new Vault(join(stateDir, 'vault.json'), {
       env: process.env,
@@ -285,6 +293,7 @@ export async function createRuntime(config: Config): Promise<Runtime> {
         }
       },
     })
+    const externalMcp = new ExternalMcpManager({ redact: text => vault.redactSecrets(text) })
     // options.json is the single source of run-time configuration; config.maxSlots and the environment only seed it.
     const defaults = defaultOptions(process.env)
     defaults.executor.maxWorkers = Math.min(8, Math.max(1, config.maxSlots))
@@ -1216,6 +1225,13 @@ export async function createRuntime(config: Config): Promise<Runtime> {
             promptHit: usage?.prompt_cache_hit_tokens ?? 0, promptMiss: usage?.prompt_cache_miss_tokens ?? 0,
             completion: usage?.completion_tokens ?? 0, costUsd: entry.costUsd, latencyMs: entry.latencyMs,
           })
+          if (entry.provider && entry.model) {
+            modelHealth.record(entry.provider, entry.model, {
+              ok: entry.status >= 200 && entry.status < 400,
+              status: entry.status,
+              latencyMs: entry.latencyMs,
+            })
+          }
         } catch (error) {
           console.error(`superagentd: ledger write failed: ${error instanceof Error ? error.message : String(error)}`)
         }
@@ -2274,6 +2290,8 @@ export async function createRuntime(config: Config): Promise<Runtime> {
       hostOps,
       webSearch,
       plugins,
+      health: modelHealth,
+      externalMcp,
       // executor/budget/feishu/email/wechat 的热重载均已由 optionsStore.onChange 监听器自动联动，
       // 仅当未触发 options 变更（例如只改了外置策略）时避免重复重启通道连接。
       onSettingsChanged: async (section, changed) => {
@@ -2367,7 +2385,55 @@ export async function createRuntime(config: Config): Promise<Runtime> {
     cleanup.push(() => directorWatchdog.stop())
     syncWechat()
     syncQq()
-    const adminApi = createAdminApi({ host: adminHost, auth, options: optionsStore, ledger, events, cliToken, projects, councils, activity, novels, fanqie, piVersions, goals, contracts, createTicketPr, githubToken: readGithubToken, devEnv, pentest, director, plugins })
+    const webhooks = new WebhookService({
+      options: optionsStore,
+      events,
+      getAdminHost: () => adminHost,
+      getProjects: () => projects,
+      getDirector: () => director,
+      githubToken: readGithubToken,
+      redact: text => vault.redactSecrets(text),
+    })
+    const offWebhookEvents = events.onAdd(ev => {
+      if (ev.kind.startsWith('webhook.')) return
+      if (optionsStore.get().webhooks.outbound.length === 0) return
+      const payloadData: Record<string, unknown> = {
+        at: ev.at,
+        ...(ev.level ? { level: ev.level } : {}),
+        ...(ev.ticketId ? { ticketId: ev.ticketId } : {}),
+        ...(ev.data && typeof ev.data === 'object' && !Array.isArray(ev.data) ? (ev.data as Record<string, unknown>) : ev.data !== undefined ? { value: ev.data } : {}),
+      }
+      webhooks.dispatchEvent(ev.kind, `[SuperAgent] ${ev.kind}`, ev.text, payloadData)
+    })
+    cleanup.push(() => offWebhookEvents())
+    const adminApi = createAdminApi({
+      host: adminHost,
+      auth,
+      options: optionsStore,
+      ledger,
+      events,
+      cliToken,
+      projects,
+      councils,
+      activity,
+      novels,
+      fanqie,
+      piVersions,
+      goals,
+      contracts,
+      createTicketPr,
+      githubToken: readGithubToken,
+      devEnv,
+      pentest,
+      director,
+      plugins,
+      apiKeys,
+      modelHealth,
+      externalMcp,
+      webhooks,
+      redact: text => vault.redactSecrets(text),
+      defaultTerminalCwd: process.cwd(),
+    })
     const adminServer = createConsoleServer({
       api: adminApi,
       previews,
@@ -2376,6 +2442,7 @@ export async function createRuntime(config: Config): Promise<Runtime> {
       feishu,
       wechat,
       qq,
+      webhooks,
       host: config.adminHost,
       port: config.adminPort,
     })

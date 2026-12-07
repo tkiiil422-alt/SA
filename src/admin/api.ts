@@ -48,6 +48,10 @@ import type { ContractStore } from '../contracts/store.ts'
 import type { PentestService } from '../pentest/service.ts'
 import type { DirectorService } from '../director/service.ts'
 import type { PluginRegistry } from '../plugins/registry.ts'
+import { apiKeyAllowsRoute, type ApiKeyScope, type ApiKeyStore } from './api-keys.ts'
+import type { WebhookService } from './webhooks.ts'
+import type { ModelHealthTracker } from '../gateway/health.ts'
+import type { ExternalMcpManager } from '../mcp/external.ts'
 import type { AdminRouteDeps, AdminRouteHandler } from './routes/types.ts'
 import { handleProjectsRoutes } from './routes/projects.ts'
 import { handleNovelsRoutes } from './routes/novels.ts'
@@ -80,6 +84,18 @@ export interface CreateAdminApiOptions {
   director?: DirectorService
   /** 子系统插件注册中心（记忆、技能、定时调度及未来扩展插件）。 */
   plugins?: PluginRegistry
+  /** 分权 API Key 存储（支持多 Key + Scope 精细鉴权）。 */
+  apiKeys?: ApiKeyStore
+  /** 模型健康追踪与熔断器。 */
+  modelHealth?: ModelHealthTracker
+  /** 外部 MCP 客户端管理器。 */
+  externalMcp?: ExternalMcpManager
+  /** 入站/出站 Webhook 联动服务。 */
+  webhooks?: WebhookService
+  /** 脱敏函数（用于受控诊断终端输出脱敏）。 */
+  redact?: (text: string) => string
+  /** 受控诊断终端默认宿主机工作目录。 */
+  defaultTerminalCwd?: string
 }
 
 export type AdminApi = (req: IncomingMessage, res: ServerResponse) => Promise<boolean>
@@ -93,14 +109,21 @@ interface AdminAlert {
 
 interface AuthState {
   authenticated: boolean
-  via: 'cookie' | 'bearer' | 'none'
+  via: 'cookie' | 'bearer' | 'apikey' | 'none'
   token?: string
+  apiKeyId?: string
+  apiKeyScopes?: ApiKeyScope[]
 }
 
 const LoginSchema = z.object({ password: z.string().min(1, '请输入口令') }).strict()
 const PasswordSchema = z.object({
   old: z.string().min(1, '请输入当前口令'),
   new: z.string().min(1, '请输入新口令'),
+}).strict()
+const CreateApiKeySchema = z.object({
+  name: z.string().trim().min(1, '请填写名称').max(80),
+  scopes: z.array(z.enum(['read', 'tickets', 'projects', 'director', 'admin'])).min(1, '请至少选择一个权限范围').max(5),
+  expiresInDays: z.number().int().min(1).max(3650).optional(),
 }).strict()
 
 const SECTION_NAMES: Record<SettingsSection, string> = {
@@ -124,6 +147,8 @@ const SECTION_NAMES: Record<SettingsSection, string> = {
   ssh: 'SSH 连接',
   director: '总控助手',
   proxy: '网络代理',
+  mcp: '外部 MCP',
+  webhooks: 'Webhook 联动',
 }
 
 function noteFor(section: SettingsSection, changed: string[], paused?: boolean): string {
@@ -148,6 +173,8 @@ function noteFor(section: SettingsSection, changed: string[], paused?: boolean):
     case 'goal': return '目标设置已保存；之后设定的目标按新的默认上限，判定模型和命令超时从下一次检查起生效。'
     case 'ssh': return 'SSH 连接已保存；任务下一次启动执行者时生效。'
     case 'proxy': return '代理设置已保存；GitHub、宿主机命令、联网搜索立即生效，容器任务从下一次启动执行者时生效。'
+    case 'mcp': return '外部 MCP 配置已保存；总控助手下次发现或调用工具时立即生效。'
+    case 'webhooks': return 'Webhook 联动配置已保存；新的入站触发与出站推送立即生效。'
     case 'web': return '搜索设置已保存；后端顺序和额度立即生效，开关从任务下一次启动执行者时生效。'
     case 'policy': return '受理规则已保存；新收到的消息按新规则判断，正在运行的任务不受影响。'
     case 'pause': return paused ? '已暂停接单；新任务会留在队列里，恢复后才会开始。' : '已恢复接单，新任务会正常受理。'
@@ -250,7 +277,12 @@ export function createAdminApi(options: CreateAdminApiOptions): AdminApi {
   }
 
   function authenticate(req: IncomingMessage): AuthState {
-    if (checkCliToken(cliToken ?? '', header(req, 'authorization'))) return { authenticated: true, via: 'bearer' }
+    const authHeader = header(req, 'authorization')
+    if (checkCliToken(cliToken ?? '', authHeader)) return { authenticated: true, via: 'bearer' }
+    if (options.apiKeys) {
+      const apiKey = options.apiKeys.verifyHeader(authHeader)
+      if (apiKey) return { authenticated: true, via: 'apikey', apiKeyId: apiKey.id, apiKeyScopes: apiKey.scopes }
+    }
     const token = cookieValue(header(req, 'cookie'), 'sa_session')
     if (token !== undefined && auth.verify(token)) return { authenticated: true, via: 'cookie', token }
     if (devAutoAuthEnabled()) return { authenticated: true, via: 'cookie' }
@@ -258,7 +290,7 @@ export function createAdminApi(options: CreateAdminApiOptions): AdminApi {
   }
 
   function csrfOk(req: IncomingMessage, state: AuthState): boolean {
-    if (state.via === 'bearer') return true
+    if (state.via === 'bearer' || state.via === 'apikey') return true
     const contentType = header(req, 'content-type').toLowerCase()
     const simpleBody = /^application\/json(\s*;|$)/.test(contentType) || /^application\/octet-stream(\s*;|$)/.test(contentType)
     return header(req, 'x-sa-request') === '1' && simpleBody
@@ -313,6 +345,12 @@ export function createAdminApi(options: CreateAdminApiOptions): AdminApi {
     ...(options.pentest ? { pentest: options.pentest } : {}),
     ...(options.director ? { director: options.director } : {}),
     ...(plugins ? { plugins } : {}),
+    ...(options.apiKeys ? { apiKeys: options.apiKeys } : {}),
+    ...(options.modelHealth ? { modelHealth: options.modelHealth } : {}),
+    ...(options.externalMcp ? { externalMcp: options.externalMcp } : {}),
+    ...(options.webhooks ? { webhooks: options.webhooks } : {}),
+    ...(options.redact ? { redact: options.redact } : {}),
+    ...(options.defaultTerminalCwd ? { defaultTerminalCwd: options.defaultTerminalCwd } : {}),
     recordSettings,
     notify,
     finishSettings,
@@ -329,6 +367,10 @@ export function createAdminApi(options: CreateAdminApiOptions): AdminApi {
 
     if (!isHealth && !isLogin) {
       if (!state.authenticated) { sendJson(res, 401, { error: 'unauthorized', message: '请先登录后台。' }); return }
+      if (state.via === 'apikey' && state.apiKeyScopes && !apiKeyAllowsRoute(state.apiKeyScopes, route, method)) {
+        sendJson(res, 403, { error: 'forbidden', message: '当前 API Key 的权限范围不允许访问该接口。' })
+        return
+      }
       if (isWrite(method) && !csrfOk(req, state)) {
         sendJson(res, 403, { error: 'csrf', message: '请求缺少防止跨站伪造的标记，请刷新页面后重试。' })
         return
@@ -457,6 +499,93 @@ export function createAdminApi(options: CreateAdminApiOptions): AdminApi {
         alerts: buildAlerts(facts, budget, totals.usd, !devAutoAuthEnabled() && auth.usingGeneratedPassword),
         recent: events.recent(15),
       })
+      return
+    }
+
+    // 全局跨模块搜索（工单 / 总控消息 / 项目 / 记忆 / 活动日志）
+    if (route === '/search' && method === 'GET') {
+      const q = (url.searchParams.get('q') ?? '').trim()
+      const perGroup = clampInt(url.searchParams.get('limit'), 8, 1, 30)
+      if (!q) {
+        sendJson(res, 200, { query: '', tickets: [], director: [], projects: [], events: [], memories: [] })
+        return
+      }
+      const lq = q.toLowerCase()
+      const tickets = host.listTickets({ status: 'all', q, limit: perGroup, offset: 0 }).items.map(labelSummary)
+      const directorHits = options.director ? options.director.searchMessages(q, perGroup) : []
+      const projectHits = options.projects
+        ? options.projects.list()
+          .filter(p => `${p.id} ${p.name}`.toLowerCase().includes(lq))
+          .slice(0, perGroup)
+          .map(p => ({ id: p.id, name: p.name, status: p.status, files: p.files }))
+        : []
+      const eventHits = events.recent(200)
+        .filter(ev => `${ev.kind} ${ev.text}`.toLowerCase().includes(lq))
+        .slice(0, perGroup)
+      let memoryHits: unknown[] = []
+      if (plugins) {
+        try {
+          const hit = await plugins.dispatchDirectorQuery(
+            'memory_recall',
+            { query: q, limit: perGroup },
+            { sessionId: '', channel: 'web', userId: 'console' },
+          )
+          if (hit.matched && hit.result && typeof hit.result === 'object') {
+            const items = (hit.result as { items?: unknown }).items
+            if (Array.isArray(items)) memoryHits = items.slice(0, perGroup)
+          }
+        } catch { /* ignore */ }
+      }
+      sendJson(res, 200, {
+        query: q,
+        tickets,
+        director: directorHits,
+        projects: projectHits,
+        events: eventHits,
+        memories: memoryHits,
+      })
+      return
+    }
+
+    // 分权 API Key 管理（仅会话登录 / CLI Token / admin 作用域 Key 可访问）
+    if (route === '/api-keys' && method === 'GET') {
+      sendJson(res, 200, { items: options.apiKeys ? options.apiKeys.list() : [] })
+      return
+    }
+    if (route === '/api-keys' && method === 'POST') {
+      if (!options.apiKeys) {
+        sendJson(res, 404, { error: 'not_found', message: '当前实例未启用 API Key 存储。' })
+        return
+      }
+      const parsed = CreateApiKeySchema.safeParse(await parseJsonBody(req))
+      if (!parsed.success) { invalid(res, issuesOf(parsed.error)); return }
+      try {
+        const created = options.apiKeys.create(parsed.data)
+        try {
+          events.add({
+            kind: 'admin.api_key_created',
+            level: 'info',
+            text: `创建了 API Key「${created.item.name}」（作用域：${created.item.scopes.join(', ')}）`,
+            data: { id: created.item.id, scopes: created.item.scopes },
+          })
+        } catch { /* best effort */ }
+        sendJson(res, 201, { ok: true, key: created.key, item: created.item })
+      } catch (error) {
+        sendJson(res, 400, { error: 'invalid', message: error instanceof Error ? error.message : String(error) })
+      }
+      return
+    }
+    const apiKeyMatch = /^\/api-keys\/([^/]+)$/.exec(route)
+    if (apiKeyMatch !== null && method === 'DELETE') {
+      const id = decodeSegment(apiKeyMatch[1] ?? '')
+      if (!id || !options.apiKeys || !options.apiKeys.revoke(id)) {
+        sendJson(res, 404, { error: 'not_found', message: '找不到这个 API Key。' })
+        return
+      }
+      try {
+        events.add({ kind: 'admin.api_key_revoked', level: 'warn', text: `吊销了 API Key：${id}`, data: { id } })
+      } catch { /* best effort */ }
+      sendJson(res, 200, { ok: true, id })
       return
     }
 

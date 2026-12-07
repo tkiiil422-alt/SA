@@ -683,12 +683,15 @@ export async function handleTicketsAndAuditRoutes(deps: AdminRouteDeps, { req, r
       sendJson(res, 400, { error: 'invalid', message: 'range 只能是 today、7d 或 30d。' })
       return true
     }
-    const summary = ledger.summary(rangeValue as UsageRange)
+    const range = rangeValue as UsageRange
+    const summary = ledger.summary(range)
     const titles = host.ticketTitles(summary.topTickets.map(ticket => ticket.ticketId))
     sendJson(res, 200, {
       totals: summary.totals,
       byDay: summary.byDay,
       byModel: summary.byModel,
+      byProvider: ledger.breakdownByProvider(range),
+      bySource: ledger.breakdownBySource(range),
       topTickets: summary.topTickets.map(ticket => ({
         ticketId: ticket.ticketId,
         title: titles[ticket.ticketId] ?? '',
@@ -696,6 +699,45 @@ export async function handleTicketsAndAuditRoutes(deps: AdminRouteDeps, { req, r
         calls: ticket.calls,
       })),
     })
+    return true
+  }
+  if (route === '/usage/export' && method === 'GET') {
+    const rangeValue = url.searchParams.get('range') ?? '7d'
+    if (rangeValue !== 'today' && rangeValue !== '7d' && rangeValue !== '30d') {
+      sendJson(res, 400, { error: 'invalid', message: 'range 只能是 today、7d 或 30d。' })
+      return true
+    }
+    const calls = ledger.callsInRange(rangeValue as UsageRange, 10_000)
+    const csvCell = (val: string | number): string => {
+      const s = String(val ?? '')
+      if (/[",\r\n]/.test(s)) return `"${s.replace(/"/g, '""')}"`
+      return s
+    }
+    const lines = [
+      'id,at,ticket_id,agent,provider,model,status,prompt_hit,prompt_miss,completion,cost_usd,latency_ms',
+      ...calls.map(c => [
+        c.id,
+        c.at,
+        c.ticketId,
+        c.agent ?? '',
+        c.provider ?? '',
+        c.model,
+        c.status,
+        c.promptHit,
+        c.promptMiss,
+        c.completion,
+        c.costUsd.toFixed(6),
+        c.latencyMs,
+      ].map(csvCell).join(',')),
+    ]
+    const payload = `﻿${lines.join('\r\n')}\r\n`
+    res.writeHead(200, {
+      ...SECURITY_HEADERS,
+      'content-type': 'text/csv; charset=utf-8',
+      'content-disposition': `attachment; filename="superagent-usage-${rangeValue}.csv"`,
+      'content-length': String(Buffer.byteLength(payload)),
+    })
+    res.end(payload)
     return true
   }
   if (route === '/usage/calls' && method === 'GET') {

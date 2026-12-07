@@ -19,6 +19,10 @@ import type { ContractStore } from '../../contracts/store.ts'
 import type { PentestService } from '../../pentest/service.ts'
 import type { DirectorService } from '../../director/service.ts'
 import type { PluginRegistry } from '../../plugins/registry.ts'
+import type { ApiKeyStore } from '../api-keys.ts'
+import type { WebhookService } from '../webhooks.ts'
+import type { ModelHealthTracker } from '../../gateway/health.ts'
+import type { ExternalMcpManager } from '../../mcp/external.ts'
 
 export interface AdminRouteDeps {
   host: AdminHost
@@ -40,6 +44,12 @@ export interface AdminRouteDeps {
   pentest?: PentestService
   director?: DirectorService
   plugins?: PluginRegistry
+  apiKeys?: ApiKeyStore
+  modelHealth?: ModelHealthTracker
+  externalMcp?: ExternalMcpManager
+  webhooks?: WebhookService
+  redact?: (text: string) => string
+  defaultTerminalCwd?: string
   recordSettings: (section: SettingsSection, changed: string[], text: string) => void
   notify: (change: AdminSettingsChange) => void
   finishSettings: (res: ServerResponse, section: SettingsSection, changed: string[], extra?: Record<string, unknown>) => void

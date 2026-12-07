@@ -83,6 +83,7 @@ export class EventLog {
   private readonly insert: StatementSync
   private readonly trimOnce: StatementSync
   private readonly countAll: StatementSync
+  private readonly listeners = new Set<(event: EventInput & { at: string }) => void>()
   private estimated: number
   private sinceTrim = 0
 
@@ -97,9 +98,15 @@ export class EventLog {
     this.estimated = this.total()
   }
 
+  onAdd(listener: (event: EventInput & { at: string }) => void): () => void {
+    this.listeners.add(listener)
+    return () => { this.listeners.delete(listener) }
+  }
+
   add(input: EventInput): void {
+    const at = this.now().toISOString()
     this.insert.run(
-      this.now().toISOString(),
+      at,
       input.kind,
       input.ticketId ?? null,
       input.level ?? 'info',
@@ -112,6 +119,12 @@ export class EventLog {
       this.trimOnce.run(this.keep)
       this.estimated = this.total()
       this.sinceTrim = 0
+    }
+    if (this.listeners.size > 0) {
+      const payload = { ...input, at }
+      for (const listener of [...this.listeners]) {
+        try { listener(payload) } catch { /* listener failure must not break event logging */ }
+      }
     }
   }
 

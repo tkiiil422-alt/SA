@@ -559,7 +559,15 @@ export interface BackupsResult {
   items: BackupItemView[]
 }
 
-export type SettingsSection = 'policy' | 'executor' | 'models' | 'budget' | 'pause' | 'feishu' | 'qq' | 'preview' | 'projects' | 'github' | 'email' | 'wechat' | 'council' | 'novel' | 'collab' | 'goal' | 'web' | 'ssh' | 'director' | 'proxy'
+export interface RestoreBackupResult {
+  ok: true
+  restoredFrom: string
+  restoredFiles: string[]
+  preRestoreBackup?: string
+  requiresRestart: boolean
+}
+
+export type SettingsSection = 'policy' | 'executor' | 'models' | 'budget' | 'pause' | 'feishu' | 'qq' | 'preview' | 'projects' | 'github' | 'email' | 'wechat' | 'council' | 'novel' | 'collab' | 'goal' | 'web' | 'ssh' | 'director' | 'proxy' | 'mcp' | 'webhooks'
 
 /** Extra notification after a settings write succeeded and was persisted. */
 export interface AdminSettingsChange {
@@ -752,6 +760,15 @@ export interface AdminHost {
 
   /** Write one state backup now. */
   createBackup(): Promise<{ ok: true; item: BackupItemView }>
+
+  /** Resolve a safe absolute path to an existing backup archive, or undefined if missing/invalid. */
+  backupPath?(name: string): string | undefined
+
+  /** Delete one backup archive by filename. */
+  deleteBackup?(name: string): { ok: true; deleted: boolean }
+
+  /** Restore state files from an existing backup archive (creates a safety pre-backup first). */
+  restoreBackup?(name: string): Promise<RestoreBackupResult>
 
   /** Send one tiny request to a provider's model; never throws for a soft failure, and never reports the key. */
   modelTest(provider: string, model: string): Promise<UpstreamTestResult>

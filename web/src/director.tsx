@@ -6,11 +6,66 @@
  * - 完整保留：SSE 流式推理与中途停止、会话历史与批量删除、消息批量删除、高危操作审批、自动续接、上下文约束与 DAG 计划审批
  */
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { API, del, get, post } from './api'
+import { API, del, get, post, put } from './api'
 import { usePoll, ago, money } from './hooks'
 import { useLive } from './useLive'
 import { Icon } from './icons'
-import { Empty, Markdown, Sheet, confirmAction, toast, useAction } from './ui'
+import { Empty, Markdown, Sheet, bytes, confirmAction, toast, useAction } from './ui'
+
+interface DirectorAttachmentDraft {
+  id: string
+  name: string
+  mimeType: string
+  dataUrl?: string
+  textContent?: string
+  size: number
+}
+
+interface PromptTemplate {
+  id: string
+  title: string
+  category: string
+  prompt: string
+  builtin?: boolean
+}
+
+const BUILTIN_TEMPLATES: PromptTemplate[] = [
+  { id: 'tpl_bugfix', title: '定位并修复线上问题', category: '工程排查', builtin: true, prompt: '请先排查服务日志与最近变更，定位导致问题的根因；给出修复方案并在本地跑通回归测试后再汇报。' },
+  { id: 'tpl_review', title: '全面安全与代码审计', category: '代码审查', builtin: true, prompt: '请对当前项目做一次系统性的安全与质量审查（鉴权、注入风险、异常处理、并发竞态与性能瓶颈），按严重程度分级列出改进项。' },
+  { id: 'tpl_dag', title: '拆解为 DAG 并行计划', category: '任务编排', builtin: true, prompt: '请将以下需求拆解为多步骤 DAG 任务计划（先使用 mission_create 且 autoStart:false 生成方案让我审批），明确每一步的交付物和验收命令：\n' },
+  { id: 'tpl_ops', title: '主机与服务健康巡检', category: '系统运维', builtin: true, prompt: '请检查宿主机负载、内存、磁盘、运行中容器、最近报错事件以及各模型服务商健康状态，输出一份简明巡检摘要。' },
+  { id: 'tpl_summary', title: '沉淀今日工作复盘', category: '总结沉淀', builtin: true, prompt: '请汇总今天完成的全部工单、关键技术决策、遇到的坑点以及明日优先推进项，并把可复用经验写入长期记忆。' },
+]
+
+function loadCustomTemplates(): PromptTemplate[] {
+  try {
+    const raw = localStorage.getItem('sa-director-templates')
+    if (!raw) return []
+    const parsed = JSON.parse(raw)
+    return Array.isArray(parsed) ? parsed.filter(x => x && typeof x.title === 'string' && typeof x.prompt === 'string') : []
+  } catch { return [] }
+}
+
+function saveCustomTemplates(list: PromptTemplate[]) {
+  try { localStorage.setItem('sa-director-templates', JSON.stringify(list)) } catch { /* ignore */ }
+}
+
+async function readAttachmentFile(file: File): Promise<DirectorAttachmentDraft> {
+  const mime = file.type || (/\.(png|jpe?g|gif|webp)$/i.test(file.name) ? `image/${file.name.split('.').pop()!.toLowerCase().replace('jpg', 'jpeg')}` : 'text/plain')
+  if (mime.startsWith('image/')) {
+    if (file.size > 4.5 * 1024 * 1024) throw new Error(`图片「${file.name}」超过 4.5 MB 上限`)
+    const dataUrl = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader()
+      reader.onload = () => resolve(String(reader.result || ''))
+      reader.onerror = () => reject(new Error(`读取图片「${file.name}」失败`))
+      reader.readAsDataURL(file)
+    })
+    return { id: `${Date.now()}_${Math.random()}`, name: file.name || 'clipboard.png', mimeType: mime, dataUrl, size: file.size }
+  }
+  if (file.size > 120 * 1024) throw new Error(`文本/代码附件「${file.name}」超过 120 KB，请截选关键片段或放进项目库`)
+  const textContent = await file.text()
+  return { id: `${Date.now()}_${Math.random()}`, name: file.name || 'attachment.txt', mimeType: mime || 'text/plain', textContent, size: file.size }
+}
 import { LiveProgressPanel } from './live-progress'
 import type {
   DirectorProgressEvent,
@@ -57,6 +112,7 @@ interface SessionItem {
   userId: string
   title: string
   summary: string
+  preferences?: Record<string, unknown>
   focusTicketId?: string
   messageCount: number
   pendingActions: number
@@ -308,9 +364,22 @@ const MessageItem = memo(function MessageItem({
     )
   } else if (m.role === 'user') {
     alignRight = true
+    const attMeta = Array.isArray(m.meta?.attachments) ? (m.meta.attachments as Array<{ name?: string; mimeType?: string; size?: number; isImage?: boolean }>) : []
     inner = (
       <div className={m.archived ? 'dir-turn is-user is-arch' : 'dir-turn is-user'}>
-        <div className="dir-userbubble">{m.content}</div>
+        <div className="dir-userbubble">
+          {attMeta.length > 0 && (
+            <div className="dir-msg-atts">
+              {attMeta.map((a, idx) => (
+                <span key={idx} className="dir-msg-att">
+                  <Icon name="paperclip" size={11} />
+                  <span>{a.name || (a.isImage ? '图片' : '附件')}{typeof a.size === 'number' ? ` (${bytes(a.size)})` : ''}</span>
+                </span>
+              ))}
+            </div>
+          )}
+          {m.content}
+        </div>
         <span className="meta dir-turn__time">{ago(m.createdAt)}</span>
       </div>
     )
@@ -398,8 +467,9 @@ interface DirectorComposerProps {
   readyProjects: { id: string; name: string }[]
   draftSeed: { id: number; text: string } | null
   focusNonce: number
-  onSend: (text: string) => Promise<boolean>
+  onSend: (text: string, attachments?: DirectorAttachmentDraft[]) => Promise<boolean>
   onStop: () => void
+  onOpenTemplates: () => void
 }
 
 const DirectorComposer = memo(function DirectorComposer({
@@ -410,14 +480,39 @@ const DirectorComposer = memo(function DirectorComposer({
   focusNonce,
   onSend,
   onStop,
+  onOpenTemplates,
 }: DirectorComposerProps) {
   const [input, setInput] = useState('')
+  const [attachments, setAttachments] = useState<DirectorAttachmentDraft[]>([])
+  const [dragging, setDragging] = useState(false)
   const [ctxOpen, setCtxOpen] = useState(false)
   const [bindProjectId, setBindProjectId] = useState('')
   const [bindMode, setBindMode] = useState<ProjectWorkspaceMode>('worktree')
   const [strategy, setStrategy] = useState<'auto' | 'plan_first' | 'council_first'>('auto')
   const [requireVerify, setRequireVerify] = useState(true)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
+  const fileInputRef = useRef<HTMLInputElement>(null)
+
+  const addFiles = useCallback(async (files: FileList | File[]) => {
+    const list = Array.from(files)
+    if (list.length === 0) return
+    const next: DirectorAttachmentDraft[] = []
+    for (const file of list) {
+      try {
+        const draft = await readAttachmentFile(file)
+        next.push(draft)
+      } catch (e: any) {
+        toast(e?.message || '读取附件失败', true)
+      }
+    }
+    if (next.length > 0) {
+      setAttachments(prev => {
+        const merged = [...prev, ...next].slice(0, 6)
+        if (prev.length + next.length > 6) toast('单次最多附带 6 个附件', true)
+        return merged
+      })
+    }
+  }, [])
 
   useEffect(() => {
     if (!draftSeed) return
@@ -466,11 +561,18 @@ const DirectorComposer = memo(function DirectorComposer({
 
   const submit = async (overrideCmd?: string) => {
     const raw = (overrideCmd ?? input).trim()
-    if (!raw || sending) return
-    const text = overrideCmd ? raw : composeWithContext(raw)
-    if (!overrideCmd) setInput('')
-    const ok = await onSend(text)
-    if (!ok && !overrideCmd) setInput(prev => (prev ? prev : raw))
+    const currentAtts = overrideCmd ? [] : attachments
+    if ((!raw && currentAtts.length === 0) || sending) return
+    const text = overrideCmd ? raw : (raw ? composeWithContext(raw) : '')
+    if (!overrideCmd) {
+      setInput('')
+      setAttachments([])
+    }
+    const ok = await onSend(text, currentAtts.length > 0 ? currentAtts : undefined)
+    if (!ok && !overrideCmd) {
+      setInput(prev => (prev ? prev : raw))
+      if (currentAtts.length > 0) setAttachments(prev => (prev.length > 0 ? prev : currentAtts))
+    }
   }
 
   return (
@@ -510,24 +612,87 @@ const DirectorComposer = memo(function DirectorComposer({
           </div>
         )}
 
-        <div className="dir-box">
+        <div
+          className={dragging ? 'dir-box is-dragging' : 'dir-box'}
+          onDragOver={e => { e.preventDefault(); setDragging(true) }}
+          onDragLeave={() => setDragging(false)}
+          onDrop={e => {
+            e.preventDefault()
+            setDragging(false)
+            if (e.dataTransfer.files?.length) void addFiles(e.dataTransfer.files)
+          }}
+        >
+          {attachments.length > 0 && (
+            <div className="dir-atts">
+              {attachments.map(att => (
+                <div key={att.id} className="dir-att">
+                  {att.dataUrl ? <img src={att.dataUrl} alt={att.name} className="dir-att__thumb" /> : <Icon name="paperclip" size={14} />}
+                  <span className="dir-att__name" title={att.name}>{att.name}</span>
+                  <span className="meta">{bytes(att.size)}</span>
+                  <button
+                    type="button"
+                    className="dir-att__rm"
+                    aria-label={`移除 ${att.name}`}
+                    onClick={() => setAttachments(list => list.filter(x => x.id !== att.id))}
+                  >×</button>
+                </div>
+              ))}
+            </div>
+          )}
+          <input
+            ref={fileInputRef}
+            type="file"
+            multiple
+            accept="image/*,.txt,.md,.log,.json,.yaml,.yml,.ts,.tsx,.js,.jsx,.py,.go,.rs,.sh,.sql,.csv,.css,.html"
+            style={{ display: 'none' }}
+            onChange={e => {
+              if (e.target.files?.length) void addFiles(e.target.files)
+              e.target.value = ''
+            }}
+          />
           <textarea
             ref={textareaRef}
             rows={1}
             value={input}
             onChange={e => setInput(e.target.value)}
+            onPaste={e => {
+              const items = Array.from(e.clipboardData?.items ?? [])
+              const files = items.filter(it => it.kind === 'file').map(it => it.getAsFile()).filter((f): f is File => f !== null)
+              if (files.length > 0) {
+                e.preventDefault()
+                void addFiles(files)
+              }
+            }}
             onKeyDown={e => {
-              if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && input.trim()) {
+              if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && (input.trim() || attachments.length > 0)) {
                 if (window.innerWidth >= 960 || e.ctrlKey || e.metaKey) {
                   e.preventDefault()
                   void submit()
                 }
               }
             }}
-            placeholder={activeChannel === 'feishu' ? '发消息给总控（将同步推送至飞书）…' : activeChannel === 'qq' ? '发消息给总控（将同步推送至 QQ）…' : '向总控下达目标、拆解计划或干预任务…'}
+            placeholder={activeChannel === 'feishu' ? '发消息给总控（支持粘贴截图/拖入日志，将同步推送至飞书）…' : activeChannel === 'qq' ? '发消息给总控（支持粘贴截图/拖入日志，将同步推送至 QQ）…' : '向总控下达目标、粘贴截图或拖入日志文件…'}
           />
           <div className="dir-box__bar">
             <div className="dir-box__chips">
+              <button
+                type="button"
+                className="dir-chip"
+                disabled={sending}
+                title="上传截图、日志或代码文件（也可直接 Ctrl+V 粘贴或拖拽到输入框）"
+                onClick={() => fileInputRef.current?.click()}
+              >
+                <Icon name="paperclip" size={13} />
+                <span>附件{attachments.length > 0 ? ` (${attachments.length})` : ''}</span>
+              </button>
+              <button
+                type="button"
+                className="dir-chip"
+                disabled={sending}
+                onClick={onOpenTemplates}
+              >
+                <span>模板库</span>
+              </button>
               <button
                 type="button"
                 className={ctxOpen || activeContextTags.length > 0 ? 'dir-chip is-on' : 'dir-chip'}
@@ -554,7 +719,7 @@ const DirectorComposer = memo(function DirectorComposer({
                 <Icon name="x" size={16} />
               </button>
             ) : (
-              <button type="button" className="dir-send" disabled={!input.trim()} onClick={() => void submit()} aria-label="发送消息">
+              <button type="button" className="dir-send" disabled={!input.trim() && attachments.length === 0} onClick={() => void submit()} aria-label="发送消息">
                 <Icon name="arrowUp" size={17} stroke={2.1} />
               </button>
             )}
@@ -595,6 +760,36 @@ export function Director() {
   // 更多操作与滚动状态
   const [chatMenuOpen, setChatMenuOpen] = useState(false)
   const [showJumpBottom, setShowJumpBottom] = useState(false)
+  const [msgSearchOpen, setMsgSearchOpen] = useState(false)
+  const [msgSearch, setMsgSearch] = useState('')
+  const [templatesOpen, setTemplatesOpen] = useState(false)
+  const [customTemplates, setCustomTemplates] = useState<PromptTemplate[]>(loadCustomTemplates)
+  const [newTplTitle, setNewTplTitle] = useState('')
+  const [newTplPrompt, setNewTplPrompt] = useState('')
+  const modelsPoll = usePoll<{ default?: string; items?: Array<{ ref: string; providerName?: string; label?: string }> }>('api/models', 60000)
+
+  // 从 Ctrl+K 全局搜索跳转指定总控会话
+  useEffect(() => {
+    const applyPending = (sid?: string) => {
+      if (!sid) return
+      setSelectedId(sid)
+      setMsgSearchOpen(false)
+      setMsgSearch('')
+    }
+    try {
+      const pending = sessionStorage.getItem('sa-director-open-session')
+      if (pending) {
+        sessionStorage.removeItem('sa-director-open-session')
+        applyPending(pending)
+      }
+    } catch { /* ignore */ }
+    const onSelect = (ev: Event) => {
+      const detailObj = (ev as CustomEvent<{ sessionId?: string }>).detail
+      applyPending(detailObj?.sessionId)
+    }
+    window.addEventListener('sa-director-select-session', onSelect)
+    return () => window.removeEventListener('sa-director-select-session', onSelect)
+  }, [])
 
   // 会话与消息批量管理
   const [manageSessions, setManageSessions] = useState(false)
@@ -910,9 +1105,10 @@ export function Director() {
     }, '已中止后台进行中的推理')
   }, [selectedId, activeSession?.id, run, loadDetail, sessionsPoll.reload])
 
-  const sendMessage = useCallback(async (text: string): Promise<boolean> => {
+  const sendMessage = useCallback(async (text: string, attachments?: DirectorAttachmentDraft[]): Promise<boolean> => {
     const clean = text.trim()
-    if (!clean || sendingRef.current) return false
+    const cleanAtts = (attachments ?? []).slice(0, 6)
+    if ((!clean && cleanAtts.length === 0) || sendingRef.current) return false
     detailAbortRef.current?.abort()
     detailAbortRef.current = null
     sendingRef.current = true
@@ -923,7 +1119,10 @@ export function Director() {
       cancelAnimationFrame(streamRafRef.current)
       streamRafRef.current = null
     }
-    setPendingTurn({ userText: clean, createdAt: new Date().toISOString(), streamText: '' })
+    const optimisticLabel = cleanAtts.length > 0
+      ? `${clean || '请分析附带的文件/图片。'}\n\n[附件 ${cleanAtts.length} 个：${cleanAtts.map(a => a.name).join('、')}]`
+      : clean
+    setPendingTurn({ userText: optimisticLabel, createdAt: new Date().toISOString(), streamText: '' })
     setChatMenuOpen(false)
     setMobileProgressOpen(false)
     stickToBottomRef.current = true
@@ -937,6 +1136,15 @@ export function Director() {
       channel: targetChannel,
       userId: targetUserId,
       deliverToWechat: imChannel ? syncChannel : false,
+      ...(cleanAtts.length > 0 ? {
+        attachments: cleanAtts.map(a => ({
+          name: a.name,
+          mimeType: a.mimeType,
+          ...(a.dataUrl ? { dataUrl: a.dataUrl } : {}),
+          ...(a.textContent !== undefined ? { textContent: a.textContent } : {}),
+          size: a.size,
+        })),
+      } : {}),
     }
 
     const ctl = new AbortController()
@@ -1240,6 +1448,66 @@ export function Director() {
   const pendingFollowups = (detail?.followups ?? []).filter(f => f.status === 'pending' || f.status === 'running')
   const firstRunning = runningSteps[0]
   const firstRunningTitle = firstRunning ? (openTickets.find(t => t.id === firstRunning.id)?.title || '') : ''
+  const sessionModelOverride = typeof (detail?.session?.preferences?.modelOverride ?? activeSession?.preferences?.modelOverride) === 'string'
+    ? String(detail?.session?.preferences?.modelOverride ?? activeSession?.preferences?.modelOverride)
+    : ''
+  const filteredMessages = useMemo(() => {
+    const q = msgSearch.trim().toLowerCase()
+    if (!q) return visibleMessages
+    return visibleMessages.filter(m => m.content.toLowerCase().includes(q))
+  }, [visibleMessages, msgSearch])
+
+  const changeSessionModel = (nextModel: string) => {
+    const sid = selectedId || activeSession?.id
+    if (!sid) return
+    void run(async () => {
+      await put(`api/director/sessions/${encodeURIComponent(sid)}/model`, { model: nextModel || null })
+      toast(nextModel ? `当前会话已切换至 ${nextModel}` : '当前会话已恢复使用全局默认总控模型')
+      await loadDetail(sid, detailLimitRef.current, true)
+      sessionsPoll.reload()
+    })
+  }
+
+  const exportMarkdown = () => {
+    const title = activeSession?.title || activeSession?.userId || 'director-chat'
+    const lines = [
+      `# ${title}`,
+      '',
+      `> 导出时间：${new Date().toLocaleString('zh-CN')} · 共 ${visibleMessages.length} 条记录`,
+      '',
+    ]
+    for (const m of visibleMessages) {
+      const who = m.role === 'user' ? '我' : m.role === 'assistant' ? '总控助手' : '平台事件'
+      lines.push(`## ${who} (${new Date(m.createdAt).toLocaleString('zh-CN')})`, '', m.content, '')
+    }
+    const blob = new Blob([lines.join('\n')], { type: 'text/markdown;charset=utf-8' })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = `${title.replace(/[^\w一-龥-]+/g, '_').slice(0, 48) || 'director-chat'}.md`
+    a.click()
+    setTimeout(() => URL.revokeObjectURL(url), 1000)
+    toast('已导出 Markdown 对话记录')
+  }
+
+  const addCustomTemplate = () => {
+    const t = newTplTitle.trim()
+    const p = newTplPrompt.trim()
+    if (!t || !p) { toast('请填写模板名称与内容', true); return }
+    const next = [{ id: `custom_${Date.now()}`, title: t, category: '自定义', prompt: p }, ...customTemplates]
+    setCustomTemplates(next)
+    saveCustomTemplates(next)
+    setNewTplTitle('')
+    setNewTplPrompt('')
+    toast('已保存自定义模板')
+  }
+
+  const removeCustomTemplate = (id: string) => {
+    const next = customTemplates.filter(t => t.id !== id)
+    setCustomTemplates(next)
+    saveCustomTemplates(next)
+    toast('已移除自定义模板')
+  }
 
   return <div className={showProgress ? 'studio-dir has-progress' : 'studio-dir'}>
     {/* 手机端顶部可展开「实时进度条」 */}
@@ -1340,6 +1608,30 @@ export function Director() {
               <span>同步{CHANNEL_LABEL[activeSession.channel]}</span>
             </label>
           )}
+          {activeSession && (modelsPoll.d?.items?.length ?? 0) > 0 && (
+            <select
+              className="dir-modelsel only-desktop mono"
+              aria-label="当前会话模型"
+              title="为当前对话临时指定模型（不影响全局默认）"
+              disabled={busy || sending}
+              value={sessionModelOverride}
+              onChange={e => changeSessionModel(e.target.value)}
+            >
+              <option value="">全局默认 ({st?.model || 'auto'})</option>
+              {(modelsPoll.d?.items ?? []).map(m => (
+                <option key={m.ref} value={m.ref}>{m.ref}</option>
+              ))}
+            </select>
+          )}
+          <button
+            type="button"
+            className={msgSearchOpen ? 'ghost small dir-iconbtn is-active' : 'ghost small dir-iconbtn'}
+            title="检索当前对话"
+            aria-label="检索当前对话"
+            onClick={() => setMsgSearchOpen(v => { if (v) setMsgSearch(''); return !v })}
+          >
+            <Icon name="search" size={15} />
+          </button>
           <button type="button" className="dir-newbtn" onClick={openNewChatModal}>
             <Icon name="new" size={14} />
             <span>新对话</span>
@@ -1366,6 +1658,21 @@ export function Director() {
         </div>
       </header>
 
+      {/* 会话内实时搜索栏 */}
+      {msgSearchOpen && (
+        <div className="dir-searchbar">
+          <Icon name="search" size={14} />
+          <input
+            autoFocus
+            value={msgSearch}
+            onChange={e => setMsgSearch(e.target.value)}
+            placeholder="在当前对话中筛选关键字…"
+          />
+          {msgSearch && <span className="meta">匹配 {filteredMessages.length}/{visibleMessages.length} 条</span>}
+          <button type="button" className="ghost small" onClick={() => { setMsgSearch(''); setMsgSearchOpen(false) }}>关闭</button>
+        </div>
+      )}
+
       {/* 会话更多操作下拉条 */}
       {chatMenuOpen && (
         <div className="dir-menu" role="region" aria-label="会话操作">
@@ -1383,6 +1690,14 @@ export function Director() {
           )}
           <button type="button" className="ghost small" onClick={() => { setChatMenuOpen(false); setSessionsOpen(true) }}>
             历史会话 ({items.length})
+          </button>
+          {activeSession && visibleMessages.length > 0 && (
+            <button type="button" className="ghost small" onClick={() => { setChatMenuOpen(false); exportMarkdown() }}>
+              导出 Markdown
+            </button>
+          )}
+          <button type="button" className="ghost small" onClick={() => { setChatMenuOpen(false); setTemplatesOpen(true) }}>
+            提示词模板库
           </button>
           {activeSession && visibleMessages.length > 0 && (
             <button
@@ -1539,7 +1854,7 @@ export function Director() {
               </div>
             )}
 
-            {visibleMessages.map(m => (
+            {filteredMessages.map(m => (
               <MessageItem
                 key={m.id}
                 m={m}
@@ -1631,8 +1946,47 @@ export function Director() {
         focusNonce={focusNonce}
         onSend={sendMessage}
         onStop={stopSending}
+        onOpenTemplates={() => setTemplatesOpen(true)}
       />
     </section>
+
+    {/* 提示词与任务模板库 Sheet */}
+    {templatesOpen && (
+      <Sheet title="提示词与任务模板库" onClose={() => setTemplatesOpen(false)}>
+        <div className="stack" style={{ gap: 10 }}>
+          <div className="card" style={{ padding: 12 }}>
+            <b style={{ display: 'block', marginBottom: 8 }}>新建自定义模板</b>
+            <input value={newTplTitle} onChange={e => setNewTplTitle(e.target.value)} placeholder="模板标题（例如：发版前检查清单）" style={{ width: '100%', marginBottom: 6 }} />
+            <textarea rows={2} value={newTplPrompt} onChange={e => setNewTplPrompt(e.target.value)} placeholder="模板正文，点击即可填入输入框" style={{ width: '100%', marginBottom: 8 }} />
+            <button type="button" className="primary small" onClick={addCustomTemplate}>保存到本地模板库</button>
+          </div>
+          {[...customTemplates, ...BUILTIN_TEMPLATES].map(tpl => (
+            <div key={tpl.id} className="card" style={{ padding: 12 }}>
+              <div className="row between" style={{ gap: 8 }}>
+                <div>
+                  <b>{tpl.title}</b>
+                  <span className="meta" style={{ marginLeft: 8 }}>{tpl.category}</span>
+                </div>
+                <div className="row" style={{ gap: 6 }}>
+                  <button
+                    type="button"
+                    className="primary small"
+                    onClick={() => {
+                      fillInput(tpl.prompt)
+                      setTemplatesOpen(false)
+                    }}
+                  >填入</button>
+                  {!tpl.builtin && (
+                    <button type="button" className="ghost small danger" onClick={() => removeCustomTemplate(tpl.id)}>删除</button>
+                  )}
+                </div>
+              </div>
+              <p className="meta" style={{ margin: '6px 0 0', whiteSpace: 'pre-wrap' }}>{tpl.prompt}</p>
+            </div>
+          ))}
+        </div>
+      </Sheet>
+    )}
 
     {/* PC 端右侧实时任务执行与进度面板 */}
     {showProgress && (

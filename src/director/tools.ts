@@ -30,6 +30,7 @@ import { keySecretName, looksLikeKey, scanHostKeys } from '../ssh/connections.ts
 import type { WebSearchService } from '../web/search.ts'
 import { formatHits } from '../web/search.ts'
 import type { PluginRegistry } from '../plugins/registry.ts'
+import type { ExternalMcpManager } from '../mcp/external.ts'
 import type { ContractStore } from '../contracts/store.ts'
 import type { ToolDefinition } from './llm.ts'
 import { buildDirectorToolDefinitions, DIRECTOR_TOOL_DEFINITIONS } from './tool-schemas.ts'
@@ -67,6 +68,8 @@ export interface DirectorToolsDeps {
   readSshKey?: (connectionName: string) => string | undefined
   /** 子系统插件注册中心（用于动态发现与分发记忆/技能/定时调度等扩展动作）。 */
   plugins?: PluginRegistry
+  /** 外部 MCP 服务管理器（用于发现与调用外部 MCP 工具）。 */
+  externalMcp?: ExternalMcpManager
   /** 修改控制台设置分区后触发运行时热联动（可选额外钩子）。 */
   onSettingsChanged?: (section: string, changed?: string[]) => void | Promise<void>
   onAudit?: (event: { kind: string; level: 'info' | 'warn'; text: string; data?: Record<string, unknown> }) => void
@@ -2278,6 +2281,38 @@ export class DirectorToolExecutor {
 
         case 'plugins_list': {
           return out({ items: this.deps.plugins ? this.deps.plugins.list() : [] })
+        }
+
+        case 'mcp_list_tools': {
+          if (!this.deps.externalMcp) return fail('外部 MCP 管理器未挂载')
+          const mcp = this.deps.options.get().mcp
+          if (!mcp.enabled || mcp.servers.length === 0) {
+            return out({ enabled: mcp.enabled, tools: [], errors: [], message: '尚未启用或配置外部 MCP 服务（可在设置 → 外部 MCP 添加）。' })
+          }
+          const discovered = await this.deps.externalMcp.discoverAll(mcp.servers, 'director')
+          return out({ enabled: mcp.enabled, ...discovered })
+        }
+
+        case 'mcp_call_tool': {
+          if (!this.deps.externalMcp) return fail('外部 MCP 管理器未挂载')
+          const mcp = this.deps.options.get().mcp
+          if (!mcp.enabled) return fail('外部 MCP 功能未启用，请先在设置 → 外部 MCP 中开启')
+          const serverId = typeof args.serverId === 'string' ? args.serverId.trim() : ''
+          const toolNameArg = typeof args.toolName === 'string' ? args.toolName.trim() : ''
+          if (!serverId || !toolNameArg) return fail('请提供 serverId 与 toolName')
+          const server = mcp.servers.find(s => s.id === serverId && s.enabled && s.exposeToDirector !== false)
+          if (!server) return fail(`未找到对总控开放的已启用 MCP 服务：${serverId}`)
+          const callArgs = typeof args.args === 'object' && args.args !== null && !Array.isArray(args.args)
+            ? (args.args as Record<string, unknown>)
+            : {}
+          const result = await this.deps.externalMcp.callTool(server, toolNameArg, callArgs)
+          this.deps.onAudit?.({
+            kind: 'director.mcp_call',
+            level: result.ok ? 'info' : 'warn',
+            text: `总控调用外部 MCP 工具 ${serverId}.${toolNameArg}（${result.ok ? '成功' : '失败'}）`,
+            data: { serverId, toolName: toolNameArg, ok: result.ok, latencyMs: result.latencyMs },
+          })
+          return out(result, { ok: result.ok })
         }
 
         default: {

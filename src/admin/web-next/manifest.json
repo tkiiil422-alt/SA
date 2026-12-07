@@ -1,0 +1,19 @@
+{
+  "name": "SuperAgent · 智能工位调度与总控平台",
+  "short_name": "SuperAgent",
+  "description": "统一掌管 AI 并发工位、总控助手、DAG 任务计划、外部 MCP 与系统运维的控制台",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#141413",
+  "theme_color": "#141413",
+  "lang": "zh-CN",
+  "icons": [
+    {
+      "src": "./favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

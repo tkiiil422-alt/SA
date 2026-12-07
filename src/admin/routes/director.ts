@@ -7,12 +7,31 @@ import { SECURITY_HEADERS, decodeSegment, invalid, issuesOf, parseJsonBody, send
 import type { DirectorService } from '../../director/service.ts'
 import type { AdminRouteDeps, AdminRouteRequest } from './types.ts'
 
+const DirectorAttachmentSchema = z.object({
+  name: z.string().trim().min(1).max(200),
+  mimeType: z.string().trim().min(1).max(120),
+  dataUrl: z.string().max(6_500_000).optional(),
+  textContent: z.string().max(120_000).optional(),
+  size: z.number().int().min(0).max(10_000_000).optional(),
+}).strict()
+
 const DirectorChatSchema = z.object({
-  text: z.string().trim().min(1, '请输入对话内容').max(20_000, '对话内容不能超过 20000 字'),
+  text: z.string().trim().max(20_000, '对话内容不能超过 20000 字').default(''),
   channel: z.enum(['web', 'wechat', 'feishu', 'qq']).default('web'),
   userId: z.string().trim().min(1).max(200).default('console'),
   deliverToWechat: z.boolean().default(true),
+  attachments: z.array(DirectorAttachmentSchema).max(6, '单次最多附带 6 个附件').optional(),
+}).strict().superRefine((val, ctx) => {
+  if (!val.text && (!val.attachments || val.attachments.length === 0)) {
+    ctx.addIssue({ code: 'custom', path: ['text'], message: '请输入对话内容或附加文件/图片' })
+  }
+})
+
+const DirectorSessionModelSchema = z.object({
+  model: z.string().trim().max(200).nullable(),
 }).strict()
+
+const MAX_DIRECTOR_CHAT_BODY = 12 * 1024 * 1024
 
 const DirectorActionDecideSchema = z.object({
   decision: z.enum(['approve', 'reject']),
@@ -43,6 +62,13 @@ export async function handleDirectorRoutes(deps: AdminRouteDeps, { req, res, url
 
   if (route === '/director/status' && method === 'GET') {
     sendJson(res, 200, requireDirector(deps).status())
+    return true
+  }
+  if (route === '/director/search' && method === 'GET') {
+    const q = (url.searchParams.get('q') ?? '').trim()
+    const rawLimit = Number.parseInt(url.searchParams.get('limit') ?? '20', 10)
+    const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(rawLimit, 1), 100) : 20
+    sendJson(res, 200, { items: q ? requireDirector(deps).searchMessages(q, limit) : [] })
     return true
   }
   if (route === '/director/sessions' && method === 'POST') {
@@ -107,6 +133,23 @@ export async function handleDirectorRoutes(deps: AdminRouteDeps, { req, res, url
     sendJson(res, 200, { ok: true, aborted })
     return true
   }
+  const dirModelMatch = /^\/director\/sessions\/([^/]+)\/model$/.exec(route)
+  if (dirModelMatch !== null && method === 'PUT') {
+    const sid = decodeSegment(dirModelMatch[1] ?? '')
+    if (!sid) {
+      sendJson(res, 404, { error: 'not_found', message: '找不到这个总控会话。' })
+      return true
+    }
+    const parsed = DirectorSessionModelSchema.safeParse(await parseJsonBody(req))
+    if (!parsed.success) { invalid(res, issuesOf(parsed.error)); return true }
+    const updated = requireDirector(deps).setSessionModelOverride(sid, parsed.data.model)
+    if (!updated.ok) {
+      sendJson(res, updated.error.includes('未找到') ? 404 : 400, { error: 'invalid', message: updated.error })
+      return true
+    }
+    sendJson(res, 200, updated)
+    return true
+  }
   const dirResetMatch = /^\/director\/sessions\/([^/]+)\/reset$/.exec(route)
   if (dirResetMatch !== null && method === 'POST') {
     const sid = decodeSegment(dirResetMatch[1] ?? '')
@@ -145,16 +188,24 @@ export async function handleDirectorRoutes(deps: AdminRouteDeps, { req, res, url
   }
   if (route === '/director/chat' && method === 'POST') {
     const svc = requireDirector(deps)
-    const parsed = DirectorChatSchema.safeParse(await parseJsonBody(req))
+    const parsed = DirectorChatSchema.safeParse(await parseJsonBody(req, MAX_DIRECTOR_CHAT_BODY))
     if (!parsed.success) { invalid(res, issuesOf(parsed.error)); return true }
-    const resChat = await svc.chat(parsed.data)
+    const payload = {
+      ...parsed.data,
+      text: parsed.data.text || '请分析我附带的文件/图片。',
+    }
+    const resChat = await svc.chat(payload)
     sendJson(res, 200, { ok: true, ...resChat })
     return true
   }
   if (route === '/director/chat/stream' && method === 'POST') {
     const svc = requireDirector(deps)
-    const parsed = DirectorChatSchema.safeParse(await parseJsonBody(req))
+    const parsed = DirectorChatSchema.safeParse(await parseJsonBody(req, MAX_DIRECTOR_CHAT_BODY))
     if (!parsed.success) { invalid(res, issuesOf(parsed.error)); return true }
+    const payload = {
+      ...parsed.data,
+      text: parsed.data.text || '请分析我附带的文件/图片。',
+    }
     res.writeHead(200, {
       ...SECURITY_HEADERS,
       'content-type': 'text/event-stream; charset=utf-8',
@@ -194,7 +245,7 @@ export async function handleDirectorRoutes(deps: AdminRouteDeps, { req, res, url
     req.on('aborted', onClose)
     try {
       const resChat = await svc.chat({
-        ...parsed.data,
+        ...payload,
         signal: abort.signal,
         onProgress: ev => writeEvent(ev),
       })

@@ -55,6 +55,14 @@ const P: Record<string, ReactNode> = {
   grid: <><rect x="4.5" y="4.5" width="6" height="6" rx="1.5" /><rect x="13.5" y="4.5" width="6" height="6" rx="1.5" /><rect x="4.5" y="13.5" width="6" height="6" rx="1.5" /><rect x="13.5" y="13.5" width="6" height="6" rx="1.5" /></>,
   chevronDown: <path d="m6.5 9.5 5.5 5.5 5.5-5.5" />,
   panelRight: <><rect x="3.5" y="4.5" width="17" height="15" rx="2" /><path d="M15 4.5v15" /></>,
+  missions: <><circle cx="5.5" cy="12" r="2.2" /><circle cx="12.5" cy="6.5" r="2.2" /><circle cx="12.5" cy="17.5" r="2.2" /><circle cx="19" cy="12" r="2.2" /><path d="m7.3 10.6 3.4-2.8M7.3 13.4l3.4 2.8M14.3 7.9l2.9 2.7M14.3 16.1l2.9-2.7" /></>,
+  remote: <><rect x="3.5" y="4.5" width="7.5" height="6" rx="1.4" /><rect x="13" y="4.5" width="7.5" height="6" rx="1.4" /><rect x="8.25" y="13.5" width="7.5" height="6" rx="1.4" /><path d="M7.25 10.5v2l4.75 1M16.75 10.5v2l-4.75 1" /></>,
+  terminal: <><rect x="3.5" y="4.5" width="17" height="15" rx="2.2" /><path d="m7.5 9.5 3 2.5-3 2.5M12.5 14.5h4" /></>,
+  bell: <><path d="M18 15.5V11a6 6 0 1 0-12 0v4.5l-1.5 2h15z" /><path d="M10 19.5a2 2 0 0 0 4 0" /></>,
+  paperclip: <path d="m17.5 11.5-6.6 6.6a4 4 0 1 1-5.6-5.7l7.3-7.3a2.6 2.6 0 0 1 3.7 3.7l-7.2 7.2a1.3 1.3 0 0 1-1.9-1.9l6.3-6.3" />,
+  plug: <path d="M9 4v4M15 4v4M6.5 8h11v3a5.5 5.5 0 0 1-11 0zm5.5 8.5V20" />,
+  webhook: <><circle cx="6.5" cy="17" r="2.2" /><circle cx="17.5" cy="17" r="2.2" /><circle cx="12" cy="7" r="2.2" /><path d="M10.9 8.9 7.6 15M13.1 8.9l3.3 6.1M8.7 17h6.6" /></>,
+  trash: <path d="M4.5 7h15M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2M6.5 7l1 12.5A1.5 1.5 0 0 0 9 21h6a1.5 1.5 0 0 0 1.5-1.5L17.5 7" />,
 }
 
 export function Icon({ name, size = 18, stroke = 1.7 }: { name: string; size?: number; stroke?: number }) {

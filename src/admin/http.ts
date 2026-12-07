@@ -71,7 +71,7 @@ export function cookieValue(headerText: string, name: string): string | undefine
   return undefined
 }
 
-export function readBody(req: IncomingMessage): Promise<BodyResult> {
+export function readBody(req: IncomingMessage, maxBytes = MAX_BODY): Promise<BodyResult> {
   return new Promise(resolveBody => {
     const chunks: Buffer[] = []
     let size = 0
@@ -84,7 +84,7 @@ export function readBody(req: IncomingMessage): Promise<BodyResult> {
     }
     req.on('data', (chunk: Buffer) => {
       size += chunk.length
-      if (size > MAX_BODY) {
+      if (size > maxBytes) {
         tooLarge = true
         chunks.length = 0
         return
@@ -97,11 +97,12 @@ export function readBody(req: IncomingMessage): Promise<BodyResult> {
   })
 }
 
-export async function parseJsonBody(req: IncomingMessage): Promise<unknown> {
-  const result = await readBody(req)
+export async function parseJsonBody(req: IncomingMessage, maxBytes = MAX_BODY): Promise<unknown> {
+  const result = await readBody(req, maxBytes)
   if (!result.ok) {
+    const limitMb = Math.max(1, Math.round(maxBytes / (1024 * 1024)))
     throw result.reason === 'too_large'
-      ? new AdminError('body_too_large', '请求内容太大（上限 1MB）。', 413)
+      ? new AdminError('body_too_large', `请求内容太大（上限 ${limitMb}MB）。`, 413)
       : new AdminError('body_read_error', '读取请求内容失败，请重试。', 400)
   }
   const text = result.text ?? ''

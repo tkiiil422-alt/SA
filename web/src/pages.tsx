@@ -465,6 +465,16 @@ function ProjectSnapshots({ id, name }: { id: string; name: string }) {
 
 /* ---------- 花费 ---------- */
 const RANGES: [string, string][] = [['today', '今天'], ['7d', '7 天'], ['30d', '30 天']]
+const SOURCE_LABEL: Record<string, string> = {
+  worker: '工单执行',
+  director: '总控助手',
+  subagent: '协作子角色',
+  council: '智囊团会商',
+  novel: '小说创作',
+  assessor: '模型评估',
+  goal: '目标推进',
+  web: '联网搜索',
+}
 export function Usage() {
   const [range, setRange] = useState('today')
   const { d, err } = usePoll<any>(`api/usage?range=${range}`, 30000)
@@ -472,17 +482,26 @@ export function Usage() {
   const t = d?.totals || {}
   const days: any[] = d?.byDay || []
   const max = Math.max(0.0001, ...days.map(x => x.usd || 0))
-  return <><h1>花费</h1>
+  return <><div className="phead">
+      <h1>花费</h1>
+      <a className="btn small" href={API(`api/usage/export?range=${encodeURIComponent(range)}`)} download={`superagent-usage-${range}.csv`}>
+        <Icon name="download" size={14} />导出 CSV
+      </a>
+    </div>
     <Tabs value={range} onChange={setRange} items={RANGES} />
     <Loading d={d} err={err} />
     {d && <div className="stats"><div><b>{money(t.usd)}</b><span>合计</span></div><div><b>{t.calls ?? 0}</b><span>调用</span></div><div><b>{Math.round((t.hitRate || 0) * 100)}%</b><span>缓存命中</span></div></div>}
     {days.length > 1 && <div className="chart">{days.map((x: any) => <div key={x.day || x.date} title={`${x.day || x.date} ${money(x.usd)}`}><span style={{ height: `${Math.max(2, (x.usd || 0) / max * 100)}%` }} /><small>{String(x.day || x.date || '').slice(5)}</small></div>)}</div>}
+    {!!d?.bySource?.length && <h2>按来源归因</h2>}
+    {(d?.bySource || []).map((s: any) => <div className="row" key={s.source}><b>{SOURCE_LABEL[s.source] || s.source}</b><span className="meta">{money(s.usd)} · {s.calls} 次 · {Math.round((s.tokens || 0) / 1000)}k tokens</span></div>)}
+    {!!d?.byProvider?.length && <h2>按服务商</h2>}
+    {(d?.byProvider || []).map((p: any) => <div className="row" key={p.provider}><b>{p.provider}</b><span className="meta">{money(p.usd)} · {p.calls} 次 · 命中 {Math.round((p.hitRate || 0) * 100)}%</span></div>)}
     {!!d?.byModel?.length && <h2>按模型</h2>}
     {(d?.byModel || []).map((m: any) => <div className="row" key={m.provider + m.model}><b>{m.model}</b><span className="meta">{m.provider} · {money(m.usd)} · {m.calls} 次 · 命中 {Math.round((m.hitRate || 0) * 100)}%</span></div>)}
     {!!d?.topTickets?.length && <h2>花得最多的任务</h2>}
     {(d?.topTickets || []).map((x: any, idx: number) => x.ticketId
       ? <a className="row" key={x.ticketId} href={`#/tickets/${encodeURIComponent(x.ticketId)}`}><b>{x.title || x.ticketId}</b><span className="meta">{money(x.usd)}</span></a>
-      : <div className="row" key={`sys-${idx}`}><b>系统分析 / 会商调用</b><span className="meta">{money(x.usd)}</span></div>)}
+      : <div className="row" key={`sys-${idx}`}><b>系统分析 / 总控 / 会商调用</b><span className="meta">{money(x.usd)}</span></div>)}
     <h2>最近调用</h2>
     {(calls.d?.items || []).map((c: any, i: number) => <div className="row" key={c.id ?? i} data-lv={c.status === 200 ? '' : 'warn'}><b>{c.model}</b><span className="meta">{c.status} · {money(c.costUsd ?? c.usd)} · {c.latencyMs ? `${(c.latencyMs / 1000).toFixed(1)}s · ` : ''}{ago(c.at)}</span></div>)}
     {calls.d && !(calls.d.items || []).length && <Empty>没有调用记录。</Empty>}</>
@@ -540,8 +559,47 @@ export function System() {
       <p className="meta">任务已删除但目录还在。</p>
       {!!orphans.d?.items?.length && <button className="danger" disabled={busy} onClick={() => { if (confirm(`清理 ${orphans.d.items.length} 个孤儿目录？`)) run(async () => { const r = await post('api/system/orphans/cleanup', { ids: [...new Set(orphans.d.items.map((x: any) => x.id))] }); toast(`已释放 ${bytes(r?.freedBytes)}`) }, undefined, orphans.reload) }}>全部清理</button>}
     </div>
-    <div className="card"><h2>备份</h2><p className="meta mono">{backups.d?.dir}</p>
-      {(backups.d?.items || []).slice(0, 10).map((b: any) => <p key={b.name} className="meta">{b.name} · {bytes(b.bytes)} · {ago(b.at)}</p>)}</div>
+    <div className="card"><h2>备份与恢复</h2><p className="meta mono">{backups.d?.dir}</p>
+      {!(backups.d?.items || []).length && <p className="meta">暂无备份文件，点击上方「立即备份」生成首个快照。</p>}
+      {(backups.d?.items || []).slice(0, 20).map((b: any) => (
+        <div key={b.name} className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+          <div>
+            <b className="mono">{b.name}</b>
+            <span className="meta" style={{ marginLeft: 8 }}>{bytes(b.bytes)} · {ago(b.at)}</span>
+          </div>
+          <span className="actions" style={{ margin: 0 }}>
+            <a className="btn small" href={API(`api/system/backups/${encodeURIComponent(b.name)}/download`)} download={b.name}>下载</a>
+            <button
+              type="button"
+              className="small"
+              disabled={busy}
+              onClick={() => run(async () => {
+                const ok = await confirmAction(
+                  `确定要从备份「${b.name}」恢复平台状态吗？恢复前会自动创建一份保护性备份，恢复完成后需要重启服务生效。`,
+                  { title: '确认从备份恢复', danger: true, okLabel: '确认恢复' },
+                )
+                if (!ok) return
+                const res = await post(`api/system/backups/${encodeURIComponent(b.name)}/restore`, { confirm: true })
+                toast(`已恢复 ${res.restoredFiles?.length || 0} 项文件${res.preRestoreBackup ? `（已自动备份为 ${res.preRestoreBackup}）` : ''}，请重启服务生效`)
+                await backups.reload()
+              })}
+            >恢复</button>
+            <button
+              type="button"
+              className="small danger"
+              disabled={busy}
+              onClick={() => run(async () => {
+                const ok = await confirmAction(`确定删除备份文件「${b.name}」吗？`, { title: '删除备份', danger: true, okLabel: '删除' })
+                if (!ok) return
+                await del(`api/system/backups/${encodeURIComponent(b.name)}`)
+                toast('已删除备份')
+                await backups.reload()
+              })}
+            >删除</button>
+          </span>
+        </div>
+      ))}
+    </div>
     {sys.d && <details><summary>详细信息</summary><pre>{JSON.stringify(sys.d, null, 2)}</pre></details>}</>
 }
 

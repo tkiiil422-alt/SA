@@ -43,6 +43,20 @@ export interface UsageSummary {
   topTickets: { ticketId: string; usd: number; calls: number }[]
 }
 
+export interface UsageProviderBreakdown {
+  provider: string
+  usd: number
+  calls: number
+  hitRate: number
+}
+
+export interface UsageSourceBreakdown {
+  source: string
+  usd: number
+  calls: number
+  tokens: number
+}
+
 export interface UsageCallsQuery {
   ticketId?: string
   /** Exact model label as stored on the row, matching the usage summary's `byModel[].model`. */
@@ -217,6 +231,66 @@ export class Ledger {
     return { totals, byDay, byModel, topTickets }
   }
 
+  /** Spend and cache hit-rate grouped by upstream provider within the given range. */
+  breakdownByProvider(range: UsageRange): UsageProviderBreakdown[] {
+    const [startIso, endIso] = this.rangeBounds(range)
+    return this.db.prepare(`
+      SELECT provider,
+             COALESCE(SUM(cost_usd), 0) AS usd,
+             COUNT(*) AS calls,
+             COALESCE(SUM(prompt_hit), 0) AS hit,
+             COALESCE(SUM(prompt_miss), 0) AS miss
+      FROM usage_calls
+      WHERE at >= ? AND at < ?
+      GROUP BY provider
+      ORDER BY usd DESC, provider ASC
+    `).all(startIso, endIso).map(row => ({
+      provider: String(row.provider ?? '') || '(默认)',
+      usd: num(row.usd),
+      calls: num(row.calls),
+      hitRate: rate(num(row.hit), num(row.miss)),
+    }))
+  }
+
+  /** Spend attributed to subsystems/sources (director, council, novel, assessor, goal, web, subagent, worker). */
+  breakdownBySource(range: UsageRange): UsageSourceBreakdown[] {
+    const [startIso, endIso] = this.rangeBounds(range)
+    const rows = this.db.prepare(`
+      SELECT
+        CASE
+          WHEN agent = 'director' OR ticket_id LIKE 'director%' THEN 'director'
+          WHEN agent = 'council' OR ticket_id LIKE 'council%' THEN 'council'
+          WHEN agent = 'novel' OR ticket_id LIKE 'novel%' THEN 'novel'
+          WHEN agent = 'assessor' OR ticket_id LIKE 'assessor%' THEN 'assessor'
+          WHEN agent = 'goal' OR ticket_id LIKE 'goal%' THEN 'goal'
+          WHEN agent = 'web' OR ticket_id LIKE 'web%' THEN 'web'
+          WHEN agent <> '' THEN 'subagent'
+          ELSE 'worker'
+        END AS source,
+        COALESCE(SUM(cost_usd), 0) AS usd,
+        COUNT(*) AS calls,
+        COALESCE(SUM(prompt_hit + prompt_miss + completion), 0) AS tokens
+      FROM usage_calls
+      WHERE at >= ? AND at < ?
+      GROUP BY source
+      ORDER BY usd DESC, calls DESC, source ASC
+    `).all(startIso, endIso)
+    return rows.map(row => ({
+      source: String(row.source),
+      usd: num(row.usd),
+      calls: num(row.calls),
+      tokens: num(row.tokens),
+    }))
+  }
+
+  /** Exportable list of usage calls inside a calendar range, newest first (up to `limit`, default 5000). */
+  callsInRange(range: UsageRange, limit = 5000): UsageCall[] {
+    const [startIso, endIso] = this.rangeBounds(range)
+    const cap = Math.min(Math.max(Math.trunc(limit), 1), 20_000)
+    return this.db.prepare('SELECT * FROM usage_calls WHERE at >= ? AND at < ? ORDER BY id DESC LIMIT ?')
+      .all(startIso, endIso, cap).map(row => this.call(row))
+  }
+
   /** Calls newest first; `before` is an exclusive id cursor. */
   calls(query: UsageCallsQuery = {}): UsageCall[] {
     const clauses: string[] = []
@@ -237,6 +311,14 @@ export class Ledger {
     const where = clauses.length ? ` WHERE ${clauses.join(' AND ')}` : ''
     return this.db.prepare(`SELECT * FROM usage_calls${where} ORDER BY id DESC LIMIT ?`)
       .all(...params).map(row => this.call(row))
+  }
+
+  private rangeBounds(range: UsageRange): [string, string] {
+    const days = range === 'today' ? 1 : range === '7d' ? 7 : 30
+    const last = dayStart(this.now())
+    const start = addDays(last, -(days - 1))
+    const end = addDays(last, 1)
+    return [start.toISOString(), end.toISOString()]
   }
 
   private dayBounds(day: Date): [string, string] {

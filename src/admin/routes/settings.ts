@@ -2,10 +2,12 @@
  * 全平台设置、通道连接、SSH、模型清单、全局暂停与系统运维路由
  * （`/settings/*`、`/email/send`、`/wechat/send`、`/ssh/*`、`/models`、`/pause`、`/system/*`）。
  */
+import { execFile } from 'node:child_process'
+import { statSync } from 'node:fs'
 import { z } from 'zod'
 import { AdminError, type PolicyInput } from '../host.ts'
-import { decodeSegment, duplicates, invalid, issuesOf, parseJsonBody, sendJson } from '../http.ts'
-import { OptionsError, OptionsSchema, QqSchema, SshConnectionSchema as SshConnectionOptionSchema, findModel, formatRef } from '../options.ts'
+import { decodeSegment, duplicates, invalid, issuesOf, parseJsonBody, sendJson, serveDownload } from '../http.ts'
+import { ExternalMcpServerSchema, OptionsError, OptionsSchema, OutboundWebhookTargetSchema, QqSchema, SshConnectionSchema as SshConnectionOptionSchema, findModel, formatRef } from '../options.ts'
 import { LIMITS } from '../../limits.ts'
 import { keySecretName, looksLikeKey, scanHostKeys } from '../../ssh/connections.ts'
 import type { AdminRouteDeps, AdminRouteRequest } from './types.ts'
@@ -110,6 +112,89 @@ function withoutReadOnlyModelFlags(value: unknown): unknown {
     })
   }
   return copy
+}
+
+const HealthResetSchema = z.object({
+  ref: z.string().trim().max(200).optional(),
+}).strict()
+
+const BackupRestoreSchema = z.object({
+  confirm: z.literal(true, { message: '恢复操作需要明确确认（confirm: true）' }),
+}).strict()
+
+const McpTestSchema = z.object({
+  serverId: z.string().trim().min(1).max(64).optional(),
+  server: ExternalMcpServerSchema.optional(),
+}).strict()
+
+const WebhookTestSchema = z.object({
+  targetId: z.string().trim().min(1).max(64).optional(),
+  target: OutboundWebhookTargetSchema.optional(),
+}).strict()
+
+const TerminalExecSchema = z.object({
+  target: z.enum(['host', 'container']).default('host'),
+  container: z.string().trim().regex(/^[A-Za-z0-9._-]+$/, '容器名称只能包含字母、数字、点、下划线和短横线').max(128).optional(),
+  cwd: z.string().trim().max(500).optional(),
+  command: z.string().trim().min(1, '请输入要执行的命令').max(4000, '单次命令长度不能超过 4000 字符'),
+  timeoutMs: z.number().int().min(1000).max(60_000).default(15_000),
+}).strict()
+
+function runTerminalExec(input: {
+  target: 'host' | 'container'
+  container?: string
+  cwd?: string
+  command: string
+  timeoutMs: number
+}): Promise<{ ok: boolean; code: number | null; stdout: string; stderr: string; durationMs: number; timedOut: boolean }> {
+  const started = Date.now()
+  return new Promise(resolveExec => {
+    let file: string
+    let args: string[]
+    if (input.target === 'container') {
+      if (!input.container) {
+        resolveExec({ ok: false, code: 1, stdout: '', stderr: '请先选择要执行命令的容器名称。', durationMs: 0, timedOut: false })
+        return
+      }
+      file = 'podman'
+      args = ['exec', input.container, 'sh', '-lc', input.command]
+    } else if (process.platform === 'win32') {
+      file = process.env.ComSpec || 'cmd.exe'
+      args = ['/d', '/s', '/c', input.command]
+    } else {
+      file = '/bin/sh'
+      args = ['-lc', input.command]
+    }
+    execFile(
+      file,
+      args,
+      {
+        ...(input.target === 'host' && input.cwd ? { cwd: input.cwd } : {}),
+        timeout: input.timeoutMs,
+        maxBuffer: 256 * 1024,
+        windowsHide: true,
+      },
+      (err, stdout, stderr) => {
+        const durationMs = Date.now() - started
+        const clip = (text: string): string => (text.length > 64_000 ? `${text.slice(0, 64_000)}\n...(输出已截断)` : text)
+        if (!err) {
+          resolveExec({ ok: true, code: 0, stdout: clip(stdout), stderr: clip(stderr), durationMs, timedOut: false })
+          return
+        }
+        const errObj = err as NodeJS.ErrnoException & { killed?: boolean; code?: number | string | null }
+        const timedOut = Boolean(errObj.killed && durationMs >= input.timeoutMs - 200)
+        const numericCode = typeof errObj.code === 'number' ? errObj.code : null
+        resolveExec({
+          ok: false,
+          code: numericCode,
+          stdout: clip(stdout),
+          stderr: clip(stderr || err.message),
+          durationMs,
+          timedOut,
+        })
+      },
+    )
+  })
 }
 
 export async function handleSettingsAndSystemRoutes(deps: AdminRouteDeps, { req, res, method, route }: AdminRouteRequest): Promise<boolean> {
@@ -633,8 +718,182 @@ export async function handleSettingsAndSystemRoutes(deps: AdminRouteDeps, { req,
     sendJson(res, 200, result)
     return true
   }
+  if (route === '/models/health' && method === 'GET') {
+    const items = deps.modelHealth ? deps.modelHealth.snapshot() : []
+    sendJson(res, 200, { items })
+    return true
+  }
+  if (route === '/models/health/reset' && method === 'POST') {
+    const parsed = HealthResetSchema.safeParse(await parseJsonBody(req))
+    if (!parsed.success) { invalid(res, issuesOf(parsed.error)); return true }
+    if (deps.modelHealth) deps.modelHealth.reset(parsed.data.ref || undefined)
+    try {
+      events.add({
+        kind: 'models.health_reset',
+        level: 'info',
+        text: parsed.data.ref ? `已重置模型熔断状态：${parsed.data.ref}` : '已重置全部模型健康与熔断状态',
+        ...(parsed.data.ref ? { data: { ref: parsed.data.ref } } : {}),
+      })
+    } catch { /* best effort */ }
+    sendJson(res, 200, { ok: true, items: deps.modelHealth ? deps.modelHealth.snapshot() : [] })
+    return true
+  }
+
+  // External MCP settings & discovery.
+  if (route === '/settings/mcp') {
+    if (method === 'GET') { sendJson(res, 200, store.getPublic().mcp); return true }
+    if (method === 'PUT') {
+      const body = await parseJsonBody(req)
+      let updated
+      try { updated = store.updateMcp(body) } catch (error) {
+        if (error instanceof OptionsError) { invalid(res, error.issues); return true }
+        throw error
+      }
+      finishSettings(res, 'mcp', updated.changed, { mcp: store.getPublic().mcp })
+      return true
+    }
+    sendJson(res, 404, { error: 'not_found', message: '没有这个接口。' })
+    return true
+  }
+  if (route === '/settings/mcp/test' && method === 'POST') {
+    if (!deps.externalMcp) {
+      sendJson(res, 404, { error: 'not_found', message: '当前实例未启用外部 MCP 管理器。' })
+      return true
+    }
+    const parsed = McpTestSchema.safeParse(await parseJsonBody(req))
+    if (!parsed.success) { invalid(res, issuesOf(parsed.error)); return true }
+    const target = parsed.data.server
+      ?? (parsed.data.serverId ? store.get().mcp.servers.find(s => s.id === parsed.data.serverId) : undefined)
+    if (!target) {
+      sendJson(res, 404, { error: 'not_found', message: '找不到指定的外部 MCP 服务配置。' })
+      return true
+    }
+    sendJson(res, 200, await deps.externalMcp.testServer(target))
+    return true
+  }
+
+  // Webhooks settings & outbound test.
+  if (route === '/settings/webhooks') {
+    if (method === 'GET') {
+      sendJson(res, 200, {
+        ...store.getPublic().webhooks,
+        deliveries: deps.webhooks ? deps.webhooks.deliveryStatuses() : [],
+      })
+      return true
+    }
+    if (method === 'PUT') {
+      const body = await parseJsonBody(req)
+      let updated
+      try { updated = store.updateWebhooks(body) } catch (error) {
+        if (error instanceof OptionsError) { invalid(res, error.issues); return true }
+        throw error
+      }
+      finishSettings(res, 'webhooks', updated.changed, {
+        webhooks: store.getPublic().webhooks,
+        deliveries: deps.webhooks ? deps.webhooks.deliveryStatuses() : [],
+      })
+      return true
+    }
+    sendJson(res, 404, { error: 'not_found', message: '没有这个接口。' })
+    return true
+  }
+  if (route === '/settings/webhooks/test' && method === 'POST') {
+    if (!deps.webhooks) {
+      sendJson(res, 404, { error: 'not_found', message: '当前实例未启用 Webhook 服务。' })
+      return true
+    }
+    const parsed = WebhookTestSchema.safeParse(await parseJsonBody(req))
+    if (!parsed.success) { invalid(res, issuesOf(parsed.error)); return true }
+    const target = parsed.data.target
+      ?? (parsed.data.targetId ? store.get().webhooks.outbound.find(t => t.id === parsed.data.targetId) : undefined)
+    if (!target) {
+      sendJson(res, 404, { error: 'not_found', message: '找不到指定的出站 Webhook 目标。' })
+      return true
+    }
+    sendJson(res, 200, await deps.webhooks.testOutbound(target))
+    return true
+  }
+
   if (route === '/system/backups' && method === 'GET') { sendJson(res, 200, host.backups()); return true }
   if (route === '/system/backups' && method === 'POST') { sendJson(res, 200, await host.createBackup()); return true }
+  const backupDownloadMatch = /^\/system\/backups\/([^/]+)\/download$/.exec(route)
+  if (backupDownloadMatch !== null && method === 'GET') {
+    const name = decodeSegment(backupDownloadMatch[1] ?? '')
+    const file = name && host.backupPath ? host.backupPath(name) : undefined
+    if (!file) { sendJson(res, 404, { error: 'not_found', message: '找不到这个备份文件。' }); return true }
+    const size = statSync(file).size
+    serveDownload(res, file, name!, size)
+    return true
+  }
+  const backupRestoreMatch = /^\/system\/backups\/([^/]+)\/restore$/.exec(route)
+  if (backupRestoreMatch !== null && method === 'POST') {
+    const name = decodeSegment(backupRestoreMatch[1] ?? '')
+    if (!name || !host.restoreBackup) {
+      sendJson(res, 404, { error: 'not_found', message: '当前环境不支持从备份恢复。' })
+      return true
+    }
+    const parsed = BackupRestoreSchema.safeParse(await parseJsonBody(req))
+    if (!parsed.success) { invalid(res, issuesOf(parsed.error)); return true }
+    try {
+      const result = await host.restoreBackup(name)
+      sendJson(res, 200, result)
+    } catch (error) {
+      sendJson(res, 400, { error: 'restore_failed', message: error instanceof Error ? error.message : String(error) })
+    }
+    return true
+  }
+  const backupItemMatch = /^\/system\/backups\/([^/]+)$/.exec(route)
+  if (backupItemMatch !== null && method === 'DELETE') {
+    const name = decodeSegment(backupItemMatch[1] ?? '')
+    if (!name || !host.deleteBackup) {
+      sendJson(res, 404, { error: 'not_found', message: '找不到这个备份文件。' })
+      return true
+    }
+    sendJson(res, 200, host.deleteBackup(name))
+    return true
+  }
+
+  // Controlled Web Debug Terminal (host / running podman container).
+  if (route === '/system/terminal/exec' && method === 'POST') {
+    const parsed = TerminalExecSchema.safeParse(await parseJsonBody(req))
+    if (!parsed.success) { invalid(res, issuesOf(parsed.error)); return true }
+    const cwd = parsed.data.cwd || deps.defaultTerminalCwd || process.cwd()
+    const raw = await runTerminalExec({
+      target: parsed.data.target,
+      ...(parsed.data.container ? { container: parsed.data.container } : {}),
+      cwd,
+      command: parsed.data.command,
+      timeoutMs: parsed.data.timeoutMs,
+    })
+    const redactFn = deps.redact ?? ((s: string) => s)
+    const stdout = redactFn(raw.stdout)
+    const stderr = redactFn(raw.stderr)
+    try {
+      events.add({
+        kind: 'admin.terminal_exec',
+        level: raw.ok ? 'info' : 'warn',
+        text: `控制台终端执行（${parsed.data.target === 'container' ? `容器 ${parsed.data.container}` : '宿主机'}）：${parsed.data.command.slice(0, 120)}`,
+        data: {
+          target: parsed.data.target,
+          ...(parsed.data.container ? { container: parsed.data.container } : {}),
+          cwd,
+          code: raw.code,
+          durationMs: raw.durationMs,
+          timedOut: raw.timedOut,
+        },
+      })
+    } catch { /* best effort */ }
+    sendJson(res, 200, {
+      ok: raw.ok,
+      code: raw.code,
+      stdout,
+      stderr,
+      cwd,
+      durationMs: raw.durationMs,
+      timedOut: raw.timedOut,
+    })
+    return true
+  }
 
   return false
 }

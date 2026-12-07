@@ -6,10 +6,10 @@
  * directories. Archives live in one directory, are mode 0600, and only the newest `keep` are retained.
  */
 import { execFile } from 'node:child_process'
-import { chmodSync, copyFileSync, cpSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync } from 'node:fs'
+import { chmodSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
-import type { DatabaseSync } from 'node:sqlite'
+import { join, resolve } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 
 /** One archive as the console lists it. */
 export interface BackupItem {
@@ -155,9 +155,11 @@ export async function createBackup(options: CreateBackupOptions): Promise<Backup
 
     const name = `state-${stamp(now)}.tgz`
     const target = join(options.backupDir, name)
-    // Windows 下可能装有系统自带的 bsdtar（原生认盘符且不支持 `--force-local`）或 Git/MSYS 的 GNU tar（会把 `C:` 当远程主机）。
-    // 先按常规参数执行；仅在 Windows 报错且疑似 GNU tar 远程路径解析时回退 `--force-local`。
-    if (process.platform === 'win32') {
+    // Windows 下可能装有系统自带的 bsdtar（原生认盘符且不支持 `--force-local`）或 Git/MSYS 的 GNU tar（会把 `C:` 当远程主机并触发 rsh/ssh 超时）。
+    // 先探测一次 tar 实现：GNU tar 直接传 `--force-local`，bsdtar 走常规参数。
+    if (await isWindowsGnuTar()) {
+      await run('tar', ['--force-local', '-czf', target, '-C', staging, '.'])
+    } else if (process.platform === 'win32') {
       try {
         await run('tar', ['-czf', target, '-C', staging, '.'])
       } catch (err) {
@@ -182,3 +184,196 @@ export async function createBackup(options: CreateBackupOptions): Promise<Backup
     rmSync(staging, { recursive: true, force: true })
   }
 }
+
+let winGnuTar: boolean | null = null
+async function isWindowsGnuTar(): Promise<boolean> {
+  if (process.platform !== 'win32') return false
+  if (winGnuTar !== null) return winGnuTar
+  try {
+    const out = await new Promise<string>((resolvePromise, reject) => {
+      execFile('tar', ['--version'], { windowsHide: true, maxBuffer: 256_000, timeout: 5_000 }, (err, stdout, stderr) => {
+        if (err) reject(err)
+        else resolvePromise(`${stdout ?? ''}\n${stderr ?? ''}`)
+      })
+    })
+    winGnuTar = /GNU tar/i.test(out)
+  } catch {
+    winGnuTar = false
+  }
+  return winGnuTar
+}
+
+async function runTar(args: string[]): Promise<string> {
+  const execOne = (tarArgs: string[]): Promise<string> => new Promise((resolvePromise, reject) => {
+    execFile('tar', tarArgs, { windowsHide: true, maxBuffer: 4_000_000 }, (error, stdout) => {
+      if (error) reject(error)
+      else resolvePromise(String(stdout ?? ''))
+    })
+  })
+  if (await isWindowsGnuTar()) return execOne(['--force-local', ...args])
+  if (process.platform !== 'win32') return execOne(args)
+  return execOne(args).catch(err => {
+    const msg = err instanceof Error ? err.message : String(err)
+    if (/Cannot connect|resolve host|not found|remote|force-local/i.test(msg)) {
+      return execOne(['--force-local', ...args])
+    }
+    throw err
+  })
+}
+
+/** 校验备份文件名并返回磁盘绝对路径；不符合契约或文件不存在返回 undefined。 */
+export function resolveBackupPath(backupDir: string, name: string): string | undefined {
+  if (!NAME.test(name)) return undefined
+  const target = resolve(backupDir, name)
+  try {
+    const info = lstatSync(target)
+    if (!info.isFile() || info.isSymbolicLink()) return undefined
+    return target
+  } catch {
+    return undefined
+  }
+}
+
+/** 删除指定名称的历史备份包。 */
+export function deleteBackup(backupDir: string, name: string): boolean {
+  const target = resolveBackupPath(backupDir, name)
+  if (!target) return false
+  rmSync(target, { force: true })
+  return true
+}
+
+export interface RestoreBackupOptions {
+  backupDir: string
+  name: string
+  stateDir: string
+  db?: DatabaseSync
+  novelsDir?: string
+  now?: () => Date
+}
+
+export interface RestoreBackupResult {
+  ok: true
+  restoredFrom: string
+  restoredFiles: string[]
+  preRestoreBackup?: string
+  requiresRestart: boolean
+}
+
+/** 进程启动打开 state.sqlite 之前调用：若存在延迟恢复的 `state.sqlite.restore`，原子替换上线。 */
+export function applyPendingRestoreIfAny(stateDir: string): boolean {
+  const pending = join(stateDir, 'state.sqlite.restore')
+  if (!existsSync(pending)) return false
+  const target = join(stateDir, 'state.sqlite')
+  for (const suffix of ['-wal', '-shm']) {
+    try { rmSync(`${target}${suffix}`, { force: true }) } catch { /* ignore */ }
+  }
+  copyFileSync(pending, target)
+  try { chmodSync(target, 0o600) } catch { /* ignore */ }
+  try { rmSync(pending, { force: true }) } catch { /* ignore */ }
+  return true
+}
+
+/**
+ * 从指定备份归档安全恢复状态：
+ * 1) 校验文件名与 tar 成员清单（禁止路径穿越、绝对路径、符号链接）；
+ * 2) 解压至临时目录并对 `state.sqlite` 做 `PRAGMA integrity_check`；
+ * 3) 自动先生成一份恢复前保底备份（若提供 db）；
+ * 4) 覆盖配置文件与数据库（若数据库被当前进程占用则写入 `state.sqlite.restore` 供重启时原子切换）。
+ */
+export async function restoreBackup(options: RestoreBackupOptions): Promise<RestoreBackupResult> {
+  const archive = resolveBackupPath(options.backupDir, options.name)
+  if (!archive) throw new Error('找不到指定的备份文件。')
+
+  const listing = await runTar(['-tzf', archive])
+  const members = listing.split(/\r?\n/).map(s => s.trim()).filter(Boolean)
+  for (const member of members) {
+    const clean = member.replace(/^\.\//, '')
+    if (!clean) continue
+    if (clean.startsWith('/') || clean.includes('..') || clean.includes('\\') || clean.includes(':')) {
+      throw new Error(`备份归档包含非法路径：${member}`)
+    }
+  }
+
+  const staging = mkdtempSync(join(tmpdir(), 'sa-restore-'))
+  try {
+    await runTar(['-xzf', archive, '-C', staging])
+
+    const dbCandidate = join(staging, 'state.sqlite')
+    if (!existsSync(dbCandidate) || lstatSync(dbCandidate).isSymbolicLink()) {
+      throw new Error('备份归档中缺少有效的 state.sqlite 数据库快照。')
+    }
+    const verifyDb = new DatabaseSync(dbCandidate, { readOnly: true })
+    try {
+      const check = verifyDb.prepare('PRAGMA integrity_check').get() as { integrity_check?: string } | undefined
+      if (check?.integrity_check !== 'ok') {
+        throw new Error(`备份数据库完整性校验失败：${check?.integrity_check ?? 'unknown'}`)
+      }
+    } finally {
+      verifyDb.close()
+    }
+
+    // 恢复前自动生成一份当前状态的保底快照，确保随时可反悔回滚
+    let preRestoreBackup: string | undefined
+    if (options.db) {
+      const safety = await createBackup({
+        stateDir: options.stateDir,
+        backupDir: options.backupDir,
+        db: options.db,
+        ...(options.novelsDir ? { novelsDir: options.novelsDir } : {}),
+        keep: Math.max(10, DEFAULT_KEEP + 3),
+        ...(options.now ? { now: options.now } : {}),
+      })
+      preRestoreBackup = safety.name
+    }
+
+    mkdirSync(options.stateDir, { recursive: true })
+    const restoredFiles: string[] = []
+    for (const entry of readdirSync(staging)) {
+      if (entry === 'cli-token' || entry === 'control.json') continue
+      const src = join(staging, entry)
+      const info = lstatSync(src)
+      if (info.isSymbolicLink()) continue
+
+      if (entry === 'state.sqlite' && info.isFile()) {
+        const dest = join(options.stateDir, 'state.sqlite')
+        try {
+          for (const suffix of ['-wal', '-shm']) {
+            try { rmSync(`${dest}${suffix}`, { force: true }) } catch { /* ignore */ }
+          }
+          copyFileSync(src, dest)
+          try { chmodSync(dest, 0o600) } catch { /* ignore */ }
+        } catch {
+          // Windows 文件句柄占用时落盘为 state.sqlite.restore，重启启动阶段自动切换
+          copyFileSync(src, join(options.stateDir, 'state.sqlite.restore'))
+        }
+        restoredFiles.push('state.sqlite')
+        continue
+      }
+
+      if (entry === 'novels' && info.isDirectory() && options.novelsDir) {
+        mkdirSync(options.novelsDir, { recursive: true })
+        copyBooks(src, options.novelsDir)
+        restoredFiles.push('novels/')
+        continue
+      }
+
+      if (info.isFile() && (entry.endsWith('.json') || entry.startsWith('vault.'))) {
+        const dest = join(options.stateDir, entry)
+        copyFileSync(src, dest)
+        try { chmodSync(dest, 0o600) } catch { /* ignore */ }
+        restoredFiles.push(entry)
+      }
+    }
+
+    return {
+      ok: true,
+      restoredFrom: options.name,
+      restoredFiles,
+      ...(preRestoreBackup ? { preRestoreBackup } : {}),
+      requiresRestart: true,
+    }
+  } finally {
+    rmSync(staging, { recursive: true, force: true })
+  }
+}
+

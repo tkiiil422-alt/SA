@@ -27,7 +27,7 @@ import { InvalidModelError } from '../executor/pi-models.ts'
 import type { GoalSpec } from '../goal/service.ts'
 import { SettingsSchema, policyEffects, policyVersion } from '../policy.ts'
 import type { Settings } from '../policy.ts'
-import { createBackup as writeBackup, listBackups } from './backup.ts'
+import { createBackup as writeBackup, deleteBackup as removeBackupFile, listBackups, resolveBackupPath, restoreBackup as applyBackupRestore } from './backup.ts'
 import { Vault, VaultError } from './vault.ts'
 import { GithubClient } from './github.ts'
 import { createProxyFetch, probeMihomoProxy } from '../net/proxy-fetch.ts'
@@ -42,6 +42,7 @@ import {
   type RunningStep,
   type BackupItemView,
   type BackupsResult,
+  type RestoreBackupResult,
   type BatchDeleteResult,
   type CleanupEntry,
   type CleanupInput,
@@ -1410,6 +1411,43 @@ export function createRuntimeAdminHost(deps: RuntimeAdminDeps): AdminHost {
         // The archive exists; the log line is best effort.
       }
       return { ok: true, item }
+    },
+
+    backupPath(name: string): string | undefined {
+      return resolveBackupPath(deps.backupDir, name)
+    },
+
+    deleteBackup(name: string): { ok: true; deleted: boolean } {
+      const deleted = removeBackupFile(deps.backupDir, name)
+      if (!deleted) throw new AdminError('not_found', `未找到备份文件：${name}`, 404)
+      try {
+        deps.events.add({ kind: 'system.backup_deleted', level: 'info', text: `已删除备份：${name}`, data: { name } })
+      } catch {
+        // best effort
+      }
+      return { ok: true, deleted }
+    },
+
+    async restoreBackup(name: string): Promise<RestoreBackupResult> {
+      const result = await applyBackupRestore({
+        stateDir: deps.stateDir,
+        backupDir: deps.backupDir,
+        name,
+        db: deps.repo.db,
+        ...(deps.novelsDir ? { novelsDir: deps.novelsDir } : {}),
+        now,
+      })
+      try {
+        deps.events.add({
+          kind: 'system.backup_restored',
+          level: 'warn',
+          text: `已从备份恢复状态：${result.restoredFrom}（重启服务后生效）`,
+          data: { restoredFrom: result.restoredFrom, preRestoreBackup: result.preRestoreBackup, files: result.restoredFiles },
+        })
+      } catch {
+        // best effort
+      }
+      return result
     },
 
     async modelTest(provider: string, model: string): Promise<UpstreamTestResult> {

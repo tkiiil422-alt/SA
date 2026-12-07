@@ -315,6 +315,76 @@ export class DirectorStore {
     )
   }
 
+  /** Set or clear per-session model override (`provider/model` or `null` to follow global default). */
+  setSessionModelOverride(id: string, modelRef: string | null): DirectorSession | undefined {
+    const cur = this.getSession(id)
+    if (!cur) return undefined
+    const nextPrefs: Record<string, unknown> = { ...cur.preferences }
+    const cleaned = typeof modelRef === 'string' ? modelRef.trim() : ''
+    if (cleaned) {
+      nextPrefs.modelOverride = cleaned
+    } else {
+      delete nextPrefs.modelOverride
+    }
+    this.updateSession(id, { preferences: nextPrefs })
+    return this.getSession(id)
+  }
+
+  /** Case-insensitive substring search across Director conversation messages (newest first). */
+  searchMessages(query: string, limit = 20): Array<{
+    id: number
+    sessionId: string
+    sessionTitle: string
+    channel: DirectorChannel
+    role: DirectorMessage['role']
+    snippet: string
+    createdAt: string
+  }> {
+    const q = query.trim()
+    if (!q) return []
+    const cap = Math.min(Math.max(Math.trunc(limit), 1), 100)
+    const escaped = q.replace(/[\\%_]/g, m => `\\${m}`)
+    const rows = this.db.prepare(`
+      SELECT m.id, m.session_id, s.title AS session_title, s.channel, m.role, m.content, m.created_at
+      FROM director_messages m
+      JOIN director_sessions s ON s.id = m.session_id
+      WHERE m.role IN ('user', 'assistant', 'event')
+        AND m.content LIKE ? ESCAPE '\\'
+      ORDER BY m.id DESC
+      LIMIT ?
+    `).all(`%${escaped}%`, cap) as Array<{
+      id: number
+      session_id: string
+      session_title: string
+      channel: string
+      role: string
+      content: string
+      created_at: string
+    }>
+    const lowerQ = q.toLowerCase()
+    return rows.map(row => {
+      const text = String(row.content ?? '')
+      const idx = text.toLowerCase().indexOf(lowerQ)
+      let snippet: string
+      if (idx >= 0) {
+        const start = Math.max(0, idx - 50)
+        const end = Math.min(text.length, idx + q.length + 110)
+        snippet = `${start > 0 ? '…' : ''}${text.slice(start, end)}${end < text.length ? '…' : ''}`
+      } else {
+        snippet = text.slice(0, 160)
+      }
+      return {
+        id: Number(row.id),
+        sessionId: String(row.session_id),
+        sessionTitle: String(row.session_title ?? ''),
+        channel: row.channel as DirectorChannel,
+        role: row.role as DirectorMessage['role'],
+        snippet: snippet.replace(/\s+/g, ' ').trim(),
+        createdAt: String(row.created_at),
+      }
+    })
+  }
+
   addMessage(input: {
     sessionId: string
     role: DirectorMessage['role']

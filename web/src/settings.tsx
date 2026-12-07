@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
-import { post, put } from './api'
-import { usePoll } from './hooks'
+import { del, post, put } from './api'
+import { ago, usePoll } from './hooks'
 import { toast, useAction, Empty, QrSvg, confirmAction, safeDecode, useMediaQuery } from './ui'
 
 /* ---------- 基础表单件 ---------- */
@@ -204,6 +204,10 @@ function ModelsForm({ f, set }: FormProps) {
   const r = f.routing || {}
   const a = r.assessor || {}
   const setR = (patch: any) => set({ routing: { ...r, ...patch } })
+  const healthPoll = usePoll<{ items: any[] }>('api/models/health', 15000)
+  const { busy, run } = useAction()
+  const healthItems = healthPoll.d?.items ?? []
+  const circuitLabel = (c: string) => c === 'open' ? '已熔断' : c === 'half_open' ? '探活中' : '正常'
   return <>
     <Group title="默认用哪个模型">
       <RefSelect label="默认执行模型" hint="任务没指定模型时用它" v={r.worker} options={opts} set={v => v && setR({ worker: v })} />
@@ -213,6 +217,42 @@ function ModelsForm({ f, set }: FormProps) {
         <RefSelect label="分析用的模型" v={{ provider: a.provider, model: a.model }} options={opts} set={v => v && setR({ assessor: { ...a, ...v } })} />
         <Num label="分析超时（秒）" min={5} max={120} step={1} v={a.timeoutSec} set={v => setR({ assessor: { ...a, timeoutSec: v } })} />
       </div>}
+    </Group>
+    <Group title="模型健康与自动熔断（近 24 小时）" hint="同一模型连续 3 次上游失败会自动熔断 3 分钟并优先路由到健康备选模型；手动重置可立即恢复。">
+      <div className="actions" style={{ marginTop: 0, marginBottom: 8 }}>
+        <button type="button" className="small" onClick={() => healthPoll.reload()}>刷新健康度</button>
+        {healthItems.some(h => h.circuitState !== 'closed' || h.consecutiveFailures > 0) && (
+          <button type="button" className="small" disabled={busy} onClick={() => run(() => post('api/models/health/reset', {}), '已重置全部模型熔断状态', healthPoll.reload)}>
+            全部重置熔断
+          </button>
+        )}
+      </div>
+      {healthItems.length === 0 ? (
+        <p className="meta">近 24 小时暂无调用采样记录，发起一次对话或测试模型后会自动生成健康指标。</p>
+      ) : (
+        <div className="stack" style={{ gap: 6 }}>
+          {healthItems.map((h: any) => (
+            <div key={h.ref} className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+              <div>
+                <b className="mono">{h.ref}</b>
+                <span className={`pill ${h.circuitState === 'open' ? 'pill--bad' : h.circuitState === 'half_open' ? 'pill--warn' : 'pill--ok'}`} style={{ marginLeft: 8 }}>
+                  {circuitLabel(h.circuitState)}
+                </span>
+                <div className="meta" style={{ marginTop: 2 }}>
+                  可用率 {Math.round((h.successRate ?? 1) * 100)}%（{h.okCalls24h ?? 0}/{h.calls24h ?? 0}）· P50 {h.p50Ms}ms · P95 {h.p95Ms}ms
+                  {h.consecutiveFailures > 0 ? ` · 连续失败 ${h.consecutiveFailures} 次` : ''}
+                  {h.lastError ? ` · 最近报错：${String(h.lastError).slice(0, 60)}` : ''}
+                </div>
+              </div>
+              {(h.circuitState !== 'closed' || h.consecutiveFailures > 0) && (
+                <button type="button" className="small" disabled={busy} onClick={() => run(() => post('api/models/health/reset', { ref: h.ref }), `已重置 ${h.ref}`, healthPoll.reload)}>
+                  重置熔断
+                </button>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
     </Group>
     <Group title="AI 服务商" hint="改了地址或密钥后先保存，再点“测试这个模型”。">
       <ListEdit items={providers} onChange={v => set({ providers: v })} addLabel="添加服务商"
@@ -737,9 +777,264 @@ function ProxyForm({ f, set }: FormProps) {
   </>
 }
 
+function kvToText(obj?: Record<string, string>): string {
+  if (!obj || typeof obj !== 'object') return ''
+  return Object.entries(obj).map(([k, v]) => `${k}=${v}`).join('\n')
+}
+function textToKv(raw: string): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const line of raw.split('\n')) {
+    const idx = line.indexOf('=')
+    if (idx <= 0) continue
+    const k = line.slice(0, idx).trim()
+    const v = line.slice(idx + 1).trim()
+    if (k) out[k] = v
+  }
+  return out
+}
+
+function McpForm({ f, set, dirty }: FormProps) {
+  const servers: any[] = f.servers || []
+  const [probeMap, setProbeMap] = useState<Record<string, any>>({})
+  const { busy, run } = useAction()
+
+  const probeServer = (s: any) => run(async () => {
+    const body = !dirty && !s._new && s.id
+      ? { serverId: s.id }
+      : { server: clean(s) }
+    const res = await post('api/settings/mcp/test', body)
+    setProbeMap(prev => ({ ...prev, [s.id || s.name]: res }))
+    toast(res?.message || (res?.ok ? 'MCP 探测成功' : 'MCP 探测失败'), !res?.ok)
+  })
+
+  return <>
+    <Group title="外部 MCP 工具生态" hint="接入任意兼容 Model Context Protocol 的外部工具服务（Streamable HTTP / SSE / stdio），供总控助手动态发现并调用。">
+      <Check label="启用外部 MCP" hint="开启后总控助手可通过 mcp_list_tools / mcp_call_tool 调用已启用的外部 MCP 服务" v={f.enabled} set={v => set({ enabled: v })} />
+    </Group>
+    <Group title="MCP 服务清单" hint="Header / 环境变量为只写字段：修改后保存立即加密落盘，留空保留已保存的值。">
+      <ListEdit
+        items={servers}
+        onChange={v => set({ servers: v })}
+        addLabel="添加外部 MCP 服务"
+        make={() => ({
+          _new: true,
+          id: `mcp_${Date.now().toString(36).slice(-4)}`,
+          name: '',
+          transport: 'http',
+          url: '',
+          command: '',
+          args: [],
+          headers: {},
+          env: {},
+          enabled: true,
+          exposeToDirector: true,
+          exposeToWorkers: false,
+          timeoutMs: 20000,
+        })}
+        title={(s: any) => s.name ? `${s.enabled ? '' : '［停用］'}${s.name}（${s.transport}）` : s.id || '新 MCP 服务'}
+        render={(s: any, upd) => {
+          const probe = probeMap[s.id || s.name]
+          return <>
+            <div className="cols">
+              <Text label="服务编号（唯一）" mono v={s.id} set={v => upd({ id: v })} placeholder="例如：notion-mcp" />
+              <Text label="显示名称" v={s.name} set={v => upd({ name: v })} placeholder="例如：Notion 知识库" />
+            </div>
+            <div className="cols">
+              <Select label="传输协议" v={s.transport || 'http'} set={v => upd({ transport: v })} options={[['http', 'Streamable HTTP'], ['sse', 'HTTP + SSE'], ['stdio', '本机 stdio 子进程']]} />
+              <Num label="单次调用超时（毫秒）" min={2000} max={120000} step={1000} v={s.timeoutMs ?? 20000} set={v => upd({ timeoutMs: v })} />
+            </div>
+            {(s.transport || 'http') !== 'stdio' ? (
+              <>
+                <Text label="MCP Endpoint URL" mono v={s.url} set={v => upd({ url: v })} placeholder="https://example.com/mcp" />
+                <Area
+                  label="自定义 HTTP 请求头（每行 KEY=VALUE，留空保留已配置）"
+                  hint={Array.isArray(s.headerKeys) && s.headerKeys.length > 0 ? `已保存请求头键：${s.headerKeys.join('、')}` : '例如：Authorization=Bearer xxx'}
+                  rows={2}
+                  v={kvToText(s.headers)}
+                  set={v => upd({ headers: textToKv(v) })}
+                />
+              </>
+            ) : (
+              <>
+                <Text label="启动命令（command）" mono v={s.command} set={v => upd({ command: v })} placeholder="例如：npx" />
+                <Lines label="启动参数（每行一个）" mono v={s.args || []} set={v => upd({ args: v })} />
+                <Area
+                  label="环境变量（每行 KEY=VALUE，留空保留已配置）"
+                  hint={Array.isArray(s.envKeys) && s.envKeys.length > 0 ? `已保存环境变量：${s.envKeys.join('、')}` : '例如：API_TOKEN=xxx'}
+                  rows={2}
+                  v={kvToText(s.env)}
+                  set={v => upd({ env: textToKv(v) })}
+                />
+              </>
+            )}
+            <div className="cols">
+              <Check label="启用此服务" v={s.enabled} set={v => upd({ enabled: v })} />
+              <Check label="对总控助手开放" v={s.exposeToDirector !== false} set={v => upd({ exposeToDirector: v })} />
+            </div>
+            <div className="actions" style={{ marginTop: 8 }}>
+              <button type="button" className="small" disabled={busy} onClick={() => probeServer(s)}>探测并列出工具</button>
+            </div>
+            {probe && (
+              <div className="card" style={{ padding: 10, marginTop: 8, fontSize: 12 }}>
+                <div>
+                  <b className={probe.ok ? '' : 'warn'}>{probe.message}</b>
+                  {typeof probe.latencyMs === 'number' && <span className="meta"> · {probe.latencyMs}ms</span>}
+                </div>
+                {Array.isArray(probe.tools) && probe.tools.length > 0 && (
+                  <div style={{ marginTop: 6, display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                    {probe.tools.map((t: any) => (
+                      <span key={t.name} className="tag mono" title={t.description || ''}>{t.name}</span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </>
+        }}
+      />
+    </Group>
+  </>
+}
+
+const WEBHOOK_EVENTS: [string, string][] = [
+  ['ticket.ended', '工单结束'],
+  ['ticket.needs_person', '工单等待人工回复'],
+  ['director.confirm_requested', '总控发起高危审批'],
+  ['budget.blocked', '预算超限拦截'],
+  ['system.backup', '备份完成'],
+  ['*', '订阅全部系统事件'],
+]
+
+function WebhooksForm({ f, set, dirty }: FormProps) {
+  const inbound: any[] = f.inbound || []
+  const outbound: any[] = f.outbound || []
+  const deliveries: Record<string, any> = Array.isArray(f.deliveries)
+    ? Object.fromEntries(f.deliveries.map((d: any) => [d.targetId, d]))
+    : (f.deliveries && typeof f.deliveries === 'object' ? f.deliveries : {})
+  const { busy, run } = useAction()
+  const origin = typeof window !== 'undefined' ? window.location.origin : ''
+
+  const copyUrl = (url: string) => {
+    navigator.clipboard?.writeText(url).then(() => toast('已复制 Webhook 地址')).catch(() => toast(url))
+  }
+
+  const testTarget = (t: any) => run(async () => {
+    const body = !dirty && !t._new && t.id ? { targetId: t.id } : { target: clean(t) }
+    const res = await post('api/settings/webhooks/test', body)
+    toast(res?.ok ? `推送测试成功（HTTP ${res.status ?? 200} · ${res.latencyMs}ms）` : `推送失败：${res?.error || res?.status || '未知错误'}`, !res?.ok)
+  })
+
+  return <>
+    <Group title="入站 Webhook 规则（外部事件触发 SuperAgent）" hint="支持 GitHub push 自动同步项目库、Issue/PR 关键词建单，以及 Prometheus/Grafana/Sentry/Uptime Kuma 告警自动交给总控排查。">
+      <ListEdit
+        items={inbound}
+        onChange={v => set({ inbound: v })}
+        addLabel="添加入站规则"
+        make={() => ({
+          _new: true,
+          id: `in_${Date.now().toString(36).slice(-4)}`,
+          name: '',
+          enabled: true,
+          kind: 'github',
+          secret: '',
+          action: 'director',
+          projectId: '',
+          repoFilter: '',
+          triggerKeyword: '@superagent',
+          promptPrefix: '',
+        })}
+        title={(r: any) => r.name ? `${r.enabled ? '' : '［停用］'}${r.name}（${r.kind}）` : r.id || '新入站规则'}
+        render={(r: any, upd) => {
+          const hookUrl = r.kind === 'github' ? `${origin}/github/events` : `${origin}/webhooks/${encodeURIComponent(r.id || '')}`
+          return <>
+            <div className="row" style={{ gap: 8, marginBottom: 8, fontSize: 12 }}>
+              <span className="meta">回调地址：</span>
+              <code className="mono">{hookUrl}</code>
+              <button type="button" className="small" onClick={() => copyUrl(hookUrl)}>复制</button>
+            </div>
+            <div className="cols">
+              <Text label="规则编号" mono v={r.id} set={v => upd({ id: v })} />
+              <Text label="名称" v={r.name} set={v => upd({ name: v })} placeholder="例如：生产告警自动排查" />
+            </div>
+            <div className="cols">
+              <Select label="来源类型" v={r.kind || 'generic'} set={v => upd({ kind: v })} options={[['github', 'GitHub Webhook'], ['alert', '监控告警（Grafana/Sentry/Prometheus）'], ['generic', '通用 JSON Webhook']]} />
+              <Select label="触发动作" v={r.action || 'director'} set={v => upd({ action: v })} options={[['director', '唤醒总控助手研判处理'], ['ticket', '直接创建执行工单']]} />
+            </div>
+            <Secret label="签名密钥（HMAC-SHA256 / Bearer Token）" isSet={r.secretSet} v={r.secret} set={v => upd({ secret: v })} />
+            <div className="cols">
+              <Text label="仓库过滤（可选，如 owner/repo）" mono v={r.repoFilter} set={v => upd({ repoFilter: v })} />
+              <Text label="触发关键词（Issue/评论包含时触发）" v={r.triggerKeyword} set={v => upd({ triggerKeyword: v })} />
+            </div>
+            <div className="cols">
+              <Text label="绑定项目 ID（可选）" mono v={r.projectId} set={v => upd({ projectId: v })} />
+              <Check label="启用规则" v={r.enabled} set={v => upd({ enabled: v })} />
+            </div>
+            <Area label="附加提示词前缀（可选）" rows={2} v={r.promptPrefix} set={v => upd({ promptPrefix: v })} />
+          </>
+        }}
+      />
+    </Group>
+    <Group title="出站 Webhook 推送目标（平台事件主动外发）" hint="工单结束、需要人工拍板或告警触发时，自动推送到钉钉、企业微信群机器人、飞书群机器人、Slack 或自定义 HTTPS 接口。">
+      <ListEdit
+        items={outbound}
+        onChange={v => set({ outbound: v })}
+        addLabel="添加出站推送目标"
+        make={() => ({
+          _new: true,
+          id: `out_${Date.now().toString(36).slice(-4)}`,
+          name: '',
+          enabled: true,
+          url: '',
+          format: 'generic',
+          secret: '',
+          events: ['ticket.ended', 'ticket.needs_person', 'director.confirm_requested'],
+        })}
+        title={(t: any) => t.name ? `${t.enabled ? '' : '［停用］'}${t.name}（${t.format}）` : t.id || '新推送目标'}
+        render={(t: any, upd) => {
+          const evs: string[] = Array.isArray(t.events) ? t.events : []
+          const toggleEv = (k: string) => upd({ events: evs.includes(k) ? evs.filter(x => x !== k) : [...evs, k] })
+          const status = deliveries[t.id]
+          return <>
+            <div className="cols">
+              <Text label="目标编号" mono v={t.id} set={v => upd({ id: v })} />
+              <Text label="目标名称" v={t.name} set={v => upd({ name: v })} placeholder="例如：运维值班钉钉群" />
+            </div>
+            <div className="cols">
+              <Select label="消息格式" v={t.format || 'generic'} set={v => upd({ format: v })} options={[['generic', '通用 JSON（带 HMAC 签名）'], ['dingtalk', '钉钉群机器人'], ['wecom', '企业微信群机器人'], ['feishu', '飞书群机器人'], ['slack', 'Slack Incoming Webhook']]} />
+              <Check label="启用此推送目标" v={t.enabled} set={v => upd({ enabled: v })} />
+            </div>
+            <Text label="推送地址（URL）" mono v={t.url} set={v => upd({ url: v })} placeholder="https://oapi.dingtalk.com/robot/send?access_token=..." />
+            <Secret label="签名密钥（可选，通用/钉钉/飞书加签）" isSet={t.secretSet} v={t.secret} set={v => upd({ secret: v })} />
+            <div className="field">
+              <span>订阅事件</span>
+              <div className="row" style={{ gap: 10, flexWrap: 'wrap', marginTop: 4 }}>
+                {WEBHOOK_EVENTS.map(([k, label]) => (
+                  <label key={k} className="check" style={{ fontSize: 13 }}>
+                    <input type="checkbox" checked={evs.includes(k)} onChange={() => toggleEv(k)} />
+                    <span>{label}</span>
+                  </label>
+                ))}
+              </div>
+            </div>
+            <div className="actions" style={{ marginTop: 8 }}>
+              <button type="button" className="small" disabled={busy || !t.url} onClick={() => testTarget(t)}>发送测试消息</button>
+              {status && (
+                <span className="meta">
+                  最近投递：{status.ok ? '成功' : '失败'} ({status.status ?? 0} · {status.latencyMs}ms · {ago(status.lastAt)})
+                  {status.error ? ` — ${status.error}` : ''}
+                </span>
+              )}
+            </div>
+          </>
+        }}
+      />
+    </Group>
+  </>
+}
+
 /* ---------- 保存前清理 ---------- */
-const READ_ONLY = /^(appSecretSet|verificationTokenSet|encryptKeySet|tokenSet|passwordSet|apiKeySet|apiKeyTail|exaKeySet|corpSecretSet|callbackTokenSet|encodingAesKeySet|webhookUrlSet|bridgeTokenSet|ilinkRelayTokenSet|controllerSecretSet|_new)$/
-const WRITE_ONLY = /^(appSecret|verificationToken|encryptKey|token|password|apiKey|exaKey|corpSecret|callbackToken|encodingAesKey|webhookUrl|bridgeToken|ilinkRelayToken|controllerSecret)$/
+const READ_ONLY = /^(appSecretSet|verificationTokenSet|encryptKeySet|tokenSet|passwordSet|apiKeySet|apiKeyTail|exaKeySet|corpSecretSet|callbackTokenSet|encodingAesKeySet|webhookUrlSet|bridgeTokenSet|ilinkRelayTokenSet|controllerSecretSet|secretSet|headerKeys|envKeys|deliveries|_new)$/
+const WRITE_ONLY = /^(appSecret|verificationToken|encryptKey|token|password|apiKey|exaKey|corpSecret|callbackToken|encodingAesKey|webhookUrl|bridgeToken|ilinkRelayToken|controllerSecret|secret)$/
 function clean(v: any): any {
   if (Array.isArray(v)) return v.map(clean)
   if (!v || typeof v !== 'object') return v
@@ -756,9 +1051,11 @@ function clean(v: any): any {
 /* ---------- 分区目录 ---------- */
 const SECTIONS: { key: string; label: string; desc: string; form?: (p: FormProps) => JSX.Element; test?: boolean }[] = [
   { key: 'director', label: '总控助手', desc: '微信总控 AI、专用模型、主动汇报与高危确认', form: DirectorForm },
+  { key: 'models', label: '模型与健康', desc: 'AI 服务商、默认模型、健康度与熔断保护', form: ModelsForm },
+  { key: 'mcp', label: '外部 MCP', desc: '接入外部 HTTP / SSE / stdio MCP 工具服务', form: McpForm },
+  { key: 'webhooks', label: 'Webhook 联动', desc: 'GitHub/监控告警入站触发与钉钉/飞书/企微/Slack 出站推送', form: WebhooksForm },
   { key: 'proxy', label: '网络代理', desc: 'FlClash / Mihomo 宿主机代理、节点控制器与分流策略', form: ProxyForm, test: true },
   { key: 'budget', label: '费用上限', desc: '一张任务、一天最多花多少', form: BudgetForm },
-  { key: 'models', label: '模型', desc: 'AI 服务商、默认模型、开工前分析', form: ModelsForm },
   { key: 'policy', label: '受理规则', desc: '哪些消息会被接、谁能下指令', form: PolicyForm },
   { key: 'executor', label: '执行环境', desc: '同时跑几个、每个多少 CPU 和内存', form: ExecutorForm },
   { key: 'email', label: '邮箱', desc: '支持 Gmail / QQ / 163 / Outlook / 自定义邮箱', form: EmailForm, test: true },
@@ -773,7 +1070,7 @@ const SECTIONS: { key: string; label: string; desc: string; form?: (p: FormProps
   { key: 'goal', label: '目标', desc: '没达成目标就不停：上限、判定模型', form: GoalForm },
   { key: 'web', label: '搜索', desc: '让 AI 联网搜索、读网页：后端、额度', form: WebForm },
   { key: 'novel', label: '小说', desc: '开关、字数、模型、预算', form: NovelForm },
-  { key: 'account', label: '账号', desc: '修改后台口令' },
+  { key: 'account', label: '账号与 API Key', desc: '修改后台口令与创建分权 API Key' },
 ]
 
 function SectionForm({ sec }: { sec: (typeof SECTIONS)[number] }) {
@@ -808,16 +1105,115 @@ function SectionForm({ sec }: { sec: (typeof SECTIONS)[number] }) {
   </>
 }
 
+const API_KEY_SCOPES: [string, string][] = [
+  ['read', '只读查询（概览/工单/花费/搜索）'],
+  ['tickets', '工单读写（创建/回复/停止/重试）'],
+  ['projects', '项目管理（同步/快照）'],
+  ['director', '总控助手对话'],
+  ['admin', '全量管理员权限'],
+]
+
 function Account() {
   const [o, setO] = useState(''); const [n, setN] = useState(''); const [n2, setN2] = useState('')
+  const [keyName, setKeyName] = useState('')
+  const [keyScopes, setKeyScopes] = useState<string[]>(['read'])
+  const [expiresDays, setExpiresDays] = useState('')
+  const [createdToken, setCreatedToken] = useState<{ name: string; token: string } | null>(null)
+  const keysPoll = usePoll<{ items: any[] }>('api/api-keys', 30000)
   const { busy, run } = useAction()
-  return <Group title="修改管理口令" hint="修改后所有登录都会失效，需要重新登录。">
-    <label className="field"><span>当前口令</span><input type="password" autoComplete="current-password" value={o} onChange={e => setO(e.target.value)} /></label>
-    <label className="field"><span>新口令</span><input type="password" autoComplete="new-password" value={n} onChange={e => setN(e.target.value)} /></label>
-    <label className="field"><span>再输一次</span><input type="password" autoComplete="new-password" value={n2} onChange={e => setN2(e.target.value)} /></label>
-    {n2 && n !== n2 && <p className="warn">两次输入不一致。</p>}
-    <button className="primary" disabled={busy || !o || !n || n !== n2} onClick={() => run(() => post('api/password', { old: o, new: n }), '已修改，请重新登录', () => window.dispatchEvent(new Event('sa-401')))}>修改口令</button>
-  </Group>
+
+  const toggleScope = (sc: string) => setKeyScopes(prev => prev.includes(sc) ? prev.filter(x => x !== sc) : [...prev, sc])
+  const createKey = () => run(async () => {
+    if (!keyName.trim()) throw new Error('请填写 API Key 名称')
+    if (keyScopes.length === 0) throw new Error('请至少选择一个权限作用域')
+    const days = Number(expiresDays)
+    const res = await post('api/api-keys', {
+      name: keyName.trim(),
+      scopes: keyScopes,
+      ...(expiresDays.trim() && Number.isFinite(days) && days > 0 ? { expiresInDays: Math.trunc(days) } : {}),
+    })
+    setCreatedToken({ name: res.item?.name || keyName.trim(), token: res.key })
+    setKeyName('')
+    setExpiresDays('')
+    toast('API Key 已创建，请立即复制保存')
+    await keysPoll.reload()
+  })
+
+  const revokeKey = (item: any) => run(async () => {
+    const ok = await confirmAction(`确定吊销 API Key「${item.name}」（${item.prefix}）吗？使用该密钥的外部脚本将立即失效。`, {
+      title: '吊销 API Key',
+      danger: true,
+      okLabel: '确认吊销',
+    })
+    if (!ok) return
+    await del(`api/api-keys/${encodeURIComponent(item.id)}`)
+    toast('已吊销 API Key')
+    await keysPoll.reload()
+  })
+
+  const copyToken = (token: string) => {
+    navigator.clipboard?.writeText(token).then(() => toast('已复制 API Key')).catch(() => toast('请手动选中复制'))
+  }
+
+  return <>
+    <Group title="修改管理口令" hint="修改后所有登录都会失效，需要重新登录。">
+      <label className="field"><span>当前口令</span><input type="password" autoComplete="current-password" value={o} onChange={e => setO(e.target.value)} /></label>
+      <label className="field"><span>新口令</span><input type="password" autoComplete="new-password" value={n} onChange={e => setN(e.target.value)} /></label>
+      <label className="field"><span>再输一次</span><input type="password" autoComplete="new-password" value={n2} onChange={e => setN2(e.target.value)} /></label>
+      {n2 && n !== n2 && <p className="warn">两次输入不一致。</p>}
+      <button className="primary" disabled={busy || !o || !n || n !== n2} onClick={() => run(() => post('api/password', { old: o, new: n }), '已修改，请重新登录', () => window.dispatchEvent(new Event('sa-401')))}>修改口令</button>
+    </Group>
+
+    <Group title="分权 API Key 管理" hint="用于 CI/CD、远程工作机、监控脚本通过 Authorization: Bearer sak_... 访问受限接口，密钥仅以 SHA-256 哈希保存。">
+      {createdToken && (
+        <div className="card" style={{ padding: 12, marginBottom: 12, borderColor: 'var(--accent)' }}>
+          <b>新创建的密钥「{createdToken.name}」（仅此一次展示明文，请妥善保存）：</b>
+          <div className="row" style={{ gap: 8, marginTop: 8 }}>
+            <code className="mono" style={{ wordBreak: 'break-all', flex: 1 }}>{createdToken.token}</code>
+            <button type="button" className="small primary" onClick={() => copyToken(createdToken.token)}>复制</button>
+            <button type="button" className="small" onClick={() => setCreatedToken(null)}>隐藏</button>
+          </div>
+        </div>
+      )}
+      <div className="cols">
+        <Text label="密钥名称" v={keyName} set={setKeyName} placeholder="例如：GitHub CI 只读检查" />
+        <Text label="有效期（天，留空永不过期）" mono v={expiresDays} set={setExpiresDays} placeholder="例如：90" />
+      </div>
+      <div className="field">
+        <span>允许作用域</span>
+        <div className="row" style={{ gap: 10, flexWrap: 'wrap', marginTop: 4 }}>
+          {API_KEY_SCOPES.map(([sc, desc]) => (
+            <label key={sc} className="check" style={{ fontSize: 13 }}>
+              <input type="checkbox" checked={keyScopes.includes(sc)} onChange={() => toggleScope(sc)} />
+              <span><b>{sc}</b> <small className="meta">{desc}</small></span>
+            </label>
+          ))}
+        </div>
+      </div>
+      <div className="actions">
+        <button type="button" className="primary" disabled={busy || !keyName.trim() || keyScopes.length === 0} onClick={createKey}>生成 API Key</button>
+      </div>
+
+      <div className="stack" style={{ gap: 8, marginTop: 12 }}>
+        {(keysPoll.d?.items ?? []).length === 0 ? (
+          <Empty>尚未创建任何分权 API Key。</Empty>
+        ) : (keysPoll.d?.items ?? []).map((k: any) => (
+          <div key={k.id} className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+            <div>
+              <b>{k.name}</b> <code className="mono meta">{k.prefix}</code>
+              {k.expired && <span className="pill pill--bad" style={{ marginLeft: 6 }}>已过期</span>}
+              <div className="meta" style={{ marginTop: 2 }}>
+                作用域：{(k.scopes || []).join('、')} · 创建于 {ago(k.createdAt)}
+                {k.lastUsedAt ? ` · 最近使用 ${ago(k.lastUsedAt)}` : ' · 未使用'}
+                {k.expiresAt ? ` · 到期 ${new Date(k.expiresAt).toLocaleDateString('zh-CN')}` : ''}
+              </div>
+            </div>
+            <button type="button" className="small danger" disabled={busy} onClick={() => revokeKey(k)}>吊销</button>
+          </div>
+        ))}
+      </div>
+    </Group>
+  </>
 }
 
 export function Settings() {

@@ -138,6 +138,14 @@ describe('defaultOptions', () => {
         applyToContainers: true,
         applyToWebSearch: true,
       },
+      mcp: {
+        enabled: false,
+        servers: [],
+      },
+      webhooks: {
+        inbound: [],
+        outbound: [],
+      },
       github: { enabled: false, repos: [], defaultBase: 'main', apiBase: 'https://api.github.com' },
       email: {
         enabled: false,

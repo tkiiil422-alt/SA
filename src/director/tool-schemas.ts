@@ -19,11 +19,13 @@ const BASE_QUERY_ACTIONS = [
   'models_list', 'model_test', 'model_discover', 'channel_test', 'wechat_qr_status', 'secrets_overview', 'ssh_list', 'policy_get', 'settings_get',
   'followups_list',
   'web_search',
+  'mcp_list_tools',
 ] as const
 
 const BASE_SUBSYSTEM_ACTIONS = [
   'pi_build', 'devenv_build', 'devenv_repack',
   'project_github_sync',
+  'mcp_call_tool',
   'council_start', 'council_cancel', 'council_commit',
   'novel_open', 'novel_start_arc', 'novel_edit_chapter', 'novel_canon_patch', 'novel_chapter_undo', 'novel_mark_read',
   'fanqie_check', 'fanqie_bind', 'fanqie_sync',

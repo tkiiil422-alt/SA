@@ -30,8 +30,18 @@ export interface ToolCall {
   arguments: Record<string, unknown>
 }
 
+export interface DirectorAttachment {
+  name: string
+  mimeType: string
+  /** Base64 data URL (e.g. `data:image/png;base64,...`) for vision images. */
+  dataUrl?: string
+  /** Plain-text content for attached logs, code files, JSON, Markdown, etc. */
+  textContent?: string
+  size?: number
+}
+
 export type AgentMessage =
-  | { role: 'user'; content: string }
+  | { role: 'user'; content: string; attachments?: DirectorAttachment[] }
   | { role: 'assistant'; content: string; toolCalls?: ToolCall[] }
   | { role: 'tool'; toolCallId: string; name: string; content: string; isError?: boolean }
 
@@ -97,12 +107,42 @@ function looksLikeToolsUnsupported(status: number | undefined, raw: string): boo
   return /(tool|function).*(not\s+support|unsupported|invalid|not\s+allowed)|does\s+not\s+support\s+tools/i.test(raw)
 }
 
+const MAX_TEXT_ATTACHMENT_CHARS = 16_000
+const ANTHROPIC_IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/gif', 'image/webp'])
+
+function parseImageDataUrl(dataUrl: string | undefined, fallbackMime: string): { mimeType: string; base64: string; url: string } | undefined {
+  if (!dataUrl || typeof dataUrl !== 'string') return undefined
+  const trimmed = dataUrl.trim()
+  const match = /^data:(image\/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)$/.exec(trimmed)
+  if (!match) return undefined
+  const mime = match[1]!.toLowerCase() || fallbackMime.toLowerCase() || 'image/png'
+  const base64 = match[2]!.replace(/\s+/g, '')
+  if (!base64) return undefined
+  return { mimeType: mime, base64, url: `data:${mime};base64,${base64}` }
+}
+
+function formatTextAttachments(attachments: readonly DirectorAttachment[] | undefined): string {
+  if (!attachments || attachments.length === 0) return ''
+  const chunks: string[] = []
+  for (const att of attachments) {
+    if (typeof att.textContent === 'string' && att.textContent.length > 0) {
+      const clipped = att.textContent.length > MAX_TEXT_ATTACHMENT_CHARS
+        ? `${att.textContent.slice(0, MAX_TEXT_ATTACHMENT_CHARS)}\n...(已截断，原文共 ${att.textContent.length} 字符)`
+        : att.textContent
+      chunks.push(`[附件文件: ${att.name} (${att.mimeType})]\n\`\`\`\n${clipped}\n\`\`\``)
+    }
+  }
+  return chunks.join('\n\n')
+}
+
 function flattenToolHistory(messages: readonly AgentMessage[], maxToolChars = 12_000): AgentMessage[] {
   const out: AgentMessage[] = []
   const cap = Math.max(500, Math.floor(maxToolChars))
   for (const msg of messages) {
     if (msg.role === 'user') {
-      out.push({ role: 'user', content: msg.content })
+      out.push(msg.attachments && msg.attachments.length > 0
+        ? { role: 'user', content: msg.content, attachments: msg.attachments }
+        : { role: 'user', content: msg.content })
     } else if (msg.role === 'assistant') {
       const parts: string[] = []
       if (msg.content.trim()) parts.push(msg.content.trim())
@@ -129,7 +169,20 @@ function toOpenAiMessages(system: string, messages: readonly AgentMessage[]): un
   const out: unknown[] = [{ role: 'system', content: system }]
   for (const msg of messages) {
     if (msg.role === 'user') {
-      out.push({ role: 'user', content: msg.content })
+      const attText = formatTextAttachments(msg.attachments)
+      const combinedText = attText ? `${msg.content}${msg.content ? '\n\n' : ''}${attText}` : msg.content
+      const images = (msg.attachments ?? [])
+        .map(att => parseImageDataUrl(att.dataUrl, att.mimeType))
+        .filter((item): item is NonNullable<typeof item> => item !== undefined)
+      if (images.length > 0) {
+        const parts: unknown[] = [{ type: 'text', text: combinedText || '请查看我附带的图片并结合上下文回答。' }]
+        for (const img of images) {
+          parts.push({ type: 'image_url', image_url: { url: img.url } })
+        }
+        out.push({ role: 'user', content: parts })
+      } else {
+        out.push({ role: 'user', content: combinedText })
+      }
     } else if (msg.role === 'assistant') {
       const entry: Record<string, unknown> = {
         role: 'assistant',
@@ -156,6 +209,7 @@ function toOpenAiMessages(system: string, messages: readonly AgentMessage[]): un
 
 type AnthropicBlock =
   | { type: 'text'; text: string; cache_control?: { type: 'ephemeral'; ttl?: '1h' } }
+  | { type: 'image'; source: { type: 'base64'; media_type: string; data: string } }
   | { type: 'tool_use'; id: string; name: string; input: Record<string, unknown> }
   | { type: 'tool_result'; tool_use_id: string; content: string; is_error?: boolean; cache_control?: { type: 'ephemeral'; ttl?: '1h' } }
 
@@ -177,7 +231,18 @@ function toAnthropicMessages(
 
   for (const msg of messages) {
     if (msg.role === 'user') {
-      pushBlocks('user', [{ type: 'text', text: msg.content || ' ' }])
+      const attText = formatTextAttachments(msg.attachments)
+      const combinedText = attText ? `${msg.content}${msg.content ? '\n\n' : ''}${attText}` : msg.content
+      const blocks: AnthropicBlock[] = []
+      for (const att of msg.attachments ?? []) {
+        const img = parseImageDataUrl(att.dataUrl, att.mimeType)
+        if (img) {
+          const mediaType = ANTHROPIC_IMAGE_MIMES.has(img.mimeType) ? img.mimeType : 'image/png'
+          blocks.push({ type: 'image', source: { type: 'base64', media_type: mediaType, data: img.base64 } })
+        }
+      }
+      blocks.push({ type: 'text', text: combinedText || (blocks.length > 0 ? '请查看我附带的图片并结合上下文回答。' : ' ') })
+      pushBlocks('user', blocks)
     } else if (msg.role === 'assistant') {
       const blocks: AnthropicBlock[] = []
       if (msg.content) blocks.push({ type: 'text', text: msg.content })

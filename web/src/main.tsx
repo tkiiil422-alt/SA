@@ -65,6 +65,9 @@ const Defense = lazyWithRetry(() => import('./defense').then(m => ({ default: m.
 const Director = lazyWithRetry(() => import('./director').then(m => ({ default: m.Director })))
 const MemoryPage = lazyWithRetry(() => import('./memory').then(m => ({ default: m.MemoryPage })))
 const SchedulerPage = lazyWithRetry(() => import('./scheduler').then(m => ({ default: m.SchedulerPage })))
+const MissionsPage = lazyWithRetry(() => import('./missions').then(m => ({ default: m.MissionsPage })))
+const RemoteNodesPage = lazyWithRetry(() => import('./remote').then(m => ({ default: m.RemoteNodesPage })))
+const TerminalPage = lazyWithRetry(() => import('./terminal').then(m => ({ default: m.TerminalPage })))
 
 const useHash = () => {
   const [h, set] = useState(location.hash || '#/director')
@@ -652,21 +655,21 @@ function Login({ onDone }: { onDone: () => void }) {
 const PAGES: Record<string, React.ComponentType> = {
   new: P.NewTask, director: Director, today: Today, projects: P.Projects, usage: P.Usage, events: P.Events, decisions: P.Decisions, system: P.System, pi: PiVersions, devenv: DevEnv,
   connections: P.Connections, secrets: P.Secrets, novels: P.Novels, settings: P.Settings, councils: P.Councils, fanqie: Fanqie, defense: Defense, pentest: Pentest,
-  memory: MemoryPage, schedules: SchedulerPage,
+  memory: MemoryPage, schedules: SchedulerPage, missions: MissionsPage, remote: RemoteNodesPage, terminal: TerminalPage,
 }
 
 const TOOL_GROUPS: [string, [string, string][]][] = [
-  ['任务与调度', [['director', '总控助手'], ['tickets', '全部任务'], ['new', '直接发任务'], ['today', '今日总览'], ['projects', '项目库'], ['councils', '多角色会商'], ['schedules', '定时与巡检']]],
+  ['任务与调度', [['director', '总控助手'], ['missions', 'DAG 任务计划'], ['tickets', '全部任务'], ['new', '直接发任务'], ['today', '今日总览'], ['projects', '项目库'], ['councils', '多角色会商'], ['schedules', '定时与巡检']]],
   ['记忆与统计', [['memory', '记忆与进化'], ['usage', '花费统计']]],
-  ['环境与配置', [['devenv', '共享开发环境'], ['connections', '连接中心'], ['secrets', '密钥库'], ['pi', 'Pi 版本'], ['settings', '系统设置']]],
+  ['环境与配置', [['devenv', '共享开发环境'], ['remote', '远程节点'], ['connections', '连接中心'], ['secrets', '密钥库'], ['pi', 'Pi 版本'], ['settings', '系统设置']]],
   ['安全与创作', [['defense', '防御工作台'], ['pentest', '渗透工作台'], ['novels', '书库'], ['fanqie', '番茄发布']]],
-  ['系统记录', [['system', '系统与备份'], ['events', '事件流'], ['decisions', '判断记录']]],
+  ['系统记录', [['system', '系统与备份'], ['terminal', '调试终端'], ['events', '事件流'], ['decisions', '判断记录']]],
 ]
 
 const DOMAIN_TABS: { id: string; keys: string[]; tabs: [string, string][] }[] = [
-  { id: 'tasks', keys: ['tickets', 'new', 'today', 'projects', 'councils', 'schedules'], tabs: [['tickets', '全部任务'], ['new', '发任务'], ['today', '今日总览'], ['projects', '项目库'], ['councils', '会商'], ['schedules', '定时巡检']] },
+  { id: 'tasks', keys: ['tickets', 'missions', 'new', 'today', 'projects', 'councils', 'schedules'], tabs: [['tickets', '全部任务'], ['missions', 'DAG 计划'], ['new', '发任务'], ['today', '今日总览'], ['projects', '项目库'], ['councils', '会商'], ['schedules', '定时巡检']] },
   { id: 'memory', keys: ['memory', 'usage'], tabs: [['memory', '记忆与进化'], ['usage', '花费统计']] },
-  { id: 'env', keys: ['devenv', 'connections', 'secrets', 'pi', 'settings', 'system', 'events', 'decisions'], tabs: [['devenv', '共享环境'], ['connections', '连接中心'], ['secrets', '密钥库'], ['pi', 'Pi'], ['settings', '设置'], ['system', '系统']] },
+  { id: 'env', keys: ['devenv', 'remote', 'connections', 'secrets', 'pi', 'settings', 'system', 'terminal', 'events', 'decisions'], tabs: [['devenv', '共享环境'], ['remote', '远程节点'], ['connections', '连接中心'], ['secrets', '密钥库'], ['settings', '设置'], ['system', '系统'], ['terminal', '调试终端']] },
   { id: 'sec', keys: ['defense', 'pentest'], tabs: [['defense', '防御工作台'], ['pentest', '渗透工作台']] },
   { id: 'write', keys: ['novels', 'fanqie'], tabs: [['novels', '书库'], ['fanqie', '番茄发布']] },
 ]
@@ -679,29 +682,44 @@ const THEME_OPTIONS: { id: ThemeMode; label: string; desc: string; swatch: strin
 
 const CMD_LINKS: { label: string; hint: string; href: string; keywords: string }[] = [
   { label: '总控助手', hint: '对话主舞台 + 实时任务执行与进度', href: '#/director', keywords: 'director ai assistant 总控 助手 飞书 微信 对话' },
+  { label: 'DAG 任务计划', hint: '多步骤可视化依赖图编排、审批闸门与断点续跑', href: '#/missions', keywords: 'missions dag workflow graph plan 计划 编排 审批 流程图' },
   { label: '全部任务', hint: '查看、筛选、批量管理工单与详情', href: '#/tickets', keywords: 'tickets list 工单 任务' },
   { label: '发任务', hint: '新建一条 AI 执行任务', href: '#/new', keywords: 'new task ask 新建 派单' },
   { label: '今日总览', hint: '传统工位总览、待处理、今日花费', href: '#/today', keywords: 'today home 首页 今日' },
   { label: '记忆与进化', hint: '主人画像、三层长期记忆、技能 SOP 与自进化复盘', href: '#/memory', keywords: 'memory skill sop plugin evolution 记忆 技能 插件 复盘 进化' },
-  { label: '花费统计', hint: '今日 / 7 天 / 30 天 模型调用成本', href: '#/usage', keywords: 'usage cost 花费 账单 统计' },
+  { label: '花费统计', hint: '今日 / 7 天 / 30 天 模型调用成本、归因与 CSV 导出', href: '#/usage', keywords: 'usage cost csv export 花费 账单 统计 导出' },
   { label: '共享开发环境', hint: '共享缓存目录、一键瘦身与容器镜像', href: '#/devenv', keywords: 'devenv cache docker 环境 缓存 开发' },
-  { label: '系统设置', hint: '总控、模型、飞书、微信、邮箱与预算配置', href: '#/settings', keywords: 'settings config 设置 配置' },
+  { label: '远程执行节点', hint: '多机分布式 Worker 注册、租约与作业队列', href: '#/remote', keywords: 'remote nodes worker cluster 远程 节点 集群 分布式' },
+  { label: '受控调试终端', hint: '在线诊断宿主机或 Podman 容器，自动脱敏审计', href: '#/terminal', keywords: 'terminal shell exec console podman 终端 命令行 调试' },
+  { label: '系统设置', hint: '总控、模型、MCP、Webhook、飞书、微信与预算配置', href: '#/settings', keywords: 'settings config 设置 配置' },
+  { label: '外部 MCP 工具', hint: '配置外部 HTTP/SSE/stdio MCP Server 与工具发现', href: '#/settings/mcp', keywords: 'mcp tools server stdio http sse 外部工具 插件' },
+  { label: 'Webhook 联动', hint: 'GitHub/告警入站触发、钉钉/企微/飞书/Slack 出站推送', href: '#/settings/webhooks', keywords: 'webhook github alert dingtalk slack feishu 推送 告警 联动' },
+  { label: 'API Key 管理', hint: '创建按作用域隔离的只读/工单/总控/管理 API Key', href: '#/settings/account', keywords: 'api key token scope auth 密钥 令牌 权限' },
   { label: '总控设置', hint: '总控模型、失败重试、主动汇报与高危审批', href: '#/settings/director', keywords: 'director settings retry 总控 设置 重试' },
   { label: '连接中心', hint: '飞书、微信、邮箱、GitHub、SSH', href: '#/connections', keywords: 'connections wechat email feishu 微信 邮箱 飞书' },
-  { label: '项目库', hint: '上传和管理源码压缩包', href: '#/projects', keywords: 'projects repo 代码 项目' },
+  { label: '项目库', hint: '上传和管理源码压缩包、GitHub 同步', href: '#/projects', keywords: 'projects repo 代码 项目' },
   { label: '定时与巡检', hint: 'Cron 定时派单、总控巡检、零 Token HTTP 监控', href: '#/schedules', keywords: 'schedule cron watch 定时 巡检 监控 调度' },
   { label: '多角色会商', hint: '多角色 AI 讨论与任务书', href: '#/councils', keywords: 'councils 讨论 会商' },
   { label: '密钥库', hint: '加密保存、按任务授权', href: '#/secrets', keywords: 'secrets vault 密钥' },
-  { label: '模型与路由', hint: '服务商、默认模型、自动挑选', href: '#/settings/models', keywords: 'models provider 模型' },
+  { label: '模型与健康熔断', hint: '服务商、默认模型、实时可用率与熔断状态', href: '#/settings/models', keywords: 'models provider health circuit 模型 健康 熔断' },
   { label: '防御工作台', hint: '应用安全代码审查、配置基线核查与直接加固', href: '#/defense', keywords: 'defense hardening appsec code review security 防御 加固 安全' },
   { label: '渗透工作台', hint: '内部红队测试、源码快扫、OWASP 剧本与漏洞库', href: '#/pentest', keywords: 'pentest redteam security 漏洞 渗透 红队 扫描' },
   { label: '书库与写作', hint: '小说写作引擎', href: '#/novels', keywords: 'novels book 小说 书库' },
   { label: '番茄发布', hint: '番茄小说章节发布同步', href: '#/fanqie', keywords: 'fanqie 番茄 发布' },
   { label: 'Pi 版本', hint: '执行引擎版本与切换', href: '#/pi', keywords: 'pi version 版本' },
-  { label: '系统与备份', hint: '健康检查、清理与立即备份', href: '#/system', keywords: 'system backup 系统 备份' },
+  { label: '系统与备份', hint: '健康检查、清理、备份下载与一键恢复', href: '#/system', keywords: 'system backup restore 系统 备份 恢复' },
   { label: '事件流', hint: '全局运行事件审计', href: '#/events', keywords: 'events 事件' },
   { label: '判断记录', hint: '策略与审批历史判断', href: '#/decisions', keywords: 'decisions 判断' },
 ]
+
+interface GlobalSearchResult {
+  query: string
+  tickets: Array<{ id: string; title: string; status: string; stageLabel?: string }>
+  director: Array<{ id: number; sessionId: string; sessionTitle: string; snippet: string; createdAt: string }>
+  projects: Array<{ id: string; name: string; status: string; files: number }>
+  events: Array<{ id: number; kind: string; text: string; at: string }>
+  memories: Array<{ id: string; title?: string; content?: string; scope?: string }>
+}
 
 function CommandPalette({
   open,
@@ -717,13 +735,44 @@ function CommandPalette({
   onNewChat: () => void
 }) {
   const [q, setQ] = useState('')
-  useEffect(() => { if (!open) setQ('') }, [open])
+  const [remote, setRemote] = useState<GlobalSearchResult | null>(null)
+  const [searching, setSearching] = useState(false)
+
+  useEffect(() => {
+    if (!open) { setQ(''); setRemote(null); setSearching(false) }
+  }, [open])
+
+  useEffect(() => {
+    if (!open) return
+    const trimmed = q.trim()
+    if (trimmed.length < 2) { setRemote(null); setSearching(false); return }
+    const ctl = new AbortController()
+    setSearching(true)
+    const timer = setTimeout(() => {
+      get<GlobalSearchResult>(`api/search?q=${encodeURIComponent(trimmed)}&limit=6`, ctl.signal)
+        .then(r => { if (!ctl.signal.aborted) setRemote(r) })
+        .catch(() => { /* ignore aborted or transient error */ })
+        .finally(() => { if (!ctl.signal.aborted) setSearching(false) })
+    }, 220)
+    return () => { clearTimeout(timer); ctl.abort() }
+  }, [open, q])
+
   if (!open) return null
   const needle = q.trim().toLowerCase()
   const list = CMD_LINKS.filter(c => !needle || c.label.toLowerCase().includes(needle) || c.hint.toLowerCase().includes(needle) || c.keywords.toLowerCase().includes(needle))
   const pick = (href: string) => { onClose(); location.hash = href }
-  return <Sheet title="快速跳转（⌘K / Ctrl+K）" onClose={onClose}>
-    <input className="search" value={q} autoFocus placeholder="输入页面名、功能或关键词（如 总控、记忆、环境、飞书、防御）…"
+  const openDirectorSession = (sessionId: string) => {
+    try { sessionStorage.setItem('sa-director-open-session', sessionId) } catch { /* ignore */ }
+    onClose()
+    location.hash = '#/director'
+    setTimeout(() => window.dispatchEvent(new CustomEvent('sa-director-select-session', { detail: { sessionId } })), 60)
+  }
+  const hasRemoteHits = Boolean(
+    remote && (remote.tickets.length + remote.director.length + remote.projects.length + remote.memories.length + remote.events.length > 0),
+  )
+
+  return <Sheet title="全局搜索与快速跳转（⌘K / Ctrl+K）" onClose={onClose}>
+    <input className="search" value={q} autoFocus placeholder="搜索工单、总控历史、项目、长期记忆、或页面名（至少 2 字触发全局检索）…"
       onChange={e => setQ(e.target.value)}
       onKeyDown={e => { if (e.key === 'Enter' && list[0]) pick(list[0].href) }} />
     <div className="cmd-themes" role="group" aria-label="界面主题">
@@ -746,6 +795,67 @@ function CommandPalette({
           <span className="meta">选择网页独立会话或绑定飞书同步会话</span>
         </button>
       )}
+      {searching && <div className="meta" style={{ padding: '6px 10px' }}>正在全平台检索…</div>}
+      {hasRemoteHits && remote && (
+        <>
+          {remote.tickets.length > 0 && (
+            <>
+              <div className="cmd-group">工单匹配（{remote.tickets.length}）</div>
+              {remote.tickets.map(t => (
+                <button key={`tk-${t.id}`} type="button" className="row" onClick={() => pick(`#/tickets/${encodeURIComponent(t.id)}`)}>
+                  <b>{t.title}</b>
+                  <span className="meta">工单 #{t.id.slice(-6)} · {t.stageLabel || t.status}</span>
+                </button>
+              ))}
+            </>
+          )}
+          {remote.director.length > 0 && (
+            <>
+              <div className="cmd-group">总控对话历史（{remote.director.length}）</div>
+              {remote.director.map(d => (
+                <button key={`dir-${d.id}`} type="button" className="row" onClick={() => openDirectorSession(d.sessionId)}>
+                  <b>{d.sessionTitle || d.sessionId}</b>
+                  <span className="meta">{d.snippet}</span>
+                </button>
+              ))}
+            </>
+          )}
+          {remote.projects.length > 0 && (
+            <>
+              <div className="cmd-group">项目库（{remote.projects.length}）</div>
+              {remote.projects.map(p => (
+                <button key={`prj-${p.id}`} type="button" className="row" onClick={() => pick('#/projects')}>
+                  <b>{p.name}</b>
+                  <span className="meta">{p.id} · {p.files} 个文件</span>
+                </button>
+              ))}
+            </>
+          )}
+          {remote.memories.length > 0 && (
+            <>
+              <div className="cmd-group">长期记忆（{remote.memories.length}）</div>
+              {remote.memories.map(m => (
+                <button key={`mem-${m.id}`} type="button" className="row" onClick={() => pick('#/memory')}>
+                  <b>{m.title || '记忆条目'}</b>
+                  <span className="meta">{String(m.content || '').slice(0, 90)}</span>
+                </button>
+              ))}
+            </>
+          )}
+          {remote.events.length > 0 && (
+            <>
+              <div className="cmd-group">系统事件（{remote.events.length}）</div>
+              {remote.events.map(ev => (
+                <button key={`ev-${ev.id}`} type="button" className="row" onClick={() => pick('#/events')}>
+                  <b>{ev.text}</b>
+                  <span className="meta">{ev.kind} · {ago(ev.at)}</span>
+                </button>
+              ))}
+            </>
+          )}
+        </>
+      )}
+      {list.length > 0 && <div className="cmd-group">功能导航</div>}
       {list.map(c => <button key={c.href} type="button" className="row" onClick={() => pick(c.href)}><b>{c.label}</b><span className="meta">{c.hint}</span></button>)}
     </div>
   </Sheet>
@@ -821,9 +931,9 @@ function Shell({ h, m, k: key, logout, top }: { h: string; m: RegExpExecArray | 
   const running = b?.tickets.running ?? 0
   const Page = PAGES[key]
   const isDirector = !m && key === 'director'
-  const isTaskDomain = !!m || ['tickets', 'new', 'today', 'projects', 'councils', 'schedules'].includes(key)
+  const isTaskDomain = !!m || ['tickets', 'missions', 'new', 'today', 'projects', 'councils', 'schedules'].includes(key)
   const isMemoryDomain = !m && ['memory', 'usage'].includes(key)
-  const isEnvDomain = !m && ['devenv', 'settings', 'connections', 'secrets', 'pi', 'system', 'events', 'decisions'].includes(key)
+  const isEnvDomain = !m && ['devenv', 'remote', 'terminal', 'settings', 'connections', 'secrets', 'pi', 'system', 'events', 'decisions'].includes(key)
   const isExtraDomain = !m && ['defense', 'pentest', 'novels', 'fanqie', 'more'].includes(key)
 
   const pageLabel = m
@@ -831,6 +941,60 @@ function Shell({ h, m, k: key, logout, top }: { h: string; m: RegExpExecArray | 
     : (TOOL_GROUPS.flatMap(([, items]) => items).find(([k]) => k === key)?.[1] || (key === 'more' ? '全部工具' : '总控助手'))
   const activeDomain = DOMAIN_TABS.find(d => (m && d.id === 'tasks') || d.keys.includes(key))
   const liveWord = live.live ? '实时' : b ? '轮询' : live.err ? '断开' : '连接中'
+
+  const [notifyOn, setNotifyOn] = useState<boolean>(() => {
+    try { return localStorage.getItem('sa-desktop-notify') === '1' } catch { return false }
+  })
+  const prevNeedRef = useRef(0)
+
+  // 动态标签页标题提醒
+  useEffect(() => {
+    const base = `SuperAgent · ${pageLabel}`
+    document.title = need > 0 ? `(${need} 待处理) ${base}` : base
+  }, [need, pageLabel])
+
+  // 当新出现待人工处理的工单且已启用桌面提醒时推送浏览器通知与提示音
+  useEffect(() => {
+    const prev = prevNeedRef.current
+    prevNeedRef.current = need
+    if (!notifyOn || need <= prev) return
+    try {
+      const ctx = new (window.AudioContext || (window as any).webkitAudioContext)()
+      const osc = ctx.createOscillator()
+      const gain = ctx.createGain()
+      osc.type = 'sine'
+      osc.frequency.value = 660
+      gain.gain.value = 0.06
+      osc.connect(gain)
+      gain.connect(ctx.destination)
+      osc.start()
+      osc.stop(ctx.currentTime + 0.16)
+    } catch { /* ignore audio autoplay block */ }
+    if (typeof Notification !== 'undefined' && Notification.permission === 'granted' && document.hidden) {
+      try {
+        const n = new Notification('SuperAgent 需要你处理', {
+          body: `当前有 ${need} 条任务正在等待人工回复或审批。`,
+          tag: 'sa-needs-person',
+        })
+        n.onclick = () => { window.focus(); location.hash = '#/today' }
+      } catch { /* ignore */ }
+    }
+  }, [need, notifyOn])
+
+  const toggleDesktopNotify = async () => {
+    if (notifyOn) {
+      setNotifyOn(false)
+      try { localStorage.setItem('sa-desktop-notify', '0') } catch { /* ignore */ }
+      toast('已关闭桌面与提示音提醒')
+      return
+    }
+    if (typeof Notification !== 'undefined' && Notification.permission === 'default') {
+      try { await Notification.requestPermission() } catch { /* ignore */ }
+    }
+    setNotifyOn(true)
+    try { localStorage.setItem('sa-desktop-notify', '1') } catch { /* ignore */ }
+    toast('已开启待处理桌面与提示音提醒')
+  }
 
   const triggerNewChat = () => {
     setDrawerOpen(false)
@@ -874,6 +1038,9 @@ function Shell({ h, m, k: key, logout, top }: { h: string; m: RegExpExecArray | 
           <span>{pageLabel}</span>
         </a>
         <div className="mbar__tools">
+          <button type="button" className="mbar__btn" aria-label={notifyOn ? '关闭桌面提醒' : '开启桌面提醒'} onClick={toggleDesktopNotify} style={notifyOn ? { color: 'var(--accent)' } : undefined}>
+            <Icon name="bell" size={17} />
+          </button>
           <button type="button" className="mbar__btn" aria-label="快速跳转" onClick={() => setCmdOpen(true)}>
             <Icon name="search" size={17} />
           </button>
@@ -954,7 +1121,17 @@ function Shell({ h, m, k: key, logout, top }: { h: string; m: RegExpExecArray | 
           <button
             type="button"
             className="srail__btn"
-            title="快速跳转（⌘K / Ctrl+K）"
+            title={notifyOn ? '桌面与提示音提醒已开启（点击关闭）' : '开启待处理桌面与提示音提醒'}
+            aria-label="桌面提醒开关"
+            onClick={toggleDesktopNotify}
+            style={notifyOn ? { color: 'var(--accent)' } : undefined}
+          >
+            <Icon name="bell" size={17} />
+          </button>
+          <button
+            type="button"
+            className="srail__btn"
+            title="快速跳转与全局搜索（⌘K / Ctrl+K）"
             aria-label="快速跳转"
             onClick={() => setCmdOpen(true)}
           >
