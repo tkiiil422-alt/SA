@@ -12,114 +12,115 @@
       radial-gradient(900px 500px at 85% -10%, rgba(109,63,240,.18), transparent 65%),
       radial-gradient(800px 500px at 5% 100%, rgba(14,165,233,.14), transparent 65%),
       linear-gradient(160deg,#070b18 0%,#0a1228 60%,#0b1430 100%);
-    padding:46px 60px 34px;
+    padding:42px 56px 32px;
   }
-  .head { display:flex; align-items:baseline; gap:20px; margin-bottom:26px; }
-  .head h1 { font-size:38px; margin:0; letter-spacing:1px; font-weight:800;
+  .head { display:flex; align-items:baseline; gap:20px; margin-bottom:24px; }
+  .head h1 { font-size:36px; margin:0; letter-spacing:1px; font-weight:800;
     background:linear-gradient(90deg,#fff,#8fd3ff 55%,#c4b5fd); -webkit-background-clip:text; background-clip:text; color:transparent; }
-  .head span { font-size:16px; color:#8fa5cc; letter-spacing:2px; }
+  .head span { font-size:15px; color:#8fa5cc; letter-spacing:1.5px; }
   .head .line { flex:1; height:1px; background:linear-gradient(90deg,rgba(125,211,252,.45),transparent); }
   .band {
-    display:flex; align-items:stretch; gap:22px; height:152px;
+    display:flex; align-items:stretch; gap:20px; height:152px;
     background:rgba(255,255,255,.035); border:1px solid rgba(150,185,255,.10);
-    border-radius:16px; padding:16px 22px; margin-bottom:10px; position:relative;
+    border-radius:16px; padding:16px 20px; margin-bottom:10px; position:relative;
   }
   .band::before { content:""; position:absolute; left:0; top:18px; bottom:18px; width:4px; border-radius:4px; background:var(--accent); box-shadow:0 0 18px var(--accent); }
-  .label { width:210px; flex:none; padding-left:10px; display:flex; flex-direction:column; justify-content:center; }
+  .label { width:212px; flex:none; padding-left:10px; display:flex; flex-direction:column; justify-content:center; }
   .label .idx { font-size:12px; letter-spacing:3px; color:var(--accent); font-weight:700; }
-  .label .name { font-size:23px; font-weight:800; margin:6px 0 4px; }
-  .label .desc { font-size:12.5px; color:#8296bb; line-height:1.5; }
+  .label .name { font-size:22px; font-weight:800; margin:6px 0 4px; }
+  .label .desc { font-size:12.5px; color:#8296bb; line-height:1.45; }
   .cards { flex:1; display:grid; grid-template-columns:repeat(7,1fr); gap:10px; align-content:center; }
   .card {
-    height:104px; border-radius:11px; padding:12px 10px;
+    height:106px; border-radius:11px; padding:10px 8px;
     background:linear-gradient(160deg,rgba(255,255,255,.07),rgba(255,255,255,.02));
     border:1px solid rgba(160,195,255,.14);
     display:flex; flex-direction:column; justify-content:center; text-align:center;
   }
-  .card .ic { font-size:22px; line-height:1; margin-bottom:8px; color:var(--accent); }
-  .card .t { font-size:14px; font-weight:700; color:#dce9ff; }
-  .card .s { font-size:11px; color:#7f93b9; margin-top:5px; line-height:1.35; }
+  .card .ic { font-size:20px; line-height:1; margin-bottom:7px; color:var(--accent); }
+  .card .t { font-size:13.5px; font-weight:700; color:#dce9ff; }
+  .card .s { font-size:11px; color:#8297be; margin-top:4px; line-height:1.3; }
   .arrow { text-align:center; height:20px; line-height:20px; color:#4d6fa8; font-size:16px; }
-  .foot { display:flex; align-items:center; gap:16px; margin-top:16px; font-size:13px; color:#7e93bb; }
+  .foot { display:flex; align-items:center; gap:14px; margin-top:14px; font-size:13px; color:#7e93bb; }
   .foot .chip { padding:6px 12px; border:1px solid rgba(125,211,252,.25); border-radius:6px; background:rgba(14,165,233,.06); color:#a9d7ff; }
 </style>
 </head>
 <body>
-  <div class="head"><h1>SuperAgent 架构总览</h1><span>多端接入 → 总控编排 → 能力子系统 → 沙箱执行 → 基础设施</span><div class="line"></div></div>
+  <div class="head"><h1>SuperAgent 五层架构总览</h1><span>全端触达 → 总控编排 → 契约与自进化子系统 → 沙箱研发工厂 → 网关与凭据基础设施</span><div class="line"></div></div>
 
   <div class="band" style="--accent:#22d3ee">
-    <div class="label"><div class="idx">LAYER 01</div><div class="name">多渠道接入</div><div class="desc">统一消息入口与卡片交互</div></div>
+    <div class="label"><div class="idx">LAYER 01</div><div class="name">多端与开放接入</div><div class="desc">全渠道消息、交互卡与触发器</div></div>
     <div class="cards">
-      <div class="card"><div class="ic">✦</div><div class="t">飞书</div><div class="s">Webhook / 长连接</div></div>
-      <div class="card"><div class="ic">✦</div><div class="t">微信</div><div class="s">iLink / 企微 / 公众号</div></div>
-      <div class="card"><div class="ic">✦</div><div class="t">QQ</div><div class="s">官方机器人 / C2C</div></div>
-      <div class="card"><div class="ic">✉</div><div class="t">邮件</div><div class="s">IMAP / SMTP</div></div>
-      <div class="card"><div class="ic">◧</div><div class="t">Web 控制台</div><div class="s">React 全平台面板</div></div>
-      <div class="card"><div class="ic">⌘</div><div class="t">CLI / API</div><div class="s">sa 命令行</div></div>
-      <div class="card"><div class="ic">↻</div><div class="t">自动续接</div><div class="s">onComplete 触发器</div></div>
+      <div class="card"><div class="ic">✦</div><div class="t">微信多模式</div><div class="s">iLink 扫码 / 企微</div></div>
+      <div class="card"><div class="ic">✦</div><div class="t">飞书 WS</div><div class="s">Card 2.0 锁卡刷新</div></div>
+      <div class="card"><div class="ic">✦</div><div class="t">QQ 机器人</div><div class="s">Ed25519 / 交互按钮</div></div>
+      <div class="card"><div class="ic">✉</div><div class="t">邮箱通道</div><div class="s">7 预设 IMAP/SMTP</div></div>
+      <div class="card"><div class="ic">◧</div><div class="t">React + PWA</div><div class="s">23+ 路由 / ⌘K / 终端</div></div>
+      <div class="card"><div class="ic">⚡</div><div class="t">双向 Webhook</div><div class="s">GitHub / 告警集成</div></div>
+      <div class="card"><div class="ic">↻</div><div class="t">CLI / 续接</div><div class="s">sa 命令 / onComplete</div></div>
     </div>
   </div>
   <div class="arrow">▼</div>
 
   <div class="band" style="--accent:#a78bfa">
-    <div class="label"><div class="idx">LAYER 02</div><div class="name">总控与编排</div><div class="desc">Director 对话、路由与安全闸门</div></div>
+    <div class="label"><div class="idx">LAYER 02</div><div class="name">总控与任务编排</div><div class="desc">0 Token 路由、DAG 与安全闸门</div></div>
     <div class="cards">
-      <div class="card"><div class="ic">◇</div><div class="t">路由预分析</div><div class="s">续做 / 分叉 / 新建 / 先问</div></div>
-      <div class="card"><div class="ic">◇</div><div class="t">工单承接</div><div class="s">Pi 历史会话读取</div></div>
-      <div class="card"><div class="ic">◇</div><div class="t">配置补丁</div><div class="s">17 个配置分区</div></div>
-      <div class="card"><div class="ic">◇</div><div class="t">L3 安全闸门</div><div class="s">二次确认 + 递归脱敏</div></div>
-      <div class="card"><div class="ic">◇</div><div class="t">宿主机运维</div><div class="s">日志 / 容器 / 受控命令</div></div>
-      <div class="card"><div class="ic">◇</div><div class="t">多角色会商</div><div class="s">Council / Collab</div></div>
-      <div class="card"><div class="ic">◇</div><div class="t">上下文配额</div><div class="s">模型窗口 80% 对齐</div></div>
-    </div>
-  </div>
-  <div class="arrow">▼</div>
-
-  <div class="band" style="--accent:#60a5fa">
-    <div class="label"><div class="idx">LAYER 03</div><div class="name">能力子系统</div><div class="desc">可插拔的业务与安全能力</div></div>
-    <div class="cards">
-      <div class="card"><div class="ic">▣</div><div class="t">模型网关</div><div class="s">双协议 / 发现 / 预算</div></div>
-      <div class="card"><div class="ic">▣</div><div class="t">项目库</div><div class="s">worktree / 快照</div></div>
-      <div class="card"><div class="ic">▣</div><div class="t">目标验收</div><div class="s">Goal / Missions / Eval</div></div>
-      <div class="card"><div class="ic">▣</div><div class="t">记忆 / 技能</div><div class="s">三层记忆 / SOP 插件</div></div>
-      <div class="card"><div class="ic">▣</div><div class="t">定时调度</div><div class="s">Cron / 主动巡检</div></div>
-      <div class="card"><div class="ic">▣</div><div class="t">小说引擎</div><div class="s">流水线 / 番茄发布</div></div>
-      <div class="card"><div class="ic">▣</div><div class="t">防御 / 渗透</div><div class="s">Playbook / 红队工作台</div></div>
+      <div class="card"><div class="ic">◇</div><div class="t">任务预分析</div><div class="s">续做 / --fork / 问人</div></div>
+      <div class="card"><div class="ic">◇</div><div class="t">130+ 原子动作</div><div class="s">6 路由 / 19 配置区</div></div>
+      <div class="card"><div class="ic">◇</div><div class="t">L3 安全闸门</div><div class="s">3 档自主 / 8 层脱敏</div></div>
+      <div class="card"><div class="ic">◇</div><div class="t">看门狗自愈</div><div class="s">60s 盯盘 / exit 0 检测</div></div>
+      <div class="card"><div class="ic">◇</div><div class="t">DAG Missions</div><div class="s">崩溃零重派 / 幂等审批</div></div>
+      <div class="card"><div class="ic">◇</div><div class="t">智囊会商</div><div class="s">5+1 增量辩论防注入</div></div>
+      <div class="card"><div class="ic">◇</div><div class="t">任务契约</div><div class="s">3 档纠偏 / 差量返工</div></div>
     </div>
   </div>
   <div class="arrow">▼</div>
 
   <div class="band" style="--accent:#34d399">
-    <div class="label"><div class="idx">LAYER 04</div><div class="name">执行与隔离</div><div class="desc">每工单独立受限沙箱</div></div>
+    <div class="label"><div class="idx">LAYER 03</div><div class="name">可信与专业子系统</div><div class="desc">硬门禁验证、记忆进化与工作台</div></div>
     <div class="cards">
-      <div class="card"><div class="ic">▤</div><div class="t">Pi RPC 执行器</div><div class="s">会话续接 / 1.7.0</div></div>
-      <div class="card"><div class="ic">▤</div><div class="t">rootless Podman</div><div class="s">--read-only 容器</div></div>
-      <div class="card"><div class="ic">▤</div><div class="t">pasta 网络</div><div class="s">仅放通网关与 MCP</div></div>
-      <div class="card"><div class="ic">▤</div><div class="t">DevEnv 镜像</div><div class="s">浏览器 / DB / 调试工具</div></div>
-      <div class="card"><div class="ic">▤</div><div class="t">Worker MCP</div><div class="s">工具权限受控</div></div>
-      <div class="card"><div class="ic">▤</div><div class="t">实时预览</div><div class="s">令牌化端口代理</div></div>
-      <div class="card"><div class="ic">▤</div><div class="t">副作用队列</div><div class="s">Outbox / Effects</div></div>
+      <div class="card"><div class="ic">▣</div><div class="t">Goal 硬门禁</div><div class="s">交付回执 / 根因升模</div></div>
+      <div class="card"><div class="ic">▣</div><div class="t">browser_verify</div><div class="s">Playwright + HTTP-DOM</div></div>
+      <div class="card"><div class="ic">▣</div><div class="t">记忆与意图</div><div class="s">5 路召回 / 0 Token 学习</div></div>
+      <div class="card"><div class="ic">▣</div><div class="t">技能与插件进化</div><div class="s">A/B 零退化 / 热插拔</div></div>
+      <div class="card"><div class="ic">▣</div><div class="t">Cron / Watch</div><div class="s">0 Token ETag 巡检</div></div>
+      <div class="card"><div class="ic">▣</div><div class="t">防御 / 渗透台</div><div class="s">6+6 剧本 / Soft-404 抑制</div></div>
+      <div class="card"><div class="ic">▣</div><div class="t">网文与外部 MCP</div><div class="s">10 表 Canon / HTTP+stdio</div></div>
+    </div>
+  </div>
+  <div class="arrow">▼</div>
+
+  <div class="band" style="--accent:#60a5fa">
+    <div class="label"><div class="idx">LAYER 04</div><div class="name">执行与隔离工厂</div><div class="desc">容器沙箱、多执行器与并发分支</div></div>
+    <div class="cards">
+      <div class="card"><div class="ic">▤</div><div class="t">4 大执行器</div><div class="s">Pi / Script / Claude / OC</div></div>
+      <div class="card"><div class="ic">▤</div><div class="t">Podman + pasta</div><div class="s">只读容器 / 防探测网关</div></div>
+      <div class="card"><div class="ic">▤</div><div class="t">Git Worktree</div><div class="s">并发分支 / 网页行级批注</div></div>
+      <div class="card"><div class="ic">▤</div><div class="t">5 角色 Collab</div><div class="s">写锁并行 / 缓存分账</div></div>
+      <div class="card"><div class="ic">▤</div><div class="t">DevEnv 11 桶</div><div class="s">20s repack / 仿真自检</div></div>
+      <div class="card"><div class="ic">▤</div><div class="t">远程节点集群</div><div class="s">标签调度 / SHA-256 回传</div></div>
+      <div class="card"><div class="ic">▤</div><div class="t">Worker MCP</div><div class="s">隐式令牌隔离零越权</div></div>
     </div>
   </div>
   <div class="arrow">▼</div>
 
   <div class="band" style="--accent:#fbbf24">
-    <div class="label"><div class="idx">LAYER 05</div><div class="name">基础设施</div><div class="desc">持久化、凭据与资源治理</div></div>
+    <div class="label"><div class="idx">LAYER 05</div><div class="name">网关与治理底座</div><div class="desc">5 层缓存、熔断、凭据卫生与热备</div></div>
     <div class="cards">
-      <div class="card"><div class="ic">▥</div><div class="t">SQLite 存储</div><div class="s">工单 / 账本 / 事件</div></div>
-      <div class="card"><div class="ic">▥</div><div class="t">用量账本</div><div class="s">命中统计 / 定价</div></div>
-      <div class="card"><div class="ic">▥</div><div class="t">Vault 密钥库</div><div class="s">加密存储 / 按需注入</div></div>
-      <div class="card"><div class="ic">▥</div><div class="t">SSH 管理</div><div class="s">主机指纹 / 全局策略</div></div>
-      <div class="card"><div class="ic">▥</div><div class="t">预算熔断</div><div class="s">并发 / 资源 / 限额</div></div>
-      <div class="card"><div class="ic">▥</div><div class="t">审计日志</div><div class="s">敏感信息脱敏</div></div>
-      <div class="card"><div class="ic">▥</div><div class="t">systemd</div><div class="s">--user 托管部署</div></div>
+      <div class="card"><div class="ic">▥</div><div class="t">双协议网关</div><div class="s">5 层缓存 / 重写提速 23x</div></div>
+      <div class="card"><div class="ic">▥</div><div class="t">健康与熔断</div><div class="s">P50/95 / 4 级降级 / 续跑</div></div>
+      <div class="card"><div class="ic">▥</div><div class="t">Vault & SSH</div><div class="s">GCM 加密 / agent 即删</div></div>
+      <div class="card"><div class="ic">▥</div><div class="t">双态预览代理</div><div class="s">退容器静态 / Opaque CSP</div></div>
+      <div class="card"><div class="ic">▥</div><div class="t">Scoped Key</div><div class="s">sak_ 五域权限 / SHA-256</div></div>
+      <div class="card"><div class="ic">▥</div><div class="t">分片与反炸弹</div><div class="s">8MB 续传 / 200x 压缩防护</div></div>
+      <div class="card"><div class="ic">▥</div><div class="t">在线热备恢复</div><div class="s">VACUUM INTO / 保底回滚</div></div>
     </div>
   </div>
 
   <div class="foot">
-    <span class="chip">领域内核源自 dsh-superagent-prototype (MIT)</span>
-    <span class="chip">Node ≥ 22.19 · pnpm 10+</span>
-    <span>统一网关 · 账本 · MCP 协议贯穿各层</span>
+    <span class="chip">195 源文件 · 76,288 行核心代码</span>
+    <span class="chip">88 测试套件 · 1,164+ 用例</span>
+    <span class="chip">Node ≥ 22.19 (内置 SQLite &amp; 类型擦除)</span>
+    <span>领域内核源自 dsh-superagent-prototype (MIT)</span>
   </div>
 </body>
 </html>

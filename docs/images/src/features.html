@@ -11,106 +11,106 @@
       radial-gradient(700px 420px at 88% 0%, rgba(139,92,246,.16), transparent 60%),
       radial-gradient(700px 420px at 0% 100%, rgba(14,165,233,.14), transparent 60%),
       linear-gradient(155deg,#070b18,#0a1229 70%,#0a1530);
-    padding:44px 60px 40px;
+    padding:40px 56px 36px;
   }
-  .head { text-align:center; margin-bottom:30px; }
+  .head { text-align:center; margin-bottom:26px; }
   .head .kicker { font-size:14px; letter-spacing:6px; color:#7dd3fc; font-weight:700; }
-  .head h1 { margin:10px 0 8px; font-size:44px; font-weight:800;
+  .head h1 { margin:8px 0 8px; font-size:42px; font-weight:800;
     background:linear-gradient(90deg,#fff,#9ad9ff 50%,#c4b5fd); -webkit-background-clip:text; background-clip:text; color:transparent; }
   .head p { margin:0; color:#8fa5cc; font-size:16px; }
-  .grid { display:grid; grid-template-columns:repeat(3,1fr); gap:24px; }
+  .grid { display:grid; grid-template-columns:repeat(3,1fr); gap:22px; }
   .card {
-    height:456px; border-radius:18px; padding:30px 30px 26px; position:relative; overflow:hidden;
+    height:466px; border-radius:18px; padding:26px 26px 22px; position:relative; overflow:hidden;
     background:linear-gradient(165deg,rgba(255,255,255,.075),rgba(255,255,255,.02));
     border:1px solid rgba(160,195,255,.15);
   }
   .card::after { content:""; position:absolute; width:260px; height:260px; right:-90px; top:-110px; border-radius:50%; background:var(--accent); filter:blur(70px); opacity:.16; }
-  .num { position:absolute; right:26px; top:18px; font-size:62px; font-weight:800; color:rgba(255,255,255,.045); }
-  .icon { width:62px; height:62px; border-radius:15px; display:flex; align-items:center; justify-content:center;
-    font-size:30px; color:var(--accent); background:rgba(255,255,255,.06); border:1px solid var(--accent); margin-bottom:22px; }
-  h2 { font-size:24px; margin:0 0 6px; font-weight:800; }
-  .en { font-size:12px; letter-spacing:2px; color:var(--accent); font-weight:700; margin-bottom:18px; }
+  .num { position:absolute; right:24px; top:16px; font-size:58px; font-weight:800; color:rgba(255,255,255,.045); }
+  .icon { width:54px; height:54px; border-radius:14px; display:flex; align-items:center; justify-content:center;
+    font-size:26px; color:var(--accent); background:rgba(255,255,255,.06); border:1px solid var(--accent); margin-bottom:16px; }
+  h2 { font-size:23px; margin:0 0 5px; font-weight:800; }
+  .en { font-size:11.5px; letter-spacing:2px; color:var(--accent); font-weight:700; margin-bottom:14px; }
   ul { list-style:none; padding:0; margin:0; }
-  li { font-size:16px; color:#b9c9e6; margin:13px 0; padding-left:22px; position:relative; line-height:1.45; }
-  li::before { content:""; position:absolute; left:0; top:8px; width:7px; height:7px; border-radius:2px; background:var(--accent); }
+  li { font-size:14.8px; color:#b9c9e6; margin:11px 0; padding-left:18px; position:relative; line-height:1.45; }
+  li::before { content:""; position:absolute; left:0; top:8px; width:6px; height:6px; border-radius:2px; background:var(--accent); }
   li b { color:#eaf2ff; font-weight:700; }
-  .foot { text-align:center; color:#6f85ad; font-size:13px; margin-top:26px; letter-spacing:1px; }
+  .foot { text-align:center; color:#6f85ad; font-size:13px; margin-top:22px; letter-spacing:1px; }
 </style>
 </head>
 <body>
   <div class="head">
-    <div class="kicker">WHAT IT CAN DO</div>
-    <h1>六大核心能力</h1>
-    <p>从多端接入到受限执行，从长期记忆到安全治理，一套运行时覆盖完整链路</p>
+    <div class="kicker">PRODUCTION-GRADE AGENT CAPABILITIES</div>
+    <h1>硬核能力全景矩阵</h1>
+    <p>195 源文件 · 76,288 行代码 · 1,164+ 自动化测试，覆盖从多端交互、研发协同到可信验收与自我进化的完整闭环</p>
   </div>
   <div class="grid">
     <div class="card" style="--accent:#22d3ee">
       <div class="num">01</div>
-      <div class="icon">✦</div><div class="en">DIRECTOR</div><h2>总控 AI 助手</h2>
+      <div class="icon">✦</div><div class="en">DIRECTOR & AUTO-HEAL</div><h2>总控大脑与主动自愈</h2>
       <ul>
-        <li><b>多端统一入口</b>：飞书 / 微信 / QQ / Web / CLI</li>
-        <li><b>任务路由预分析</b>：续做、分叉、新建或先问</li>
-        <li><b>工单承接</b>：原工单续接不重发旧需求</li>
-        <li><b>L3 安全闸门</b>：写操作二次确认与递归脱敏</li>
-        <li><b>自动续接</b>：onComplete 唤醒下一步动作</li>
+        <li><b>全端交互入口</b>：微信 iLink / 飞书 Card 2.0 / QQ 按钮 / Web PWA</li>
+        <li><b>0 Token 路由预分析</b>：自动识别续做 / Pi --fork / 新建 / 拍板</li>
+        <li><b>60s 看门狗 + 软失败探测</b>：捕获退出码 0 报错并自动排障</li>
+        <li><b>L3 三档安全闸门</b>：4 位去混淆短码审批 + 8 层递归脱敏</li>
+        <li><b>6 路由工具 130+ 动作</b>：读写并发分流 + 19 配置区热更新</li>
       </ul>
     </div>
     <div class="card" style="--accent:#a78bfa">
       <div class="num">02</div>
-      <div class="icon">▤</div><div class="en">EXECUTOR / SANDBOX</div><h2>容器沙箱与执行器</h2>
+      <div class="icon">▤</div><div class="en">FACTORY & DAG ORCHESTRATION</div><h2>研发工厂与双层编排</h2>
       <ul>
-        <li><b>rootless Podman</b>：每工单只读独立容器</li>
-        <li><b>pasta 网络</b>：仅放通网关与 MCP 端口</li>
-        <li><b>Pi 1.7 会话</b>：历史读取与稳定续接</li>
-        <li><b>DevEnv 镜像</b>：浏览器 / 数据库 / 调试工具</li>
-        <li><b>实时预览</b>：令牌化端口代理</li>
-      </ul>
-    </div>
-    <div class="card" style="--accent:#60a5fa">
-      <div class="num">03</div>
-      <div class="icon">▣</div><div class="en">GATEWAY / COLLAB</div><h2>多模型网关与协作</h2>
-      <ul>
-        <li><b>双协议兼容</b>：openai-completions / anthropic</li>
-        <li><b>自动发现</b>：远端模型拉取与连通性测通</li>
-        <li><b>缓存与预算</b>：命中统计、熔断与备援降级</li>
-        <li><b>多角色协作</b>：Collab 子代理与会商 Council</li>
-        <li><b>智能选模</b>：任务前分析自动匹配模型</li>
+        <li><b>Git Worktree 并发</b>：多单分枝并行 + 网页行级 Diff 批注返工</li>
+        <li><b>防篡改签核与快照</b>：改后自动标失效，冲突自动 abort 保护</li>
+        <li><b>SVG 可视化 DAG</b>：30 节点 4 类异构，恒定 ID 崩溃零重派</li>
+        <li><b>5 角色子代理协作</b>：最多 8 路并发、写锁串行与缓存隔离</li>
+        <li><b>4 大统一执行器</b>：Pi RPC / 0 Token Script / Claude / OpenCode</li>
       </ul>
     </div>
     <div class="card" style="--accent:#34d399">
-      <div class="num">04</div>
-      <div class="icon">◇</div><div class="en">PROJECTS / GOAL</div><h2>项目库与目标验收</h2>
+      <div class="num">03</div>
+      <div class="icon">◇</div><div class="en">TRUSTED GATE & EVOLUTION</div><h2>可信验收与零退化进化</h2>
       <ul>
-        <li><b>项目导入</b>：目录与分片压缩包上传</li>
-        <li><b>双模式</b>：沙箱副本 / 直改原件+快照回滚</li>
-        <li><b>worktree 隔离</b>与 AGENTS.md 规范注入</li>
-        <li><b>目标验收</b>：Goal / Missions / Eval 循环</li>
-        <li><b>护栏</b>：最大轮次、预算与时长约束</li>
+        <li><b>容器内 Goal 硬门禁</b>：拒绝空口 met:true，强要求客观证据</li>
+        <li><b>双引擎 browser_verify</b>：Playwright + HTTP-DOM 11 项端到端断言</li>
+        <li><b>根因诊断再升模</b>：先分清缺凭据/缺环境，卡壳才按预算换模</li>
+        <li><b>5 路无截断记忆召回</b>：300+ 噪声精确命中 + 0 Token 意图学习</li>
+        <li><b>技能 A/B 零退化门禁</b>：实测无退化才晋升 + 缺口提案人工拍板</li>
+      </ul>
+    </div>
+    <div class="card" style="--accent:#60a5fa">
+      <div class="num">04</div>
+      <div class="icon">▣</div><div class="en">GATEWAY & ANTI-FRAGILE</div><h2>省钱网关与抗挂黑科技</h2>
+      <ul>
+        <li><b>5 层 Prefix Cache 省钱</b>：原样转发、按角色分会话、SSE 缓存计费</li>
+        <li><b>特征字节重写提速</b>：实测解决中转网关挂死（140s → 6s）</li>
+        <li><b>破 5m 超时与图瘦身</b>：nodeHttpFetch 撑 60m + 96MB 图防 413</li>
+        <li><b>双段假死看门狗</b>：90s 切断伪 ping 流 + 45% 缩窗重发与续跑</li>
+        <li><b>滑动窗口健康熔断</b>：3 错熔断 5 分钟，跨商 4 级自动降级</li>
       </ul>
     </div>
     <div class="card" style="--accent:#fbbf24">
       <div class="num">05</div>
-      <div class="icon">◷</div><div class="en">MEMORY / SCHEDULER</div><h2>记忆、技能与调度</h2>
+      <div class="icon">◷</div><div class="en">SANDBOX & VAULT HYGIENE</div><h2>军工隔离与凭据卫生</h2>
       <ul>
-        <li><b>三层记忆</b>：偏好、项目知识与任务复盘</li>
-        <li><b>技能库</b>：可复用 SOP 与插件注册表</li>
-        <li><b>Cron 定时</b>派单与总控主动巡检</li>
-        <li><b>零 Token HTTP</b>监控</li>
-        <li><b>上下文配额</b>按模型窗口 80% 自动对齐</li>
+        <li><b>Rootless Podman + pasta</b>：只读容器仅放通网关与 MCP 端口</li>
+        <li><b>11 桶缓存与 20s repack</b>：断网只读仿真自检通过方准上线</li>
+        <li><b>SSH / PAT 零残留</b>：私钥入 ssh-agent 即删；PAT 仅走内存配置</li>
+        <li><b>双态防 XSS 预览代理</b>：退容器变静态页 + Opaque Origin 隔离</li>
+        <li><b>8MB 校验分片与热备</b>：200x 反炸弹解压 + VACUUM INTO 热备</li>
       </ul>
     </div>
     <div class="card" style="--accent:#f472b6">
       <div class="num">06</div>
-      <div class="icon">◈</div><div class="en">SECURITY / CHANNELS</div><h2>安全工作台与多渠道</h2>
+      <div class="icon">◈</div><div class="en">ECOSYSTEM & WORKBENCHES</div><h2>开放生态与专业工作台</h2>
       <ul>
-        <li><b>防御 / 渗透工作台</b>：Playbook 与红队扫描</li>
-        <li><b>Vault 与 SSH</b>：凭据加密、按需注入</li>
-        <li><b>多通道</b>：飞书 / 微信 / QQ / 邮件 / GitHub PR</li>
-        <li><b>小说引擎</b>：长篇流水线与番茄发布</li>
-        <li><b>一键报告</b>：邮件推送安全评估结果</li>
+        <li><b>多机集群与外部 MCP</b>：标签路由 + SHA-256 产物 + HTTP/stdio MCP</li>
+        <li><b>Scoped Key 与 Webhook</b>：对接 GitHub/Prom/Sentry + 5 端推送</li>
+        <li><b>0 Token http_watch</b>：ETag 304 + 哈希指纹监控与 Vixie Cron</li>
+        <li><b>AppSec 攻防双工作台</b>：6+6 剧本 + 4 阶段基线 + 12 白盒规则</li>
+        <li><b>网文引擎与 Web 终端</b>：10 表 Canon 17 硬校验 + 脱敏 Shell</li>
       </ul>
     </div>
   </div>
-  <div class="foot">SUPERAGENT · SELF-HOSTED AI AGENT RUNTIME & FULL-PLATFORM CONTROL PLANE</div>
+  <div class="foot">SUPERAGENT · VERIFIED BY 88 TEST SUITES & 1,164+ CASES · BUILT FOR REAL PRODUCTION</div>
 </body>
 </html>

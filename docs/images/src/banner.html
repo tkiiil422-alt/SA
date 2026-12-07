@@ -8,7 +8,7 @@
   body {
     font-family: "Microsoft YaHei", "PingFang SC", "Segoe UI", sans-serif;
     color: #e8eefc;
-    background: linear-gradient(120deg, #060a17 0%, #0a1330 48%, #101a3b 100%);
+    background: linear-gradient(120deg, #050914 0%, #0a1432 48%, #10193c 100%);
     position: relative;
   }
   .glow { position: absolute; border-radius: 50%; filter: blur(90px); opacity: .55; }
@@ -27,29 +27,30 @@
     position:absolute; inset:0;
     background: linear-gradient(115deg, transparent 40%, rgba(120,180,255,.07) 50%, transparent 60%);
   }
-  .content { position: relative; z-index: 3; padding: 74px 0 0 88px; }
+  .content { position: relative; z-index: 3; padding: 60px 0 0 82px; max-width: 980px; }
   .tag {
     display: inline-flex; align-items: center; gap: 12px;
     padding: 8px 18px; border: 1px solid rgba(125,211,252,.35); border-radius: 999px;
-    background: rgba(14,165,233,.08); color: #7dd3fc;
-    font-size: 15px; letter-spacing: 3px; font-weight: 600;
+    background: rgba(14,165,233,.09); color: #7dd3fc;
+    font-size: 14px; letter-spacing: 2.5px; font-weight: 700;
   }
   .tag .dot { width: 8px; height: 8px; border-radius: 50%; background:#22d3ee; box-shadow: 0 0 14px #22d3ee; }
   h1 {
-    margin: 22px 0 10px; font-size: 96px; line-height: 1; font-weight: 800; letter-spacing: -2px;
+    margin: 20px 0 10px; font-size: 92px; line-height: 1; font-weight: 800; letter-spacing: -2px;
     background: linear-gradient(92deg, #ffffff 10%, #9ad9ff 48%, #b9a8ff 88%);
     -webkit-background-clip: text; background-clip: text; color: transparent;
     text-shadow: 0 10px 60px rgba(80,150,255,.25);
   }
-  .subtitle { font-size: 27px; font-weight: 600; color: #cfe0ff; margin: 0 0 14px; letter-spacing: 1px; }
-  .desc { font-size: 17px; color: #93a7cc; margin: 0 0 26px; max-width: 830px; line-height: 1.65; }
-  .pills { display: flex; gap: 12px; }
+  .subtitle { font-size: 26px; font-weight: 700; color: #dce8ff; margin: 0 0 12px; letter-spacing: .5px; }
+  .metrics { font-size: 15px; font-weight: 600; color: #67e8f9; margin: 0 0 10px; letter-spacing: .5px; }
+  .desc { font-size: 16.5px; color: #9eb3d6; margin: 0 0 24px; line-height: 1.6; }
+  .pills { display: flex; flex-wrap: wrap; gap: 10px; }
   .pill {
-    font-size: 15px; padding: 8px 16px; border-radius: 8px; color: #d7e6ff;
-    background: rgba(255,255,255,.055); border: 1px solid rgba(160,190,255,.16);
+    font-size: 14px; padding: 7px 14px; border-radius: 8px; color: #dceaff;
+    background: rgba(255,255,255,.06); border: 1px solid rgba(160,190,255,.18);
   }
-  .pill b { color:#67e8f9; font-weight:700; }
-  .art { position: absolute; right: 30px; top: 18px; z-index: 2; }
+  .pill b { color:#67e8f9; font-weight:700; margin-right: 4px; }
+  .art { position: absolute; right: 24px; top: 15px; z-index: 2; }
   .bar { position:absolute; left:0; bottom:0; width:100%; height:5px; z-index:4;
     background: linear-gradient(90deg, #22d3ee, #6366f1 45%, #a855f7 80%, transparent); }
 </style>
@@ -58,16 +59,18 @@
   <div class="glow g1"></div><div class="glow g2"></div><div class="glow g3"></div>
   <div class="grid"></div><div class="sheen"></div>
   <div class="content">
-    <span class="tag"><span class="dot"></span>SELF-HOSTED · MULTI-MODEL · AGENT RUNTIME</span>
+    <span class="tag"><span class="dot"></span>SELF-HOSTED · ROOTLESS PODMAN · VERIFIED AI ENGINEERING CONTROL PLANE</span>
     <h1>SuperAgent</h1>
-    <p class="subtitle">自托管多模型 AI Agent 运行时与全平台控制台</p>
-    <p class="desc">任务执行放进受限容器沙箱，由统一网关、账本与 MCP 协议管控模型调用与工具权限，<br/>覆盖日常运维、软件研发、安全审计与内容创作的全链路控制平面。</p>
+    <p class="subtitle">7×24 小时在岗的自托管数字工程团队与全平台控制平面</p>
+    <p class="metrics">76,000+ 行源码 · 1,164+ 测试用例 · 130+ 原子动作 · 19 分区热更新 · 23+ 控制台路由</p>
+    <p class="desc">把任务执行放进只读 Rootless Podman 容器，用 5 层省钱网关、DAG 并发开发与可信验收门禁，<br/>打通微信 / 飞书 / QQ / Web PWA 到真实交付、自愈运维与自我进化的完整工程闭环。</p>
     <div class="pills">
-      <span class="pill"><b>◈</b> Podman 沙箱</span>
-      <span class="pill"><b>◈</b> 多端总控</span>
-      <span class="pill"><b>◈</b> 多模型网关</span>
-      <span class="pill"><b>◈</b> 长期记忆</span>
-      <span class="pill"><b>◈</b> 安全闸门</span>
+      <span class="pill"><b>◈</b>Podman + Pasta</span>
+      <span class="pill"><b>◈</b>Worktree + DAG</span>
+      <span class="pill"><b>◈</b>Goal 硬门禁</span>
+      <span class="pill"><b>◈</b>5 层省钱网关</span>
+      <span class="pill"><b>◈</b>L3 安全闸门</span>
+      <span class="pill"><b>◈</b>自进化引擎</span>
     </div>
   </div>
   <div class="art">
@@ -89,23 +92,23 @@
       <circle cx="280" cy="235" r="92" fill="none" stroke="#a78bfa" stroke-width="1.5" opacity=".5"/>
       <circle cx="280" cy="235" r="58" fill="#0b1636" stroke="url(#ring)" stroke-width="2"/>
       <text x="280" y="230" text-anchor="middle" fill="#e6f4ff" font-size="19" font-weight="700" font-family="Microsoft YaHei,sans-serif">SA</text>
-      <text x="280" y="252" text-anchor="middle" fill="#7dd3fc" font-size="11" font-family="Microsoft YaHei,sans-serif">CORE</text>
-      <g font-size="15" font-family="Microsoft YaHei,sans-serif" fill="#cfe0ff">
-        <line x1="280" y1="235" x2="120" y2="95" stroke="#38bdf8" stroke-width="1.3" opacity=".7"/>
-        <circle cx="120" cy="95" r="6" fill="#22d3ee"/><rect x="26" y="70" width="92" height="36" rx="8" fill="#0d1b3a" stroke="#38bdf8" stroke-opacity=".45"/>
-        <text x="72" y="93" text-anchor="middle">总控 Director</text>
-        <line x1="280" y1="235" x2="452" y2="92" stroke="#a78bfa" stroke-width="1.3" opacity=".7"/>
-        <circle cx="452" cy="92" r="6" fill="#a78bfa"/><rect x="400" y="66" width="146" height="36" rx="8" fill="#0d1b3a" stroke="#a78bfa" stroke-opacity=".45"/>
-        <text x="473" y="90" text-anchor="middle">模型网关 Gateway</text>
-        <line x1="280" y1="235" x2="470" y2="250" stroke="#38bdf8" stroke-width="1.3" opacity=".7"/>
-        <circle cx="470" cy="250" r="6" fill="#22d3ee"/><rect x="424" y="230" width="128" height="36" rx="8" fill="#0d1b3a" stroke="#38bdf8" stroke-opacity=".45"/>
-        <text x="488" y="254" text-anchor="middle">沙箱 Executor</text>
-        <line x1="280" y1="235" x2="452" y2="392" stroke="#a78bfa" stroke-width="1.3" opacity=".7"/>
-        <circle cx="452" cy="392" r="6" fill="#a78bfa"/><rect x="398" y="374" width="150" height="36" rx="8" fill="#0d1b3a" stroke="#a78bfa" stroke-opacity=".45"/>
-        <text x="473" y="398" text-anchor="middle">记忆 / 调度 / 技能</text>
-        <line x1="280" y1="235" x2="108" y2="382" stroke="#38bdf8" stroke-width="1.3" opacity=".7"/>
-        <circle cx="108" cy="382" r="6" fill="#22d3ee"/><rect x="24" y="364" width="138" height="36" rx="8" fill="#0d1b3a" stroke="#38bdf8" stroke-opacity=".45"/>
-        <text x="93" y="388" text-anchor="middle">飞书 / 微信 / QQ / Web</text>
+      <text x="280" y="252" text-anchor="middle" fill="#7dd3fc" font-size="11" font-family="Microsoft YaHei,sans-serif">RUNTIME</text>
+      <g font-size="14" font-family="Microsoft YaHei,sans-serif" fill="#cfe0ff">
+        <line x1="280" y1="235" x2="122" y2="92" stroke="#38bdf8" stroke-width="1.3" opacity=".7"/>
+        <circle cx="122" cy="92" r="6" fill="#22d3ee"/><rect x="14" y="66" width="144" height="36" rx="8" fill="#0d1b3a" stroke="#38bdf8" stroke-opacity=".45"/>
+        <text x="86" y="89" text-anchor="middle">总控自愈 Director</text>
+        <line x1="280" y1="235" x2="438" y2="90" stroke="#a78bfa" stroke-width="1.3" opacity=".7"/>
+        <circle cx="438" cy="90" r="6" fill="#a78bfa"/><rect x="380" y="64" width="164" height="36" rx="8" fill="#0d1b3a" stroke="#a78bfa" stroke-opacity=".45"/>
+        <text x="462" y="87" text-anchor="middle">双协议网关 · 熔断</text>
+        <line x1="280" y1="235" x2="454" y2="245" stroke="#38bdf8" stroke-width="1.3" opacity=".7"/>
+        <circle cx="454" cy="245" r="6" fill="#22d3ee"/><rect x="392" y="225" width="156" height="36" rx="8" fill="#0d1b3a" stroke="#38bdf8" stroke-opacity=".45"/>
+        <text x="470" y="248" text-anchor="middle">Podman · Worktree</text>
+        <line x1="280" y1="235" x2="436" y2="394" stroke="#a78bfa" stroke-width="1.3" opacity=".7"/>
+        <circle cx="436" cy="394" r="6" fill="#a78bfa"/><rect x="378" y="376" width="168" height="36" rx="8" fill="#0d1b3a" stroke="#a78bfa" stroke-opacity=".45"/>
+        <text x="462" y="399" text-anchor="middle">门禁 · 记忆 · 自进化</text>
+        <line x1="280" y1="235" x2="112" y2="384" stroke="#38bdf8" stroke-width="1.3" opacity=".7"/>
+        <circle cx="112" cy="384" r="6" fill="#22d3ee"/><rect x="14" y="366" width="166" height="36" rx="8" fill="#0d1b3a" stroke="#38bdf8" stroke-opacity=".45"/>
+        <text x="97" y="389" text-anchor="middle">微信 / 飞书 / QQ / PWA</text>
       </g>
     </svg>
   </div>
