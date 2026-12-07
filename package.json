@@ -1,6 +1,7 @@
 {
   "name": "superagent",
   "version": "0.1.0",
+  "description": "Self-hosted multi-model AI Agent runtime & full-stack control plane with rootless Podman sandboxes, unified LLM gateway, MCP, Director orchestrator, and Web/IM consoles.",
   "private": true,
   "type": "module",
   "engines": {
