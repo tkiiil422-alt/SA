@@ -15,13 +15,14 @@ import { readLatestPiSession } from '../executor/pi-sessions.ts'
 import { routeTask } from './router.ts'
 import type { AdminHost, TicketRunnerInput } from '../admin/host.ts'
 import { findModel, parseRef, SshConnectionSchema, type OptionsStore } from '../admin/options.ts'
-import type { ThinkingLevel } from '../shared/api-types.ts'
+import type { RunnerPermissionMode, ThinkingLevel } from '../shared/api-types.ts'
+import { isAiToolId, type AiToolVersionService } from '../executor/ai-tool-versions.ts'
+import { normalizePermissionMode } from '../executor/cli-compat.ts'
 import { listSafeSubdirs, validateCustomDir } from '../shared/path-guard.ts'
 import type { CouncilService } from '../council/service.ts'
 import type { ActivityLog } from '../executor/activity.ts'
 import type { DevEnvService } from '../executor/dev-env.ts'
 import type { PiVersionService } from '../executor/pi-versions.ts'
-import type { AiToolVersionService } from '../executor/ai-tool-versions.ts'
 import { resolveGoal, type GoalService, type GoalSpec } from '../goal/service.ts'
 import type { EventLevel, EventLog } from '../ledger/events.ts'
 import type { Ledger, UsageRange } from '../ledger/ledger.ts'
@@ -110,6 +111,23 @@ function parseThinkingLevel(v: unknown): { ok: true; value?: ThinkingLevel } | {
     return { ok: false, error: `thinkingLevel 取值无效：${s}（支持 off / minimal / low / medium / high / xhigh / max）` }
   }
   return { ok: true, value: s as ThinkingLevel }
+}
+
+function parsePermissionMode(v: unknown): { ok: true; value?: RunnerPermissionMode } | { ok: false; error: string } {
+  if (v === undefined || v === null) return { ok: true }
+  const raw = typeof v === 'string' ? v.trim() : String(v).trim()
+  if (!raw) return { ok: true }
+  const normalized = normalizePermissionMode(raw)
+  if (!normalized) {
+    return { ok: false, error: `permissionMode 取值无效：${raw}（支持 plan / manual / acceptEdits / auto / bypassPermissions / dontAsk）` }
+  }
+  return { ok: true, value: normalized }
+}
+
+/** 从 SA助手当前会话偏好中读取默认 AI 执行权限（供派单/多引擎对比在未显式传参时自动沿用）。 */
+function sessionPreferredPermissionMode(session: DirectorSession): RunnerPermissionMode | undefined {
+  const raw = session.preferences?.permissionMode
+  return typeof raw === 'string' ? normalizePermissionMode(raw) : undefined
 }
 
 function str(v: unknown, fallback = ''): string {
@@ -1003,7 +1021,7 @@ export class DirectorToolExecutor {
           const command = str(args.command)
           if (!command) return fail('缺少要执行的宿主机命令 command')
           const cwd = optStr(args.cwd)
-          const timeoutSec = int(args.timeoutSec, 90, 5, 600)
+          const timeoutSec = int(args.timeoutSec, 90, 5, 3600)
           const useProxy = typeof args.useProxy === 'boolean' ? args.useProxy : undefined
           const gated = needConfirm(
             `在宿主机执行命令${cwd ? `（目录 ${cwd}）` : ''}：${command.slice(0, 140)}`,
@@ -1121,7 +1139,7 @@ export class DirectorToolExecutor {
           if (!conn) return fail(`找不到名为「${name}」的 SSH 连接，请先用 ssh_list 核对或用 ssh_manage 添加`)
           const keyText = this.deps.readSshKey?.(conn.name)
           if (!keyText) return fail(`未找到 SSH 连接「${conn.name}」的私钥（请在密钥库或连接中心配置）`)
-          const timeoutSec = int(args.timeoutSec, 60, 5, 300)
+          const timeoutSec = int(args.timeoutSec, 60, 5, 3600)
           const gated = needConfirm(`通过 SSH 连接「${conn.name}」(${conn.user}@${conn.host}:${conn.port}) 执行：${command.slice(0, 120)}`, {
             name: conn.name, command, timeoutSec,
           })
@@ -1210,9 +1228,15 @@ export class DirectorToolExecutor {
           if (rawCustomDir && projectId) {
             return fail('自定义宿主机目录（customDir）与项目库（projectId）不能同时使用')
           }
+          const runnerId = optStr(args.runnerId)
           const thinkingParsed = parseThinkingLevel(args.thinkingLevel)
           if (!thinkingParsed.ok) return fail(thinkingParsed.error)
           const thinkingLevel = thinkingParsed.value
+          const permParsed = parsePermissionMode(args.permissionMode)
+          if (!permParsed.ok) return fail(permParsed.error)
+          const permissionMode = runnerId === 'script'
+            ? undefined
+            : (permParsed.value ?? sessionPreferredPermissionMode(ctx.session))
           let validCustomDir: string | undefined
           if (rawCustomDir) {
             const stateDir = this.deps.host.info?.()?.stateDir
@@ -1233,14 +1257,13 @@ export class DirectorToolExecutor {
           if ((projectMode === 'direct' || projectMode === 'worktree') && !projectId) {
             return fail(`projectMode=${projectMode} 需要同时指定 projectId`)
           }
-          const runnerId = optStr(args.runnerId)
           const scriptId = optStr(args.scriptId)
           const rawScriptParams = args.scriptParams ?? parseParamsJson(args.scriptParams_json)
           const scriptParams = (typeof rawScriptParams === 'object' && rawScriptParams !== null && !Array.isArray(rawScriptParams) && Object.keys(rawScriptParams).length > 0)
             ? rawScriptParams as Record<string, unknown>
             : undefined
           const model = optStr(args.model)
-          const hasRunnerConfig = Boolean((runnerId && runnerId !== 'pi') || scriptId || scriptParams || thinkingLevel || validCustomDir)
+          const hasRunnerConfig = Boolean((runnerId && runnerId !== 'pi') || scriptId || scriptParams || thinkingLevel || permissionMode || validCustomDir)
           const runner: TicketRunnerInput | undefined = hasRunnerConfig
             ? {
                 ...(runnerId ? { runnerId } : {}),
@@ -1248,6 +1271,7 @@ export class DirectorToolExecutor {
                 ...(scriptParams ? { scriptParams } : {}),
                 ...(model ? { model } : {}),
                 ...(thinkingLevel ? { thinkingLevel } : {}),
+                ...(permissionMode ? { permissionMode } : {}),
                 ...(validCustomDir ? { customDir: validCustomDir } : {}),
               }
             : undefined
@@ -1268,7 +1292,7 @@ export class DirectorToolExecutor {
                 mode: commands.length > 0 ? 'commands+ai' : 'ai',
                 ...(criteria.length > 0 ? { criteria } : {}),
                 ...(typeof g.requireEvidence === 'boolean' ? { requireEvidence: g.requireEvidence } : {}),
-                ...(g.maxRounds !== undefined ? { maxRounds: int(g.maxRounds, goalDefaults.maxRounds, 1, 50) } : {}),
+                ...(g.maxRounds !== undefined ? { maxRounds: int(g.maxRounds, goalDefaults.maxRounds, 1, 200) } : {}),
                 ...(g.maxUsd !== undefined ? { maxUsd: num(g.maxUsd, goalDefaults.maxUsd, 0.01, 100) } : {}),
               }, goalDefaults)
             }
@@ -1287,6 +1311,7 @@ export class DirectorToolExecutor {
                 ...(scriptParams ? { scriptParams } : {}),
                 ...(model ? { model } : {}),
                 ...(thinkingLevel ? { thinkingLevel } : {}),
+                ...(permissionMode ? { permissionMode } : {}),
                 ...(collab !== undefined ? { collab } : {}),
                 secrets,
                 ...(goal ? { goal } : {}),
@@ -1333,7 +1358,7 @@ export class DirectorToolExecutor {
               kind: 'director.dispatched',
               level: 'info',
               text: `SA助手已派发任务 ${created.ticketId}`,
-              data: { ticketId: created.ticketId, projectId, projectMode, customDir: validCustomDir, runnerId, model, thinkingLevel, ...(followupId ? { followupId } : {}), sessionId: ctx.session.id },
+              data: { ticketId: created.ticketId, projectId, projectMode, customDir: validCustomDir, runnerId, model, thinkingLevel, permissionMode, ...(followupId ? { followupId } : {}), sessionId: ctx.session.id },
             })
           }
           return out({
@@ -1350,6 +1375,9 @@ export class DirectorToolExecutor {
           const thinkingParsed = parseThinkingLevel(args.thinkingLevel)
           if (!thinkingParsed.ok) return fail(thinkingParsed.error)
           const thinkingLevel = thinkingParsed.value
+          const permParsed = parsePermissionMode(args.permissionMode)
+          if (!permParsed.ok) return fail(permParsed.error)
+          const permissionMode = permParsed.value
           if (!ticketId || !text) return fail('缺少 ticketId 或 text')
           const before = this.deps.host.ticket(ticketId)
           const reopened = before?.status === 'ended'
@@ -1366,7 +1394,9 @@ export class DirectorToolExecutor {
           const goalDescription = str(goalRaw.description) || str(goalRaw.text)
           const onComplete = optStr(args.onComplete)
           const onFailure = str(args.onFailure) === 'continue' ? 'continue' as const : 'report' as const
-          if (thinkingLevel !== undefined) {
+          if (permissionMode !== undefined) {
+            this.deps.host.replyTicket(ticketId, text, model, thinkingLevel, permissionMode)
+          } else if (thinkingLevel !== undefined) {
             this.deps.host.replyTicket(ticketId, text, model, thinkingLevel)
           } else {
             this.deps.host.replyTicket(ticketId, text, model)
@@ -1382,7 +1412,7 @@ export class DirectorToolExecutor {
               commands,
               mode: commands.length > 0 ? 'commands+ai' : 'ai',
               ...(criteria.length > 0 ? { criteria } : {}),
-              ...(goalRaw.maxRounds !== undefined ? { maxRounds: int(goalRaw.maxRounds, goalDefaults.maxRounds, 1, 50) } : {}),
+              ...(goalRaw.maxRounds !== undefined ? { maxRounds: int(goalRaw.maxRounds, goalDefaults.maxRounds, 1, 200) } : {}),
               ...(goalRaw.maxUsd !== undefined ? { maxUsd: num(goalRaw.maxUsd, goalDefaults.maxUsd, 0.01, 100) } : {}),
             }, goalDefaults)
             goalSet = Boolean(this.deps.goals.set(ticketId, spec))
@@ -1452,7 +1482,7 @@ export class DirectorToolExecutor {
             text: goalText,
             commands,
             mode: commands.length > 0 ? 'commands+ai' : 'ai',
-            ...(args.maxRounds !== undefined ? { maxRounds: int(args.maxRounds, goalDefaults.maxRounds, 1, 50) } : {}),
+            ...(args.maxRounds !== undefined ? { maxRounds: int(args.maxRounds, goalDefaults.maxRounds, 1, 200) } : {}),
             ...(args.maxUsd !== undefined ? { maxUsd: num(args.maxUsd, goalDefaults.maxUsd, 0.01, 100) } : {}),
           }, goalDefaults)
           const view = this.deps.goals.set(ticketId, spec)
@@ -1551,12 +1581,13 @@ export class DirectorToolExecutor {
         case 'ai_tools_check': {
           if (!this.deps.aiTools) return fail('未启用多 AI 工具版本管理模块')
           const rawId = optStr(args.toolId)
-          if (rawId && !['claude-code', 'codex', 'pi-cli', 'opencode'].includes(rawId)) {
-            return fail(`不支持的工具标识：${rawId}`)
+          if (rawId && !isAiToolId(rawId)) {
+            return fail(`不支持的工具标识：${rawId}（可选：claude-code / codex / pi-cli / opencode / agy）`)
           }
+          const toolId = rawId && isAiToolId(rawId) ? rawId : undefined
           const includePiContainer = bool(args.includePiContainer, false)
           const [cli, piContainer] = await Promise.all([
-            this.deps.aiTools.check(rawId as 'claude-code' | 'codex' | 'pi-cli' | 'opencode' | undefined),
+            this.deps.aiTools.check(toolId),
             includePiContainer && this.deps.piVersions
               ? this.deps.piVersions.check().catch(() => undefined)
               : Promise.resolve(undefined),
@@ -2025,13 +2056,16 @@ export class DirectorToolExecutor {
         case 'ai_tool_install': {
           if (!this.deps.aiTools) return fail('未启用多 AI 工具版本管理模块')
           const toolId = str(args.toolId)
-          if (!toolId || !['claude-code', 'codex', 'pi-cli', 'opencode'].includes(toolId)) {
-            return fail('缺少合法的工具标识 toolId（可选：claude-code / codex / pi-cli / opencode）')
+          if (!toolId || !isAiToolId(toolId)) {
+            return fail('缺少合法的工具标识 toolId（可选：claude-code / codex / pi-cli / opencode / agy）')
           }
           const version = optStr(args.version) || 'latest'
           const mirrors = typeof args.mirrors === 'boolean' ? args.mirrors : true
+          const installDesc = toolId === 'agy'
+            ? `在宿主机安装或更新 AI 工具 ${toolId}（官方独立二进制安装脚本 / agy update）`
+            : `在宿主机全局安装/切换 AI 工具 ${toolId} 到版本 ${version}（npm install -g）`
           const gated = needConfirm(
-            `在宿主机全局安装/切换 AI 工具 ${toolId} 到版本 ${version}（npm install -g）`,
+            installDesc,
             { toolId, version, mirrors },
           )
           if (gated) return gated
@@ -2254,6 +2288,7 @@ export class DirectorToolExecutor {
             const proj = this.deps.projects?.ticketProject(t.id)
             const lastStep = this.deps.activity?.list(t.id, 0, 1).items.at(-1)
             const thinkingLevel = meta?.thinkingLevel ?? prefs?.thinkingLevel
+            const permissionMode = meta?.permissionMode ?? prefs?.permissionMode
             const cwd = meta?.cwd ?? prefs?.cwd ?? prefs?.customDir
             return {
               ticketId: t.id,
@@ -2262,6 +2297,7 @@ export class DirectorToolExecutor {
               ...(meta?.externalSessionId ? { externalSessionId: meta.externalSessionId } : {}),
               ...(meta?.model ?? prefs?.model ? { model: meta?.model ?? prefs?.model } : {}),
               ...(thinkingLevel ? { thinkingLevel } : {}),
+              ...(permissionMode ? { permissionMode } : {}),
               ...(cwd ? { cwd } : {}),
               status: meta?.status ?? (t.needsPerson ? 'waiting' : 'running'),
               needsPerson: t.needsPerson,
@@ -2299,6 +2335,9 @@ export class DirectorToolExecutor {
           const thinkingParsed = parseThinkingLevel(args.thinkingLevel)
           if (!thinkingParsed.ok) return fail(thinkingParsed.error)
           const thinkingLevel = thinkingParsed.value
+          const permParsed = parsePermissionMode(args.permissionMode)
+          if (!permParsed.ok) return fail(permParsed.error)
+          const permissionMode = permParsed.value ?? sessionPreferredPermissionMode(ctx.session)
           let validCustomDir: string | undefined
           if (rawCustomDir) {
             const stateDir = this.deps.host.info?.()?.stateDir
@@ -2329,6 +2368,7 @@ export class DirectorToolExecutor {
                 runnerId,
                 ...(model ? { model } : {}),
                 ...(thinkingLevel ? { thinkingLevel } : {}),
+                ...(permissionMode && runnerId !== 'script' ? { permissionMode } : {}),
                 ...(validCustomDir ? { customDir: validCustomDir } : {}),
               },
             )
@@ -2339,7 +2379,7 @@ export class DirectorToolExecutor {
             kind: 'director.workbench_compare',
             level: 'info',
             text: `SA助手发起多引擎对比 [${groupId}]：${deduped.join(' vs ')}`,
-            data: { groupId, runners: deduped, ticketIds: tickets.map(t => t.ticketId).filter(Boolean), thinkingLevel, customDir: validCustomDir },
+            data: { groupId, runners: deduped, ticketIds: tickets.map(t => t.ticketId).filter(Boolean), thinkingLevel, permissionMode, customDir: validCustomDir },
           })
           return out({
             ok: true,
@@ -2361,10 +2401,14 @@ export class DirectorToolExecutor {
           const thinkingParsed = parseThinkingLevel(args.thinkingLevel)
           if (!thinkingParsed.ok) return fail(thinkingParsed.error)
           const thinkingLevel = thinkingParsed.value
+          const permParsed = parsePermissionMode(args.permissionMode)
+          if (!permParsed.ok) return fail(permParsed.error)
+          const permissionMode = permParsed.value
           if (this.deps.multiRunner?.isRunning(ticketId)) {
             const steerOpts = {
               ...(model ? { model } : {}),
               ...(thinkingLevel ? { thinkingLevel } : {}),
+              ...(permissionMode ? { permissionMode } : {}),
             }
             const res = Object.keys(steerOpts).length > 0
               ? this.deps.multiRunner.steer(ticketId, text, mode, steerOpts)
@@ -2372,7 +2416,9 @@ export class DirectorToolExecutor {
             this.deps.store.linkTicket(ticketId, ctx.session)
             return out({ ok: res.ok, ticketId, engine: this.deps.multiRunner.getRunnerMeta(ticketId)?.runnerId ?? 'multi', mode: res.mode, steered: res.ok }, { linkedTicketId: ticketId })
           }
-          if (thinkingLevel !== undefined) {
+          if (permissionMode !== undefined) {
+            this.deps.host.replyTicket(ticketId, text, model, thinkingLevel, permissionMode)
+          } else if (thinkingLevel !== undefined) {
             this.deps.host.replyTicket(ticketId, text, model, thinkingLevel)
           } else {
             this.deps.host.replyTicket(ticketId, text, model)
@@ -2394,6 +2440,9 @@ export class DirectorToolExecutor {
           const thinkingParsed = parseThinkingLevel(args.thinkingLevel)
           if (!thinkingParsed.ok) return fail(thinkingParsed.error)
           const thinkingLevel = thinkingParsed.value
+          const permParsed = parsePermissionMode(args.permissionMode)
+          if (!permParsed.ok) return fail(permParsed.error)
+          const permissionMode = permParsed.value
           const existingMeta = this.deps.multiRunner.getRunnerMeta(ticketId)
           const prefs = this.deps.host.ticketPrefs?.(ticketId)
           const fromRunnerId = existingMeta?.runnerId ?? prefs?.runnerId ?? 'pi'
@@ -2409,6 +2458,9 @@ export class DirectorToolExecutor {
             }
           }
           const nextThinking = thinkingLevel ?? prefs?.thinkingLevel
+          const nextPermissionMode = toRunnerId === 'script'
+            ? undefined
+            : (permissionMode ?? existingMeta?.permissionMode ?? prefs?.permissionMode ?? sessionPreferredPermissionMode(ctx.session))
           const note = optStr(args.note)
           // 无论 startNow 是否为 true，只要原工单正在运行中，先停止旧执行器运行态，避免双执行器并发冲突
           if (ticket.status === 'open' && !ticket.needsPerson) {
@@ -2422,12 +2474,14 @@ export class DirectorToolExecutor {
               runnerId: toRunnerId,
               ...(resolvedModel ? { model: resolvedModel } : {}),
               ...(nextThinking ? { thinkingLevel: nextThinking } : {}),
+              ...(nextPermissionMode ? { permissionMode: nextPermissionMode } : {}),
               customDir: inheritedCustomDir,
             })
           }
           const handoffRes = this.deps.multiRunner.handoff(ticketId, toRunnerId, {
             ...(resolvedModel ? { model: resolvedModel } : {}),
             ...(nextThinking ? { thinkingLevel: nextThinking } : {}),
+            ...(nextPermissionMode ? { permissionMode: nextPermissionMode } : {}),
             ...(note ? { note } : {}),
           })
           // 当 pi 切至外部 CLI 且未显式指定 model 时，显式清除旧模型覆盖，避免回显旧 Pi 模型
@@ -2436,7 +2490,9 @@ export class DirectorToolExecutor {
           }
           if (startNow) {
             const handoffText = note || `已由 SA助手交接给 [${toRunnerId}] 执行引擎，请基于当前工作区继续完成任务。`
-            if (nextThinking !== undefined) {
+            if (nextPermissionMode !== undefined) {
+              this.deps.host.replyTicket(ticketId, handoffText, resolvedModel, nextThinking, nextPermissionMode)
+            } else if (nextThinking !== undefined) {
               this.deps.host.replyTicket(ticketId, handoffText, resolvedModel, nextThinking)
             } else {
               this.deps.host.replyTicket(ticketId, handoffText, resolvedModel)

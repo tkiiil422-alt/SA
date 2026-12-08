@@ -112,8 +112,8 @@ const MODEL_ERROR_RETRIES = 3
 const SLOT_RETRY_MS = 50
 /** Delay before aborting a process whose ticket just ended, so an in-flight MCP tool response can be written. */
 const STOP_FLUSH_MS = 250
-/** Default watchdog for a turn that never settles. */
-const DEFAULT_TURN_TIMEOUT_MS = 30 * 60_000
+/** Default silence watchdog for a turn that produces no events (120 min; resets on every event; 0 disables). */
+const DEFAULT_TURN_TIMEOUT_MS = 120 * 60_000
 /** Character limits for the request and input text in a Pi message. */
 const REQUEST_CHARS = 2_000
 const INPUT_CHARS = 2_000
@@ -129,7 +129,7 @@ const fromPerson = (input: TicketInput | undefined): boolean =>
 export class PiExecutor implements Executor {
   private maxSlots: number
   private readonly graceMs: number
-  private readonly turnTimeoutMs: number
+  private turnTimeoutMs: number
   /** Live clients by ticket id; at most one process per ticket. */
   private readonly clients = new Map<string, ClientEntry>()
   /** Tickets currently holding a worker slot, from launch until their turn ends or they stop. */
@@ -159,6 +159,15 @@ export class PiExecutor implements Executor {
   /** Changes the worker limit at run time; running workers are not interrupted, new launches use the new limit. */
   setMaxSlots(value: number): void {
     this.maxSlots = Math.max(1, Math.floor(value))
+  }
+
+  /** 动态调整静默看门狗时长（毫秒，0 表示关闭），对当前运行中与新启动的任务立即生效。 */
+  setTurnTimeoutMs(value: number): void {
+    this.turnTimeoutMs = Math.max(0, Math.floor(value))
+    for (const entry of this.clients.values()) {
+      this.clearWatchdog(entry)
+      if (entry.streaming && this.turnTimeoutMs > 0) this.armWatchdog(entry)
+    }
   }
 
   /** Slots in use now and the current limit, for the admin overview. */

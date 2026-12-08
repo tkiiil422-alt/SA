@@ -552,6 +552,7 @@ function SkillEditor({ initial, onClose, onSaved }: { initial: Partial<SkillReco
         <option value="">跟随默认（Pi 沙箱代理）</option>
         <option value="claude-code">claude-code（Claude Code CLI）</option>
         <option value="codex">codex（Codex CLI）</option>
+        <option value="agy">agy（Antigravity CLI）</option>
         <option value="script">script（0 Token 确定性脚本）</option>
         <option value="opencode">opencode（OpenCode CLI）</option>
       </select>

@@ -209,11 +209,11 @@ export const NAV_ITEMS: readonly NavItem[] = [
     label: 'AI 工具版本',
     shortLabel: '工具版本',
     pageHeading: 'AI 工具版本管理',
-    desc: '统一管理 Claude Code、Codex、Pi（宿主机与容器镜像）与 OpenCode 的检测、安装与升级',
+    desc: '统一管理 Claude Code、Codex、AGY、Pi（宿主机与容器镜像）与 OpenCode 的检测、安装、参数兼容与升级',
     icon: 'tools',
     group: '基础设施与运维',
     domain: 'infra',
-    keywords: 'tools cli version pi claude codex opencode upgrade 工具 版本 升级 镜像',
+    keywords: 'tools cli version pi claude codex opencode agy antigravity upgrade 工具 版本 升级 镜像',
   },
   {
     key: 'system',

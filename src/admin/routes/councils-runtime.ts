@@ -10,7 +10,7 @@ import { AiToolVersionError } from '../../executor/ai-tool-versions.ts'
 import { DevEnvError } from '../../executor/dev-env.ts'
 import type { AdminRouteDeps, AdminRouteRequest } from './types.ts'
 
-const AiToolIdEnum = z.enum(['claude-code', 'codex', 'pi-cli', 'opencode'])
+const AiToolIdEnum = z.enum(['claude-code', 'codex', 'pi-cli', 'opencode', 'agy'])
 const ToolsCheckSchema = z.object({
   toolId: AiToolIdEnum.optional(),
   includePiContainer: z.boolean().optional(),
@@ -178,6 +178,12 @@ export async function handleCouncilsAndRuntimeRoutes(deps: AdminRouteDeps, { req
       const bucket = body && typeof body === 'object' ? (body as Record<string, unknown>).bucket : undefined
       if (typeof bucket !== 'string' || !bucket.trim() || bucket.length > 64) throw new AdminError('invalid', '缺少要清理的缓存桶名称 bucket。', 400)
       await dev(() => Promise.resolve(devEnv.cleanSharedCache(bucket.trim())))
+      return true
+    }
+    if (route === '/devenv/browser/sync' && method === 'POST') {
+      const body = await parseJsonBody(req)
+      const force = body && typeof body === 'object' ? Boolean((body as Record<string, unknown>).force) : false
+      await dev(() => devEnv.syncHostBrowser({ force }))
       return true
     }
     sendJson(res, 404, { error: 'not_found', message: '没有这个接口。' })

@@ -16,7 +16,8 @@ import type {
   MissionStatus,
   MissionStore,
 } from './store.ts'
-import type { ProjectWorkspaceMode } from '../shared/api-types.ts'
+import type { ProjectWorkspaceMode, RunnerPermissionMode, ThinkingLevel } from '../shared/api-types.ts'
+import { validateCustomDir, type PathGuardOptions } from '../shared/path-guard.ts'
 
 export interface TicketHandoffInfo {
   ticketId: string
@@ -25,6 +26,20 @@ export interface TicketHandoffInfo {
   summary?: string
   artifacts?: string[]
   commitSha?: string
+  cwd?: string
+  runnerId?: string
+  model?: string
+  ticketStatus?: string
+}
+
+export interface MissionTicketRunnerInput {
+  runnerId: string
+  model?: string
+  thinkingLevel?: ThinkingLevel
+  permissionMode?: RunnerPermissionMode
+  customDir?: string
+  scriptId?: string
+  scriptParams?: Record<string, unknown>
 }
 
 export interface MissionServiceDeps {
@@ -38,7 +53,12 @@ export interface MissionServiceDeps {
     projectMode?: ProjectWorkspaceMode
     collab?: boolean
     goal?: GoalSpec
+    runner?: MissionTicketRunnerInput
   }) => Promise<{ ticketId?: string; triggerId: string }>
+  /** 停止正在运行的工单（用于任务计划取消闭环）。 */
+  stopTicket?: (ticketId: string, reason?: string) => void
+  /** 宿主机目录安全校验参数（用于透传/继承上游工作目录前进行安全拦截）。 */
+  pathGuardOptions?: PathGuardOptions
   /** 崩溃恢复对账钩子：按稳定 `executionId` 查找可能已经创建但尚未写回 `mission_nodes.ticket_id` 的原工单。 */
   reconcileTicketByExecutionId?: (executionId: string) => Promise<TicketHandoffInfo | undefined> | TicketHandoffInfo | undefined
   /** 按已知 `ticketId` 查询其最新状态、交付物和提交 SHA（用于重启后补结算或节点交接）。 */
@@ -73,6 +93,29 @@ export interface ApproveNodeOptions {
 }
 
 const str = (v: unknown): string => (typeof v === 'string' ? v.trim() : '')
+
+const VALID_THINKING_LEVELS = new Set<ThinkingLevel>(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
+const VALID_PERMISSION_MODES = new Set<RunnerPermissionMode>(['plan', 'manual', 'acceptEdits', 'auto', 'bypassPermissions', 'dontAsk'])
+
+function normalizeRunnerId(raw: unknown): string | undefined {
+  const s = str(raw)
+  if (!s) return undefined
+  return s === 'pi-cli' ? 'pi' : s
+}
+
+function asPlainRecord(raw: unknown): Record<string, unknown> | undefined {
+  return typeof raw === 'object' && raw !== null && !Array.isArray(raw)
+    ? raw as Record<string, unknown>
+    : undefined
+}
+
+interface UpstreamTicketMeta {
+  node: MissionNodeRecord
+  runnerId?: string
+  cwd?: string
+  projectId?: string
+  projectMode?: ProjectWorkspaceMode
+}
 
 /** 构造稳定、可追溯的执行 ID（同一节点在同一重试次数下恒定）。 */
 export function makeExecutionId(missionId: string, nodeKey: string, retries: number): string {
@@ -134,6 +177,8 @@ export class MissionService {
                 ticketId: found.ticketId,
                 ...(found.artifacts ? { artifacts: found.artifacts } : {}),
                 ...(found.commitSha ? { commitSha: found.commitSha } : {}),
+                ...(found.runnerId ? { runnerId: found.runnerId } : {}),
+                ...(found.cwd ? { cwd: found.cwd } : {}),
                 outputSummary: found.summary || (ok ? '崩溃恢复：原工单已完工' : `崩溃恢复：原工单以 ${found.outcome} 结束`),
                 error: ok ? null : (found.summary || `工单以 ${found.outcome} 结束`),
                 finishedAt: this.doNow().toISOString(),
@@ -143,6 +188,8 @@ export class MissionService {
               this.deps.store.updateNode(mission.id, node.key, {
                 status: 'running',
                 ticketId: found.ticketId,
+                ...(found.runnerId ? { runnerId: found.runnerId } : {}),
+                ...(found.cwd ? { cwd: found.cwd } : {}),
                 error: null,
               }, this.doNow())
             }
@@ -175,6 +222,8 @@ export class MissionService {
             status: ok ? 'completed' : info.outcome === 'stopped' ? 'cancelled' : 'failed',
             ...(info.artifacts ? { artifacts: info.artifacts } : {}),
             ...(info.commitSha ? { commitSha: info.commitSha } : {}),
+            ...(info.runnerId ? { runnerId: info.runnerId } : {}),
+            ...(info.cwd ? { cwd: info.cwd } : {}),
             outputSummary: info.summary || (ok ? '重启补结算：工单已完成' : `工单以 ${info.outcome} 结束`),
             error: ok ? null : (info.summary || `工单以 ${info.outcome} 结束`),
             finishedAt: this.doNow().toISOString(),
@@ -249,12 +298,32 @@ export class MissionService {
   cancelMission(id: string): MissionRecord {
     const m = this.deps.store.get(id)
     if (!m) throw new Error(`找不到任务计划 ${id}`)
+    const nowIso = this.doNow().toISOString()
+    const reason = `任务计划「${m.title}」已被取消`
+    const runningTicketsToStop: string[] = []
     for (const node of m.nodes) {
-      if (node.status === 'pending' || node.status === 'waiting_approval' || node.status === 'dispatching') {
-        this.deps.store.updateNode(id, node.key, { status: 'cancelled', finishedAt: this.doNow().toISOString() }, this.doNow())
+      if (node.status === 'running' && node.ticketId) {
+        runningTicketsToStop.push(node.ticketId)
+      }
+      if (
+        node.status === 'pending'
+        || node.status === 'waiting_approval'
+        || node.status === 'dispatching'
+        || node.status === 'running'
+      ) {
+        this.deps.store.updateNode(id, node.key, {
+          status: 'cancelled',
+          finishedAt: nowIso,
+        }, this.doNow())
       }
     }
-    return this.deps.store.setMissionStatus(id, 'cancelled', '已被用户取消', this.doNow())!
+    const cancelled = this.deps.store.setMissionStatus(id, 'cancelled', '已被用户取消', this.doNow())!
+    for (const ticketId of runningTicketsToStop) {
+      try {
+        this.deps.stopTicket?.(ticketId, reason)
+      } catch { /* 运行中工单可能已在间隙结束，忽略停止错误 */ }
+    }
+    return cancelled
   }
 
   bumpPlanVersion(id: string, nextGoal?: string): MissionRecord {
@@ -341,8 +410,8 @@ export class MissionService {
     return { item: this.deps.store.get(missionId)!, idempotent: false }
   }
 
-  /** 局部重试一个失败或已取消节点并恢复计划推进（生成新的重试次数 executionId）。 */
-  async retryNode(missionId: string, nodeKey: string): Promise<MissionRecord> {
+  /** 局部重试一个失败或已取消节点并恢复计划推进（支持 `cascade` 级联重置下游依赖节点）。 */
+  async retryNode(missionId: string, nodeKey: string, opts?: { cascade?: boolean }): Promise<MissionRecord> {
     const m = this.deps.store.get(missionId)
     if (!m) throw new Error(`找不到任务计划 ${missionId}`)
     const node = m.nodes.find(n => n.key === nodeKey)
@@ -354,9 +423,57 @@ export class MissionService {
       executionId: null,
       ticketId: null,
       councilId: null,
+      artifacts: [],
+      commitSha: null,
+      cwd: null,
+      outputSummary: '',
+      startedAt: null,
       finishedAt: null,
       incrementRetries: true,
     }, this.doNow())
+
+    if (opts?.cascade) {
+      // 沿依赖反向邻接表找出所有受该节点影响的可重置下游节点
+      const childrenOf = new Map<string, MissionNodeRecord[]>()
+      for (const candidate of m.nodes) {
+        for (const dep of candidate.dependsOn) {
+          const list = childrenOf.get(dep) ?? []
+          list.push(candidate)
+          childrenOf.set(dep, list)
+        }
+      }
+      const visited = new Set<string>([nodeKey])
+      const queue: string[] = [nodeKey]
+      while (queue.length > 0) {
+        const curKey = queue.shift()!
+        for (const child of childrenOf.get(curKey) ?? []) {
+          if (visited.has(child.key)) continue
+          visited.add(child.key)
+          queue.push(child.key)
+          if (child.status === 'failed' || child.status === 'skipped' || child.status === 'cancelled') {
+            const hadExecution = child.executionId !== null || child.ticketId !== null || child.councilId !== null
+            this.deps.store.updateNode(missionId, child.key, {
+              status: 'pending',
+              error: null,
+              executionId: null,
+              ticketId: null,
+              councilId: null,
+              artifacts: [],
+              commitSha: null,
+              cwd: null,
+              approvedBy: null,
+              approvedPlanVersion: null,
+              approvalIdempotencyKey: null,
+              outputSummary: '',
+              startedAt: null,
+              finishedAt: null,
+              ...(hadExecution ? { incrementRetries: true } : {}),
+            }, this.doNow())
+          }
+        }
+      }
+    }
+
     this.deps.store.setMissionStatus(missionId, 'running', undefined, this.doNow())
     await this.advance(missionId)
     return this.deps.store.get(missionId)!
@@ -379,12 +496,12 @@ export class MissionService {
     return this.deps.store.get(missionId)!
   }
 
-  /** 工单结束回调：收集真实产物文件与提交 SHA 持久化到节点并推进下游。 */
+  /** 工单结束回调：收集真实产物文件、工作目录、执行引擎与提交 SHA 持久化到节点并推进下游。 */
   async onTicketEnded(
     ticketId: string,
     outcome: string,
     summary: string,
-    handoff?: { artifacts?: string[]; commitSha?: string },
+    handoff?: { artifacts?: string[]; commitSha?: string; cwd?: string; runnerId?: string },
   ): Promise<void> {
     const hit = this.deps.store.findNodeByTicket(ticketId)
     if (!hit) return
@@ -393,10 +510,14 @@ export class MissionService {
 
     let artifacts = handoff?.artifacts
     let commitSha = handoff?.commitSha
-    if ((!artifacts || !commitSha) && this.deps.getTicketHandoff) {
+    let cwd = str(handoff?.cwd) || undefined
+    let runnerId = normalizeRunnerId(handoff?.runnerId)
+    if ((!artifacts || !commitSha || !cwd || !runnerId) && this.deps.getTicketHandoff) {
       const fetched = await Promise.resolve(this.deps.getTicketHandoff(ticketId)).catch(() => undefined)
       if (!artifacts && fetched?.artifacts) artifacts = fetched.artifacts
       if (!commitSha && fetched?.commitSha) commitSha = fetched.commitSha
+      if (!cwd && fetched?.cwd) cwd = str(fetched.cwd) || undefined
+      if (!runnerId && fetched?.runnerId) runnerId = normalizeRunnerId(fetched.runnerId)
     }
 
     const ok = outcome === 'completed' || outcome === 'merged'
@@ -405,6 +526,8 @@ export class MissionService {
       status: ok ? 'completed' : outcome === 'stopped' ? 'cancelled' : 'failed',
       ...(artifacts ? { artifacts } : {}),
       ...(commitSha ? { commitSha } : {}),
+      ...(runnerId ? { runnerId } : {}),
+      ...(cwd ? { cwd } : {}),
       outputSummary: summary || (ok ? '工单已完成' : `工单以 ${outcome} 结束`),
       error: ok ? null : (summary || `工单以 ${outcome} 结束`),
       finishedAt: iso,
@@ -490,12 +613,72 @@ export class MissionService {
     }
   }
 
-  /** 构造下游节点指令：显式传递前置节点的实际文件路径、产物引用和 Git 提交 SHA。 */
+  /** 解析单个节点的上游工单元数据（优先直接前置节点，若经过审批/中间节点则穿透查找最近已完成工单）。 */
+  private async resolveUpstreamTicketMetas(
+    mission: MissionRecord,
+    node: MissionNodeRecord,
+    byKey: Map<string, MissionNodeRecord>,
+  ): Promise<{ directMeta: Map<string, UpstreamTicketMeta>; orderedUpstreams: UpstreamTicketMeta[] }> {
+    const directMeta = new Map<string, UpstreamTicketMeta>()
+    const orderedUpstreams: UpstreamTicketMeta[] = []
+    const visited = new Set<string>([node.key])
+    const queue: string[] = [...node.dependsOn].reverse()
+
+    while (queue.length > 0) {
+      const dk = queue.shift()!
+      if (visited.has(dk)) continue
+      visited.add(dk)
+      const dep = byKey.get(dk)
+      if (!dep) continue
+
+      const storedMeta = this.deps.store.getNodeRuntimeMeta(mission.id, dep.key)
+      let liveHandoff: TicketHandoffInfo | undefined
+      if (dep.kind === 'ticket' && dep.ticketId && this.deps.getTicketHandoff) {
+        liveHandoff = await Promise.resolve(this.deps.getTicketHandoff(dep.ticketId)).catch(() => undefined)
+      }
+
+      const runnerId = normalizeRunnerId(liveHandoff?.runnerId)
+        ?? storedMeta?.runnerId
+        ?? normalizeRunnerId(dep.runnerId)
+        ?? normalizeRunnerId(dep.config?.runnerId ?? dep.config?.engine)
+      const cwd = str(liveHandoff?.cwd) || storedMeta?.cwd || str(dep.config?.customDir) || undefined
+      const projectId = str(dep.config?.projectId) || undefined
+      const rawProjectMode = dep.config?.projectMode
+      const projectMode = rawProjectMode === 'direct' || rawProjectMode === 'worktree' || rawProjectMode === 'copy'
+        ? rawProjectMode
+        : undefined
+
+      const meta: UpstreamTicketMeta = {
+        node: dep,
+        ...(runnerId ? { runnerId } : {}),
+        ...(cwd ? { cwd } : {}),
+        ...(projectId ? { projectId } : {}),
+        ...(projectMode ? { projectMode } : {}),
+      }
+      if (node.dependsOn.includes(dk)) {
+        directMeta.set(dk, meta)
+      }
+      if (dep.kind === 'ticket' && dep.status === 'completed') {
+        orderedUpstreams.push(meta)
+      } else {
+        // 对非工单中间节点（如 approval 审批闸门）继续向上回溯上游工单上下文
+        for (const parentKey of [...dep.dependsOn].reverse()) {
+          if (!visited.has(parentKey)) queue.push(parentKey)
+        }
+      }
+    }
+
+    return { directMeta, orderedUpstreams }
+  }
+
+  /** 构造下游节点指令：显式传递前置节点的执行引擎、工作目录、实际文件路径、产物引用和 Git 提交 SHA。 */
   private buildNodePrompt(
     mission: MissionRecord,
     node: MissionNodeRecord,
     byKey: Map<string, MissionNodeRecord>,
     executionId: string,
+    directMeta: Map<string, UpstreamTicketMeta>,
+    orderedUpstreams: UpstreamTicketMeta[],
   ): string {
     const lines: string[] = [
       `[任务计划：${mission.title} (v${mission.planVersion}) · 节点 ${node.key}（${node.title}）]`,
@@ -504,18 +687,36 @@ export class MissionService {
       '',
     ]
     if (node.dependsOn.length > 0) {
-      lines.push('## 前置步骤实体交接（实际文件 / 产物引用 / 提交 SHA）')
+      lines.push('## 前置步骤实体交接（执行引擎 / 工作目录 / 产物引用 / 提交 SHA）')
       for (const dk of node.dependsOn) {
         const dep = byKey.get(dk)
         if (!dep) continue
+        const meta = directMeta.get(dk)
         const ref = dep.ticketId ? `（工单 ${dep.ticketId}）` : dep.councilId ? `（会商 ${dep.councilId}）` : ''
         lines.push(`- **${dep.key} · ${dep.title}**${ref}：${dep.outputSummary || '已完成'}`)
+        if (meta?.runnerId) {
+          lines.push(`  - 执行引擎：\`${meta.runnerId}\``)
+        }
+        if (meta?.cwd) {
+          lines.push(`  - 工作目录：\`${meta.cwd}\``)
+        }
         if (dep.commitSha) {
           lines.push(`  - 提交 SHA：\`${dep.commitSha}\``)
         }
         if (dep.artifacts.length > 0) {
           lines.push(`  - 交付产物：${dep.artifacts.map(a => `\`${a}\``).join('、')}`)
         }
+      }
+      // 若通过审批等中间节点间接继承了上游工单，额外附上可接力工单上下文
+      const indirectTickets = orderedUpstreams.filter(u => !node.dependsOn.includes(u.node.key))
+      for (const up of indirectTickets) {
+        const dep = up.node
+        const ref = dep.ticketId ? `（工单 ${dep.ticketId}）` : ''
+        lines.push(`- **上游接力 · ${dep.key} · ${dep.title}**${ref}：${dep.outputSummary || '已完成'}`)
+        if (up.runnerId) lines.push(`  - 执行引擎：\`${up.runnerId}\``)
+        if (up.cwd) lines.push(`  - 工作目录：\`${up.cwd}\``)
+        if (dep.commitSha) lines.push(`  - 提交 SHA：\`${dep.commitSha}\``)
+        if (dep.artifacts.length > 0) lines.push(`  - 交付产物：${dep.artifacts.map(a => `\`${a}\``).join('、')}`)
       }
       lines.push('')
     }
@@ -546,7 +747,16 @@ export class MissionService {
       error: null,
     }, this.doNow())
 
-    const prompt = this.buildNodePrompt(mission, node, byKey, executionId)
+    const { directMeta, orderedUpstreams } = await this.resolveUpstreamTicketMetas(mission, node, byKey)
+    const isNodeOrMissionCancelled = (): boolean => {
+      const curMission = this.deps.store.get(mission.id)
+      if (!curMission || curMission.status === 'cancelled') return true
+      const curNode = curMission.nodes.find(n => n.key === node.key)
+      return curNode?.status === 'cancelled'
+    }
+    if (isNodeOrMissionCancelled()) return
+
+    const prompt = this.buildNodePrompt(mission, node, byKey, executionId, directMeta, orderedUpstreams)
     const cfg = node.config
 
     try {
@@ -555,36 +765,140 @@ export class MissionService {
         const existing = this.deps.reconcileTicketByExecutionId
           ? await this.deps.reconcileTicketByExecutionId(executionId)
           : undefined
+        if (isNodeOrMissionCancelled()) {
+          if (existing?.ticketId && !existing.ended) {
+            try { this.deps.stopTicket?.(existing.ticketId, 'mission cancelled during dispatch') } catch { /* ignore */ }
+          }
+          return
+        }
         if (existing) {
           this.deps.store.updateNode(mission.id, node.key, {
             status: existing.ended ? ((existing.outcome === 'completed' || existing.outcome === 'merged') ? 'completed' : 'failed') : 'running',
             ticketId: existing.ticketId,
             ...(existing.artifacts ? { artifacts: existing.artifacts } : {}),
             ...(existing.commitSha ? { commitSha: existing.commitSha } : {}),
+            ...(existing.runnerId ? { runnerId: existing.runnerId } : {}),
+            ...(existing.cwd ? { cwd: existing.cwd } : {}),
             ...(existing.ended ? { outputSummary: existing.summary || '已对账找回完成结果', finishedAt: this.doNow().toISOString() } : {}),
           }, this.doNow())
           return
         }
 
-        const rawGoal = typeof cfg.goal === 'object' && cfg.goal !== null && !Array.isArray(cfg.goal)
-          ? cfg.goal as Record<string, unknown>
-          : undefined
+        const rawGoal = asPlainRecord(cfg.goal)
         const goal = rawGoal ? this.deps.resolveGoalInput?.(rawGoal) : undefined
-        const projectMode = cfg.projectMode === 'direct' || cfg.projectMode === 'worktree' || cfg.projectMode === 'copy'
+        const runnerId = normalizeRunnerId(cfg.runnerId ?? cfg.engine)
+        const model = str(cfg.model) || undefined
+        const rawThinking = str(cfg.thinkingLevel)
+        const thinkingLevel = VALID_THINKING_LEVELS.has(rawThinking as ThinkingLevel)
+          ? rawThinking as ThinkingLevel
+          : undefined
+        const rawPermission = str(cfg.permissionMode)
+        const permissionMode = VALID_PERMISSION_MODES.has(rawPermission as RunnerPermissionMode)
+          ? rawPermission as RunnerPermissionMode
+          : undefined
+        const scriptId = str(cfg.scriptId) || undefined
+        const scriptParams = asPlainRecord(cfg.scriptParams)
+        const inheritUpstreamWorkdir = cfg.inheritUpstreamWorkdir !== false
+
+        let projectId = str(cfg.projectId) || undefined
+        let projectMode: ProjectWorkspaceMode | undefined = cfg.projectMode === 'direct' || cfg.projectMode === 'worktree' || cfg.projectMode === 'copy'
           ? cfg.projectMode
           : undefined
+        let resolvedCustomDir: string | undefined
+
+        const explicitCustomDir = str(cfg.customDir) || undefined
+        if (explicitCustomDir) {
+          const checked = validateCustomDir(explicitCustomDir, this.deps.pathGuardOptions)
+          if (checked.ok) {
+            resolvedCustomDir = checked.realPath
+          } else if (checked.code === 'forbidden' || checked.code === 'invalid_path') {
+            throw new Error(`节点工作目录不合法：${checked.message}`)
+          } else if (this.deps.pathGuardOptions) {
+            throw new Error(`节点工作目录不可用：${checked.message}`)
+          } else {
+            resolvedCustomDir = explicitCustomDir
+          }
+        } else if (inheritUpstreamWorkdir && orderedUpstreams.length > 0) {
+          if (projectId) {
+            // 同 projectId 优先沿用上游 worktree / direct 项目上下文
+            if (!projectMode) {
+              const sameProjectUpstream = orderedUpstreams.find(u =>
+                u.projectId === projectId && (u.projectMode === 'worktree' || u.projectMode === 'direct'),
+              )
+              if (sameProjectUpstream?.projectMode) {
+                projectMode = sameProjectUpstream.projectMode
+              }
+            }
+          } else {
+            // 未显式传 customDir 且无固定 projectId：优先校验上游有效 cwd 并安全透传给下游不同引擎节点
+            for (const up of orderedUpstreams) {
+              if (!up.cwd) continue
+              const checked = validateCustomDir(up.cwd, this.deps.pathGuardOptions)
+              if (checked.ok) {
+                resolvedCustomDir = checked.realPath
+                break
+              }
+            }
+            // 若未继承到有效 cwd 且上游使用项目直改/隔离分支模式，则继承其项目上下文
+            if (!resolvedCustomDir) {
+              const upProj = orderedUpstreams.find(u =>
+                u.projectId && (u.projectMode === 'worktree' || u.projectMode === 'direct'),
+              )
+              if (upProj?.projectId) {
+                projectId = upProj.projectId
+                projectMode = upProj.projectMode
+              }
+            }
+          }
+        }
+
+        const hasRunnerInput = Boolean(
+          runnerId || model || thinkingLevel || permissionMode || resolvedCustomDir || scriptId || scriptParams,
+        )
+        const runner: MissionTicketRunnerInput | undefined = hasRunnerInput
+          ? {
+              runnerId: runnerId ?? 'pi',
+              ...(model ? { model } : {}),
+              ...(thinkingLevel ? { thinkingLevel } : {}),
+              ...(permissionMode ? { permissionMode } : {}),
+              ...(resolvedCustomDir ? { customDir: resolvedCustomDir } : {}),
+              ...(scriptId ? { scriptId } : {}),
+              ...(scriptParams ? { scriptParams } : {}),
+            }
+          : undefined
+
         const created = await this.deps.dispatchTicket({
           text: prompt,
           executionId,
-          ...(str(cfg.model) ? { model: str(cfg.model) } : {}),
-          ...(str(cfg.projectId) ? { projectId: str(cfg.projectId) } : {}),
+          ...(model ? { model } : {}),
+          ...(projectId ? { projectId } : {}),
           ...(projectMode ? { projectMode } : {}),
           ...(typeof cfg.collab === 'boolean' ? { collab: cfg.collab } : {}),
           ...(goal ? { goal } : {}),
+          ...(runner ? { runner } : {}),
         })
+        // 并发防护：若派单异步等待期间计划或节点已被取消，立即中止新工单，严禁覆写回 running
+        if (isNodeOrMissionCancelled()) {
+          if (created.ticketId) {
+            try {
+              this.deps.stopTicket?.(created.ticketId, 'mission cancelled during dispatch')
+            } catch { /* ignore */ }
+          }
+          const latestMission = this.deps.store.get(mission.id)
+          const latestNode = latestMission?.nodes.find(n => n.key === node.key)
+          if (latestMission && latestNode && latestNode.status !== 'cancelled') {
+            this.deps.store.updateNode(mission.id, node.key, {
+              status: 'cancelled',
+              finishedAt: this.doNow().toISOString(),
+            }, this.doNow())
+          }
+          return
+        }
         this.deps.store.updateNode(mission.id, node.key, {
           status: created.ticketId ? 'running' : 'failed',
           ticketId: created.ticketId ?? null,
+          ...(runner?.runnerId ? { runnerId: runner.runnerId } : {}),
+          ...(resolvedCustomDir ? { cwd: resolvedCustomDir } : {}),
           ...(created.ticketId ? {} : { error: '工单未被受理（可能因暂停接单或策略拦截）', finishedAt: this.doNow().toISOString() }),
         }, this.doNow())
         return
@@ -598,6 +912,7 @@ export class MissionService {
           ...(str(cfg.projectId) ? { projectId: str(cfg.projectId) } : {}),
           ...(typeof cfg.rounds === 'number' ? { rounds: cfg.rounds } : {}),
         })
+        if (isNodeOrMissionCancelled()) return
         this.deps.store.updateNode(mission.id, node.key, { status: 'running', councilId: created.id }, this.doNow())
         return
       }
@@ -605,6 +920,7 @@ export class MissionService {
       if (node.kind === 'director') {
         if (!this.deps.runDirectorNode) throw new Error('当前运行时未启用 SA助手节点执行器')
         const res = await this.deps.runDirectorNode({ sessionId: mission.sessionId, executionId, prompt })
+        if (isNodeOrMissionCancelled()) return
         this.deps.store.updateNode(mission.id, node.key, {
           status: 'completed',
           ...(res.artifacts ? { artifacts: res.artifacts } : {}),
@@ -613,6 +929,7 @@ export class MissionService {
         }, this.doNow())
       }
     } catch (error) {
+      if (isNodeOrMissionCancelled()) return
       const msg = error instanceof Error ? error.message : String(error)
       this.deps.store.updateNode(mission.id, node.key, {
         status: 'failed',
@@ -627,34 +944,70 @@ export class MissionService {
     const active = mission.nodes.some(n => n.status === 'running' || n.status === 'dispatching' || n.status === 'waiting_approval')
     if (active) return
 
-    const failed = mission.nodes.filter(n => n.status === 'failed')
-    const completed = mission.nodes.filter(n => n.status === 'completed' || n.status === 'skipped')
+    const byKey = new Map(mission.nodes.map(n => [n.key, n]))
+    const hasReadyPending = mission.nodes.some(n =>
+      n.status === 'pending' && n.dependsOn.every(dk => {
+        const dep = byKey.get(dk)
+        return dep !== undefined && (dep.status === 'completed' || dep.status === 'skipped')
+      }),
+    )
+    if (hasReadyPending) return
+
+    // 无活跃节点且无就绪节点时，将因前置失败/取消而永久阻塞的 pending 下游节点标记为 skipped
+    const blockedPending = mission.nodes.filter(n => n.status === 'pending')
+    if (blockedPending.length > 0) {
+      const nowIso = this.doNow().toISOString()
+      for (const blocked of blockedPending) {
+        this.deps.store.updateNode(mission.id, blocked.key, {
+          status: 'skipped',
+          outputSummary: '因上游前置节点失败或被取消而跳过',
+          finishedAt: nowIso,
+        }, this.doNow())
+      }
+    }
+
+    const latest = blockedPending.length > 0 ? (this.deps.store.get(mission.id) ?? mission) : mission
+    const failed = latest.nodes.filter(n => n.status === 'failed')
+    const cancelled = latest.nodes.filter(n => n.status === 'cancelled')
+    const completed = latest.nodes.filter(n => n.status === 'completed' || n.status === 'skipped')
 
     if (failed.length > 0) {
-      const summary = `计划在 ${failed.map(n => `「${n.title}」`).join('、')} 处失败（已完成 ${completed.length}/${mission.nodes.length} 步），可修复后局部重试。`
-      const settled = this.deps.store.setMissionStatus(mission.id, 'failed', summary, this.doNow())
+      const summary = `计划在 ${failed.map(n => `「${n.title}」`).join('、')} 处失败（已完成 ${completed.length}/${latest.nodes.length} 步），可修复后局部重试。`
+      const settled = this.deps.store.setMissionStatus(latest.id, 'failed', summary, this.doNow())
       if (settled) {
         try {
-          this.deps.events.add({ kind: 'mission.failed', level: 'warn', text: `任务计划「${mission.title}」失败`, data: { missionId: mission.id } })
+          this.deps.events.add({ kind: 'mission.failed', level: 'warn', text: `任务计划「${latest.title}」失败`, data: { missionId: latest.id } })
         } catch { /* ignore */ }
         void Promise.resolve(this.deps.onMissionSettled?.(settled)).catch(err => this.deps.onError?.(err))
       }
       return
     }
 
-    if (completed.length === mission.nodes.length) {
-      const lines = mission.nodes.map(n => {
+    if (cancelled.length > 0) {
+      const summary = `计划因 ${cancelled.map(n => `「${n.title}」`).join('、')} 被中止而结束（已完成 ${completed.length}/${latest.nodes.length} 步）。`
+      const settled = this.deps.store.setMissionStatus(latest.id, 'cancelled', summary, this.doNow())
+      if (settled) {
+        try {
+          this.deps.events.add({ kind: 'mission.cancelled', level: 'warn', text: `任务计划「${latest.title}」已中止`, data: { missionId: latest.id } })
+        } catch { /* ignore */ }
+        void Promise.resolve(this.deps.onMissionSettled?.(settled)).catch(err => this.deps.onError?.(err))
+      }
+      return
+    }
+
+    if (completed.length === latest.nodes.length) {
+      const lines = latest.nodes.map(n => {
         const extra = [
           n.commitSha ? `commit:${n.commitSha.slice(0, 8)}` : '',
           n.artifacts.length > 0 ? `产物:${n.artifacts.join(',')}` : '',
         ].filter(Boolean).join(' · ')
         return `- ${n.title}${extra ? `（${extra}）` : ''}：${(n.outputSummary || '已完成').replace(/\s+/g, ' ').slice(0, 140)}`
       })
-      const summary = `全部 ${mission.nodes.length} 个步骤已交付完成：\n${lines.join('\n')}`
-      const settled = this.deps.store.setMissionStatus(mission.id, 'completed', summary, this.doNow())
+      const summary = `全部 ${latest.nodes.length} 个步骤已交付完成：\n${lines.join('\n')}`
+      const settled = this.deps.store.setMissionStatus(latest.id, 'completed', summary, this.doNow())
       if (settled) {
         try {
-          this.deps.events.add({ kind: 'mission.completed', level: 'info', text: `任务计划「${mission.title}」全部完成`, data: { missionId: mission.id } })
+          this.deps.events.add({ kind: 'mission.completed', level: 'info', text: `任务计划「${latest.title}」全部完成`, data: { missionId: latest.id } })
         } catch { /* ignore */ }
         void Promise.resolve(this.deps.onMissionSettled?.(settled)).catch(err => this.deps.onError?.(err))
       }

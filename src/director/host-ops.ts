@@ -609,7 +609,7 @@ export class HostOpsService {
   async exec(command: string, opts: { cwd?: string; timeoutSec?: number; useProxy?: boolean } = {}): Promise<HostCmdResult> {
     const cmd = command.trim()
     if (!cmd) return { code: 1, out: '命令不能为空' }
-    const timeoutMs = Math.max(5, Math.min(600, Math.trunc(opts.timeoutSec ?? 90))) * 1000
+    const timeoutMs = Math.max(5, Math.min(3600, Math.trunc(opts.timeoutSec ?? 90))) * 1000
     const cwd = opts.cwd ? this.expandPath(opts.cwd) : this.homeDir
     const env = this.buildCommandEnv({ useProxy: opts.useProxy })
     if (process.platform === 'win32') {

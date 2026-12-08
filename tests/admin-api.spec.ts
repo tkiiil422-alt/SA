@@ -1344,7 +1344,15 @@ describe('admin API settings', () => {
     const harness = await setup()
     try {
       const executor = await harness.api('/settings/executor')
-      expect(executor.json).toEqual({ maxWorkers: 2, cpus: '2', memory: '6g', image: 'localhost/superagent-pi:1.5.0' })
+      expect(executor.json).toEqual({
+        maxWorkers: 2,
+        cpus: '2',
+        memory: '6g',
+        image: 'localhost/superagent-pi:1.5.0',
+        runnerTimeoutSec: 0,
+        idleTimeoutMin: 120,
+        defaultPermissionMode: 'acceptEdits',
+      })
 
       const saved = await harness.api('/settings/executor', {
         method: 'PUT',

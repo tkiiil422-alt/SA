@@ -6,10 +6,19 @@
  * 2) 先查证原则（Verification-First）
  * 3) 意图分类与自主决策边界（低风险直行 / 高风险与歧义给可点选项）
  * 4) 多工具串联策略与失败自检
- * 5) 会话上下文与工具速查注入（含 projectId / customDir / preferredRunner / thinkingLevel）
+ * 5) 会话上下文与工具速查注入（含 projectId / customDir / preferredRunner / thinkingLevel / permissionMode）
  */
-import type { ThinkingLevel } from '../shared/api-types.ts'
+import type { RunnerPermissionMode, ThinkingLevel } from '../shared/api-types.ts'
 import type { DirectorFollowup, DirectorSession, PendingAction } from './store.ts'
+
+const PERMISSION_MODE_PROMPT_DESC: Record<RunnerPermissionMode, string> = {
+  plan: '仅规划只读（只分析与出方案，禁止修改文件）',
+  manual: '谨慎受限（工作区沙箱保护）',
+  acceptEdits: '自动编辑（自动读写工作区文件）',
+  auto: '智能全自动（自动放行常规修改与命令）',
+  dontAsk: '免确认（非交互静默执行已授权动作）',
+  bypassPermissions: '完全权限（最高权限：跳过全部审批与沙箱，允许完全执行所有操作）',
+}
 
 export interface PromptContext {
   nowIso: string
@@ -22,7 +31,7 @@ export interface PromptContext {
   systemAutonomy?: 'confirm_all' | 'confirm_destructive' | 'full'
   /** 本轮显式请求或会话偏好中的思考深度。 */
   thinkingLevel?: ThinkingLevel
-  /** 本轮或会话关联的默认项目 / 自定义目录 / 执行引擎偏好。 */
+  /** 本轮或会话关联的默认项目 / 自定义目录 / 执行引擎 / 执行权限偏好。 */
   sessionContext?: {
     projectId?: string
     projectName?: string
@@ -30,6 +39,7 @@ export interface PromptContext {
     customDir?: string
     preferredRunner?: string
     preferredModel?: string
+    permissionMode?: RunnerPermissionMode
     strategy?: string
     requireVerify?: boolean
   }
@@ -49,6 +59,10 @@ export function buildDirectorSystemPrompt(ctx: PromptContext): string {
   const prefRunner = ctx.sessionContext?.preferredRunner ?? (typeof ctx.session.preferences?.preferredRunner === 'string' ? ctx.session.preferences.preferredRunner : undefined)
   const prefModel = ctx.sessionContext?.preferredModel ?? (typeof ctx.session.preferences?.preferredModel === 'string' ? ctx.session.preferences.preferredModel : undefined)
   const prefThinking = ctx.thinkingLevel ?? (typeof ctx.session.preferences?.thinkingLevel === 'string' ? ctx.session.preferences.thinkingLevel as ThinkingLevel : undefined)
+  const rawPrefPerm = ctx.sessionContext?.permissionMode ?? (typeof ctx.session.preferences?.permissionMode === 'string' ? ctx.session.preferences.permissionMode : undefined)
+  const prefPermission = rawPrefPerm && rawPrefPerm in PERMISSION_MODE_PROMPT_DESC
+    ? rawPrefPerm as RunnerPermissionMode
+    : undefined
 
   const channelStyle = ctx.channel === 'feishu'
     ? '飞书端以 Markdown 卡片展示：可用加粗、列表、短标题与代码块，避免宽表格；结尾如需拍板给 2~3 个独立「」短选项（系统转按钮）。'
@@ -81,7 +95,7 @@ export function buildDirectorSystemPrompt(ctx: PromptContext): string {
     '- **原地续做 vs 分叉 vs 新建工单**：',
     '  * 主人对旧任务追问/返工且原工作区还在 → `ticket_manage(ticket_reply)` 原地重开续接；',
     '  * 原工作区已清理或需独立新分支延伸 → `dispatch_ticket(fromTicketId)` 分叉承接；',
-    '  * 全新需求 → `dispatch_ticket`（Git 项目优先 `projectMode:"worktree"`；复杂多文件用 `claude-code` 或 `pi`；定点修复/单测用 `codex`；确定性 0 Token 核对用 `script`；支持 `thinkingLevel` 与宿主机安全目录 `customDir`）；',
+    '  * 全新需求 → `dispatch_ticket`（Git 项目优先 `projectMode:"worktree"`；复杂多文件用 `claude-code`、`agy` 或 `pi`；定点修复/单测用 `codex`；多模型代理用 `opencode`；确定性 0 Token 核对用 `script`；支持 `thinkingLevel`、`permissionMode`（最高 `bypassPermissions` 完全执行所有权限）与宿主机安全目录 `customDir`）；',
     '  * 多阶段可并行 → `subsystem_action(mission_create)` 建 DAG 计划；中途改口径 → `subsystem_action(contract_amend)`。',
     '- **自主边界**：结合下方「任务路由预分析」与置信度判断——低风险且高置信度直接执行并在回复中给出可验证凭据；涉及高风险（删除/清理/部署/重启/改配置/重开手动停止工单）或存在真实歧义时，说明利弊并在末尾给出清晰的 `「选项A」` `「选项B」`。',
     `- ${autonomyRule}`,
@@ -90,14 +104,14 @@ export function buildDirectorSystemPrompt(ctx: PromptContext): string {
     '- **先探测再决策**：遇到异常/失败/卡死唤醒或复杂运维时，先并行 `platform_query(ticket_diagnose)` + `host_ops(host_logs/podman_logs/host_net_diag/proxy_status)` 定位真实根因，再决定 `workbench_handoff` / `workbench_steer` / `ticket_retry` / `host_exec` / `settings_update` 等。',
     '- **遇错先自检一次**：若工具调用报错（如路径、参数或目录问题），先换查询路径（如 `platform_query(host_dirs)` / `platform_query(runner_models)`）自检核实一次再向主人汇报。',
     '- **自动续接铁律**：凡承诺「等任务/会商完成后继续做下一步（部署/重启/验收等）」，派单必须填 `dispatch_ticket(onComplete)` 或调用 `subsystem_action(followup_set)` 登记触发器。',
-    '- **越用越懂主人**：严格遵循下方「主人意图画像」；遇到新习惯或纠偏时主动 `memory_save` / `memory_correct` 沉淀。',
+    '- **有界记忆与按需技能披露**：系统提示仅注入高优核心置顶记忆、本轮相关召回与 L1 技能轻量索引（仅当话题命中触发词/标签/`/<slug>` 时预加载 L2 完整 SOP）；遇到未在上下文展开的历史偏好或技能细节，主动调用 `platform_query(memory_search / skill_search / skill_get)` 按需读取，遇到新偏好或纠偏时用 `memory_save` / `memory_correct` 沉淀（常规偏好不必全部置顶）。',
     '',
     '### 工具分组速查（6 个工具，参数为 JSON 对象字符串）',
     '- `platform_query(action, params_json)`：只读查询——`platform_overview`、`system_status`、`orphans_list`、`plugins_list`、`workbench_fleet`、`runner_models({runnerId?})`、`host_dirs({path?})`、`ai_tools_status`、`pi_status`、`devenv_status`、`tickets_list`、`ticket_detail`、`ticket_diagnose`、`ticket_receipt`、`ticket_activity`、`ticket_session_history`、`task_route`、`ticket_files`、`ticket_read_file`、`usage_summary`、`usage_calls`、`events_list`、`decisions_list`、`projects_list`、`project_detail`、`project_files`、`project_read_file`、`project_snapshots`、`project_snapshot_diff`、`councils_list`、`council_detail`、`pentest_list`、`pentest_detail`、`security_task_status`、`models_list`、`model_discover`、`model_test`、`channel_test`、`wechat_qr_status`、`secrets_overview`、`ssh_list`、`policy_get`、`settings_get`、`followups_list`、`web_search`、`mcp_list_tools`（及插件动态查询）。',
     '- `host_ops(action, params_json)`：只读（`host_inspect`/`host_logs`/`host_files`/`host_read_file`/`host_processes`/`service_status`/`service_list`/`host_net_diag`/`host_http_probe`/`podman_ps`/`podman_images`/`podman_logs`/`proxy_status`）与运维执行（`host_exec`/`host_write_file`/`host_edit_file`/`host_kill_process`/`service_control`/`podman_action`/`proxy_control`/`ssh_exec`）。',
-    '- `dispatch_ticket(prompt, projectId?, projectMode?, customDir?, runnerId?, scriptId?, scriptParams_json?, model?, thinkingLevel?, collab?, secrets?, goal_json?, onComplete?, onFailure?, fromTicketId?)`：派发新工单（`customDir` 与 `projectId` 互斥，自动校验宿主机安全路径）。',
-    '- `ticket_manage(action, ticketId, params_json)`：`ticket_reply`（支持 `text,model?,thinkingLevel?,goal?,onComplete?,onFailure?`）、`ticket_note`、`ticket_retry`、`ticket_stop`、`ticket_goal_set`、`ticket_goal_cancel`。',
-    '- `subsystem_action(action, params_json)`：`workbench_compare`（支持 `thinkingLevel/customDir`）、`workbench_steer`（支持 `model/thinkingLevel`）、`workbench_handoff`（支持 `model/thinkingLevel`）、`followup_set`/`followup_cancel`、`ai_tools_check`/`pi_build`/`devenv_build`/`devenv_repack`、`project_github_sync`、`council_*`、`security_*`/`pentest_*`、`channel_reconnect`/`wechat_qr_*`/`email_send`/`wechat_send`/`system_backup`/`mcp_call_tool`（及记忆/技能/定时/DAG 插件动作）。',
+    '- `dispatch_ticket(prompt, projectId?, projectMode?, customDir?, runnerId?, scriptId?, scriptParams_json?, model?, thinkingLevel?, permissionMode?, collab?, secrets?, goal_json?, onComplete?, onFailure?, fromTicketId?)`：派发新工单（`customDir` 与 `projectId` 互斥，自动校验宿主机安全路径；`permissionMode` 控制执行权限，最高 `bypassPermissions`）。',
+    '- `ticket_manage(action, ticketId, params_json)`：`ticket_reply`（支持 `text,model?,thinkingLevel?,permissionMode?,goal?,onComplete?,onFailure?`）、`ticket_note`、`ticket_retry`、`ticket_stop`、`ticket_goal_set`、`ticket_goal_cancel`。',
+    '- `subsystem_action(action, params_json)`：`workbench_compare`（支持 `thinkingLevel/permissionMode/customDir`）、`workbench_steer`（支持 `model/thinkingLevel/permissionMode`）、`workbench_handoff`（支持 `model/thinkingLevel/permissionMode`）、`followup_set`/`followup_cancel`、`ai_tools_check`/`pi_build`/`devenv_build`/`devenv_repack`、`project_github_sync`、`council_*`、`security_*`/`pentest_*`、`channel_reconnect`/`wechat_qr_*`/`email_send`/`wechat_send`/`system_backup`/`mcp_call_tool`（及记忆/技能/定时/DAG 插件动作）。',
     '- `high_risk_action(action, params_json)`：`settings_update({section,patch})`（覆盖 models/director/executor/budget/policy/proxy/feishu/qq/wechat/email/github/web/collab/council/goal/preview/projects/ssh）、`secret_*`、`ssh_manage`、`ticket_delete`/`tickets_batch_delete`/`cleanup_*`、`platform_set_paused`/`budget_update`、`ai_tool_install`/`pi_apply`/`pi_remove`/`devenv_apply`/`devenv_remove`、`project_delete`/`project_restore`/`project_snapshot_delete`。',
     '',
     '## 5. 当前会话上下文与偏好注入',
@@ -109,6 +123,7 @@ export function buildDirectorSystemPrompt(ctx: PromptContext): string {
     ...(prefRunner ? [`- 偏好执行引擎（preferredRunner）：${prefRunner}`] : []),
     ...(prefModel ? [`- 偏好工单模型（preferredModel）：${prefModel}`] : []),
     ...(prefThinking ? [`- 思考深度偏好（thinkingLevel）：${prefThinking}`] : []),
+    ...(prefPermission && prefRunner !== 'script' ? [`- 偏好执行权限（permissionMode）：${prefPermission}（${PERMISSION_MODE_PROMPT_DESC[prefPermission]}）——派发工单或发起对比时默认沿用该权限`] : []),
     ...(ctx.sessionContext?.strategy && ctx.sessionContext.strategy !== 'auto'
       ? [`- 本轮执行策略偏好：${ctx.sessionContext.strategy === 'plan_first' ? '先通过 mission_create(autoStart:false) 出 DAG 方案供确认，不要立即启动' : '先发起多角色会商（council_start）敲定方案再实施'}`]
       : []),

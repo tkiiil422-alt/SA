@@ -8,9 +8,31 @@
  */
 import { z } from 'zod'
 import type { SubsystemPlugin } from '../plugins/types.ts'
+import type { MissionNodeConfig, MissionRecord } from '../shared/api-types.ts'
 import type { MissionService } from './service.ts'
 import type { MissionNodeInput } from './store.ts'
 import { issuesOf } from '../admin/http.ts'
+
+const RunnerIdSchema = z.enum(['pi', 'pi-cli', 'claude-code', 'codex', 'opencode', 'agy', 'script'])
+const ThinkingLevelSchema = z.enum(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
+const PermissionModeSchema = z.enum(['plan', 'manual', 'acceptEdits', 'auto', 'bypassPermissions', 'dontAsk'])
+const ProjectModeSchema = z.enum(['copy', 'direct', 'worktree'])
+
+const MissionNodeConfigSchema = z.object({
+  runnerId: RunnerIdSchema.optional(),
+  engine: RunnerIdSchema.optional(),
+  model: z.string().trim().max(200).optional(),
+  thinkingLevel: ThinkingLevelSchema.optional(),
+  permissionMode: PermissionModeSchema.optional(),
+  customDir: z.string().trim().min(1).max(500).optional(),
+  inheritUpstreamWorkdir: z.boolean().optional(),
+  projectId: z.string().trim().min(1).max(80).optional(),
+  projectMode: ProjectModeSchema.optional(),
+  collab: z.boolean().optional(),
+  goal: z.record(z.string(), z.unknown()).optional(),
+  scriptId: z.string().trim().min(1).max(80).optional(),
+  scriptParams: z.record(z.string(), z.unknown()).optional(),
+}).passthrough()
 
 const NodeInputSchema = z.object({
   key: z.string().trim().min(1).max(40),
@@ -18,7 +40,19 @@ const NodeInputSchema = z.object({
   kind: z.enum(['ticket', 'council', 'director', 'approval']).default('ticket'),
   prompt: z.string().trim().min(1).max(10_000),
   dependsOn: z.array(z.string().trim().min(1).max(40)).max(20).default([]),
-  config: z.record(z.string(), z.unknown()).default({}),
+  config: MissionNodeConfigSchema.default({}),
+  runnerId: RunnerIdSchema.optional(),
+  model: z.string().trim().max(200).optional(),
+  thinkingLevel: ThinkingLevelSchema.optional(),
+  permissionMode: PermissionModeSchema.optional(),
+  customDir: z.string().trim().min(1).max(500).optional(),
+  inheritUpstreamWorkdir: z.boolean().optional(),
+  projectId: z.string().trim().min(1).max(80).optional(),
+  projectMode: ProjectModeSchema.optional(),
+  collab: z.boolean().optional(),
+  goal: z.record(z.string(), z.unknown()).optional(),
+  scriptId: z.string().trim().min(1).max(80).optional(),
+  scriptParams: z.record(z.string(), z.unknown()).optional(),
 }).strict()
 
 const MissionCreateSchema = z.object({
@@ -31,14 +65,82 @@ const MissionCreateSchema = z.object({
 
 export interface MissionPluginDeps {
   missions: MissionService
-  getTicketResult?: (ticketId: string) => { outcome: string; summary: string; artifacts?: string[]; commitSha?: string } | undefined
+  getTicketResult?: (ticketId: string) => {
+    outcome: string
+    summary: string
+    artifacts?: string[]
+    commitSha?: string
+    cwd?: string
+    runnerId?: string
+  } | undefined
+  /** 回填关联工单当前执行引擎、模型与运行态（供 listMissions / getMission 展示）。 */
+  getTicketInfo?: (ticketId: string) => {
+    runnerId?: string
+    model?: string
+    ticketStatus?: string
+  } | undefined
   afterCommit?: (fn: () => void) => void
 }
 
 const str = (v: unknown): string => (typeof v === 'string' ? v.trim() : '')
 
+function normalizeRunnerId(raw: unknown): string | undefined {
+  const s = str(raw)
+  if (!s) return undefined
+  return s === 'pi-cli' ? 'pi' : s
+}
+
+function mergeNodeConfig(
+  baseConfig: Record<string, unknown>,
+  top: Record<string, unknown>,
+): Record<string, unknown> {
+  const cfg: Record<string, unknown> = { ...baseConfig }
+  const runnerId = normalizeRunnerId(cfg.runnerId ?? cfg.engine ?? top.runnerId ?? top.engine)
+  if (runnerId) cfg.runnerId = runnerId
+  if ('engine' in cfg) delete cfg.engine
+  if (!str(cfg.model) && str(top.model)) cfg.model = str(top.model)
+  if (!str(cfg.thinkingLevel) && str(top.thinkingLevel)) cfg.thinkingLevel = str(top.thinkingLevel)
+  if (!str(cfg.permissionMode) && str(top.permissionMode)) cfg.permissionMode = str(top.permissionMode)
+  if (!str(cfg.customDir) && str(top.customDir)) cfg.customDir = str(top.customDir)
+  if (cfg.inheritUpstreamWorkdir === undefined && typeof top.inheritUpstreamWorkdir === 'boolean') {
+    cfg.inheritUpstreamWorkdir = top.inheritUpstreamWorkdir
+  }
+  if (!str(cfg.projectId) && str(top.projectId)) cfg.projectId = str(top.projectId)
+  if (!str(cfg.projectMode) && str(top.projectMode)) cfg.projectMode = str(top.projectMode)
+  if (cfg.collab === undefined && typeof top.collab === 'boolean') cfg.collab = top.collab
+  if (cfg.goal === undefined && top.goal !== undefined) cfg.goal = top.goal
+  if (!str(cfg.scriptId) && str(top.scriptId)) cfg.scriptId = str(top.scriptId)
+  if (cfg.scriptParams === undefined && typeof top.scriptParams === 'object' && top.scriptParams !== null && !Array.isArray(top.scriptParams)) {
+    cfg.scriptParams = top.scriptParams
+  }
+  return cfg
+}
+
 export function createMissionsPlugin(deps: MissionPluginDeps): SubsystemPlugin {
-  const { missions, getTicketResult, afterCommit } = deps
+  const { missions, getTicketResult, getTicketInfo, afterCommit } = deps
+
+  const hydrateMission = (mission: MissionRecord): MissionRecord => ({
+    ...mission,
+    nodes: mission.nodes.map(node => {
+      const info = node.ticketId ? getTicketInfo?.(node.ticketId) : undefined
+      const cfgRunnerId = normalizeRunnerId(node.config?.runnerId ?? node.config?.engine)
+      const cfgModel = str(node.config?.model) || undefined
+      const runnerId = normalizeRunnerId(info?.runnerId) ?? normalizeRunnerId(node.runnerId) ?? cfgRunnerId
+      const model = str(info?.model) || str(node.model) || cfgModel
+      const ticketStatus = str(info?.ticketStatus) || str(node.ticketStatus) || undefined
+      return {
+        ...node,
+        ...(runnerId ? { runnerId } : {}),
+        ...(model ? { model } : {}),
+        ...(ticketStatus ? { ticketStatus } : {}),
+      }
+    }),
+  })
+
+  const hydrateList = (res: { items: MissionRecord[]; total: number }) => ({
+    ...res,
+    items: res.items.map(hydrateMission),
+  })
 
   return {
     id: 'missions',
@@ -61,7 +163,7 @@ export function createMissionsPlugin(deps: MissionPluginDeps): SubsystemPlugin {
           ? rawStatus
           : undefined
         const limit = clampInt(url.searchParams.get('limit'), 30, 1, 100)
-        sendJson(res, 200, missions.list({ ...(sessionId ? { sessionId } : {}), ...(status ? { status } : {}), limit }))
+        sendJson(res, 200, hydrateList(missions.list({ ...(sessionId ? { sessionId } : {}), ...(status ? { status } : {}), limit })))
         return true
       }
 
@@ -74,9 +176,16 @@ export function createMissionsPlugin(deps: MissionPluginDeps): SubsystemPlugin {
             title: parsed.data.title,
             goal: parsed.data.goal,
             autoStart: parsed.data.autoStart,
-            nodes: parsed.data.nodes,
+            nodes: parsed.data.nodes.map(n => ({
+              key: n.key,
+              title: n.title,
+              kind: n.kind,
+              prompt: n.prompt,
+              dependsOn: n.dependsOn,
+              config: mergeNodeConfig(n.config as Record<string, unknown>, n as unknown as Record<string, unknown>),
+            })),
           })
-          sendJson(res, 200, { ok: true, item })
+          sendJson(res, 200, { ok: true, item: hydrateMission(item) })
         } catch (error) {
           sendJson(res, 400, { error: 'invalid', message: error instanceof Error ? error.message : String(error) })
         }
@@ -102,13 +211,14 @@ export function createMissionsPlugin(deps: MissionPluginDeps): SubsystemPlugin {
               ...(idempotencyKey ? { idempotencyKey } : {}),
               ...(note ? { note } : {}),
             })
-            sendJson(res, 200, { ok: true, item: out.item, idempotent: out.idempotent })
+            sendJson(res, 200, { ok: true, item: hydrateMission(out.item), idempotent: out.idempotent })
             return true
           }
+          const cascade = body?.cascade === true
           const item = action === 'retry'
-            ? await missions.retryNode(id, key)
+            ? await missions.retryNode(id, key, { cascade })
             : await missions.skipNode(id, key, note)
-          sendJson(res, 200, { ok: true, item })
+          sendJson(res, 200, { ok: true, item: hydrateMission(item) })
         } catch (error) {
           sendJson(res, 400, { error: 'invalid', message: error instanceof Error ? error.message : String(error) })
         }
@@ -128,7 +238,7 @@ export function createMissionsPlugin(deps: MissionPluginDeps): SubsystemPlugin {
               : action === 'resume'
                 ? await missions.resumeMission(id)
                 : missions.cancelMission(id)
-          sendJson(res, 200, { ok: true, item })
+          sendJson(res, 200, { ok: true, item: hydrateMission(item) })
         } catch (error) {
           sendJson(res, 400, { error: 'invalid', message: error instanceof Error ? error.message : String(error) })
         }
@@ -142,7 +252,7 @@ export function createMissionsPlugin(deps: MissionPluginDeps): SubsystemPlugin {
         if (method === 'GET') {
           const item = missions.get(id)
           if (!item) { sendJson(res, 404, { error: 'not_found', message: '找不到这个任务计划。' }); return true }
-          sendJson(res, 200, { item })
+          sendJson(res, 200, { item: hydrateMission(item) })
           return true
         }
         if (method === 'DELETE') {
@@ -163,13 +273,13 @@ export function createMissionsPlugin(deps: MissionPluginDeps): SubsystemPlugin {
         const status = rawStatus === 'draft' || rawStatus === 'running' || rawStatus === 'paused' || rawStatus === 'completed' || rawStatus === 'failed' || rawStatus === 'cancelled'
           ? rawStatus
           : undefined
-        return missions.list({ ...(status ? { status } : {}), limit: Math.max(1, Math.min(50, Number(args.limit) || 20)) })
+        return hydrateList(missions.list({ ...(status ? { status } : {}), limit: Math.max(1, Math.min(50, Number(args.limit) || 20)) }))
       },
       mission_detail: args => {
         const id = str(args.id) || str(args.missionId)
         if (!id) return { ok: false, error: '缺少任务计划 id' }
         const item = missions.get(id)
-        return item ? { ok: true, item } : { ok: false, error: `找不到任务计划 ${id}` }
+        return item ? { ok: true, item: hydrateMission(item) } : { ok: false, error: `找不到任务计划 ${id}` }
       },
     },
 
@@ -181,19 +291,21 @@ export function createMissionsPlugin(deps: MissionPluginDeps): SubsystemPlugin {
         const nodes: MissionNodeInput[] = rawNodes.map((n, idx) => {
           const obj = typeof n === 'object' && n !== null ? n as Record<string, unknown> : {}
           const rawCfg = typeof obj.config === 'object' && obj.config !== null && !Array.isArray(obj.config)
-            ? { ...(obj.config as Record<string, unknown>) }
+            ? (obj.config as Record<string, unknown>)
             : {}
-          if (!rawCfg.projectId && str(obj.projectId)) rawCfg.projectId = str(obj.projectId)
-          if (!rawCfg.projectMode && str(obj.projectMode)) rawCfg.projectMode = str(obj.projectMode)
-          if (!rawCfg.model && str(obj.model)) rawCfg.model = str(obj.model)
-          if (rawCfg.goal === undefined && obj.goal !== undefined) rawCfg.goal = obj.goal
+          const mergedCfg = mergeNodeConfig(rawCfg, obj)
+          const cfgParsed = MissionNodeConfigSchema.safeParse(mergedCfg)
+          if (!cfgParsed.success) {
+            const firstIssue = cfgParsed.error.issues[0]
+            throw new Error(`节点「${str(obj.key) || idx + 1}」配置不合法：${firstIssue?.message ?? '参数校验失败'}`)
+          }
           return {
             key: str(obj.key) || `step-${idx + 1}`,
             title: str(obj.title) || `步骤 ${idx + 1}`,
             kind: obj.kind === 'council' || obj.kind === 'director' || obj.kind === 'approval' ? obj.kind : 'ticket',
             prompt: str(obj.prompt),
             dependsOn: Array.isArray(obj.dependsOn) ? obj.dependsOn.filter((d): d is string => typeof d === 'string') : [],
-            config: rawCfg,
+            config: cfgParsed.data as MissionNodeConfig,
           }
         })
         const item = await missions.create({
@@ -203,15 +315,19 @@ export function createMissionsPlugin(deps: MissionPluginDeps): SubsystemPlugin {
           autoStart: typeof args.autoStart === 'boolean' ? args.autoStart : true,
           nodes,
         })
-        return { ok: true, item }
+        return { ok: true, item: hydrateMission(item) }
       },
-      mission_start: async args => ({ ok: true, item: await missions.startMission(str(args.id) || str(args.missionId)) }),
-      mission_pause: args => ({ ok: true, item: missions.pauseMission(str(args.id) || str(args.missionId)) }),
-      mission_resume: async args => ({ ok: true, item: await missions.resumeMission(str(args.id) || str(args.missionId)) }),
-      mission_cancel: args => ({ ok: true, item: missions.cancelMission(str(args.id) || str(args.missionId)) }),
+      mission_start: async args => ({ ok: true, item: hydrateMission(await missions.startMission(str(args.id) || str(args.missionId))) }),
+      mission_pause: args => ({ ok: true, item: hydrateMission(missions.pauseMission(str(args.id) || str(args.missionId))) }),
+      mission_resume: async args => ({ ok: true, item: hydrateMission(await missions.resumeMission(str(args.id) || str(args.missionId))) }),
+      mission_cancel: args => ({ ok: true, item: hydrateMission(missions.cancelMission(str(args.id) || str(args.missionId))) }),
       mission_retry_node: async args => ({
         ok: true,
-        item: await missions.retryNode(str(args.id) || str(args.missionId), str(args.nodeKey) || str(args.key)),
+        item: hydrateMission(await missions.retryNode(
+          str(args.id) || str(args.missionId),
+          str(args.nodeKey) || str(args.key),
+          { cascade: args.cascade === true },
+        )),
       }),
       mission_approve_node: async (args, ctx) => {
         const res = await missions.approveNode(str(args.id) || str(args.missionId), str(args.nodeKey) || str(args.key), {
@@ -220,18 +336,18 @@ export function createMissionsPlugin(deps: MissionPluginDeps): SubsystemPlugin {
           ...(str(args.idempotencyKey) ? { idempotencyKey: str(args.idempotencyKey) } : {}),
           ...(str(args.note) ? { note: str(args.note) } : {}),
         })
-        return { ok: true, item: res.item, idempotent: res.idempotent }
+        return { ok: true, item: hydrateMission(res.item), idempotent: res.idempotent }
       },
     },
 
     directorPromptSection: () => {
       const active = missions.list({ limit: 8 }).items.filter(m => m.status === 'running' || m.status === 'draft' || m.status === 'paused')
       const lines: string[] = [
-        '## DAG 多步骤任务计划编排（已启用）',
-        '- 复杂需求（出方案 → 并行子任务 → 汇总测试 → 人工批准）必须使用 `subsystem_action(mission_create)` 拆解为 DAG 计划，禁止硬塞单工单。',
-        '- 节点支持 4 种类型：`ticket`、`council`、`director`、`approval`。同一 Git 仓库多个并行开发节点优先使用 `projectMode:"worktree"`。',
-        '- 节点间自动传递实际交付产物路径与 Git 提交 SHA；审批节点严格绑定真实用户与计划版本且幂等。',
-        '- 工具动作：查询 `missions_list` / `mission_detail({id})`；执行 `mission_create`、`mission_start`、`mission_pause`、`mission_resume`、`mission_cancel`、`mission_retry_node`、`mission_approve_node`。',
+        '## DAG 多步骤与多 AI 工具协同编排（已启用）',
+        '- 复杂需求必须使用 `subsystem_action(mission_create)` 拆解为 DAG 计划；`ticket` 节点可通过 `config` 指定不同 AI 工具接力协作：',
+        '  - 支持字段：`runnerId`（`pi` | `claude-code` | `codex` | `opencode` | `agy` | `script`）、`model`、`thinkingLevel`、`permissionMode`、`customDir`、`inheritUpstreamWorkdir`（默认 `true`，自动继承上游安全 `cwd` 与 `worktree`/`direct` 上下文并交接 `artifacts` 与 `commitSha`）、`projectId`、`projectMode`、`scriptId`/`scriptParams`。',
+        '- 多工具接力示例：`{"title":"开发并多引擎审查","goal":"完成接口开发与审查","nodes":[{"key":"code","title":"编码实现","kind":"ticket","prompt":"实现功能与单测","config":{"runnerId":"claude-code","permissionMode":"acceptEdits"}},{"key":"review","title":"代码审查","kind":"ticket","dependsOn":["code"],"prompt":"审查上游改动并补充边界测试","config":{"runnerId":"codex","inheritUpstreamWorkdir":true}},{"key":"approve","title":"上线确认","kind":"approval","dependsOn":["review"],"prompt":"确认审查无误后放行"}]}`',
+        '- 动作：`missions_list` / `mission_detail` / `mission_create` / `mission_start` / `mission_pause` / `mission_resume` / `mission_cancel` / `mission_retry_node({cascade})` / `mission_approve_node`。',
       ]
       if (active.length > 0) {
         lines.push('', `### 当前活跃的任务计划（共 ${active.length} 项）`)
@@ -252,6 +368,8 @@ export function createMissionsPlugin(deps: MissionPluginDeps): SubsystemPlugin {
         void missions.onTicketEnded(event.data.ticketId, res.outcome, res.summary, {
           ...(res.artifacts ? { artifacts: res.artifacts } : {}),
           ...(res.commitSha ? { commitSha: res.commitSha } : {}),
+          ...(res.cwd ? { cwd: res.cwd } : {}),
+          ...(res.runnerId ? { runnerId: res.runnerId } : {}),
         })
       }
       if (afterCommit) afterCommit(run)

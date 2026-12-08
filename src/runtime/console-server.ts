@@ -12,7 +12,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createAdminServer, type AdminServer } from '../admin/server.ts'
 import { createStaticHandler } from '../admin/static.ts'
-import { createPreviewProxy, type PreviewStore } from '../admin/preview.ts'
+import { createPreviewProxy, type PreviewRegistration, type PreviewStore } from '../admin/preview.ts'
 import type { AdminApi } from '../admin/api.ts'
 import type { OptionsStore } from '../admin/options.ts'
 import type { WebhookService } from '../admin/webhooks.ts'
@@ -26,6 +26,7 @@ export interface CreateConsoleServerOptions {
   previews: PreviewStore
   optionsStore: OptionsStore
   workspaceRoot: string
+  resolvePreviewStaticRoot?: (ticketId: string, registration?: PreviewRegistration) => string | { dir: string; entryFile?: string } | undefined
   feishu: FeishuSource
   wechat: WechatSource
   qq?: QqSource
@@ -36,12 +37,13 @@ export interface CreateConsoleServerOptions {
 
 /** 创建并装配控制台 HTTP 服务器（API + React 静态资源 + Preview + 通道回调）。 */
 export function createConsoleServer(opts: CreateConsoleServerOptions): AdminServer {
-  const { api, previews, optionsStore, workspaceRoot, feishu, wechat, qq, webhooks, port, host = '127.0.0.1' } = opts
+  const { api, previews, optionsStore, workspaceRoot, resolvePreviewStaticRoot, feishu, wechat, qq, webhooks, port, host = '127.0.0.1' } = opts
   const consoleRoot = join(dirname(fileURLToPath(import.meta.url)), '..', 'admin', 'web-next')
   const previewProxy = createPreviewProxy({
     store: previews,
     publicBase: () => optionsStore.get().preview.publicBase,
-    staticRoot: ticketId => join(workspaceRoot, ticketId, 'output'),
+    staticRoot: (ticketId, registration) =>
+      resolvePreviewStaticRoot?.(ticketId, registration) ?? join(workspaceRoot, ticketId, 'output'),
   })
 
   const consoleHandler = createStaticHandler(consoleRoot)

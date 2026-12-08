@@ -12,7 +12,8 @@ import type { SubsystemPlugin } from '../plugins/types.ts'
 import type { ProjectService } from '../projects/service.ts'
 import type { GoalService } from '../goal/service.ts'
 import type { AdminHost } from '../admin/host.ts'
-import type { RunnerDescriptor, RunnerModelOption, ThinkingLevel } from '../shared/api-types.ts'
+import type { RunnerDescriptor, RunnerModelOption, RunnerPermissionMode, ThinkingLevel } from '../shared/api-types.ts'
+import { AI_TOOL_COMPAT_PROFILES } from '../executor/cli-compat.ts'
 import type { RegisteredScriptRunner, RunnerRegistry } from '../executor/runner.ts'
 import { runBrowserVerify } from './browser.ts'
 import { issuesOf } from '../admin/http.ts'
@@ -66,7 +67,9 @@ const RunnerRunSchema = z.object({
   scriptParams: z.record(z.string(), z.unknown()).optional(),
   prompt: z.string().max(20_000).optional(),
   thinkingLevel: z.enum(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']).optional(),
-  timeoutMs: z.number().int().min(500).max(600_000).optional(),
+  permissionMode: z.enum(['plan', 'manual', 'acceptEdits', 'auto', 'bypassPermissions', 'dontAsk']).optional(),
+  timeoutMs: z.number().int().refine(v => v === 0 || (v >= 500 && v <= 86_400_000), 'timeoutMs 需为 0（不限）或 500..86400000 毫秒').optional(),
+  idleTimeoutMs: z.number().int().refine(v => v === 0 || (v >= 500 && v <= 86_400_000), 'idleTimeoutMs 需为 0（关闭）或 500..86400000 毫秒').optional(),
   criterionId: z.string().trim().max(40).optional(),
   recoveryId: z.string().trim().max(80).optional(),
 }).strict()
@@ -77,13 +80,19 @@ const RUNNER_DEFAULTS: Record<string, Partial<RunnerDescriptor>> = {
     supportsThinking: true,
     thinkingLevels: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
     supportsCustomDir: true,
+    supportedPermissionModes: ['plan', 'manual', 'acceptEdits', 'auto', 'bypassPermissions'] as RunnerPermissionMode[],
+    defaultPermissionMode: 'acceptEdits' as RunnerPermissionMode,
+    compat: AI_TOOL_COMPAT_PROFILES.pi,
     recommendedModels: [] as RunnerModelOption[],
   },
   'claude-code': {
     description: 'Anthropic Claude Code 宿主机 CLI 执行器',
     supportsThinking: true,
-    thinkingLevels: ['off', 'low', 'medium', 'high', 'max'],
+    thinkingLevels: ['off', 'low', 'medium', 'high', 'xhigh', 'max'],
     supportsCustomDir: true,
+    supportedPermissionModes: ['plan', 'manual', 'acceptEdits', 'auto', 'dontAsk', 'bypassPermissions'] as RunnerPermissionMode[],
+    defaultPermissionMode: 'acceptEdits' as RunnerPermissionMode,
+    compat: AI_TOOL_COMPAT_PROFILES['claude-code'],
     recommendedModels: [
       { id: 'sonnet', label: 'Sonnet（默认均衡）', alias: 'sonnet', supportsThinking: true, defaultThinking: 'medium' },
       { id: 'opus', label: 'Opus（深度推理）', alias: 'opus', supportsThinking: true, defaultThinking: 'high' },
@@ -97,6 +106,9 @@ const RUNNER_DEFAULTS: Record<string, Partial<RunnerDescriptor>> = {
     supportsThinking: true,
     thinkingLevels: ['minimal', 'low', 'medium', 'high', 'xhigh'],
     supportsCustomDir: true,
+    supportedPermissionModes: ['plan', 'manual', 'acceptEdits', 'auto', 'bypassPermissions'] as RunnerPermissionMode[],
+    defaultPermissionMode: 'acceptEdits' as RunnerPermissionMode,
+    compat: AI_TOOL_COMPAT_PROFILES.codex,
     recommendedModels: [
       { id: 'gpt-5.4', label: 'GPT-5.4', supportsThinking: true, defaultThinking: 'medium' },
       { id: 'gpt-5.3-codex', label: 'GPT-5.3 Codex', supportsThinking: true, defaultThinking: 'high' },
@@ -109,7 +121,25 @@ const RUNNER_DEFAULTS: Record<string, Partial<RunnerDescriptor>> = {
     supportsThinking: true,
     thinkingLevels: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
     supportsCustomDir: true,
+    supportedPermissionModes: ['plan', 'manual', 'acceptEdits', 'auto', 'dontAsk', 'bypassPermissions'] as RunnerPermissionMode[],
+    defaultPermissionMode: 'acceptEdits' as RunnerPermissionMode,
+    compat: AI_TOOL_COMPAT_PROFILES.opencode,
     recommendedModels: [] as RunnerModelOption[],
+  },
+  agy: {
+    description: 'Google Antigravity (AGY) 宿主机 CLI 执行器',
+    supportsThinking: true,
+    thinkingLevels: ['off', 'low', 'medium', 'high', 'xhigh', 'max'],
+    supportsCustomDir: true,
+    supportedPermissionModes: ['plan', 'manual', 'acceptEdits', 'auto', 'bypassPermissions'] as RunnerPermissionMode[],
+    defaultPermissionMode: 'acceptEdits' as RunnerPermissionMode,
+    compat: AI_TOOL_COMPAT_PROFILES.agy,
+    recommendedModels: [
+      { id: 'gemini-3.6-flash', label: 'Gemini 3.6 Flash（极速默认）', supportsThinking: true, defaultThinking: 'medium' },
+      { id: 'gemini-3.5-pro', label: 'Gemini 3.5 Pro（深度推理）', supportsThinking: true, defaultThinking: 'high' },
+      { id: 'claude-sonnet-4-6', label: 'Claude Sonnet 4.6（AGY 托管）', supportsThinking: true, defaultThinking: 'medium' },
+      { id: 'claude-opus-4-6', label: 'Claude Opus 4.6（AGY 托管）', supportsThinking: true, defaultThinking: 'high' },
+    ],
   },
   script: {
     description: '确定性零 Token 注册脚本执行器',
@@ -139,7 +169,7 @@ export function createEngineeringFactoryPlugin(deps: EngineeringFactoryPluginDep
   return {
     id: 'engineering-factory',
     name: '研发工厂（并发分支审查 · 浏览器自检 · 多执行器）',
-    description: '提供 Git Worktree Diff/批注/返工/合并、browser_verify 端到端断言与多执行器（Pi / 注册脚本 / Claude Code / OpenCode）',
+    description: '提供 Git Worktree Diff/批注/返工/合并、browser_verify 端到端断言与多执行器（Pi / 注册脚本 / Claude Code / Codex / OpenCode / AGY）',
     version: '2.1.0',
     routesPrefix: '/runners',
 
@@ -181,7 +211,9 @@ export function createEngineeringFactoryPlugin(deps: EngineeringFactoryPluginDep
           ...(parsed.data.scriptParams ? { scriptParams: parsed.data.scriptParams } : {}),
           ...(parsed.data.prompt ? { prompt: parsed.data.prompt } : {}),
           ...(parsed.data.thinkingLevel ? { thinkingLevel: parsed.data.thinkingLevel } : {}),
-          ...(parsed.data.timeoutMs ? { timeoutMs: parsed.data.timeoutMs } : {}),
+          ...(parsed.data.permissionMode ? { permissionMode: parsed.data.permissionMode } : {}),
+          ...(parsed.data.timeoutMs !== undefined ? { timeoutMs: parsed.data.timeoutMs } : {}),
+          ...(parsed.data.idleTimeoutMs !== undefined ? { idleTimeoutMs: parsed.data.idleTimeoutMs } : {}),
           ...(parsed.data.recoveryId ? { recoveryId: parsed.data.recoveryId } : {}),
         })
         if (parsed.data.ticketId) {

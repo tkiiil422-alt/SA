@@ -10,9 +10,9 @@
  * otherwise start pointing at a different worker's application.
  */
 import { randomBytes } from 'node:crypto'
-import { createReadStream, readFileSync, realpathSync, statSync } from 'node:fs'
+import { closeSync, createReadStream, existsSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { extname, join, resolve, sep } from 'node:path'
+import { basename, dirname, extname, join, resolve, sep } from 'node:path'
 import { createServer } from 'node:net'
 import { Readable } from 'node:stream'
 import type { DatabaseSync, StatementSync } from 'node:sqlite'
@@ -26,8 +26,12 @@ export interface PreviewView {
   path: string
   /** Absolute URL when `publicBase` is set, otherwise the relative path. */
   url: string
-  /** Whether the ticket's container is running now. */
+  /** Whether the ticket's container is running now (or static copy is reachable for static previews). */
   active: boolean
+  /** 预览类型（仅静态预览返回 `'static'`，常规端口预览省略以保持兼容）。 */
+  kind?: 'port' | 'static'
+  /** 静态预览默认入口文件名。 */
+  entryFile?: string
 }
 
 /** A stored registration; the token is the secret in the public link. */
@@ -37,6 +41,9 @@ export interface PreviewRegistration {
   port: number
   title: string
   createdAt: string
+  kind?: 'port' | 'static'
+  staticDir?: string
+  entryFile?: string
 }
 
 export type PreviewRegisterResult =
@@ -60,7 +67,10 @@ CREATE TABLE IF NOT EXISTS previews (
   ticket_id TEXT NOT NULL,
   port INTEGER NOT NULL,
   title TEXT NOT NULL,
-  created_at TEXT NOT NULL
+  created_at TEXT NOT NULL,
+  kind TEXT,
+  static_dir TEXT,
+  entry_file TEXT
 );
 CREATE INDEX IF NOT EXISTS previews_ticket ON previews (ticket_id);
 CREATE UNIQUE INDEX IF NOT EXISTS previews_ticket_port ON previews (ticket_id, port);
@@ -94,6 +104,9 @@ const rowToRegistration = (row: Record<string, unknown>): PreviewRegistration =>
   port: Number(row.port),
   title: String(row.title),
   createdAt: String(row.created_at),
+  ...(row.kind === 'static' || row.kind === 'port' ? { kind: row.kind } : {}),
+  ...(typeof row.static_dir === 'string' && row.static_dir ? { staticDir: row.static_dir } : {}),
+  ...(typeof row.entry_file === 'string' && row.entry_file ? { entryFile: row.entry_file } : {}),
 })
 
 /** Allocates ports, records preview links, and answers what the API and proxy need. */
@@ -109,6 +122,7 @@ export class PreviewStore {
   private readonly byToken: StatementSync
   private readonly byTicketPort: StatementSync
   private readonly updateTitle: StatementSync
+  private readonly updateStatic: StatementSync
   private readonly deleteTicket: StatementSync
   private readonly allPorts: StatementSync
 
@@ -116,13 +130,22 @@ export class PreviewStore {
     this.now = options.now ?? (() => new Date())
     this.probe = options.probe ?? isPortFree
     options.db.exec(SCHEMA)
+    const cols = new Set(
+      (options.db.prepare('PRAGMA table_info(previews)').all() as Array<{ name?: unknown }>)
+        .map(r => String(r.name ?? '')),
+    )
+    if (!cols.has('kind')) options.db.exec('ALTER TABLE previews ADD COLUMN kind TEXT')
+    if (!cols.has('static_dir')) options.db.exec('ALTER TABLE previews ADD COLUMN static_dir TEXT')
+    if (!cols.has('entry_file')) options.db.exec('ALTER TABLE previews ADD COLUMN entry_file TEXT')
+
     this.insert = options.db.prepare(
-      'INSERT INTO previews (token, ticket_id, port, title, created_at) VALUES (?, ?, ?, ?, ?)',
+      'INSERT INTO previews (token, ticket_id, port, title, created_at, kind, static_dir, entry_file) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
     )
     this.byTicket = options.db.prepare('SELECT * FROM previews WHERE ticket_id = ? ORDER BY port')
     this.byToken = options.db.prepare('SELECT * FROM previews WHERE token = ?')
     this.byTicketPort = options.db.prepare('SELECT * FROM previews WHERE ticket_id = ? AND port = ?')
     this.updateTitle = options.db.prepare('UPDATE previews SET title = ? WHERE token = ?')
+    this.updateStatic = options.db.prepare('UPDATE previews SET title = ?, kind = ?, static_dir = ?, entry_file = ? WHERE token = ?')
     this.deleteTicket = options.db.prepare('DELETE FROM previews WHERE ticket_id = ?')
     this.allPorts = options.db.prepare('SELECT ticket_id, port FROM previews')
   }
@@ -154,18 +177,33 @@ export class PreviewStore {
     this.deleteTicket.run(ticketId)
   }
 
-  /** The ticket's registrations, with `active` read from the live container state. */
+  /** The ticket's registrations, with `active` read from the live container/static state. */
   list(ticketId: string): PreviewView[] {
-    const active = this.options.isRunning(ticketId)
+    const running = this.options.isRunning(ticketId)
     return this.byTicket.all(ticketId).map(row => {
       const registration = rowToRegistration(row)
       const path = pathFor(registration.token)
+      const isStatic = registration.port <= 0 || registration.kind === 'static'
+      if (isStatic) {
+        const staticReady = Boolean(
+          registration.staticDir && staticTarget(registration.staticDir, '/', registration.entryFile) !== undefined,
+        )
+        return {
+          port: registration.port,
+          title: registration.title,
+          path,
+          url: this.urlFor(path),
+          active: staticReady,
+          kind: 'static' as const,
+          ...(registration.entryFile ? { entryFile: registration.entryFile } : {}),
+        }
+      }
       return {
         port: registration.port,
         title: registration.title,
         path,
         url: this.urlFor(path),
-        active,
+        active: running,
       }
     })
   }
@@ -199,7 +237,43 @@ export class PreviewStore {
     for (let attempt = 0; attempt < 5 && this.byToken.get(token) !== undefined; attempt += 1) {
       token = randomBytes(TOKEN_BYTES).toString('base64url')
     }
-    this.insert.run(token, ticketId, port, title, this.now().toISOString())
+    this.insert.run(token, ticketId, port, title, this.now().toISOString(), 'port', null, null)
+    const path = pathFor(token)
+    return { ok: true, token, url: this.urlFor(path), path }
+  }
+
+  /** 注册或更新静态目录网页预览（使用固定槽位 `port = 0`，不占用动态端口池且无论任务是否在运行均可打开）。 */
+  registerStatic(
+    ticketId: string,
+    opts: { staticDir: string; entryFile?: string; title: string },
+  ): PreviewRegisterResult {
+    const staticDir = opts.staticDir.trim()
+    if (!staticDir) return { ok: false, message: '静态预览目录不能为空。' }
+    const rawEntry = opts.entryFile?.trim().replace(/^\.\//, '')
+    if (rawEntry !== undefined && rawEntry !== '') {
+      if (
+        rawEntry.startsWith('/')
+        || rawEntry.includes('\0')
+        || rawEntry.includes('\\')
+        || rawEntry.includes(':')
+        || rawEntry.split('/').some(seg => seg === '..')
+      ) {
+        return { ok: false, message: '静态预览入口文件名不合法。' }
+      }
+    }
+    const entryFile = rawEntry && rawEntry !== '' ? rawEntry : undefined
+    const existing = this.byTicketPort.get(ticketId, 0)
+    if (existing !== undefined) {
+      const registration = rowToRegistration(existing)
+      this.updateStatic.run(opts.title, 'static', staticDir, entryFile ?? null, registration.token)
+      const path = pathFor(registration.token)
+      return { ok: true, token: registration.token, url: this.urlFor(path), path }
+    }
+    let token = randomBytes(TOKEN_BYTES).toString('base64url')
+    for (let attempt = 0; attempt < 5 && this.byToken.get(token) !== undefined; attempt += 1) {
+      token = randomBytes(TOKEN_BYTES).toString('base64url')
+    }
+    this.insert.run(token, ticketId, 0, opts.title, this.now().toISOString(), 'static', staticDir, entryFile ?? null)
     const path = pathFor(token)
     return { ok: true, token, url: this.urlFor(path), path }
   }
@@ -230,7 +304,7 @@ export class PreviewStore {
   }
 
   private registeredPorts(ticketId: string): number[] {
-    return this.byTicket.all(ticketId).map(row => Number(row.port))
+    return this.byTicket.all(ticketId).map(row => Number(row.port)).filter(p => p > 0)
   }
 
   /** Ports another ticket holds or has registered; a token must never be re-pointed at a different application. */
@@ -238,11 +312,12 @@ export class PreviewStore {
     const taken = new Set<number>()
     for (const [ticketId, ports] of this.allocations) {
       if (ticketId === exceptTicketId) continue
-      for (const port of ports) taken.add(port)
+      for (const port of ports) if (port > 0) taken.add(port)
     }
     for (const row of this.allPorts.all()) {
       if (String(row.ticket_id) === exceptTicketId) continue
-      taken.add(Number(row.port))
+      const port = Number(row.port)
+      if (port > 0) taken.add(port)
     }
     return taken
   }
@@ -268,10 +343,9 @@ export interface PreviewProxyOptions {
   publicBase: () => string
   fetch?: typeof fetch
   /**
-   * The directory served as a static copy while the ticket's container is not running (its `/workspace/output`), or
-   * undefined for no fallback.
+   * 静态目录解析器：支持返回字符串目录或 `{ dir, entryFile }`，可用于静态预览与容器停止后的 `/workspace/output` 回退。
    */
-  staticRoot?: (ticketId: string) => string | undefined
+  staticRoot?: (ticketId: string, registration?: PreviewRegistration) => string | { dir: string; entryFile?: string } | undefined
 }
 
 const STATIC_TYPES: Record<string, string> = {
@@ -297,10 +371,10 @@ const inside = (base: string, path: string): boolean => {
 }
 
 /**
- * Resolve a preview path inside `root`: no traversal, no symlink out of it, a directory means its index.html.
+ * Resolve a preview path inside `root`: no traversal, no symlink out of it, a directory means its `entryFile` (default index.html).
  * Returns `{ redirect: true }` for a directory asked for without its trailing slash, so relative URLs keep working.
  */
-export function staticTarget(root: string, rest: string): { file: string } | { redirect: true } | undefined {
+export function staticTarget(root: string, rest: string, entryFile = 'index.html'): { file: string } | { redirect: true } | undefined {
   let rel: string
   try {
     rel = decodeURIComponent(rest === '' ? '/' : rest)
@@ -317,7 +391,9 @@ export function staticTarget(root: string, rest: string): { file: string } | { r
     if (stat.isDirectory()) {
       // `/p/<token>` (no rest) is the root asked for without its slash: redirect too, or relative URLs resolve one level up.
       if (rest === '' || !rel.endsWith('/')) return { redirect: true }
-      file = join(file, 'index.html')
+      const defaultDoc = rel === '/' ? (entryFile || 'index.html') : 'index.html'
+      file = resolve(file, defaultDoc)
+      if (!inside(base, file)) return undefined
       stat = statSync(file)
     }
     if (!stat.isFile()) return undefined
@@ -328,7 +404,7 @@ export function staticTarget(root: string, rest: string): { file: string } | { r
   }
 }
 
-/** Serve one file of a stopped ticket's output; false when there is nothing to serve at that path. */
+/** Serve one file of a static preview or stopped ticket's output; false when there is nothing to serve at that path. */
 async function serveStatic(
   req: IncomingMessage,
   res: ServerResponse,
@@ -337,11 +413,12 @@ async function serveStatic(
   target: PreviewTarget,
   url: URL,
   publicBase: string,
+  entryFile?: string,
 ): Promise<boolean> {
-  const found = staticTarget(root, target.rest)
+  const found = staticTarget(root, target.rest, entryFile)
   if (found === undefined) {
     // A missing page inside an existing copy is a plain 404; only a missing copy falls back to the 503 page.
-    if (staticTarget(root, '/') === undefined) return false
+    if (staticTarget(root, '/', entryFile) === undefined) return false
     sendPage(res, 404, '找不到这个文件', '这个预览的静态副本里没有这个文件。')
     return true
   }
@@ -496,6 +573,20 @@ async function* remainder(reader: ReadableStreamDefaultReader<Uint8Array>): Asyn
  */
 export function createPreviewProxy(options: PreviewProxyOptions): (req: IncomingMessage, res: ServerResponse) => Promise<boolean> {
   const fetchFn = options.fetch ?? fetch
+  const resolveStatic = (reg: PreviewRegistration): { dir: string; entryFile?: string } | undefined => {
+    const raw = options.staticRoot?.(reg.ticketId, reg)
+    if (typeof raw === 'string') return { dir: raw, ...(reg.entryFile ? { entryFile: reg.entryFile } : {}) }
+    if (raw && typeof raw === 'object' && raw.dir) {
+      return {
+        dir: raw.dir,
+        ...(raw.entryFile || reg.entryFile ? { entryFile: raw.entryFile ?? reg.entryFile } : {}),
+      }
+    }
+    if (reg.staticDir) {
+      return { dir: reg.staticDir, ...(reg.entryFile ? { entryFile: reg.entryFile } : {}) }
+    }
+    return undefined
+  }
   return async (req, res) => {
     const url = new URL(req.url ?? '/', 'http://admin.invalid')
     const target = parsePreviewPath(url.pathname)
@@ -507,11 +598,20 @@ export function createPreviewProxy(options: PreviewProxyOptions): (req: Incoming
       sendPage(res, 404, '预览不存在', '这个预览链接无效或已经被删除。')
       return true
     }
+    const isStaticReg = registration.port <= 0 || registration.kind === 'static'
+    if (isStaticReg) {
+      const staticSpec = resolveStatic(registration)
+      if (staticSpec && await serveStatic(req, res, method, staticSpec.dir, target, url, options.publicBase(), staticSpec.entryFile)) {
+        return true
+      }
+      sendPage(res, 503, '静态预览暂无文件', '静态预览目录里暂时没有可以直接打开的网页文件。')
+      return true
+    }
     if (!options.store.active(registration.ticketId)) {
       // The container stopped (the task finished or is idle): serve what it left in /workspace/output as a static copy,
       // so a delivered page keeps opening instead of answering 503 the moment the worker exits.
-      const root = options.staticRoot?.(registration.ticketId)
-      if (root !== undefined && await serveStatic(req, res, method, root, target, url, options.publicBase())) return true
+      const staticSpec = resolveStatic(registration)
+      if (staticSpec && await serveStatic(req, res, method, staticSpec.dir, target, url, options.publicBase(), staticSpec.entryFile)) return true
       sendPage(res, 503, '预览已暂停', '预览已暂停：任务没有在运行，它的 output 目录里也没有可以直接打开的文件。')
       return true
     }
@@ -553,6 +653,10 @@ export function createPreviewProxy(options: PreviewProxyOptions): (req: Incoming
         signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
       })
     } catch {
+      const staticSpec = resolveStatic(registration)
+      if ((method === 'GET' || method === 'HEAD') && staticSpec && await serveStatic(req, res, method, staticSpec.dir, target, url, options.publicBase(), staticSpec.entryFile)) {
+        return true
+      }
       sendPage(res, 502, '预览应用没有响应', '预览应用暂时没有响应，请稍后再试。')
       return true
     }
@@ -615,4 +719,155 @@ export function createPreviewProxy(options: PreviewProxyOptions): (req: Incoming
     stream.pipe(res)
     return true
   }
+}
+
+export type DiscoveredWebPreview =
+  | { kind: 'port'; port: number; title: string }
+  | { kind: 'static'; staticDir: string; entryFile: string; title: string }
+
+const IGNORED_WEB_DIRS = new Set([
+  'node_modules', '.git', '.venv', 'venv', '__pycache__', '.next', '.nuxt', '.svelte-kit',
+  'coverage', 'test-results', 'playwright-report', 'allure-report', 'artifacts',
+])
+
+function extractHtmlTitle(filePath: string): string | undefined {
+  let fd: number | undefined
+  try {
+    fd = openSync(filePath, 'r')
+    const buf = Buffer.allocUnsafe(4096)
+    const n = readSync(fd, buf, 0, buf.length, 0)
+    if (n <= 0) return undefined
+    const head = buf.subarray(0, n).toString('utf8')
+    const m = /<title[^>]*>([\s\S]{1,120}?)<\/title>/i.exec(head)
+    if (!m?.[1]) return undefined
+    const clean = m[1].replace(/\s+/g, ' ').trim().slice(0, 40)
+    return clean || undefined
+  } catch {
+    return undefined
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd) } catch { /* ignore */ }
+    }
+  }
+}
+
+function collectHtmlFiles(
+  rootDir: string,
+  maxDepth: number,
+  skipDirs: ReadonlySet<string>,
+): Array<{ file: string; mtimeMs: number }> {
+  if (!existsSync(rootDir)) return []
+  const hits: Array<{ file: string; mtimeMs: number }> = []
+  const queue: Array<{ dir: string; depth: number }> = [{ dir: rootDir, depth: 0 }]
+  while (queue.length > 0 && hits.length < 40) {
+    const cur = queue.shift()!
+    let entries: string[]
+    try { entries = readdirSync(cur.dir) } catch { continue }
+    for (const name of entries) {
+      if (!name || name.startsWith('.')) continue
+      const full = join(cur.dir, name)
+      let st
+      try { st = statSync(full) } catch { continue }
+      if (st.isDirectory()) {
+        if (cur.depth < maxDepth && !skipDirs.has(name)) {
+          queue.push({ dir: full, depth: cur.depth + 1 })
+        }
+      } else if (st.isFile() && /\.(?:html|htm)$/i.test(name)) {
+        hits.push({ file: full, mtimeMs: st.mtimeMs })
+      }
+    }
+  }
+  hits.sort((a, b) => b.mtimeMs - a.mtimeMs)
+  return hits
+}
+
+/**
+ * 自动发现工单运行中或结束后生成的网页应用预览（优先检测已监听分配端口，其次扫描 output 与新建/构建静态 HTML）。
+ */
+export async function discoverWebPreview(opts: {
+  workspaceDir: string
+  cwd: string
+  sinceMs?: number
+  allocatedPorts?: readonly number[]
+}): Promise<DiscoveredWebPreview | undefined> {
+  if (opts.allocatedPorts && opts.allocatedPorts.length > 0) {
+    for (const port of opts.allocatedPorts) {
+      if (!Number.isInteger(port) || port <= 0) continue
+      try {
+        if (!(await isPortFree(port))) {
+          return { kind: 'port', port, title: 'Web 应用预览' }
+        }
+      } catch { /* ignore probe errors */ }
+    }
+  }
+
+  const outDir = join(opts.workspaceDir, 'output')
+  const outIndex = join(outDir, 'index.html')
+  try {
+    if (existsSync(outIndex) && statSync(outIndex).isFile()) {
+      return {
+        kind: 'static',
+        staticDir: outDir,
+        entryFile: 'index.html',
+        title: extractHtmlTitle(outIndex) ?? '网页预览',
+      }
+    }
+  } catch { /* ignore */ }
+
+  const outHits = collectHtmlFiles(outDir, 2, IGNORED_WEB_DIRS)
+  if (outHits.length > 0) {
+    const newest = outHits[0]!
+    if (opts.sinceMs === undefined || newest.mtimeMs >= opts.sinceMs - 2000 || outHits.length === 1) {
+      return {
+        kind: 'static',
+        staticDir: dirname(newest.file),
+        entryFile: basename(newest.file),
+        title: extractHtmlTitle(newest.file) ?? (basename(newest.file, extname(newest.file)) || '网页预览'),
+      }
+    }
+  }
+
+  if (opts.cwd && existsSync(opts.cwd)) {
+    const freshThreshold = opts.sinceMs !== undefined ? opts.sinceMs - 2000 : undefined
+    const isFreshWorkspace = resolve(opts.cwd) === resolve(opts.workspaceDir)
+    const commonBuildEntries = [
+      ['dist', 'index.html'],
+      ['build', 'index.html'],
+      ['out', 'index.html'],
+      ['.output', 'public', 'index.html'],
+      ['public', 'index.html'],
+      ['index.html'],
+    ]
+    for (const rel of commonBuildEntries) {
+      const candidate = join(opts.cwd, ...rel)
+      try {
+        if (!existsSync(candidate)) continue
+        const st = statSync(candidate)
+        if (!st.isFile()) continue
+        if (freshThreshold === undefined || isFreshWorkspace || st.mtimeMs >= freshThreshold) {
+          const dir = dirname(candidate)
+          return {
+            kind: 'static',
+            staticDir: dir,
+            entryFile: basename(candidate),
+            title: extractHtmlTitle(candidate) ?? (basename(dir) || '网页预览'),
+          }
+        }
+      } catch { /* ignore */ }
+    }
+
+    const skipCwdDirs = new Set([...IGNORED_WEB_DIRS, 'output'])
+    const cwdHits = collectHtmlFiles(opts.cwd, 2, skipCwdDirs)
+    const best = cwdHits[0]
+    if (best && (freshThreshold === undefined || best.mtimeMs >= freshThreshold)) {
+      return {
+        kind: 'static',
+        staticDir: dirname(best.file),
+        entryFile: basename(best.file),
+        title: extractHtmlTitle(best.file) ?? (basename(best.file, extname(best.file)) || '网页预览'),
+      }
+    }
+  }
+
+  return undefined
 }

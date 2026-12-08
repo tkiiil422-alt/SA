@@ -1,5 +1,5 @@
 /**
- * SuperAgent Web 应用入口：
+ * Ghosyn Web 应用入口：
  * - 发版旧分片 404 自动节流自愈
  * - 商业级鉴权登录屏
  * - 全量懒加载路由表（首屏体积精简，按域拆包）
@@ -8,9 +8,10 @@ import { createRoot } from 'react-dom/client'
 import { Suspense, lazy, useEffect, useState, type ComponentType } from 'react'
 import { get, post } from './api'
 import { AppShell } from './components/AppShell'
-import { Icon, Logo } from './icons'
+import { GhosynLogo, GhosynMark, Icon } from './icons'
 import { DialogHost, ErrorBoundary, Skeleton, ToastHost, safeDecode, useTheme } from './ui'
 import './style.css'
+import './styles/ghosyn.css'
 
 const CHUNK_LOAD_ERR_RE = /ChunkLoadError|Failed to fetch dynamically imported module|Importing a module script failed|Loading chunk/i
 
@@ -27,7 +28,66 @@ function reloadOnceOnStaleAsset(): boolean {
   return false
 }
 
-if (typeof window !== 'undefined') {
+/**
+ * 移动端视口锁定与防意外缩放：
+ * - 同步 `--app-vh` 与 `--app-vtop` 到 `visualViewport`，避免 iOS Safari 软键盘弹出时顶栏偏移或整页漂移；
+ * - 拦截 iOS Safari 忽视 `user-scalable=no` 时的双指捏合手势（`gesture*` / 多指 `touchmove`）；
+ * - 当外层窗口意外被推离 (0,0) 时自动归零，确保所有滑动仅发生在页面内部滚动容器中。
+ */
+export function installMobileViewportLock(): () => void {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return () => {}
+  const root = document.documentElement
+  const isMobileWidth = () => window.innerWidth <= 959
+
+  const syncViewport = () => {
+    const vv = window.visualViewport
+    const height = Math.round(vv?.height || window.innerHeight || 0)
+    const offsetTop = Math.max(0, Math.round(vv?.offsetTop || 0))
+    if (height > 0) {
+      root.style.setProperty('--app-vh', `${height}px`)
+    }
+    root.style.setProperty('--app-vtop', isMobileWidth() ? `${offsetTop}px` : '0px')
+    if (isMobileWidth() && (window.scrollX !== 0 || window.scrollY !== 0)) {
+      window.scrollTo(0, 0)
+    }
+  }
+
+  const onOrientation = () => window.setTimeout(syncViewport, 80)
+  // 阻止 iOS Safari 双指捏合缩放手势（Safari 10+ 默认忽略 viewport user-scalable=no）
+  const blockGesture = (e: Event) => {
+    if (isMobileWidth()) e.preventDefault()
+  }
+  const blockPinchTouchMove = (e: TouchEvent) => {
+    if (isMobileWidth() && e.touches.length > 1) {
+      e.preventDefault()
+    }
+  }
+
+  syncViewport()
+  window.addEventListener('resize', syncViewport, { passive: true })
+  window.addEventListener('orientationchange', onOrientation, { passive: true })
+  const vv = window.visualViewport
+  vv?.addEventListener('resize', syncViewport, { passive: true })
+  vv?.addEventListener('scroll', syncViewport, { passive: true })
+  document.addEventListener('gesturestart', blockGesture, { passive: false })
+  document.addEventListener('gesturechange', blockGesture, { passive: false })
+  document.addEventListener('gestureend', blockGesture, { passive: false })
+  document.addEventListener('touchmove', blockPinchTouchMove, { passive: false })
+
+  return () => {
+    window.removeEventListener('resize', syncViewport)
+    window.removeEventListener('orientationchange', onOrientation)
+    vv?.removeEventListener('resize', syncViewport)
+    vv?.removeEventListener('scroll', syncViewport)
+    document.removeEventListener('gesturestart', blockGesture)
+    document.removeEventListener('gesturechange', blockGesture)
+    document.removeEventListener('gestureend', blockGesture)
+    document.removeEventListener('touchmove', blockPinchTouchMove)
+  }
+}
+
+if (typeof window !== 'undefined' && typeof document !== 'undefined' && document.getElementById('root')) {
+  installMobileViewportLock()
   window.addEventListener('vite:preloadError', ev => {
     ev.preventDefault()
     reloadOnceOnStaleAsset()
@@ -149,11 +209,7 @@ function Login({ onDone }: { onDone: () => void }) {
       <div className="login__frame">
         <form onSubmit={submit} className="login__card">
           <div className="login__brand">
-            <Logo size={42} />
-            <div>
-              <h1>SuperAgent</h1>
-              <p>多引擎 AI 工程与自动化指挥台</p>
-            </div>
+            <GhosynLogo size={42} heading subtitle="多引擎 AI 工程与 SA助手指挥台" />
           </div>
           <label className="field">
             <span>管理员口令</span>
@@ -202,8 +258,8 @@ function App() {
     return (
       <main className="login">
         <div className="login__boot">
-          <Logo size={36} />
-          <p className="meta">正在连接控制台…</p>
+          <GhosynMark size={36} />
+          <p className="meta">正在连接 Ghosyn 控制台…</p>
         </div>
       </main>
     )
@@ -248,4 +304,7 @@ function App() {
   )
 }
 
-createRoot(document.getElementById('root')!).render(<ErrorBoundary><App /></ErrorBoundary>)
+const rootEl = typeof document !== 'undefined' ? document.getElementById('root') : null
+if (rootEl) {
+  createRoot(rootEl).render(<ErrorBoundary><App /></ErrorBoundary>)
+}

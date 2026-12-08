@@ -40,8 +40,9 @@ export interface ExtensionApi { registerTool(tool: ToolDefinition): void }
 
 export const MAX_TASKS = 8
 const OUTPUT_CAP = 50 * 1024
-const RUN_TIMEOUT_MS = 20 * 60_000
-/** The executor stops a worker after 30 silent minutes; a progress line every 20 s keeps a long delegation visible. */
+/** 默认子代理静默超时（60 分钟；只要持续产出事件/输出即自动续期，可通过 SA_COLLAB_IDLE_TIMEOUT_MS 调整，0 关闭）。 */
+const DEFAULT_IDLE_TIMEOUT_MS = 60 * 60_000
+/** The executor stops a worker after long silence; a progress line every 20 s keeps a long delegation visible. */
 const HEARTBEAT_MS = 20_000
 const ACCESS: readonly Access[] = ['ask', 'read', 'shell', 'write']
 const TOOLS: Record<Access, string[]> = {
@@ -278,7 +279,16 @@ export function runRole(role: CollabRole, task: string, config: CollabConfig, op
       proc.kill('SIGTERM')
       killTimer = setTimeout(() => { proc.kill('SIGKILL') }, 5000)
     }
-    const timeout = setTimeout(() => kill(`超过 ${RUN_TIMEOUT_MS / 60_000} 分钟没做完，已停止`), RUN_TIMEOUT_MS)
+    const rawEnvIdle = process.env.SA_COLLAB_IDLE_TIMEOUT_MS?.trim()
+    const envIdle = rawEnvIdle ? Number(rawEnvIdle) : Number.NaN
+    const idleTimeoutMs = Number.isFinite(envIdle) && envIdle >= 0 ? envIdle : DEFAULT_IDLE_TIMEOUT_MS
+    let timeout: NodeJS.Timeout | undefined
+    const armIdleTimeout = (): void => {
+      if (idleTimeoutMs <= 0 || done) return
+      if (timeout) clearTimeout(timeout)
+      timeout = setTimeout(() => kill(`连续 ${Math.max(1, Math.round(idleTimeoutMs / 60_000))} 分钟无输出，已停止`), idleTimeoutMs)
+    }
+    armIdleTimeout()
     const onAbort = (): void => kill('已取消')
     opts.signal?.addEventListener('abort', onAbort, { once: true })
     const onLine = (raw: string): void => {
@@ -299,16 +309,20 @@ export function runRole(role: CollabRole, task: string, config: CollabConfig, op
       }
     }
     proc.stdout?.on('data', (chunk: Buffer) => {
+      armIdleTimeout()
       buffer += chunk.toString('utf8')
       const lines = buffer.split('\n')
       buffer = lines.pop() ?? ''
       for (const line of lines) onLine(line)
     })
-    proc.stderr?.on('data', (chunk: Buffer) => { if (stderr.length < 20_000) stderr += chunk.toString('utf8') })
+    proc.stderr?.on('data', (chunk: Buffer) => {
+      armIdleTimeout()
+      if (stderr.length < 20_000) stderr += chunk.toString('utf8')
+    })
     const finish = (code: number | null, spawnError?: Error): void => {
       if (done) return
       done = true
-      clearTimeout(timeout)
+      if (timeout) clearTimeout(timeout)
       if (killTimer) clearTimeout(killTimer)
       opts.signal?.removeEventListener('abort', onAbort)
       if (buffer.trim()) onLine(buffer)

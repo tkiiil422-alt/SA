@@ -151,9 +151,11 @@ describe('buildToolEnv & AiToolVersionService', () => {
 
     const status = await svc.status()
     expect(status.npmPrefix).toBe(join(home, '.local'))
-    expect(status.tools).toHaveLength(4)
+    expect(status.tools).toHaveLength(5)
     expect(fetchUrls.some(u => u.startsWith('https://registry.npmjs.org'))).toBe(true)
     expect(fetchUrls.some(u => u.startsWith('https://registry.npmmirror.com'))).toBe(true)
+    // 二进制工具 agy 不应发 npm registry 请求
+    expect(fetchUrls.some(u => u.includes('antigravity') || u.includes('agy'))).toBe(false)
 
     const byId = new Map(status.tools.map(t => [t.id, t]))
     expect(byId.get('claude-code')).toMatchObject({
@@ -182,6 +184,11 @@ describe('buildToolEnv & AiToolVersionService', () => {
       configured: false,
       latest: '0.3.12',
     })
+    expect(byId.get('agy')).toMatchObject({
+      installed: false,
+      installKind: 'binary',
+    })
+    expect(byId.get('agy')?.compat?.permissionMapping.bypassPermissions).toContain('--dangerously-skip-permissions')
 
     // 针对单一工具 check('codex') 仅刷新 codex 缓存，不重复探测其它 3 个工具
     const beforeCheckCalls = versionCalls.length
@@ -268,6 +275,48 @@ describe('buildToolEnv & AiToolVersionService', () => {
     expect(codexView.version).toBe('0.175.0')
     expect(codexView.upgrade).toBeUndefined()
     expect(notes.some(n => n.includes('0.175.0'))).toBe(true)
+  })
+
+  it('supports binary tool AGY: updates via `agy update`, rejects pinned semver, and skips npm registry', async () => {
+    const home = tempDir('sa-aitools-agy-')
+    mkdirSync(join(home, '.antigravity'), { recursive: true })
+    let agyVer = '0.9.1'
+    const calls: Array<{ file: string; args: string[] }> = []
+
+    const svc = new AiToolVersionService({
+      homeDir: home,
+      resolveBin: bin => bin === 'agy' ? '/usr/local/bin/agy' : undefined,
+      run: async (file, args, { onLine }) => {
+        calls.push({ file, args })
+        if (file.endsWith('agy') && args[0] === '--version') return { code: 0, out: `agy ${agyVer}\n` }
+        if (file.endsWith('agy') && args[0] === 'update') {
+          agyVer = '0.9.2'
+          onLine?.('Updated agy to 0.9.2')
+          return { code: 0, out: 'Updated agy to 0.9.2\n' }
+        }
+        return { code: 1, out: 'unexpected' }
+      },
+      fetch: buildMockRegistryFetch({}),
+    })
+
+    const initial = await svc.status()
+    const agy = initial.tools.find(t => t.id === 'agy')!
+    expect(agy.installed).toBe(true)
+    expect(agy.version).toBe('0.9.1')
+    expect(agy.configured).toBe(true)
+    expect(agy.installKind).toBe('binary')
+
+    // 二进制工具不允许指定历史版本
+    await expect(svc.startInstall('agy', { version: '0.8.0' })).rejects.toThrow(/独立二进制/)
+
+    const job = await svc.startInstall('agy', { version: 'latest' })
+    expect(job.toolId).toBe('agy')
+    await until(() => svc.jobs().find(j => j.toolId === 'agy')?.state !== 'running')
+
+    const done = svc.jobs().find(j => j.toolId === 'agy')!
+    expect(done.state).toBe('done')
+    expect(done.installedVersion).toBe('0.9.2')
+    expect(calls.some(c => c.file.endsWith('agy') && c.args[0] === 'update')).toBe(true)
   })
 
   it('marks job failed if binary is missing or --version fails after npm install', async () => {
@@ -359,7 +408,7 @@ describe('createRuntime /api/tools/*, API key scope & retired novel/fanqie 404s'
       return { status: res.status, body }
     }
 
-    // 1. /api/tools/status 返回 4 个 AI CLI 工具与 npmPrefix/piContainer 结构
+    // 1. /api/tools/status 返回 5 个 AI CLI 工具（含 agy）与 npmPrefix/piContainer 结构
     const st = await api('/tools/status')
     expect(st.status).toBe(200)
     expect((st.body.tools as Array<{ id: string }>).map(t => t.id)).toEqual([
@@ -367,6 +416,7 @@ describe('createRuntime /api/tools/*, API key scope & retired novel/fanqie 404s'
       'codex',
       'pi-cli',
       'opencode',
+      'agy',
     ])
     expect(st.body.piContainer).toBeDefined()
 

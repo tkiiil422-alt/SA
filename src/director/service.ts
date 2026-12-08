@@ -20,7 +20,11 @@ import { routeTask } from './router.ts'
 import { redactPendingAction, redactToolCallArgs } from './settings-patch.ts'
 import { DirectorStore, type DirectorChannel, type DirectorFollowup, type DirectorMessage, type DirectorSession, type FollowupTriggerKind, type PendingAction, type SessionListItem } from './store.ts'
 import { DirectorToolExecutor, type DirectorToolsDeps, type ToolRunResult } from './tools.ts'
-import type { DirectorProgressEvent, ThinkingLevel } from '../shared/api-types.ts'
+import type { DirectorProgressEvent, MemoryContextStats, RunnerPermissionMode, ThinkingLevel } from '../shared/api-types.ts'
+import { normalizePermissionMode } from '../executor/cli-compat.ts'
+import { compactMemoryPlugin, getMemoryPluginStats } from '../memory/plugin.ts'
+import { computeTextSimilarity, MEMORY_SIMILARITY_THRESHOLD } from '../memory/store.ts'
+import { TOTAL_PLUGIN_SECTIONS_MAX_CHARS } from '../plugins/registry.ts'
 import {
   buildPendingActionCard,
   buildSettledCard,
@@ -98,6 +102,8 @@ export interface DirectorChatContext {
   runnerId?: string
   model?: string
   thinkingLevel?: ThinkingLevel
+  /** AI 工具执行权限偏好；显式传 `null` 表示清除当前会话的权限覆盖并恢复全局默认。 */
+  permissionMode?: RunnerPermissionMode | null
   strategy?: 'auto' | 'plan_first' | 'council_first'
   requireVerify?: boolean
 }
@@ -191,6 +197,8 @@ export interface DirectorStatus {
   pendingFollowups: number
   todayUsd: number
   dailyUsd: number
+  /** SA 助手三层记忆、技能渐进披露与插件提示词预算统计。 */
+  memoryContextStats?: MemoryContextStats
 }
 
 export interface DirectorContextBudget {
@@ -299,7 +307,8 @@ const ACTIVE_WINDOW_MESSAGES = 36
 const COMPACT_TRIGGER_MESSAGES = 44
 const COMPACT_KEEP_TAIL = 16
 const TURN_TIMEOUT_MS = 240_000
-const TOOL_RUN_TIMEOUT_MS = 240_000
+/** SA助手单次工具调用上限提高至 60 分钟（与 host_exec/ssh_exec 3600s 对齐），避免长耗时运维命令被提前腰斩。 */
+const TOOL_RUN_TIMEOUT_MS = 3_600_000
 
 async function runToolWithAbort(
   runPromise: Promise<ToolRunResult>,
@@ -413,6 +422,15 @@ function safeSummary(text: string, max = 140): string {
   return one.length <= max ? one : `${one.slice(0, max - 1)}…`
 }
 
+const PERMISSION_MODE_LABELS: Record<RunnerPermissionMode, string> = {
+  plan: '仅规划只读',
+  manual: '谨慎受限',
+  acceptEdits: '自动编辑',
+  auto: '智能全自动',
+  dontAsk: '免确认',
+  bypassPermissions: '完全权限（最高权限：完全执行所有操作）',
+}
+
 function formatContextConstraintPrefix(rawContext: unknown): string {
   if (!rawContext || typeof rawContext !== 'object' || Array.isArray(rawContext)) return ''
   const ctx = rawContext as Record<string, unknown>
@@ -424,6 +442,7 @@ function formatContextConstraintPrefix(rawContext: unknown): string {
   const runnerId = typeof ctx.runnerId === 'string' ? ctx.runnerId.trim() : ''
   const model = typeof ctx.model === 'string' ? ctx.model.trim() : ''
   const thinkingLevel = typeof ctx.thinkingLevel === 'string' ? ctx.thinkingLevel.trim() : ''
+  const permissionMode = typeof ctx.permissionMode === 'string' ? normalizePermissionMode(ctx.permissionMode) : undefined
   const strategy = typeof ctx.strategy === 'string' ? ctx.strategy.trim() : ''
   const requireVerify = ctx.requireVerify === true
 
@@ -441,6 +460,9 @@ function formatContextConstraintPrefix(rawContext: unknown): string {
   }
   if (thinkingLevel) {
     hints.push(`思考深度（thinkingLevel）：${thinkingLevel}`)
+  }
+  if (permissionMode && runnerId !== 'script') {
+    hints.push(`执行权限（permissionMode）：${permissionMode}（${PERMISSION_MODE_LABELS[permissionMode]}）`)
   }
   if (strategy === 'plan_first') {
     hints.push('执行策略：请先通过 mission_create(autoStart:false) 生成 DAG 方案供确认，不要立即启动')
@@ -814,6 +836,8 @@ export class DirectorService {
   private readonly decidingActions = new Set<string>()
   private readonly qqAckSentAt = new Map<string, number>()
   private readonly resumeTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  private readonly recentAutoIntents = new Map<string, { sessionId: string; content: string; at: number }>()
+  private lastMemoryCompactAt = 0
   private closed = false
 
   constructor(private readonly deps: DirectorServiceDeps) {
@@ -826,6 +850,7 @@ export class DirectorService {
       store: deps.store,
       onAudit: event => this.logEvent(event.kind, event.level, event.text, event.data),
     })
+    this.maybeCompactMemoriesIfNeeded(true)
   }
 
   close(): void {
@@ -1367,7 +1392,14 @@ export class DirectorService {
     const effectiveThinkingLevel = input.thinkingLevel
       ?? input.context?.thinkingLevel
       ?? (typeof session.preferences?.thinkingLevel === 'string' ? session.preferences.thinkingLevel as ThinkingLevel : undefined)
-    const structuredContext = input.context && Object.keys(input.context).length > 0 ? input.context : undefined
+    const rawContext = input.context && Object.keys(input.context).length > 0 ? input.context : undefined
+    const cleanedContext: DirectorChatContext | undefined = (() => {
+      if (!rawContext) return undefined
+      const copy: DirectorChatContext = { ...rawContext }
+      if (copy.permissionMode === null) delete copy.permissionMode
+      return Object.keys(copy).length > 0 ? copy : undefined
+    })()
+    const structuredContext = cleanedContext
     const incomingAttachments = (input.attachments ?? []).slice(0, 6)
     const attachmentMeta = incomingAttachments.length > 0
       ? incomingAttachments.map(att => ({
@@ -1407,15 +1439,16 @@ export class DirectorService {
         content: text,
         ...(Object.keys(userMeta).length > 0 ? { meta: userMeta } : {}),
       })
-      if (structuredContext || input.thinkingLevel !== undefined) {
+      if (rawContext || input.thinkingLevel !== undefined) {
         this.store.mergeSessionContextPreferences(session.id, {
-          ...(structuredContext?.projectId !== undefined ? { projectId: structuredContext.projectId } : {}),
-          ...(structuredContext?.projectName !== undefined ? { projectName: structuredContext.projectName } : {}),
-          ...(structuredContext?.projectMode !== undefined ? { projectMode: structuredContext.projectMode } : {}),
-          ...(structuredContext?.customDir !== undefined ? { customDir: structuredContext.customDir } : {}),
-          ...(structuredContext?.runnerId !== undefined ? { runnerId: structuredContext.runnerId } : {}),
-          ...(structuredContext?.model !== undefined ? { model: structuredContext.model } : {}),
+          ...(rawContext?.projectId !== undefined ? { projectId: rawContext.projectId } : {}),
+          ...(rawContext?.projectName !== undefined ? { projectName: rawContext.projectName } : {}),
+          ...(rawContext?.projectMode !== undefined ? { projectMode: rawContext.projectMode } : {}),
+          ...(rawContext?.customDir !== undefined ? { customDir: rawContext.customDir } : {}),
+          ...(rawContext?.runnerId !== undefined ? { runnerId: rawContext.runnerId } : {}),
+          ...(rawContext?.model !== undefined ? { model: rawContext.model } : {}),
           ...(effectiveThinkingLevel !== undefined ? { thinkingLevel: effectiveThinkingLevel } : {}),
+          ...(rawContext?.permissionMode !== undefined ? { permissionMode: rawContext.permissionMode } : {}),
         })
       }
       this.logEvent('director.message', 'info', `SA助手收到消息（${input.channel}）`, {
@@ -1423,10 +1456,34 @@ export class DirectorService {
         channel: input.channel,
         ...(attachmentMeta ? { attachmentCount: attachmentMeta.length } : {}),
       })
-      // 0 Token 意图学习：识别用户显式偏好/红线/口径，自动沉淀到长期记忆，越用越懂主人
+      // 0 Token 意图学习：识别用户显式偏好/红线/口径并严格节流去重（仅 redline/explicit_pin 才置顶）
       if (this.deps.plugins) {
         const signals = detectIntentSignals(text)
+        const nowMs = this.doNow().getTime()
+        const cooldownMs = 10 * 60_000
+        // 清理过期的节流缓存，限制内存有界（<= 200 条）
+        for (const [k, entry] of this.recentAutoIntents.entries()) {
+          if (nowMs - entry.at > cooldownMs) this.recentAutoIntents.delete(k)
+        }
+        let learnedThisTurn = 0
         for (const sig of signals) {
+          if (learnedThisTurn >= 2) break
+          const dedupKey = `${session.id}:${sig.kind}:${sig.content.toLowerCase()}`
+          const alreadyRecent = [...this.recentAutoIntents.values()].some(
+            entry =>
+              entry.sessionId === session.id
+              && nowMs - entry.at <= cooldownMs
+              && computeTextSimilarity(entry.content, sig.content) >= MEMORY_SIMILARITY_THRESHOLD,
+          )
+          if (this.recentAutoIntents.has(dedupKey) || alreadyRecent) continue
+          if (this.recentAutoIntents.size >= 200) {
+            const oldestKey = this.recentAutoIntents.keys().next().value
+            if (oldestKey) this.recentAutoIntents.delete(oldestKey)
+          }
+          this.recentAutoIntents.set(dedupKey, { sessionId: session.id, content: sig.content, at: nowMs })
+          learnedThisTurn += 1
+
+          const allowPin = sig.pinned && (sig.tags.includes('redline') || sig.tags.includes('explicit_pin'))
           void this.deps.plugins.dispatchDirectorAction(
             'memory_save',
             {
@@ -1435,7 +1492,7 @@ export class DirectorService {
               title: sig.title,
               content: sig.content,
               tags: sig.tags,
-              pinned: sig.pinned,
+              pinned: allowPin,
               confidence: sig.confidence,
               source: 'auto_intent',
             },
@@ -1445,8 +1502,9 @@ export class DirectorService {
               this.logEvent('director.intent_learned', 'info', `已自动学习主人偏好：${sig.title}`, {
                 sessionId: session.id,
                 kind: sig.kind,
-                pinned: sig.pinned,
+                pinned: allowPin,
               })
+              this.maybeCompactMemoriesIfNeeded(false)
             }
           }).catch(() => undefined)
         }
@@ -1496,6 +1554,7 @@ export class DirectorService {
           ...(structuredContext.customDir ? { customDir: structuredContext.customDir } : {}),
           ...(structuredContext.runnerId ? { preferredRunner: structuredContext.runnerId } : {}),
           ...(structuredContext.model ? { preferredModel: structuredContext.model } : {}),
+          ...(structuredContext.permissionMode ? { permissionMode: structuredContext.permissionMode } : {}),
           ...(structuredContext.strategy ? { strategy: structuredContext.strategy } : {}),
           ...(structuredContext.requireVerify !== undefined ? { requireVerify: structuredContext.requireVerify } : {}),
         },
@@ -1535,15 +1594,17 @@ export class DirectorService {
 
     const toolsUsed: DirectorToolAudit[] = []
     const maxRetries = Math.max(0, Math.min(20, cfg.maxRetries ?? 5))
-    // 支持高推理模型等待，但对整体轮次施加上限硬顶并启用流式分片空闲看门狗（90s），杜绝无休止挂起
+    // 支持高推理模型长时间思考：单步上限最高 1 小时；若用户将 firstByteTimeoutSec 设为 0 则同步关闭流式空闲看门狗
     const stepTimeoutMs = Math.max(30_000, Math.min(3_600_000, (cfg.stepTimeoutSec ?? 1800) * 1000))
     const firstByteTimeoutMs = cfg.firstByteTimeoutSec === 0
       ? 0
       : Math.max(5_000, Math.min(3_600_000, (cfg.firstByteTimeoutSec ?? 1500) * 1000))
-    const streamIdleTimeoutMs = Math.min(90_000, firstByteTimeoutMs > 0 ? firstByteTimeoutMs : 90_000)
-    const turnTimeoutMs = Math.max(TURN_TIMEOUT_MS, stepTimeoutMs + 180_000)
+    const streamIdleTimeoutMs = firstByteTimeoutMs === 0
+      ? 0
+      : Math.min(300_000, firstByteTimeoutMs)
+    const turnTimeoutMs = Math.max(TURN_TIMEOUT_MS, stepTimeoutMs + 300_000)
     const turnStartedAt = Date.now()
-    const turnHardCapMs = Math.max(TURN_TIMEOUT_MS, stepTimeoutMs * 2 + 120_000)
+    const turnHardCapMs = Math.max(TOOL_RUN_TIMEOUT_MS + stepTimeoutMs + 300_000, stepTimeoutMs * 4 + 300_000)
     let deadline = turnStartedAt + turnTimeoutMs
     const maxSteps = Math.max(1, Math.min(50, cfg.maxToolSteps))
     const sessionKey = `director-${input.channel}-${input.userId}`
@@ -1888,7 +1949,7 @@ export class DirectorService {
             return { tc, safeArgs, runRes: { ok: true, output: blockedOutput } as ToolRunResult, ms: 0, sum, shortCircuited: true, readOnly, pKey }
           }
           const t0 = Date.now()
-          const toolTimeout = Math.max(30_000, Math.min(TOOL_RUN_TIMEOUT_MS, Math.max(30_000, deadline - Date.now())))
+          const toolTimeout = Math.max(30_000, Math.min(TOOL_RUN_TIMEOUT_MS, Math.max(30_000, turnStartedAt + turnHardCapMs - Date.now())))
           const runRes = turnAbort.signal.aborted
             ? { ok: false, output: '已按你的操作中止该工具调用。' }
             : await runToolWithAbort(
@@ -1971,6 +2032,8 @@ export class DirectorService {
             isError: !runRes.ok,
           })
         }
+        // 工具批处理完成后为下一步模型推理续期，避免长耗时 host_exec / ssh_exec 跑完后因原 deadline 耗尽被直接中止
+        deadline = Math.min(turnStartedAt + turnHardCapMs, Math.max(deadline, Date.now() + stepTimeoutMs + 60_000))
       }
 
       // 本轮因超时或模型上游故障中断时，自动排队续跑（用户无需重发），避免「派发的任务没有后续」
@@ -3331,10 +3394,10 @@ export class DirectorService {
     return { ok: true, session: updated }
   }
 
-  /** 更新会话标题、模型覆盖或默认思考等级（供 `PATCH /api/director/sessions/:id` 调用）。 */
+  /** 更新会话标题、模型覆盖、默认思考等级或默认执行权限（供 `PATCH /api/director/sessions/:id` 调用）。 */
   patchSession(
     sessionId: string,
-    patch: { title?: string; model?: string | null; thinkingLevel?: ThinkingLevel | null },
+    patch: { title?: string; model?: string | null; thinkingLevel?: ThinkingLevel | null; permissionMode?: RunnerPermissionMode | null },
   ): { ok: true; session: DirectorSession } | { ok: false; error: string; notFound?: boolean } {
     const existing = this.store.getSession(sessionId)
     if (!existing) return { ok: false, error: '未找到指定会话', notFound: true }
@@ -3347,6 +3410,12 @@ export class DirectorService {
       this.logEvent('director.session_thinking_changed', 'info', patch.thinkingLevel
         ? `会话 ${sessionId} 默认思考等级切换为 ${patch.thinkingLevel}`
         : `会话 ${sessionId} 已清除默认思考等级`, { sessionId, thinkingLevel: patch.thinkingLevel })
+    }
+    if (patch.permissionMode !== undefined) {
+      this.store.setSessionPermissionMode(sessionId, patch.permissionMode)
+      this.logEvent('director.session_permission_changed', 'info', patch.permissionMode
+        ? `会话 ${sessionId} 默认执行权限切换为 ${patch.permissionMode}`
+        : `会话 ${sessionId} 已清除默认执行权限`, { sessionId, permissionMode: patch.permissionMode })
     }
     if (patch.title !== undefined) {
       const cleanTitle = patch.title.trim()
@@ -3405,6 +3474,25 @@ export class DirectorService {
         ? { contextWindow: fallbackFound.model.contextWindow, maxTokens: fallbackFound.model.maxTokens, maxPromptKb: fallbackFound.provider.maxPromptKb ?? 0 }
         : { contextWindow: 128_000, maxTokens: 4_096, maxPromptKb: 0 }
     const ctxBudget = computeDirectorContextBudget(budgetModel, opts.director)
+    if (this.deps.plugins && !this.deps.plugins.getLastPromptStats()) {
+      try {
+        this.deps.plugins.collectDirectorPromptSectionsWithStats({
+          channel: 'web',
+          userId: 'status',
+        })
+      } catch { /* ignore */ }
+    }
+    const pluginStats = this.deps.plugins?.getLastPromptStats()
+    const memStats = getMemoryPluginStats(this.deps.plugins?.get('memory-skills'))
+    const memoryContextStats: MemoryContextStats = {
+      pinnedInjected: memStats?.pinnedInjected ?? 0,
+      recalledInjected: memStats?.recalledInjected ?? 0,
+      skillsIndexed: memStats?.skillsIndexed ?? 0,
+      skillsLoadedFull: memStats?.skillsLoadedFull ?? 0,
+      totalPluginChars: pluginStats?.totalPluginChars ?? 0,
+      budgetChars: pluginStats?.budgetChars ?? TOTAL_PLUGIN_SECTIONS_MAX_CHARS,
+      compactedCount: memStats?.compactedCount ?? 0,
+    }
     return {
       enabled: opts.director.enabled,
       model: resolved?.ref ?? formatRef(opts.models.routing.worker),
@@ -3420,7 +3508,26 @@ export class DirectorService {
       pendingFollowups: this.store.listFollowups(undefined, true).length,
       todayUsd: this.directorTodayUsd(),
       dailyUsd: opts.director.dailyUsd,
+      memoryContextStats,
     }
+  }
+
+  /** 触发一次记忆库轻量 Compaction（当活跃记忆超过阈值或服务启动时自动整理去重）。 */
+  private maybeCompactMemoriesIfNeeded(onStartup: boolean): number {
+    const memPlugin = this.deps.plugins?.get('memory-skills')
+    if (!memPlugin) return 0
+    const nowMs = this.doNow().getTime()
+    if (!onStartup && nowMs - this.lastMemoryCompactAt < 5 * 60_000) return 0
+    const stats = getMemoryPluginStats(memPlugin)
+    if (!stats || stats.activeMemories <= 120) return 0
+    this.lastMemoryCompactAt = nowMs
+    const res = compactMemoryPlugin(memPlugin, { maxActiveMemories: 120, maxPinned: 12, staleDays: 30 })
+    if (res && res.compactedCount > 0) {
+      this.logEvent('director.memory_compacted', 'info', `已自动整理长期记忆 ${res.compactedCount} 条（合并 ${res.mergedCount} / 归档 ${res.archivedCount} / 降级置顶 ${res.unpinnedCount}）`, {
+        ...res,
+      })
+    }
+    return res?.compactedCount ?? 0
   }
 
   /** 轻量调用当前 SA助手模型总结一段文本（供主动汇报桥接复用）。 */

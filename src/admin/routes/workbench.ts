@@ -13,10 +13,11 @@ import { AdminError, type AdminHost } from '../host.ts'
 import { decodeSegment, invalid, issuesOf, labelSummary, parseJsonBody, sendJson } from '../http.ts'
 import { findModel, parseRef } from '../options.ts'
 import { validateCustomDir } from '../../shared/path-guard.ts'
-import type { ThinkingLevel, WorkbenchFleetItem, WorkbenchFleetResponse } from '../../shared/api-types.ts'
+import type { RunnerPermissionMode, ThinkingLevel, WorkbenchFleetItem, WorkbenchFleetResponse } from '../../shared/api-types.ts'
 import type { AdminRouteDeps, AdminRouteRequest } from './types.ts'
 
 const ThinkingLevelSchema = z.enum(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
+const PermissionModeSchema = z.enum(['plan', 'manual', 'acceptEdits', 'auto', 'bypassPermissions', 'dontAsk'])
 
 const CompareSchema = z.object({
   prompt: z.string().trim().min(1, '请写一句需要对比执行的任务描述').max(10_000, '任务描述不能超过 10000 字'),
@@ -26,6 +27,7 @@ const CompareSchema = z.object({
   model: z.string().max(200).optional(),
   models: z.record(z.string().trim().min(1).max(40), z.string().max(200)).optional(),
   thinkingLevel: ThinkingLevelSchema.optional(),
+  permissionMode: PermissionModeSchema.optional(),
   customDir: z.string().trim().min(1, '自定义目录不能为空').max(500, '目录路径不能超过 500 字符').optional(),
 }).strict()
 
@@ -34,12 +36,14 @@ const SteerSchema = z.object({
   mode: z.enum(['steer', 'follow_up']).default('steer'),
   model: z.string().max(200).optional(),
   thinkingLevel: ThinkingLevelSchema.optional(),
+  permissionMode: PermissionModeSchema.optional(),
 }).strict()
 
 const HandoffSchema = z.object({
   toRunnerId: z.string().trim().min(1, '请指定目标执行引擎').max(40),
   model: z.string().max(200).optional(),
   thinkingLevel: ThinkingLevelSchema.optional(),
+  permissionMode: PermissionModeSchema.optional(),
   note: z.string().trim().max(4000).optional(),
   startNow: z.boolean().default(true),
   forkIfEnded: z.boolean().default(true),
@@ -117,6 +121,7 @@ export async function handleWorkbenchRoutes(deps: AdminRouteDeps, { req, res, ur
       const step = activity?.list(raw.id, 0, 1).items.at(-1)
       const runInfo = runningMap.get(raw.id)
       const thinkingLevel = meta?.thinkingLevel ?? prefs?.thinkingLevel
+      const permissionMode = meta?.permissionMode ?? prefs?.permissionMode
       const cwd = meta?.cwd ?? prefs?.cwd ?? prefs?.customDir
       const resolvedModel = meta?.model ?? prefs?.model ?? runInfo?.model ?? step?.model
 
@@ -176,6 +181,7 @@ export async function handleWorkbenchRoutes(deps: AdminRouteDeps, { req, res, ur
         ...(meta?.externalSessionId ? { externalSessionId: meta.externalSessionId } : {}),
         ...(resolvedModel ? { model: resolvedModel } : {}),
         ...(thinkingLevel ? { thinkingLevel } : {}),
+        ...(permissionMode ? { permissionMode } : {}),
         ...(cwd ? { cwd } : {}),
         ...(proj ? { projectId: proj.id, projectName: proj.name, ...(proj.mode ? { projectMode: proj.mode } : {}) } : {}),
         createdAt: raw.createdAt,
@@ -257,10 +263,10 @@ export async function handleWorkbenchRoutes(deps: AdminRouteDeps, { req, res, ur
               issues: [{ path: 'model', message: `Pi 执行器模型无效：${targetModel}` }],
             })
           }
-        } else if (runnerId === 'claude-code' || runnerId === 'codex' || runnerId === 'opencode') {
+        } else if (runnerId === 'claude-code' || runnerId === 'codex' || runnerId === 'opencode' || runnerId === 'agy') {
           const parsedRef = parseRef(targetModel)
           const isGateway = Boolean(parsedRef && findModel(deps.store.get().models, parsedRef, { enabledOnly: true }))
-          if (!isGateway && !/^[A-Za-z0-9._:/-]{1,120}$/.test(targetModel)) {
+          if (!isGateway && (!/^[A-Za-z0-9._:/() -]{1,120}$/.test(targetModel) || targetModel.includes('..'))) {
             throw new AdminError('invalid', `外部 CLI 模型标识不合法：${targetModel}`, 400, {
               issues: [{ path: 'model', message: `模型标识格式不合法：${targetModel}` }],
             })
@@ -284,6 +290,7 @@ export async function handleWorkbenchRoutes(deps: AdminRouteDeps, { req, res, ur
           runnerId,
           ...(targetModel ? { model: targetModel } : {}),
           ...(parsed.data.thinkingLevel ? { thinkingLevel: parsed.data.thinkingLevel } : {}),
+          ...(parsed.data.permissionMode && runnerId !== 'script' ? { permissionMode: parsed.data.permissionMode } : {}),
           ...(validCustomDir ? { customDir: validCustomDir } : {}),
         },
       )
@@ -314,7 +321,7 @@ export async function handleWorkbenchRoutes(deps: AdminRouteDeps, { req, res, ur
     if (!parsed.success) { invalid(res, issuesOf(parsed.error)); return true }
 
     const cleanModel = parsed.data.model?.trim() || undefined
-    if (cleanModel && !/^[A-Za-z0-9._:/-]{1,120}$/.test(cleanModel)) {
+    if (cleanModel && (!/^[A-Za-z0-9._:/() -]{1,120}$/.test(cleanModel) || cleanModel.includes('..'))) {
       invalid(res, [{ path: 'model', message: '模型标识格式不合法。' }])
       return true
     }
@@ -324,6 +331,7 @@ export async function handleWorkbenchRoutes(deps: AdminRouteDeps, { req, res, ur
       const steerOpts = {
         ...(cleanModel ? { model: cleanModel } : {}),
         ...(parsed.data.thinkingLevel ? { thinkingLevel: parsed.data.thinkingLevel } : {}),
+        ...(parsed.data.permissionMode ? { permissionMode: parsed.data.permissionMode } : {}),
       }
       const resSteer = Object.keys(steerOpts).length > 0
         ? multiRunner.steer(id, parsed.data.text, parsed.data.mode, steerOpts)
@@ -345,7 +353,7 @@ export async function handleWorkbenchRoutes(deps: AdminRouteDeps, { req, res, ur
       }
     }
 
-    host.replyTicket(id, parsed.data.text, cleanModel, parsed.data.thinkingLevel)
+    host.replyTicket(id, parsed.data.text, cleanModel, parsed.data.thinkingLevel, parsed.data.permissionMode)
     sendJson(res, 200, {
       ok: true,
       engine: multiRunner?.getRunnerMeta(id)?.runnerId ?? host.ticketPrefs?.(id)?.runnerId ?? 'pi',
@@ -364,7 +372,7 @@ export async function handleWorkbenchRoutes(deps: AdminRouteDeps, { req, res, ur
 
     const parsed = HandoffSchema.safeParse(await parseJsonBody(req))
     if (!parsed.success) { invalid(res, issuesOf(parsed.error)); return true }
-    const { toRunnerId, model, thinkingLevel, note, startNow, forkIfEnded } = parsed.data
+    const { toRunnerId, model, thinkingLevel, permissionMode, note, startNow, forkIfEnded } = parsed.data
     if (!isValidRunnerId(deps, toRunnerId)) {
       throw new AdminError('invalid', `未知的执行引擎：${toRunnerId}`, 400, {
         issues: [{ path: 'toRunnerId', message: `未注册的执行器：${toRunnerId}` }],
@@ -392,6 +400,9 @@ export async function handleWorkbenchRoutes(deps: AdminRouteDeps, { req, res, ur
       resolvedModel = undefined
     }
     const nextThinking: ThinkingLevel | undefined = thinkingLevel ?? prefs?.thinkingLevel
+    const nextPermission: RunnerPermissionMode | undefined = toRunnerId === 'script'
+      ? undefined
+      : (permissionMode ?? prefs?.permissionMode)
     const inheritedCustomDir = !ticket.project?.id ? prefs?.customDir : undefined
 
     if (ticket.status === 'ended' && forkIfEnded) {
@@ -408,6 +419,7 @@ export async function handleWorkbenchRoutes(deps: AdminRouteDeps, { req, res, ur
           runnerId: toRunnerId,
           ...(resolvedModel ? { model: resolvedModel } : {}),
           ...(nextThinking ? { thinkingLevel: nextThinking } : {}),
+          ...(nextPermission ? { permissionMode: nextPermission } : {}),
           ...(inheritedCustomDir ? { customDir: inheritedCustomDir } : {}),
         },
         id,
@@ -441,12 +453,13 @@ export async function handleWorkbenchRoutes(deps: AdminRouteDeps, { req, res, ur
     const handoffRes = multiRunner.handoff(id, toRunnerId, {
       ...(resolvedModel ? { model: resolvedModel } : {}),
       ...(nextThinking ? { thinkingLevel: nextThinking } : {}),
+      ...(nextPermission ? { permissionMode: nextPermission } : {}),
       ...(inheritedCustomDir ? { customDir: inheritedCustomDir } : {}),
       ...(note ? { note } : {}),
     })
     if (startNow) {
       const handoffMsg = note || `已将本任务从 [${fromRunnerId}] 交接给 [${toRunnerId}]，请基于当前工作区已有文件继续完成并验收。`
-      host.replyTicket(id, handoffMsg, resolvedModel, nextThinking)
+      host.replyTicket(id, handoffMsg, resolvedModel, nextThinking, nextPermission)
     }
     events.add({
       kind: 'workbench.handoff',

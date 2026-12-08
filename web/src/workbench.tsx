@@ -10,17 +10,22 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import { API, del, get, post } from './api'
+import { FileInspector, type FileJumpTarget } from './components/FileInspector'
 import { ago, money, usePoll } from './hooks'
 import { Icon } from './icons'
 import { TicketDiffReviewPanel } from './ticket-review'
 import { Empty, Markdown, Sheet, bytes, confirmAction, copyText, hasOpenSheet, promptAction, toast, useAction, useMediaQuery } from './ui'
 import { clock, secondsSince, useLive, useTick } from './useLive'
 import { useSteps, type LiveToolOutput, type Step } from './useSteps'
+import './workbench-files.css'
 import type {
   ConsoleModelOption,
   HostDirsResponse,
   RunnerDescriptor,
+  RunnerPermissionMode,
   ThinkingLevel,
+  TicketDiffResponse,
+  TicketFileScope,
   WorkbenchFleetItem,
   WorkbenchFleetResponse,
 } from '../../src/shared/api-types.ts'
@@ -28,6 +33,7 @@ import type {
 const ENGINE_META: Record<string, { label: string; short: string; color: string; hint: string }> = {
   'claude-code': { label: 'Claude Code', short: 'Claude', color: '#E08B5B', hint: '复杂架构、多文件开发与深度推理' },
   codex: { label: 'Codex', short: 'Codex', color: '#34C782', hint: '快速定点修复、单测补全与代码审查' },
+  agy: { label: 'Antigravity (AGY)', short: 'AGY', color: '#38BDF8', hint: 'Google Antigravity 代理引擎，支持深度规划与全权限执行' },
   pi: { label: 'Pi 容器', short: 'Pi', color: '#6B9EFF', hint: '隔离容器沙箱，完整 MCP 与工具链' },
   opencode: { label: 'OpenCode', short: 'OpenCode', color: '#A78BFA', hint: '开源多模型 CLI 编程助手' },
   script: { label: '0 Token 脚本', short: '脚本', color: '#9B968D', hint: '零模型费用的确定性校验脚本' },
@@ -38,28 +44,45 @@ type ToolCategory = 'term' | 'read' | 'edit' | 'search' | 'web' | 'agent' | 'dif
 const TOOL_SPEC: Record<string, { label: string; cat: ToolCategory }> = {
   bash: { label: '执行命令', cat: 'term' },
   Bash: { label: '执行命令', cat: 'term' },
+  run_command: { label: '执行命令', cat: 'term' },
   read: { label: '读取文件', cat: 'read' },
   Read: { label: '读取文件', cat: 'read' },
+  read_file: { label: '读取文件', cat: 'read' },
+  view_file: { label: '读取文件', cat: 'read' },
   write: { label: '写入文件', cat: 'edit' },
   Write: { label: '写入文件', cat: 'edit' },
+  write_file: { label: '写入文件', cat: 'edit' },
+  write_to_file: { label: '写入文件', cat: 'edit' },
   edit: { label: '修改文件', cat: 'edit' },
   Edit: { label: '修改文件', cat: 'edit' },
+  edit_file: { label: '修改文件', cat: 'edit' },
+  replace_file_content: { label: '修改文件', cat: 'edit' },
+  multi_replace_file_content: { label: '批量修改', cat: 'edit' },
+  sed_file: { label: '修改文件', cat: 'edit' },
+  notebook_edit: { label: '修改笔记本', cat: 'edit' },
   MultiEdit: { label: '批量修改', cat: 'edit' },
   file_change: { label: '文件变更', cat: 'diff' },
   Grep: { label: '内容检索', cat: 'search' },
   grep: { label: '内容检索', cat: 'search' },
+  grep_search: { label: '内容检索', cat: 'search' },
   Glob: { label: '文件查找', cat: 'search' },
   glob: { label: '文件查找', cat: 'search' },
   find: { label: '文件查找', cat: 'search' },
+  find_by_name: { label: '文件查找', cat: 'search' },
   ls: { label: '目录浏览', cat: 'search' },
+  list_dir: { label: '目录浏览', cat: 'search' },
   subagent: { label: '协作子代理', cat: 'agent' },
   Agent: { label: '协作子代理', cat: 'agent' },
   Task: { label: '协作子代理', cat: 'agent' },
+  invoke_subagent: { label: '协作子代理', cat: 'agent' },
   web_search: { label: '联网检索', cat: 'web' },
   WebSearch: { label: '联网检索', cat: 'web' },
+  search_web: { label: '联网检索', cat: 'web' },
   web_fetch: { label: '网页读取', cat: 'web' },
   WebFetch: { label: '网页读取', cat: 'web' },
+  read_url_content: { label: '网页读取', cat: 'web' },
   mcp: { label: '外部工具', cat: 'mcp' },
+  call_mcp_tool: { label: '外部工具', cat: 'mcp' },
 }
 
 const CAT_BADGE_NAME: Record<ToolCategory, string> = {
@@ -158,9 +181,31 @@ const THINKING_LABEL: Record<string, string> = Object.fromEntries(THINKING_LEVEL
 
 const FALLBACK_THINKING_BY_RUNNER: Record<string, ThinkingLevel[]> = {
   pi: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
-  'claude-code': ['off', 'low', 'medium', 'high', 'max'],
+  'claude-code': ['off', 'low', 'medium', 'high', 'xhigh', 'max'],
   codex: ['minimal', 'low', 'medium', 'high', 'xhigh'],
   opencode: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+  agy: ['off', 'low', 'medium', 'high', 'xhigh', 'max'],
+  script: [],
+}
+
+const PERMISSION_MODES: Array<{ id: RunnerPermissionMode; label: string; short: string; desc: string }> = [
+  { id: 'plan', label: '仅规划只读', short: '只读', desc: '只阅读分析与输出方案，不直接改文件或执行写命令' },
+  { id: 'manual', label: '谨慎受限', short: '受限', desc: '受限工作区沙箱，降低潜在副作用' },
+  { id: 'acceptEdits', label: '自动编辑', short: '自动改', desc: '自动读写工作区文件，平衡效率与安全' },
+  { id: 'auto', label: '智能全自动', short: '全自动', desc: '自动执行常规修改、命令与测试' },
+  { id: 'dontAsk', label: '免确认', short: '免确认', desc: '非交互静默执行已授权动作' },
+  { id: 'bypassPermissions', label: '完全权限', short: '完全权限', desc: '最高权限：跳过全部审批与沙箱限制，允许完全执行所有操作' },
+]
+
+const PERMISSION_LABEL: Record<string, string> = Object.fromEntries(PERMISSION_MODES.map(x => [x.id, x.label]))
+const PERMISSION_SHORT: Record<string, string> = Object.fromEntries(PERMISSION_MODES.map(x => [x.id, x.short]))
+
+const FALLBACK_PERMISSION_MODES_BY_RUNNER: Record<string, RunnerPermissionMode[]> = {
+  pi: ['plan', 'manual', 'acceptEdits', 'auto', 'bypassPermissions'],
+  'claude-code': ['plan', 'manual', 'acceptEdits', 'auto', 'dontAsk', 'bypassPermissions'],
+  codex: ['plan', 'manual', 'acceptEdits', 'auto', 'bypassPermissions'],
+  opencode: ['plan', 'manual', 'acceptEdits', 'auto', 'bypassPermissions'],
+  agy: ['plan', 'manual', 'acceptEdits', 'auto', 'bypassPermissions'],
   script: [],
 }
 
@@ -170,6 +215,7 @@ interface WorkbenchPrefs {
   runnerId: string
   modelByRunner: Record<string, string>
   thinkingLevel: ThinkingLevel | ''
+  permissionMode: RunnerPermissionMode | ''
   wsMode: WorkspaceChoiceMode
   projectId: string
   projectMode: 'worktree' | 'copy' | 'direct'
@@ -185,6 +231,7 @@ function loadWorkbenchPrefs(): WorkbenchPrefs {
     runnerId: 'claude-code',
     modelByRunner: {},
     thinkingLevel: '',
+    permissionMode: '',
     wsMode: 'blank',
     projectId: '',
     projectMode: 'worktree',
@@ -199,10 +246,12 @@ function loadWorkbenchPrefs(): WorkbenchPrefs {
     const projectMode = parsed.projectMode === 'copy' || parsed.projectMode === 'direct' ? parsed.projectMode : 'worktree'
     const steerMode = parsed.steerMode === 'follow_up' ? 'follow_up' : 'steer'
     const thinkingValid = THINKING_LEVELS.some(x => x.id === parsed.thinkingLevel) ? (parsed.thinkingLevel as ThinkingLevel) : ''
+    const permValid = PERMISSION_MODES.some(x => x.id === parsed.permissionMode) ? (parsed.permissionMode as RunnerPermissionMode) : ''
     return {
       runnerId: typeof parsed.runnerId === 'string' && parsed.runnerId ? parsed.runnerId : def.runnerId,
       modelByRunner: parsed.modelByRunner && typeof parsed.modelByRunner === 'object' ? parsed.modelByRunner : {},
       thinkingLevel: thinkingValid,
+      permissionMode: permValid,
       wsMode,
       projectId: typeof parsed.projectId === 'string' ? parsed.projectId : '',
       projectMode,
@@ -922,6 +971,74 @@ function ThinkingLevelControl({
   )
 }
 
+function getSupportedPermissionModes(
+  runnerId: string,
+  runners: RunnerDescriptor[],
+): RunnerPermissionMode[] {
+  if (runnerId === 'script') return []
+  const runner = runners.find(r => r.id === runnerId)
+  if (runner?.supportedPermissionModes?.length) return runner.supportedPermissionModes
+  return FALLBACK_PERMISSION_MODES_BY_RUNNER[runnerId] ?? ['plan', 'manual', 'acceptEdits', 'auto', 'bypassPermissions']
+}
+
+function PermissionModeControl({
+  modes,
+  value,
+  onChange,
+  compact = false,
+}: {
+  modes: RunnerPermissionMode[]
+  value: RunnerPermissionMode | ''
+  onChange: (next: RunnerPermissionMode | '') => void
+  compact?: boolean
+}) {
+  if (modes.length === 0) return null
+  if (compact) {
+    return (
+      <select
+        className={`wb-permselect${value === 'bypassPermissions' ? ' is-bypass' : ''}`}
+        aria-label="执行权限"
+        title="控制 AI 工具的文件写入、命令执行与审批沙箱权限（最高为完全权限）"
+        value={value}
+        onChange={e => onChange((e.target.value || '') as RunnerPermissionMode | '')}
+      >
+        <option value="">权限：默认</option>
+        {PERMISSION_MODES.filter(item => modes.includes(item.id)).map(item => (
+          <option key={item.id} value={item.id}>
+            权限：{item.label}{item.id === 'bypassPermissions' ? '（最高）' : ''}
+          </option>
+        ))}
+      </select>
+    )
+  }
+  return (
+    <div className="wb-permseg" role="group" aria-label="AI 执行权限">
+      <span className="wb-permseg__label">权限</span>
+      <button
+        type="button"
+        className="wb-permbtn"
+        aria-pressed={value === ''}
+        title="跟随「设置 → 执行环境」中的默认 AI 执行权限"
+        onClick={() => onChange('')}
+      >
+        默认
+      </button>
+      {PERMISSION_MODES.filter(item => modes.includes(item.id)).map(item => (
+        <button
+          key={item.id}
+          type="button"
+          className={`wb-permbtn${item.id === 'bypassPermissions' ? ' is-bypass' : ''}`}
+          aria-pressed={value === item.id}
+          title={item.desc}
+          onClick={() => onChange(item.id)}
+        >
+          {item.id === 'bypassPermissions' ? '⚡ 完全权限' : item.short}
+        </button>
+      ))}
+    </div>
+  )
+}
+
 function HostDirBrowserModal({
   initialPath,
   onClose,
@@ -1072,8 +1189,9 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
   const [inspectorOpen, setInspectorOpen] = useState<boolean>(() => {
     try { return localStorage.getItem('sa_wb_inspector') === '1' } catch { return false }
   })
-  const [inspectorTab, setInspectorTab] = useState<'terminal' | 'diff' | 'preview'>('terminal')
-  const [mobilePane, setMobilePane] = useState<'stream' | 'terminal' | 'diff' | 'preview'>('stream')
+  const [inspectorTab, setInspectorTab] = useState<'terminal' | 'diff' | 'files' | 'preview'>('terminal')
+  const [mobilePane, setMobilePane] = useState<'stream' | 'terminal' | 'diff' | 'files' | 'preview'>('stream')
+  const [fileJumpTarget, setFileJumpTarget] = useState<FileJumpTarget | null>(null)
   const [fleetSheetOpen, setFleetSheetOpen] = useState(false)
   const [sessionSheetOpen, setSessionSheetOpen] = useState(false)
   const [deliverablesSheetOpen, setDeliverablesSheetOpen] = useState(false)
@@ -1099,6 +1217,7 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
     setModelByRunner(prev => ({ ...prev, [newRunnerId]: m }))
   }, [newRunnerId])
   const [newThinkingLevel, setNewThinkingLevel] = useState<ThinkingLevel | ''>(initialPrefs.thinkingLevel)
+  const [newPermissionMode, setNewPermissionMode] = useState<RunnerPermissionMode | ''>(initialPrefs.permissionMode)
   const [steerMode, setSteerMode] = useState<'steer' | 'follow_up'>(initialPrefs.steerMode)
   const [newPrompt, setNewPrompt] = useState('')
   const [newAttachments, setNewAttachments] = useState<WorkbenchAttachmentDraft[]>([])
@@ -1119,13 +1238,14 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
       runnerId: newRunnerId,
       modelByRunner,
       thinkingLevel: newThinkingLevel,
+      permissionMode: newPermissionMode,
       wsMode: newWsMode,
       projectId: newProjectId,
       projectMode: newProjectMode,
       customDir: newCustomDir,
       steerMode,
     })
-  }, [newRunnerId, modelByRunner, newThinkingLevel, newWsMode, newProjectId, newProjectMode, newCustomDir, steerMode])
+  }, [newRunnerId, modelByRunner, newThinkingLevel, newPermissionMode, newWsMode, newProjectId, newProjectMode, newCustomDir, steerMode])
 
   // Sync URL prop -> selection
   useEffect(() => {
@@ -1166,7 +1286,8 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
 
   const activeId = useMemo(() => {
     if (composingNew) return ''
-    if (selectedId && allItems.some(i => i.ticketId === selectedId)) return selectedId
+    // 优先锁定用户已显式选中或新建返回的 selectedId，避免新工单尚未进入 fleetPoll 列表前退回旧工单导致串会话
+    if (selectedId) return selectedId
     if (ticketId) return ticketId
     const firstRun = filteredItems.find(i => i.status === 'open' && !i.needsPerson)
     if (firstRun) return firstRun.ticketId
@@ -1199,14 +1320,19 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
     setTimeout(() => newTextareaRef.current?.focus(), 40)
   }, [])
 
-  const openInspectorTab = (tab: 'terminal' | 'diff' | 'preview') => {
+  const openInspectorTab = useCallback((tab: 'terminal' | 'diff' | 'files' | 'preview') => {
     if (isMobile) {
       setMobilePane(tab)
       return
     }
     setInspectorTab(tab)
     setInspectorOpen(true)
-  }
+  }, [isMobile])
+
+  const openFileInInspector = useCallback((relPath: string, scope?: TicketFileScope) => {
+    setFileJumpTarget({ path: relPath, ...(scope ? { scope } : {}), nonce: Date.now() })
+    openInspectorTab('files')
+  }, [openInspectorTab])
 
   // Active ticket live streams + details
   const { steps, live: stepLive, streamingThought, streamingText, liveToolOutput, liveUsage } = useSteps(activeId)
@@ -1226,7 +1352,10 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
     [optimisticMsgs, activeId],
   )
 
-  const detail = ticketPoll.d
+  // 兜底校验证券详情归属当前 activeId，防止切会话瞬间残留前一工单数据
+  const detail = ticketPoll.d && (!activeId || !ticketPoll.d.id || ticketPoll.d.id === activeId)
+    ? ticketPoll.d
+    : undefined
   const conversationBlocks = useMemo(
     () => buildConversationBlocks({
       steps,
@@ -1274,28 +1403,35 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
   const activeRunnerId = activeItem?.runnerId ?? detail?.runnerId ?? 'pi'
   const backendActiveModel = activeItem?.model || detail?.model?.ref || liveUsage?.model || ''
   const backendActiveThinking = (activeItem?.thinkingLevel || detail?.thinkingLevel || '') as ThinkingLevel | ''
+  const backendActivePermission = (activeItem?.permissionMode || detail?.permissionMode || '') as RunnerPermissionMode | ''
 
   const [sessionModel, setSessionModel] = useState('')
   const [sessionThinking, setSessionThinking] = useState<ThinkingLevel | ''>('')
-  const dirtyConfigRef = useRef<{ ticketId: string; modelDirty: boolean; thinkingDirty: boolean }>({
+  const [sessionPermission, setSessionPermission] = useState<RunnerPermissionMode | ''>('')
+  const dirtyConfigRef = useRef<{ ticketId: string; modelDirty: boolean; thinkingDirty: boolean; permissionDirty: boolean }>({
     ticketId: '',
     modelDirty: false,
     thinkingDirty: false,
+    permissionDirty: false,
   })
 
   useEffect(() => {
     setSessionSheetOpen(false)
     setDeliverablesSheetOpen(false)
     if (dirtyConfigRef.current.ticketId !== activeId) {
-      dirtyConfigRef.current = { ticketId: activeId, modelDirty: false, thinkingDirty: false }
+      dirtyConfigRef.current = { ticketId: activeId, modelDirty: false, thinkingDirty: false, permissionDirty: false }
       setSessionModel(backendActiveModel)
       setSessionThinking(backendActiveThinking)
+      setSessionPermission(backendActivePermission)
       setSteerAttachments([])
+      setFileJumpTarget(null)
+      setAutoScroll(true)
       return
     }
     if (!dirtyConfigRef.current.modelDirty) setSessionModel(backendActiveModel)
     if (!dirtyConfigRef.current.thinkingDirty) setSessionThinking(backendActiveThinking)
-  }, [activeId, backendActiveModel, backendActiveThinking])
+    if (!dirtyConfigRef.current.permissionDirty) setSessionPermission(backendActivePermission)
+  }, [activeId, backendActiveModel, backendActiveThinking, backendActivePermission])
 
   const addDraftFiles = useCallback(async (
     files: FileList | File[],
@@ -1324,6 +1460,21 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
     }
   }, [])
 
+  const insertFileRefToComposer = useCallback((refText: string) => {
+    setSteerText(prev => {
+      const clean = refText.trim()
+      if (!clean) return prev
+      const needSpace = prev.length > 0 && !/\s$/.test(prev)
+      return `${prev}${needSpace ? ' ' : ''}${clean} `
+    })
+    if (isMobile) setMobilePane('stream')
+    toast('已将文件引用插入输入框')
+    setTimeout(() => {
+      syncTextareaHeight(steerTextareaRef.current)
+      steerTextareaRef.current?.focus()
+    }, 20)
+  }, [isMobile])
+
   const sendSteer = () => {
     const finalPayload = appendAttachmentsToText(steerText, steerAttachments)
     if (!activeId || !finalPayload || busy) return
@@ -1339,6 +1490,7 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
 
     const nextModel = sessionModel.trim()
     const nextThinking = sessionThinking
+    const nextPermission = sessionPermission
 
     void run(async () => {
       try {
@@ -1347,8 +1499,9 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
           mode: steerMode,
           ...(nextModel ? { model: nextModel } : {}),
           ...(nextThinking ? { thinkingLevel: nextThinking } : {}),
+          ...(nextPermission ? { permissionMode: nextPermission } : {}),
         })
-        dirtyConfigRef.current = { ticketId: activeId, modelDirty: false, thinkingDirty: false }
+        dirtyConfigRef.current = { ticketId: activeId, modelDirty: false, thinkingDirty: false, permissionDirty: false }
         fleetPoll.reload()
         ticketPoll.reload()
       } catch (err) {
@@ -1374,6 +1527,7 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
         text: finalPayload,
         ...(cleanModel ? { model: cleanModel } : {}),
         ...(newThinkingLevel ? { thinkingLevel: newThinkingLevel } : {}),
+        ...(newPermissionMode && newRunnerId !== 'script' ? { permissionMode: newPermissionMode } : {}),
         ...(newWsMode === 'project' && newProjectId ? { projectId: newProjectId, projectMode: newProjectMode } : {}),
         ...(newWsMode === 'custom' && newCustomDir.trim() ? { customDir: newCustomDir.trim() } : {}),
         ...(newRunnerId && newRunnerId !== 'pi' ? { runnerId: newRunnerId } : {}),
@@ -1478,11 +1632,69 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
   }
 
   // Preview + Design Mode feedback state
-  const previews: Array<{ port: number; title: string; url: string; active: boolean }> = detail?.previews ?? []
+  const previews: Array<{
+    port: number
+    title: string
+    url: string
+    active: boolean
+    kind?: 'port' | 'static'
+    entryFile?: string
+  }> = detail?.previews ?? []
   const [previewIdx, setPreviewIdx] = useState(0)
+  const [previewFrameNonce, setPreviewFrameNonce] = useState(0)
+  const [scanningPreview, setScanningPreview] = useState(false)
   const currentPreview = previews[previewIdx] ?? previews[0]
   const [designSelector, setDesignSelector] = useState('')
   const [designFeedback, setDesignFeedback] = useState('')
+
+  useEffect(() => {
+    setPreviewIdx(0)
+  }, [activeId])
+
+  const prevPreviewRef = useRef<{ ticketId: string; count: number }>({ ticketId: '', count: 0 })
+  useEffect(() => {
+    if (!activeId) {
+      prevPreviewRef.current = { ticketId: '', count: 0 }
+      return
+    }
+    if (detail?.id !== activeId) return
+    const count = previews.length
+    const prev = prevPreviewRef.current
+    if (prev.ticketId !== activeId) {
+      prevPreviewRef.current = { ticketId: activeId, count }
+      return
+    }
+    if (prev.count === 0 && count > 0) {
+      if (typeof window !== 'undefined' && window.innerWidth >= 1024) {
+        setInspectorTab('preview')
+        setInspectorOpen(true)
+      }
+    }
+    prevPreviewRef.current = { ticketId: activeId, count }
+  }, [activeId, detail?.id, previews.length])
+
+  const scanTicketPreview = async () => {
+    if (!activeId || scanningPreview) return
+    setScanningPreview(true)
+    try {
+      const res = await post<{ ok: boolean; registered: boolean; previews?: typeof previews }>(
+        `api/tickets/${encodeURIComponent(activeId)}/preview/scan`,
+        {},
+      )
+      ticketPoll.reload()
+      fleetPoll.reload()
+      if ((res?.previews?.length ?? 0) > 0) {
+        setPreviewFrameNonce(n => n + 1)
+        toast(res.registered ? '已扫描并开启网页预览' : '已刷新当前网页预览')
+      } else {
+        toast('暂未发现新的静态网页或正在监听的预览端口')
+      }
+    } catch (e: any) {
+      toast(e?.message || '扫描网页预览失败')
+    } finally {
+      setScanningPreview(false)
+    }
+  }
 
   const sendDesignFeedback = () => {
     if (!activeId || !designSelector.trim() || !designFeedback.trim()) return
@@ -1551,6 +1763,14 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
     () => getSupportedThinkingLevels(activeRunnerId, availableRunners, sessionModel, gatewayModels),
     [activeRunnerId, availableRunners, sessionModel, gatewayModels],
   )
+  const newSupportedPermissions = useMemo(
+    () => getSupportedPermissionModes(newRunnerId, availableRunners),
+    [newRunnerId, availableRunners],
+  )
+  const activeSupportedPermissions = useMemo(
+    () => getSupportedPermissionModes(activeRunnerId, availableRunners),
+    [activeRunnerId, availableRunners],
+  )
 
   useEffect(() => {
     if (newThinkingLevel && newSupportedThinking.length > 0 && !newSupportedThinking.includes(newThinkingLevel)) {
@@ -1560,12 +1780,21 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
     }
   }, [newThinkingLevel, newSupportedThinking])
 
+  useEffect(() => {
+    if (newPermissionMode && newSupportedPermissions.length > 0 && !newSupportedPermissions.includes(newPermissionMode)) {
+      setNewPermissionMode('')
+    } else if (newPermissionMode && newSupportedPermissions.length === 0) {
+      setNewPermissionMode('')
+    }
+  }, [newPermissionMode, newSupportedPermissions])
+
   const mergedTerminalText = useMemo(() => {
-    const base = termPoll.d?.text ?? ''
+    const ownedTerm = !termPoll.d?.ticketId || termPoll.d.ticketId === activeId ? termPoll.d : undefined
+    const base = ownedTerm?.text ?? ''
     if (!isActiveRunning || !liveToolOutput?.text) return base
     if (base.endsWith(liveToolOutput.text)) return base
     return `${base}${base && !base.endsWith('\n') ? '\n' : ''}${liveToolOutput.text}`
-  }, [termPoll.d?.text, isActiveRunning, liveToolOutput?.text])
+  }, [termPoll.d, activeId, isActiveRunning, liveToolOutput?.text])
 
   const FleetList = (
     <div className="wb-fleet__list">
@@ -1634,7 +1863,7 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
   )
 
   const filterEngineIds = useMemo(() => {
-    const ids = ['all', 'claude-code', 'codex', 'pi', 'opencode', 'script']
+    const ids = ['all', 'claude-code', 'codex', 'agy', 'pi', 'opencode', 'script']
     const known = new Set(ids)
     for (const r of availableRunners) {
       if (r.id && !known.has(r.id)) { ids.push(r.id); known.add(r.id) }
@@ -1697,7 +1926,7 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
           </div>
           <h1>今天让哪个 AI 引擎协同开工？</h1>
           <p className="meta">
-            支持自由切换模型、思考深度与项目/自定义宿主机目录；实时呈现 ORCA 思考轨、工具输出、Diff 与终端。
+            支持自由切换模型、思考深度、AI 执行权限（最高完全权限）与项目/自定义宿主机目录；实时呈现 ORCA 思考轨、工具输出、Diff 与终端。
           </p>
         </div>
 
@@ -1795,6 +2024,12 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
                 levels={newSupportedThinking}
                 value={newThinkingLevel}
                 onChange={setNewThinkingLevel}
+              />
+
+              <PermissionModeControl
+                modes={newSupportedPermissions}
+                value={newPermissionMode}
+                onChange={setNewPermissionMode}
               />
             </div>
 
@@ -1905,7 +2140,11 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
 
   const configDirty = Boolean(
     activeId
-    && ((sessionModel !== backendActiveModel && sessionModel !== '') || (sessionThinking !== backendActiveThinking && sessionThinking !== '')),
+    && (
+      (sessionModel !== backendActiveModel && sessionModel !== '')
+      || (sessionThinking !== backendActiveThinking && sessionThinking !== '')
+      || (sessionPermission !== backendActivePermission && sessionPermission !== '')
+    ),
   )
 
   const StreamPane = composingNew || !activeId ? NewConversationCanvas : (
@@ -2007,7 +2246,7 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
                   : (activeItem?.outcome === 'completed' ? '已完成' : activeItem?.stageLabel || '已结束')}
             </span>
             {(activeItem?.projectName || detail?.project?.name) && (
-              <button type="button" className="wb-chip" onClick={() => openInspectorTab('diff')}>
+              <button type="button" className="wb-chip" onClick={() => openInspectorTab('files')} title="在检查器「文件」板块浏览目录">
                 📁 {activeItem?.projectName || detail?.project?.name}{activeItem?.projectMode ? ` · ${activeItem.projectMode}` : ''}
               </button>
             )}
@@ -2053,6 +2292,15 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
                   onChange={v => {
                     dirtyConfigRef.current = { ...dirtyConfigRef.current, ticketId: activeId, thinkingDirty: true }
                     setSessionThinking(v)
+                  }}
+                />
+                <PermissionModeControl
+                  compact
+                  modes={activeSupportedPermissions}
+                  value={sessionPermission}
+                  onChange={v => {
+                    dirtyConfigRef.current = { ...dirtyConfigRef.current, ticketId: activeId, permissionDirty: true }
+                    setSessionPermission(v)
                   }}
                 />
                 {configDirty && (
@@ -2175,6 +2423,18 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
           </button>
         )}
       </div>
+
+      {/* 手机端网页预览就绪快捷直达栏 */}
+      {isMobile && previews.length > 0 && mobilePane === 'stream' && (
+        <button
+          type="button"
+          className="wb-mpreview"
+          onClick={() => setMobilePane('preview')}
+        >
+          <span>🌐 网页预览已就绪：{currentPreview?.title || '点击查看'}</span>
+          <b>查看预览 →</b>
+        </button>
+      )}
 
       {/* Claude 桌面版底部悬浮输入舱 */}
       <footer className="wb-dock">
@@ -2309,10 +2569,10 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
                         type="button"
                         className={`wb-cfgpill${configDirty ? ' is-dirty' : ''}`}
                         onClick={() => setSessionSheetOpen(true)}
-                        title="切换执行引擎、模型与思考等级"
+                        title="切换执行引擎、模型、思考等级与执行权限"
                       >
                         <span className="wb-cfgpill__txt">
-                          {curRunner.short} · {sessionModel || '默认模型'} · {sessionThinking ? (THINKING_LABEL[sessionThinking] || sessionThinking) : '默认思考'}
+                          {curRunner.short} · {sessionModel || '默认模型'} · {sessionThinking ? (THINKING_LABEL[sessionThinking] || sessionThinking) : '默认思考'}{sessionPermission ? ` · ${PERMISSION_SHORT[sessionPermission] || sessionPermission}` : ''}
                         </span>
                         <Icon name="chevronDown" size={12} />
                       </button>
@@ -2335,6 +2595,9 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
                     </button>
                     <button type="button" className="wb-chip" onClick={() => openInspectorTab('terminal')}>
                       终端日志
+                    </button>
+                    <button type="button" className="wb-chip" onClick={() => openInspectorTab('files')}>
+                      项目文件
                     </button>
                   </>
                 )}
@@ -2368,7 +2631,7 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
     </section>
   )
 
-  const renderInspectorContent = (tab: 'terminal' | 'diff' | 'preview') => {
+  const renderInspectorContent = (tab: 'terminal' | 'diff' | 'files' | 'preview') => {
     if (!activeId) return <Empty>尚未选定对话。</Empty>
     if (tab === 'terminal') {
       return (
@@ -2390,27 +2653,70 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
     if (tab === 'diff') {
       return (
         <div className="wb-diffwrap">
+          <DiffFilesQuickJump ticketId={activeId} onOpenFile={path => openFileInInspector(path, 'project')} />
           <TicketDiffReviewPanel ticketId={activeId} onChanged={() => { ticketPoll.reload(); fleetPoll.reload() }} />
         </div>
+      )
+    }
+    if (tab === 'files') {
+      return (
+        <FileInspector
+          ticketId={activeId}
+          jumpTarget={fileJumpTarget}
+          onInsertReference={insertFileRefToComposer}
+          activityHint={steps.length}
+        />
       )
     }
     return (
       <div className="wb-previewwrap">
         {previews.length === 0 ? (
-          <Empty>该工单暂未发布可预览的 Web 端口（当任务启动前端预览服务时会自动出现在这里）。</Empty>
+          <div className="wb-previewempty">
+            <Empty>该工单暂未发布可预览的网页（生成网页后通常会自动出现；也可点击下方按钮立即扫描）。</Empty>
+            <button
+              type="button"
+              className="primary small"
+              disabled={busy || scanningPreview}
+              onClick={() => void scanTicketPreview()}
+            >
+              {scanningPreview ? '正在扫描…' : '扫描生成网页并开启预览'}
+            </button>
+          </div>
         ) : (
           <>
             <div className="wb-previewbar">
               <select value={previewIdx} onChange={e => setPreviewIdx(Number(e.target.value))}>
                 {previews.map((p, idx) => (
-                  <option key={p.port} value={idx}>{p.title || `端口 ${p.port}`} {p.active ? '(在线)' : '(静态留存)'}</option>
+                  <option key={`${p.port}:${p.url}`} value={idx}>
+                    {p.title || (p.port > 0 ? `端口 ${p.port}` : '静态网页')}{' '}
+                    {(p.kind === 'static' || p.port <= 0) ? '(静态预览)' : p.active ? '(在线服务)' : '(静态留存)'}
+                  </option>
                 ))}
               </select>
+              <button
+                type="button"
+                className="btn small"
+                disabled={scanningPreview}
+                title="重新加载预览画面"
+                onClick={() => setPreviewFrameNonce(n => n + 1)}
+              >
+                刷新
+              </button>
+              <button
+                type="button"
+                className="btn small"
+                disabled={busy || scanningPreview}
+                title="重新扫描工作目录中新生成的网页或服务端口"
+                onClick={() => void scanTicketPreview()}
+              >
+                {scanningPreview ? '扫描中' : '扫描'}
+              </button>
               {currentPreview?.url && (
-                <a className="btn small" href={currentPreview.url} target="_blank" rel="noopener">新窗口打开</a>
+                <a className="btn small" href={currentPreview.url} target="_blank" rel="noopener">新窗口</a>
               )}
             </div>
             <iframe
+              key={`${activeId}:${currentPreview?.url ?? ''}:${previewFrameNonce}`}
               className="wb-iframe"
               title={currentPreview?.title || '受控应用预览'}
               src={currentPreview?.url}
@@ -2473,12 +2779,13 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
             </div>
           </div>
           {!composingNew && activeId && (
-            <div className="wb-mtabs" role="tablist" aria-label="移动视图切换">
+            <div className="wb-mtabs is-5tabs" role="tablist" aria-label="移动视图切换">
               {([
                 ['stream', '对话流'],
                 ['terminal', '终端'],
                 ['diff', 'Diff'],
-                ['preview', '预览'],
+                ['files', '文件'],
+                ['preview', previews.length > 0 ? `预览 (${previews.length})` : '预览'],
               ] as const).map(([k, label]) => (
                 <button
                   key={k}
@@ -2548,11 +2855,12 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
           {inspectorOpen && !composingNew && activeId && (
             <aside className="wb-inspector" aria-label="ORCA 检查器">
               <div className="wb-inspector__head">
-                <div className="wb-inspector__tabs" role="tablist">
+                <div className="wb-inspector__tabs is-4tabs" role="tablist">
                   {([
                     ['terminal', '终端'],
                     ['diff', 'Diff'],
-                    ['preview', '预览'],
+                    ['files', '文件'],
+                    ['preview', previews.length > 0 ? `预览 (${previews.length})` : '预览'],
                   ] as const).map(([k, label]) => (
                     <button
                       key={k}
@@ -2638,7 +2946,7 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
 
             {activeRunnerId !== 'script' && (
               <div className="wb-msheet__sec">
-                <div className="wb-group__label">执行模型与思考深度</div>
+                <div className="wb-group__label">执行模型、思考深度与执行权限</div>
                 <ModelSelector
                   ariaLabel="切换当前会话模型"
                   runnerId={activeRunnerId}
@@ -2659,6 +2967,14 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
                     setSessionThinking(v)
                   }}
                 />
+                <PermissionModeControl
+                  modes={activeSupportedPermissions}
+                  value={sessionPermission}
+                  onChange={v => {
+                    dirtyConfigRef.current = { ...dirtyConfigRef.current, ticketId: activeId, permissionDirty: true }
+                    setSessionPermission(v)
+                  }}
+                />
                 {configDirty && (
                   <span className="wb-chip" data-tone="need">
                     已修改，发送下一条消息时立即切换生效
@@ -2672,6 +2988,16 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
               <dl className="wb-msheet__kv">
                 <dt>引擎</dt>
                 <dd>{curRunner.label}</dd>
+                {backendActivePermission && (
+                  <>
+                    <dt>执行权限</dt>
+                    <dd>
+                      <span className={`wb-chip${backendActivePermission === 'bypassPermissions' ? ' is-bypass' : ''}`}>
+                        {PERMISSION_LABEL[backendActivePermission] || backendActivePermission}
+                      </span>
+                    </dd>
+                  </>
+                )}
                 {(activeItem?.projectName || detail?.project?.name) && (
                   <>
                     <dt>关联项目</dt>
@@ -2777,6 +3103,7 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
           currentRunner={activeRunnerId}
           currentModel={sessionModel}
           currentThinking={sessionThinking}
+          currentPermissionMode={sessionPermission}
           runners={availableRunners}
           gatewayModels={gatewayModels}
           defaultGatewayModel={modelsPoll.d?.default}
@@ -2788,6 +3115,46 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
           }}
         />
       )}
+    </div>
+  )
+}
+
+function DiffFilesQuickJump({
+  ticketId,
+  onOpenFile,
+}: {
+  ticketId: string
+  onOpenFile: (relPath: string) => void
+}) {
+  const { d } = usePoll<TicketDiffResponse>(`api/tickets/${encodeURIComponent(ticketId)}/diff`, 12000)
+  if (!d?.available || !d.files?.length) return null
+  return (
+    <div className="wb-diffjump" aria-label="改动文件快速定位">
+      <div className="wb-diffjump__head">
+        <b>改动文件快速定位（{d.files.length}）</b>
+        <span className="meta">点击文件名可在「文件」面板直接打开</span>
+      </div>
+      <div className="wb-diffjump__list">
+        {d.files.map(f => (
+          <div key={f.path} className="wb-diffjump__item">
+            <button
+              type="button"
+              className="wb-diffjump__name"
+              title={`打开 ${f.path}`}
+              onClick={() => onOpenFile(f.path)}
+            >
+              {f.path}
+            </button>
+            <button
+              type="button"
+              className="wb-diffjump__btn"
+              onClick={() => onOpenFile(f.path)}
+            >
+              在文件中查看
+            </button>
+          </div>
+        ))}
+      </div>
     </div>
   )
 }
@@ -2835,6 +3202,7 @@ function FleetCard({
         <div className="wb-card__foot mono">
           <span>{money(item.costUsd)}</span>
           {item.model && <span className="wb-card__model">{item.model}</span>}
+          {item.permissionMode === 'bypassPermissions' && <span className="wb-chip is-bypass">完全权限</span>}
           {item.diffStats && item.diffStats.files > 0 && (
             <span className="wb-diffstat">+{item.diffStats.added} -{item.diffStats.removed}</span>
           )}
@@ -2883,6 +3251,7 @@ function CompareModal({
   const [prompt, setPrompt] = useState('')
   const [modelsByRunner, setModelsByRunner] = useState<Record<string, string>>({})
   const [thinkingLevel, setThinkingLevel] = useState<ThinkingLevel | ''>('')
+  const [permissionMode, setPermissionMode] = useState<RunnerPermissionMode | ''>('')
   const [wsMode, setWsMode] = useState<WorkspaceChoiceMode>('blank')
   const [projectId, setProjectId] = useState('')
   const [projectMode, setProjectMode] = useState<'worktree' | 'copy'>('worktree')
@@ -2903,6 +3272,14 @@ function CompareModal({
     }
     return THINKING_LEVELS.map(x => x.id).filter(id => union.has(id))
   }, [selected, list, modelsByRunner, gatewayModels])
+
+  const supportedPermissions = useMemo(() => {
+    const union = new Set<RunnerPermissionMode>()
+    for (const rid of selected) {
+      for (const pm of getSupportedPermissionModes(rid, list)) union.add(pm)
+    }
+    return PERMISSION_MODES.map(x => x.id).filter(id => union.has(id))
+  }, [selected, list])
 
   const unavailableSelected = list.filter(r => selected.includes(r.id) && !r.available)
   const hasMixedPi = selected.includes('pi') && selected.some(id => id !== 'pi' && id !== 'script')
@@ -2932,6 +3309,7 @@ function CompareModal({
         runners: selected,
         ...(Object.keys(modelsPayload).length > 0 ? { models: modelsPayload } : {}),
         ...(thinkingLevel ? { thinkingLevel } : {}),
+        ...(permissionMode ? { permissionMode } : {}),
         ...(wsMode === 'project' && projectId ? { projectId, projectMode } : {}),
         ...(wsMode === 'custom' && customDir.trim() ? { customDir: customDir.trim() } : {}),
       })
@@ -3008,6 +3386,15 @@ function CompareModal({
       </div>
 
       <div className="field">
+        <span>统一 AI 执行权限（可选，最高完全权限）</span>
+        <PermissionModeControl
+          modes={supportedPermissions}
+          value={permissionMode}
+          onChange={setPermissionMode}
+        />
+      </div>
+
+      <div className="field">
         <span>工作区来源</span>
         <div className="wb-modeseg" role="tablist" aria-label="对比工作区模式">
           <button type="button" role="tab" className="wb-modebtn" aria-pressed={wsMode === 'blank'} onClick={() => setWsMode('blank')}>空白工作区</button>
@@ -3078,6 +3465,7 @@ function HandoffModal({
   ticketId,
   currentRunner,
   currentThinking,
+  currentPermissionMode,
   runners,
   gatewayModels,
   defaultGatewayModel,
@@ -3088,6 +3476,7 @@ function HandoffModal({
   currentRunner: string
   currentModel?: string
   currentThinking?: ThinkingLevel | ''
+  currentPermissionMode?: RunnerPermissionMode | ''
   runners: RunnerDescriptor[]
   gatewayModels: ConsoleModelOption[]
   defaultGatewayModel?: string
@@ -3100,9 +3489,15 @@ function HandoffModal({
       : Object.keys(ENGINE_META).map(id => ({ id, name: engineMeta(id).label, kind: id === 'script' ? 'script' as const : 'agent' as const, available: true }))
   ).filter(r => r.id !== currentRunner && r.id !== 'script')
 
-  const [toRunnerId, setToRunnerId] = useState(candidates[0]?.id ?? 'codex')
+  const initialTargetRunner = candidates[0]?.id ?? 'codex'
+  const [toRunnerId, setToRunnerId] = useState(initialTargetRunner)
   const [model, setModel] = useState('')
   const [thinkingLevel, setThinkingLevel] = useState<ThinkingLevel | ''>(currentThinking || '')
+  const [permissionMode, setPermissionMode] = useState<RunnerPermissionMode | ''>(() => {
+    if (!currentPermissionMode) return ''
+    const initPerms = getSupportedPermissionModes(initialTargetRunner, candidates)
+    return initPerms.length === 0 || initPerms.includes(currentPermissionMode) ? currentPermissionMode : ''
+  })
   const [note, setNote] = useState('')
   const [startNow, setStartNow] = useState(true)
   const { busy, run } = useAction()
@@ -3112,10 +3507,14 @@ function HandoffModal({
     () => getSupportedThinkingLevels(toRunnerId, candidates, model, gatewayModels),
     [toRunnerId, candidates, model, gatewayModels],
   )
+  const supportedPermissions = useMemo(
+    () => getSupportedPermissionModes(toRunnerId, candidates),
+    [toRunnerId, candidates],
+  )
 
   const handleRunnerChange = (nextRunnerId: string) => {
     setToRunnerId(nextRunnerId)
-    // 切换目标引擎时，若原模型并非网关 ref 且目标为 pi 则自动清空；同时校验思考等级兼容性
+    // 切换目标引擎时，若原模型并非网关 ref 且目标为 pi 则自动清空；同时校验思考等级与权限兼容性
     if (nextRunnerId === 'pi' && model && !gatewayModels.some(g => g.ref === model)) {
       setModel('')
     } else if (nextRunnerId !== 'pi' && model && !gatewayModels.some(g => g.ref === model)) {
@@ -3125,6 +3524,10 @@ function HandoffModal({
     if (thinkingLevel && nextLevels.length > 0 && !nextLevels.includes(thinkingLevel)) {
       setThinkingLevel('')
     }
+    const nextPerms = getSupportedPermissionModes(nextRunnerId, candidates)
+    if (permissionMode && nextPerms.length > 0 && !nextPerms.includes(permissionMode)) {
+      setPermissionMode('')
+    }
   }
 
   const submit = () => {
@@ -3133,6 +3536,7 @@ function HandoffModal({
         toRunnerId,
         ...(model.trim() ? { model: model.trim() } : {}),
         ...(thinkingLevel ? { thinkingLevel } : {}),
+        ...(permissionMode ? { permissionMode } : {}),
         ...(note.trim() ? { note: note.trim() } : {}),
         startNow,
         forkIfEnded: false,
@@ -3180,6 +3584,15 @@ function HandoffModal({
           levels={supportedThinking}
           value={thinkingLevel}
           onChange={setThinkingLevel}
+        />
+      </div>
+
+      <div className="field">
+        <span>AI 执行权限（可选，最高完全权限）</span>
+        <PermissionModeControl
+          modes={supportedPermissions}
+          value={permissionMode}
+          onChange={setPermissionMode}
         />
       </div>
 

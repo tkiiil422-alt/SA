@@ -506,4 +506,225 @@ describe('WorkbenchPage 交互升级：模型选择、思考等级、自定义�
       })
     })
   })
+
+  it('从旧会话点击新对话发起新任务时：不因 fleetPoll 延迟而弹回旧会话，也不被旧会话在途响应污染', async () => {
+    const baseFetch = globalThis.fetch
+    let holdNewFleet = true
+    let resolveDelayedOldActivity: ((resp: Response) => void) | undefined
+
+    fleetItems = [{
+      ticketId: 'tk_old',
+      title: '旧历史会话',
+      status: 'ended',
+      stage: 'completed',
+      outcome: 'completed',
+      needsPerson: false,
+      runnerId: 'claude-code',
+      model: 'sonnet',
+      createdAt: '2026-12-08T10:00:00.000Z',
+      updatedAt: '2026-12-08T10:05:00.000Z',
+      costUsd: 0.12,
+    }]
+
+    let oldActivityFetchCount = 0
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      const method = init?.method || 'GET'
+      const parsedBody = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined
+      const jsonRes = (data: unknown, status = 200) => new Response(JSON.stringify(data), {
+        status,
+        headers: { 'content-type': 'application/json' },
+      })
+
+      if (url.startsWith('api/tickets/tk_old/activity')) {
+        oldActivityFetchCount += 1
+        requests.push({ url, method, body: parsedBody })
+        if (oldActivityFetchCount === 1) {
+          return jsonRes({
+            items: [
+              { id: 1, seq: 1, at: '2026-12-08T10:00:00.000Z', kind: 'user', tool: 'initial', summary: '旧会话第一条提问', detail: '旧会话第一条提问', status: 'done' },
+              { id: 2, seq: 2, at: '2026-12-08T10:00:05.000Z', kind: 'say', summary: '旧会话历史回复正文', detail: '旧会话历史回复正文', status: 'done' },
+            ],
+            last: 2,
+          })
+        }
+        return await new Promise<Response>(resolve => {
+          resolveDelayedOldActivity = resolve
+        })
+      }
+      if (url.startsWith('api/tickets/tk_old/terminal')) {
+        requests.push({ url, method })
+        return jsonRes({ ticketId: 'tk_old', text: '旧终端输出' })
+      }
+      if (url.startsWith('api/tickets/tk_old')) {
+        requests.push({ url, method })
+        return jsonRes({
+          id: 'tk_old',
+          title: '旧历史会话',
+          status: 'ended',
+          runnerId: 'claude-code',
+          prompt: { text: '旧会话第一条提问', at: '2026-12-08T10:00:00.000Z' },
+          inputs: [],
+          deliverables: [],
+          previews: [],
+        })
+      }
+      if (url === 'api/tickets' && method === 'POST') {
+        requests.push({ url, method, body: parsedBody })
+        // 故意保持 holdNewFleet=true 模拟 fleetPoll 尚未包含 tk_new 的窗口期
+        return jsonRes({ ok: true, ticketId: 'tk_new' })
+      }
+      if (url.startsWith('api/workbench/fleet') && holdNewFleet) {
+        return await baseFetch(input, init)
+      }
+      if (url.startsWith('api/tickets/tk_new/activity')) {
+        requests.push({ url, method })
+        return jsonRes({
+          items: [
+            { id: 10, seq: 10, at: '2026-12-08T19:00:00.000Z', kind: 'user', tool: 'initial', summary: '全新独立对话需求', detail: '全新独立对话需求', status: 'done' },
+          ],
+          last: 10,
+        })
+      }
+      if (url.startsWith('api/tickets/tk_new/terminal')) {
+        requests.push({ url, method })
+        return jsonRes({ ticketId: 'tk_new', text: '' })
+      }
+      if (url.startsWith('api/tickets/tk_new')) {
+        requests.push({ url, method })
+        return jsonRes({
+          id: 'tk_new',
+          title: '全新独立对话',
+          status: 'open',
+          runnerId: 'claude-code',
+          prompt: { text: '全新独立对话需求', at: '2026-12-08T19:00:00.000Z' },
+          inputs: [],
+          deliverables: [],
+          previews: [],
+        })
+      }
+      return await baseFetch(input, init)
+    }) as typeof fetch
+
+    render(
+      React.createElement(
+        LiveContext.Provider,
+        { value: { live: true, err: '', skew: 0 } },
+        React.createElement(React.Fragment, null, React.createElement(WorkbenchPage, { ticketId: 'tk_old' }), React.createElement(ToastHost), React.createElement(DialogHost)),
+      ),
+    )
+
+    // 先确认旧对话已展示
+    expect(await screen.findByText('旧会话历史回复正文')).toBeTruthy()
+
+    // 点击「新对话」进入新开画布，旧对话内容立即消失
+    fireEvent.click(screen.getByRole('button', { name: '新对话' }))
+    expect(screen.queryByText('旧会话历史回复正文')).toBeNull()
+    expect(screen.queryByText('旧会话第一条提问')).toBeNull()
+
+    // 发送新任务（POST 返回 tk_new，此时 fleetItems 里还没有 tk_new）
+    const promptBox = await screen.findByPlaceholderText(/发送任务，或粘贴\/拖入日志/)
+    fireEvent.change(promptBox, { target: { value: '全新独立对话需求' } })
+    fireEvent.click(screen.getByRole('button', { name: '发送任务' }))
+
+    // 若之前还卡在 tk_old / 弹回 tk_old，这里就会出现旧会话回复或请求错误路径
+    expect(await screen.findByText('全新独立对话需求')).toBeTruthy()
+    expect(screen.queryByText('旧会话历史回复正文')).toBeNull()
+    expect(screen.queryByText('旧会话第一条提问')).toBeNull()
+
+    // 即使旧会话延迟的 activity 在切换到 tk_new 之后才返回，也绝不能污染 tk_new
+    if (resolveDelayedOldActivity) {
+      resolveDelayedOldActivity(new Response(JSON.stringify({
+        items: [{ id: 99, seq: 99, at: '2026-12-08T10:00:09.000Z', kind: 'say', summary: '延迟串入的旧回复', detail: '延迟串入的旧回复', status: 'done' }],
+        last: 99,
+      }), { status: 200, headers: { 'content-type': 'application/json' } }))
+    }
+    await new Promise(r => setTimeout(r, 30))
+    expect(screen.queryByText('延迟串入的旧回复')).toBeNull()
+    expect(screen.queryByText('旧会话历史回复正文')).toBeNull()
+    expect(requests.some(r => r.url.startsWith('api/tickets/tk_new'))).toBe(true)
+    holdNewFleet = false
+  })
+
+  it('快速切换会话时丢弃上一工单未中止或延迟返回的 activity，避免旧消息串入目标工单', async () => {
+    const baseFetch = globalThis.fetch
+    let resolveSlowA: ((resp: Response) => void) | undefined
+
+    fleetItems = [
+      {
+        ticketId: 'tk_a',
+        title: '工单 A',
+        status: 'ended',
+        stage: 'completed',
+        outcome: 'completed',
+        needsPerson: false,
+        runnerId: 'claude-code',
+        createdAt: '2026-12-08T10:00:00.000Z',
+        updatedAt: '2026-12-08T10:05:00.000Z',
+        costUsd: 0,
+      },
+      {
+        ticketId: 'tk_b',
+        title: '工单 B',
+        status: 'ended',
+        stage: 'completed',
+        outcome: 'completed',
+        needsPerson: false,
+        runnerId: 'codex',
+        createdAt: '2026-12-08T11:00:00.000Z',
+        updatedAt: '2026-12-08T11:05:00.000Z',
+        costUsd: 0,
+      },
+    ]
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      const jsonRes = (data: unknown, status = 200) => new Response(JSON.stringify(data), {
+        status,
+        headers: { 'content-type': 'application/json' },
+      })
+      if (url.startsWith('api/tickets/tk_a/activity')) {
+        return await new Promise<Response>(resolve => {
+          resolveSlowA = resolve
+        })
+      }
+      if (url.startsWith('api/tickets/tk_b/activity')) {
+        return jsonRes({
+          items: [{ id: 21, seq: 21, at: '2026-12-08T11:00:01.000Z', kind: 'say', summary: '仅属于工单 B 的回复', detail: '仅属于工单 B 的回复', status: 'done' }],
+          last: 21,
+        })
+      }
+      if (url.startsWith('api/tickets/tk_a')) {
+        return jsonRes({ id: 'tk_a', title: '工单 A', status: 'ended', runnerId: 'claude-code', deliverables: [], previews: [] })
+      }
+      if (url.startsWith('api/tickets/tk_b')) {
+        return jsonRes({ id: 'tk_b', title: '工单 B', status: 'ended', runnerId: 'codex', deliverables: [], previews: [] })
+      }
+      return await baseFetch(input, init)
+    }) as typeof fetch
+
+    render(
+      React.createElement(
+        LiveContext.Provider,
+        { value: { live: true, err: '', skew: 0 } },
+        React.createElement(WorkbenchPage, { ticketId: 'tk_a' }),
+      ),
+    )
+
+    // 在 tk_a 请求尚在途时，点击侧边栏切换到 tk_b
+    const cardB = await screen.findByText('工单 B')
+    fireEvent.click(cardB)
+    expect(await screen.findByText('仅属于工单 B 的回复')).toBeTruthy()
+
+    // 迟到的 tk_a 响应此时才返回，应被直接忽略
+    if (resolveSlowA) {
+      resolveSlowA(new Response(JSON.stringify({
+        items: [{ id: 11, seq: 11, at: '2026-12-08T10:00:01.000Z', kind: 'say', summary: '不该混入的工单 A 回复', detail: '不该混入的工单 A 回复', status: 'done' }],
+        last: 11,
+      }), { status: 200, headers: { 'content-type': 'application/json' } }))
+    }
+    await new Promise(r => setTimeout(r, 30))
+    expect(screen.queryByText('不该混入的工单 A 回复')).toBeNull()
+    expect(screen.getByText('仅属于工单 B 的回复')).toBeTruthy()
+  })
 })

@@ -9,6 +9,7 @@ import { validateCustomDir } from '../../shared/path-guard.ts'
 import type { AdminRouteDeps, AdminRouteRequest } from './types.ts'
 
 const ThinkingLevelSchema = z.enum(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
+const PermissionModeSchema = z.enum(['plan', 'manual', 'acceptEdits', 'auto', 'bypassPermissions', 'dontAsk'])
 
 const DirectorAttachmentSchema = z.object({
   name: z.string().trim().min(1).max(200),
@@ -26,6 +27,7 @@ const DirectorChatContextSchema = z.object({
   runnerId: z.string().trim().max(60).optional(),
   model: z.string().trim().max(200).optional(),
   thinkingLevel: ThinkingLevelSchema.optional(),
+  permissionMode: PermissionModeSchema.nullable().optional(),
   strategy: z.enum(['auto', 'plan_first', 'council_first']).optional(),
   requireVerify: z.boolean().optional(),
 }).strict()
@@ -53,6 +55,7 @@ const DirectorPatchSessionSchema = z.object({
   title: z.string().trim().min(1, '会话标题不能为空').max(120, '会话标题不能超过 120 字').optional(),
   model: z.string().trim().max(200).nullable().optional(),
   thinkingLevel: ThinkingLevelSchema.nullable().optional(),
+  permissionMode: PermissionModeSchema.nullable().optional(),
 }).strict()
 
 const MAX_DIRECTOR_CHAT_BODY = 12 * 1024 * 1024

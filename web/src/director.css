@@ -389,6 +389,8 @@
   flex-wrap: wrap;
   gap: 6px;
   padding: 0 2px;
+  max-width: 100%;
+  overflow-x: hidden;
 }
 .dir-ctxchip {
   display: inline-flex;
@@ -402,6 +404,13 @@
   color: var(--accent-hi);
   font-size: .74rem;
   font-weight: 550;
+}
+.dir-ctxchip.is-bypass,
+.dir-msg-ctxchip.is-bypass {
+  border-color: color-mix(in srgb, var(--need) 55%, var(--line));
+  background: var(--need-bg);
+  color: var(--need);
+  font-weight: 600;
 }
 .dir-ctxchip__x {
   border: 0;
@@ -437,6 +446,12 @@
   background: var(--sunk);
   color: var(--ink);
   font-size: .79rem;
+}
+.dir-ctxpanel .dir-ctxfield select.is-bypass {
+  border-color: color-mix(in srgb, var(--need) 58%, var(--line));
+  background: var(--need-bg);
+  color: var(--need);
+  font-weight: 600;
 }
 .dir-ctxdir-row {
   display: flex;
@@ -616,12 +631,23 @@
     grid-template-columns: 1fr;
   }
   .dir-ctxpanel {
-    max-height: 42vh;
+    max-height: min(38vh, calc(var(--app-vh, 100dvh) * 0.36));
+    max-width: 100%;
+    overflow-x: hidden;
     overflow-y: auto;
+    overscroll-behavior: contain;
+    touch-action: pan-y;
+    -webkit-overflow-scrolling: touch;
     padding: 10px;
   }
   .dir-ctxpanel-grid {
     grid-template-columns: 1fr;
+  }
+  .dir-slashmenu,
+  .dir-dirlist {
+    overscroll-behavior: contain;
+    touch-action: pan-y;
+    -webkit-overflow-scrolling: touch;
   }
   .dir-bar {
     min-height: 44px;
@@ -644,8 +670,11 @@
   .dir-menu {
     flex-direction: column;
     align-items: stretch;
-    max-height: 58vh;
+    max-height: min(58vh, calc(var(--app-vh, 100dvh) * 0.52));
     overflow-y: auto;
+    overscroll-behavior: contain;
+    touch-action: pan-y;
+    -webkit-overflow-scrolling: touch;
     padding: 10px;
     gap: 7px;
   }

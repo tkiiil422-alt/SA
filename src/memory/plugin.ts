@@ -9,10 +9,54 @@
  */
 import { z } from 'zod'
 import type { SubsystemPlugin } from '../plugins/types.ts'
-import type { MemoryKind, MemoryScope, MemoryStore } from './store.ts'
-import type { SkillScope, SkillStore } from '../skills/store.ts'
+import {
+  extractSearchTerms,
+  MIN_RECALL_SCORE,
+  type MemoryCompactOptions,
+  type MemoryCompactResult,
+  type MemoryKind,
+  type MemoryScope,
+  type MemoryStore,
+} from './store.ts'
+import { normalizeSyncTools, type SkillRecord, type SkillScope, type SkillStore } from '../skills/store.ts'
 import { issuesOf } from '../admin/http.ts'
-import { buildOwnerIntentProfile } from '../director/intent-learner.ts'
+import { buildCompactIntentSummary, buildOwnerIntentProfile } from '../director/intent-learner.ts'
+
+export const MEMORY_SECTION_MAX_CHARS = 2_400
+export const SKILL_L1_MAX_ITEMS = 12
+export const SKILL_L1_MAX_CHARS = 1_200
+export const SKILL_L2_MAX_ITEMS = 2
+export const SKILL_L2_ITEM_MAX_CHARS = 1_600
+export const SKILL_L2_MAX_CHARS = 2_800
+
+export interface MemoryPluginPromptStats {
+  pinnedInjected: number
+  recalledInjected: number
+  skillsIndexed: number
+  skillsLoadedFull: number
+  compactedCount: number
+  activeMemories: number
+}
+
+interface MemoryPluginInternalHandle {
+  getStats: () => MemoryPluginPromptStats
+  compact: (opts?: MemoryCompactOptions) => MemoryCompactResult
+}
+
+const PLUGIN_HANDLES = new WeakMap<SubsystemPlugin, MemoryPluginInternalHandle>()
+
+/** 读取记忆与技能插件最近一次注入统计与整理计数（无副作用，供 `/api/director/status` 使用）。 */
+export function getMemoryPluginStats(plugin: SubsystemPlugin | undefined): MemoryPluginPromptStats | undefined {
+  return plugin ? PLUGIN_HANDLES.get(plugin)?.getStats() : undefined
+}
+
+/** 通过插件实例触发记忆 Compaction 整理并累计 `compactedCount`。 */
+export function compactMemoryPlugin(
+  plugin: SubsystemPlugin | undefined,
+  opts?: MemoryCompactOptions,
+): MemoryCompactResult | undefined {
+  return plugin ? PLUGIN_HANDLES.get(plugin)?.compact(opts) : undefined
+}
 
 export interface MemoryPluginDeps {
   memories: MemoryStore
@@ -33,6 +77,7 @@ export interface MemoryPluginDeps {
 const ScopeSchema = z.enum(['user', 'project', 'ticket'])
 const KindSchema = z.enum(['preference', 'fact', 'pitfall', 'decision', 'retro'])
 const SkillScopeSchema = z.enum(['director', 'worker', 'both'])
+const SyncToolInputSchema = z.enum(['pi', 'pi-cli', 'claude-code', 'codex', 'opencode', 'agy'])
 
 const MemoryCreateSchema = z.object({
   scope: ScopeSchema.default('user'),
@@ -57,7 +102,7 @@ const MemoryUpdateSchema = z.object({
   pinned: z.boolean().optional(),
 }).strict()
 
-const SkillCreateSchema = z.object({
+export const SkillCreateSchema = z.object({
   slug: z.string().trim().max(60).optional(),
   name: z.string().trim().min(1, '请填写技能名称').max(120),
   description: z.string().trim().max(400).default(''),
@@ -66,10 +111,87 @@ const SkillCreateSchema = z.object({
   tags: z.array(z.string().trim().min(1).max(40)).max(20).default([]),
   content: z.string().trim().min(1, '请填写技能步骤内容').max(20_000),
   enabled: z.boolean().default(true),
+  enabledTools: z.array(SyncToolInputSchema).max(10).optional(),
   preferredRunnerId: z.string().trim().max(40).nullable().optional(),
 }).strict()
 
-const SkillUpdateSchema = SkillCreateSchema.partial().strict()
+export const SkillUpdateSchema = SkillCreateSchema.partial().strict()
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function clampSectionLines(lines: readonly string[], maxChars: number): string {
+  if (lines.length === 0 || maxChars <= 0) return ''
+  const out: string[] = []
+  let used = 0
+  for (const line of lines) {
+    const addLen = out.length === 0 ? line.length : line.length + 1
+    if (used + addLen > maxChars) {
+      const remain = maxChars - used - (out.length === 0 ? 1 : 2)
+      if (remain >= 20 && out.length > 0) {
+        out.push(`${line.slice(0, remain)}…`)
+      }
+      break
+    }
+    out.push(line)
+    used += addLen
+  }
+  return out.join('\n').slice(0, maxChars)
+}
+
+function scoreSkillRelevance(
+  skill: SkillRecord,
+  userMessageLower: string,
+  terms: readonly string[],
+  projectId?: string,
+): { l1Score: number; l2Score: number } {
+  let l2Score = 0
+  let l1Score = 0
+
+  if (userMessageLower) {
+    const slugLower = skill.slug.toLowerCase()
+    // 兼容 `/slug` 触发语法
+    const slashRe = new RegExp(`(?:^|[\\s(\\[【])/${escapeRegExp(slugLower)}(?=$|[\\s.,!?。，！？)\\]】])`, 'i')
+    if (slashRe.test(userMessageLower)) {
+      l2Score += 12
+    }
+    for (const trig of skill.triggers) {
+      const tl = trig.trim().toLowerCase()
+      if (!tl) continue
+      if (userMessageLower.includes(tl)) {
+        l2Score += 6
+      }
+    }
+    for (const tag of skill.tags) {
+      const tl = tag.trim().toLowerCase()
+      if (tl.length < 2) continue
+      if (/^[a-z0-9_-]{2,4}$/.test(tl)) {
+        const wordRe = new RegExp(`(?:^|[^a-z0-9_-])${escapeRegExp(tl)}(?=$|[^a-z0-9_-])`, 'i')
+        if (wordRe.test(userMessageLower)) l2Score += 3
+      } else if (userMessageLower.includes(tl)) {
+        l2Score += 3
+      }
+    }
+    l1Score += l2Score * 2
+    const nameL = skill.name.toLowerCase()
+    const descL = skill.description.toLowerCase()
+    if (userMessageLower.includes(slugLower) || userMessageLower.includes(nameL)) l1Score += 5
+    for (const term of terms) {
+      if (nameL.includes(term)) l1Score += 2.4
+      if (descL.includes(term)) l1Score += 1.2
+    }
+  }
+
+  if (projectId) {
+    const projLower = projectId.toLowerCase()
+    if (skill.tags.some(t => t.toLowerCase() === projLower) || skill.triggers.some(t => t.toLowerCase() === projLower)) {
+      l1Score += 3
+    }
+  }
+  l1Score += Math.min(2, skill.useCount * 0.1)
+  return { l1Score, l2Score: l2Score > 0 ? l2Score + Math.min(0.5, skill.useCount * 0.01) : 0 }
+}
 
 const str = (v: unknown): string => (typeof v === 'string' ? v.trim() : '')
 const strArr = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).map(x => x.trim()) : [])
@@ -88,8 +210,16 @@ const KIND_LABEL: Record<MemoryKind, string> = {
 
 export function createMemoryAndSkillsPlugin(deps: MemoryPluginDeps): SubsystemPlugin {
   const { memories, skills, redact, getTicketSummary, afterCommit } = deps
+  const statsState: MemoryPluginPromptStats = {
+    pinnedInjected: 0,
+    recalledInjected: 0,
+    skillsIndexed: 0,
+    skillsLoadedFull: 0,
+    compactedCount: 0,
+    activeMemories: memories.stats().total,
+  }
 
-  return {
+  const plugin: SubsystemPlugin = {
     id: 'memory-skills',
     name: '长期记忆与技能库',
     description: '三层持久化记忆（全局偏好 / 项目经验 / 工单复盘）与可复用 SOP 技能库，支持混合召回、自动注入与工单复盘沉淀',
@@ -261,6 +391,7 @@ export function createMemoryAndSkillsPlugin(deps: MemoryPluginDeps): SubsystemPl
           tags: parsed.data.tags,
           content: redact(parsed.data.content),
           enabled: parsed.data.enabled,
+          ...(parsed.data.enabledTools !== undefined ? { enabledTools: normalizeSyncTools(parsed.data.enabledTools) } : {}),
           ...(parsed.data.preferredRunnerId !== undefined ? { preferredRunnerId: parsed.data.preferredRunnerId } : {}),
         })
         try { events.add({ kind: 'skill.saved', level: 'info', text: `保存技能「${item.name}」(${item.slug})`, data: { id: item.id, slug: item.slug } }) } catch { /* ignore */ }
@@ -290,6 +421,7 @@ export function createMemoryAndSkillsPlugin(deps: MemoryPluginDeps): SubsystemPl
             ...(parsed.data.tags !== undefined ? { tags: parsed.data.tags } : {}),
             ...(parsed.data.content !== undefined ? { content: redact(parsed.data.content) } : {}),
             ...(parsed.data.enabled !== undefined ? { enabled: parsed.data.enabled } : {}),
+            ...(parsed.data.enabledTools !== undefined ? { enabledTools: normalizeSyncTools(parsed.data.enabledTools) } : {}),
             ...(parsed.data.preferredRunnerId !== undefined ? { preferredRunnerId: parsed.data.preferredRunnerId } : {}),
           })
           if (!item) { sendJson(res, 404, { error: 'not_found', message: '找不到这个技能。' }); return true }
@@ -343,6 +475,29 @@ export function createMemoryAndSkillsPlugin(deps: MemoryPluginDeps): SubsystemPl
           ...(q ? { q } : {}),
           limit: Math.max(1, Math.min(100, Number(args.limit) || 50)),
         })
+      },
+      skill_search: args => {
+        const query = str(args.query) || str(args.q)
+        const rawScope = args.scope
+        const scope = rawScope === 'worker' ? 'worker' : 'director'
+        const limit = Math.max(1, Math.min(20, Number(args.limit) || 8))
+        const items = query
+          ? skills.match(query, scope, limit, false)
+          : skills.list({ scope, enabled: true, limit }).items
+        return {
+          items: items.map(sk => ({
+            id: sk.id,
+            slug: sk.slug,
+            name: sk.name,
+            description: sk.description,
+            scope: sk.scope,
+            triggers: sk.triggers,
+            tags: sk.tags,
+            enabled: sk.enabled,
+            enabledTools: sk.enabledTools ?? [],
+            useCount: sk.useCount,
+          })),
+        }
       },
       skill_get: args => {
         const key = str(args.slug) || str(args.id) || str(args.name)
@@ -411,6 +566,9 @@ export function createMemoryAndSkillsPlugin(deps: MemoryPluginDeps): SubsystemPl
         const name = str(args.name)
         const content = str(args.content)
         if (!name || !content) throw new Error('skill_save 需要提供 name 和 content')
+        const rawTools = Array.isArray(args.enabledTools)
+          ? args.enabledTools.filter((x): x is string => typeof x === 'string')
+          : undefined
         const item = skills.save({
           ...(str(args.slug) ? { slug: str(args.slug) } : {}),
           name,
@@ -420,6 +578,7 @@ export function createMemoryAndSkillsPlugin(deps: MemoryPluginDeps): SubsystemPl
           tags: strArr(args.tags),
           content: redact(content),
           enabled: typeof args.enabled === 'boolean' ? args.enabled : true,
+          ...(rawTools !== undefined ? { enabledTools: normalizeSyncTools(rawTools) } : {}),
           ...(args.preferredRunnerId !== undefined ? { preferredRunnerId: str(args.preferredRunnerId) || null } : {}),
         })
         return { ok: true, item }
@@ -433,48 +592,131 @@ export function createMemoryAndSkillsPlugin(deps: MemoryPluginDeps): SubsystemPl
     },
 
     directorPromptSection: ctx => {
-      const blocks: string[] = []
-      const pinned = memories.list({ pinned: true, limit: 6 }).items
-      const recalled = ctx.userMessage
-        ? memories.recall({ query: ctx.userMessage, limit: 5, includePinned: false, recordUse: true })
+      const userMessage = ctx.userMessage?.trim() ?? ''
+      const userMessageLower = userMessage.toLowerCase()
+      const projectId = ctx.focusTicketId ? getTicketSummary?.(ctx.focusTicketId)?.projectId : undefined
+
+      // 1. 分层有界记忆检索（Core Pinned <= 4 条 / Recall Top-K <= 4 条 / Compact Intent Summary <= 500 字）
+      const pinnedAll = memories.list({ pinned: true, limit: 12 }).items
+      const sortedPinned = [...pinnedAll].sort((a, b) => {
+        const aProj = projectId && a.projectId === projectId ? 1 : 0
+        const bProj = projectId && b.projectId === projectId ? 1 : 0
+        return bProj - aProj || b.useCount - a.useCount || b.confidence - a.confidence || b.updatedAt.localeCompare(a.updatedAt)
+      })
+      const corePinned = sortedPinned.slice(0, 4)
+      const pinnedIds = new Set(corePinned.map(m => m.id))
+
+      const recalled = userMessage
+        ? memories.recall({
+          query: userMessage,
+          ...(projectId ? { projectId } : {}),
+          limit: 6,
+          includePinned: false,
+          minScore: MIN_RECALL_SCORE,
+          recordUse: true,
+        })
+          .filter(m => !pinnedIds.has(m.id))
+          .slice(0, 4)
         : []
-      const seenIds = new Set(pinned.map(m => m.id))
-      const relevant = recalled.filter(m => !seenIds.has(m.id))
 
-      blocks.push(
-        '## 长期记忆与技能库（已启用）',
-        '- 查询动作（`platform_query`）：`memory_search({query,projectId?,limit?})`、`memory_list({scope?,kind?,q?})`、`skill_list({q?,scope?})`、`skill_get({slug|id})`',
-        '- 写入动作（`subsystem_action`）：`memory_save({title,content,scope?:"user"|"project",kind?:"preference"|"fact"|"pitfall"|"decision",projectId?,tags?,pinned?})`、`memory_update`、`memory_delete`、`skill_save({name,slug?,description?,scope?,triggers?,content})`、`skill_delete`',
-        '- 当主人明确交代长期偏好、环境约定或避坑经验时，主动用 `memory_save` 沉淀；当形成可复用操作 SOP 时，可建议或主动用 `skill_save` 沉淀为技能。',
-      )
+      // 仅读取少量活跃条目生成紧凑摘要（<= 500 字），不再全量拉取 120 条拼接
+      const sampleActive = memories.list({ limit: 16 }).items
+      const compactSummary = buildCompactIntentSummary(sampleActive, { maxChars: 500, excludeIds: pinnedIds })
 
-      const profile = buildOwnerIntentProfile(memories.list({ limit: 120 }).items)
-      if (profile.promptBlock) {
-        blocks.push('', profile.promptBlock)
+      // 2. Skill 渐进式披露：L1 目录索引（<= 12 条 / <= 1_200 字）+ L2 按需激活（<= Top-2 / 单条 <= 1_600 / 总长 <= 2_800 字）
+      const allSkills = skills.list({ scope: 'director', enabled: true, limit: 100 }).items
+      const terms = userMessage ? extractSearchTerms(userMessage) : []
+      const rankedSkills = allSkills
+        .map(skill => ({ skill, ...scoreSkillRelevance(skill, userMessageLower, terms, projectId) }))
+        .sort((a, b) =>
+          b.l2Score - a.l2Score
+          || b.l1Score - a.l1Score
+          || b.skill.useCount - a.skill.useCount
+          || b.skill.updatedAt.localeCompare(a.skill.updatedAt),
+        )
+
+      const l2Matched = userMessage
+        ? rankedSkills.filter(r => r.l2Score > 0).slice(0, SKILL_L2_MAX_ITEMS).map(r => r.skill)
+        : []
+      if (l2Matched.length > 0) {
+        skills.markUsed(l2Matched.map(s => s.id))
       }
 
-      if (pinned.length > 0) {
-        blocks.push('', '### 置顶长期记忆（高优先级）')
-        for (const m of pinned) {
-          blocks.push(`- [${SCOPE_LABEL[m.scope]}·${KIND_LABEL[m.kind]}] **${m.title}**：${m.content.slice(0, 260)}`)
+      const l2Lines: string[] = []
+      if (l2Matched.length > 0) {
+        l2Lines.push('### 本轮按需激活的技能 SOP（L2 完整指令）')
+        let l2Used = l2Lines[0]!.length
+        for (const sk of l2Matched) {
+          const header = `#### [${sk.slug}] ${sk.name} (v${sk.activeVersion})`
+          const remainForBody = Math.min(SKILL_L2_ITEM_MAX_CHARS, SKILL_L2_MAX_CHARS - l2Used - header.length - 4)
+          if (remainForBody < 60) break
+          const body = sk.content.trim().slice(0, remainForBody)
+          l2Lines.push(header, body)
+          l2Used += header.length + body.length + 2
         }
       }
-      if (relevant.length > 0) {
-        blocks.push('', '### 与当前话题相关的历史记忆')
-        for (const m of relevant) {
-          blocks.push(`- [${SCOPE_LABEL[m.scope]}·${KIND_LABEL[m.kind]}] **${m.title}**：${m.content.slice(0, 240)}`)
-        }
-      }
+      const l2Section = clampSectionLines(l2Lines, SKILL_L2_MAX_CHARS)
 
-      const enabledSkills = skills.list({ scope: 'director', enabled: true, limit: 15 }).items
-      if (enabledSkills.length > 0) {
-        blocks.push('', '### 可用技能索引（需要细节时调用 `skill_get`）')
-        for (const sk of enabledSkills) {
-          const tr = sk.triggers.length > 0 ? `（触发：${sk.triggers.slice(0, 4).join('/')}）` : ''
-          blocks.push(`- \`${sk.slug}\` **${sk.name}**：${sk.description || '已沉淀 SOP'}${tr}`)
+      // 当 L2 激活较大 SOP 正文时，为确保整个插件与系统总预算可控，适当收紧记忆与 L1 篇幅以优先保住 L2 正文
+      const l1Budget = l2Section.length > 1_800 ? 700 : SKILL_L1_MAX_CHARS
+      const l1MaxItems = l2Section.length > 2_000 ? 6 : SKILL_L1_MAX_ITEMS
+      const l1Candidates = rankedSkills.slice(0, l1MaxItems).map(r => r.skill)
+      const l1OverflowHintReserve = allSkills.length > l1Candidates.length ? 85 : 0
+      const l1ContentBudget = Math.max(200, l1Budget - l1OverflowHintReserve)
+      const l1Lines: string[] = []
+      let skillsIndexed = 0
+      if (allSkills.length > 0) {
+        l1Lines.push('### 可用技能目录索引（L1，需细节请调用 `skill_search` / `skill_get`）')
+        let used = l1Lines[0]!.length
+        for (const sk of l1Candidates) {
+          const tr = sk.triggers.slice(0, 3).join(',') || '按需'
+          const summary = (sk.description || '已沉淀 SOP').replace(/\s+/g, ' ').trim().slice(0, 40)
+          const line = `- [${sk.slug}] ${sk.name} | 触发词: ${tr} | ${summary}`
+          if (used + 1 + line.length > l1ContentBudget) break
+          l1Lines.push(line)
+          used += 1 + line.length
+          skillsIndexed += 1
+        }
+        if (allSkills.length > skillsIndexed) {
+          l1Lines.push(`- （共 ${allSkills.length} 个启用技能，仅显示前 ${skillsIndexed} 项；更多请调用 \`skill_search\` / \`skill_get\`）`)
         }
       }
-      return blocks.join('\n')
+      const l1Section = clampSectionLines(l1Lines, l1Budget)
+
+      const memBudget = l2Section.length > 1_600
+        ? Math.max(900, Math.min(MEMORY_SECTION_MAX_CHARS, 3_600 - l2Section.length - l1Section.length))
+        : MEMORY_SECTION_MAX_CHARS
+      const memItemMaxChars = memBudget < 1_500 ? 130 : 200
+      const recallItemMaxChars = memBudget < 1_500 ? 140 : 220
+
+      const memLines: string[] = [
+        '## 长期记忆与技能库（已启用 · 分层有界注入）',
+        '- 查询：`platform_query` 支持 `memory_search`、`memory_list`、`skill_search`、`skill_get({slug|id})`；写入：`subsystem_action` 支持 `memory_save`、`memory_update`、`memory_correct`、`memory_delete`、`skill_save`、`skill_delete`。',
+      ]
+      if (corePinned.length > 0) {
+        memLines.push('', '### 核心置顶规则（Core Pinned）')
+        for (const m of corePinned) {
+          memLines.push(`- [${SCOPE_LABEL[m.scope]}·${KIND_LABEL[m.kind]}] **${m.title}**：${m.content.replace(/\s+/g, ' ').slice(0, memItemMaxChars)}`)
+        }
+      }
+      if (recalled.length > 0) {
+        memLines.push('', '### 按需召回记忆（Recall Top-K）')
+        for (const m of recalled) {
+          memLines.push(`- [${SCOPE_LABEL[m.scope]}·${KIND_LABEL[m.kind]}] **${m.title}**：${m.content.replace(/\s+/g, ' ').slice(0, recallItemMaxChars)}`)
+        }
+      }
+      if (compactSummary) {
+        memLines.push('', compactSummary)
+      }
+      const memorySection = clampSectionLines(memLines, memBudget)
+
+      statsState.pinnedInjected = corePinned.length
+      statsState.recalledInjected = recalled.length
+      statsState.skillsIndexed = skillsIndexed
+      statsState.skillsLoadedFull = l2Matched.length
+      statsState.activeMemories = memories.stats().total
+
+      return [memorySection, l1Section, l2Section].filter(Boolean).join('\n\n')
     },
 
     workerPromptSection: ctx => {
@@ -642,4 +884,19 @@ export function createMemoryAndSkillsPlugin(deps: MemoryPluginDeps): SubsystemPl
       else runRetro()
     },
   }
+
+  PLUGIN_HANDLES.set(plugin, {
+    getStats: () => ({
+      ...statsState,
+      activeMemories: memories.stats().total,
+    }),
+    compact: opts => {
+      const res = memories.compact(opts)
+      statsState.compactedCount += res.compactedCount
+      statsState.activeMemories = res.activeAfter
+      return res
+    },
+  })
+
+  return plugin
 }

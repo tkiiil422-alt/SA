@@ -10,7 +10,7 @@
  */
 import { randomBytes } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
-import type { ThinkingLevel } from '../shared/api-types.ts'
+import type { RunnerPermissionMode, ThinkingLevel } from '../shared/api-types.ts'
 import type { ToolCall } from './llm.ts'
 
 export type DirectorChannel = 'wechat' | 'web' | 'feishu' | 'qq'
@@ -332,7 +332,21 @@ export class DirectorStore {
     return this.getSession(id)
   }
 
-  /** 将最近一次结构化上下文偏好合并到会话偏好（用于跨轮连续保持项目/目录/引擎/思考等级偏好）。 */
+  /** 设置或清除单会话 AI 执行权限偏好（传 `null` 恢复跟随全局执行设置）。 */
+  setSessionPermissionMode(id: string, permissionMode: RunnerPermissionMode | null): DirectorSession | undefined {
+    const cur = this.getSession(id)
+    if (!cur) return undefined
+    const nextPrefs: Record<string, unknown> = { ...cur.preferences }
+    if (permissionMode) {
+      nextPrefs.permissionMode = permissionMode
+    } else {
+      delete nextPrefs.permissionMode
+    }
+    this.updateSession(id, { preferences: nextPrefs })
+    return this.getSession(id)
+  }
+
+  /** 将最近一次结构化上下文偏好合并到会话偏好（用于跨轮连续保持项目/目录/引擎/思考等级/执行权限偏好）。 */
   mergeSessionContextPreferences(
     id: string,
     ctx: {
@@ -343,6 +357,7 @@ export class DirectorStore {
       runnerId?: string
       model?: string
       thinkingLevel?: ThinkingLevel
+      permissionMode?: RunnerPermissionMode | null
     },
   ): DirectorSession | undefined {
     const cur = this.getSession(id)
@@ -386,6 +401,11 @@ export class DirectorStore {
     if (ctx.thinkingLevel !== undefined) {
       if (ctx.thinkingLevel) nextPrefs.thinkingLevel = ctx.thinkingLevel
       else delete nextPrefs.thinkingLevel
+      changed = true
+    }
+    if (ctx.permissionMode !== undefined) {
+      if (ctx.permissionMode) nextPrefs.permissionMode = ctx.permissionMode
+      else delete nextPrefs.permissionMode
       changed = true
     }
     if (!changed) return cur

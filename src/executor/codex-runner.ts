@@ -1,25 +1,15 @@
 /**
- * OpenAI Codex CLI 适配器（兼容 `codex-cli 0.174.0`）：
- * - 标准与多轮续接模式：`codex exec --json` / `codex exec resume <threadId> --json`；
- * - 交叉代码审查模式：`codex exec review --json`；
- * - 实时解析 JSONL 事件流（`thread.started` / `turn.*` / `item.started|updated|completed`），
- *   实时上报思考过程、命令 stdout 增量、文件变更摘要、精确 Token 用量与会话 ID。
+ * OpenAI Codex CLI 适配器（全面兼容 `codex-cli 0.174+` 与历史版本）：
+ * - 标准、续接、分叉与审查模式：`codex exec --json` / `codex exec resume` / `codex exec fork` / `codex exec review`；
+ * - 严格按实测 CLI 契约传参（修复 `exec review` / `exec resume` 不接受 `-C` 的崩溃问题）；
+ * - 完整支持执行权限档位（`plan` 只读沙箱 / `manual` 工作区沙箱 / `acceptEdits`/`auto` 自动审批 / `bypassPermissions` 完全放开权限与沙箱）；
+ * - 主动 `--help` 参数探测 + 未知参数渐进式降级重试 + 超长提示词 stdin `-` 通道；
+ * - 实时解析 JSONL 事件流（`thread.started` / `turn.*` / `item.started|updated|completed` / `error`）。
  */
-import { spawnSync } from 'node:child_process'
-import type { RunnerModelOption, ThinkingLevel } from '../shared/api-types.ts'
-import { buildSafeCliEnv, isUnknownCliFlagError, spawnCliProcess, type CliRunnerOptions } from './adapters.ts'
+import type { RunnerModelOption, RunnerPermissionMode, ThinkingLevel } from '../shared/api-types.ts'
+import { buildSafeCliEnv, commandExists, isUnknownCliFlagError, spawnCliProcess, type CliRunnerOptions } from './adapters.ts'
+import { AI_TOOL_COMPAT_PROFILES, LARGE_PROMPT_STDIN_THRESHOLD, probeCliHelpFlags } from './cli-compat.ts'
 import type { RunnerAdapter, RunnerExecutionInput, RunnerExecutionResult, RunnerStreamEvent, RunnerStreamEventInput } from './runner.ts'
-
-function codexExists(cmd: string): boolean {
-  if (cmd.includes('/') || cmd.includes('\\')) return true
-  const probe = process.platform === 'win32' ? 'where' : 'which'
-  try {
-    const res = spawnSync(probe, [cmd], { stdio: 'ignore', windowsHide: true, timeout: 3000, env: buildSafeCliEnv() })
-    return res.status === 0
-  } catch {
-    return false
-  }
-}
 
 /** 将统一思考等级映射为 Codex CLI `-c model_reasoning_effort=...` 参数值。 */
 export function mapCodexReasoningEffort(level?: ThinkingLevel): 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | undefined {
@@ -31,44 +21,106 @@ export function mapCodexReasoningEffort(level?: ThinkingLevel): 'minimal' | 'low
   return 'xhigh'
 }
 
-/** 构造 OpenAI Codex CLI 非交互 JSONL 流式参数（exec / resume / review）。 */
-export function buildCodexCliArgs(input: RunnerExecutionInput, prompt: string): string[] {
-  const effort = mapCodexReasoningEffort(input.thinkingLevel)
+export interface CodexCliCompatOptions {
+  /** 自动审批参数兼容风格：`approve-for-me`（0.174+ 默认）/ `full-auto`（旧版）/ `sandbox`（通用保底）。 */
+  autoMode?: 'approve-for-me' | 'full-auto' | 'sandbox'
+  /** 是否省略 `-c model_reasoning_effort=...`。 */
+  omitEffort?: boolean
+  /** 是否省略 `--add-dir`（兼容不支持该参数的旧版 Codex）。 */
+  omitAddDir?: boolean
+  /** 超长提示词改走 stdin（传 `-` 占位符）。 */
+  useStdin?: boolean
+}
+
+function appendCodexPrompt(args: string[], prompt: string, useStdin: boolean): void {
+  if (useStdin) {
+    args.push('-')
+    return
+  }
+  if (!prompt) return
+  if (prompt.startsWith('-')) {
+    args.push('--', prompt)
+  } else {
+    args.push(prompt)
+  }
+}
+
+/** 构造 OpenAI Codex CLI 非交互 JSONL 流式参数（exec / resume / fork / review + 权限档位）。 */
+export function buildCodexCliArgs(
+  input: RunnerExecutionInput,
+  prompt: string,
+  compat: CodexCliCompatOptions = {},
+): string[] {
+  const effort = compat.omitEffort ? undefined : mapCodexReasoningEffort(input.thinkingLevel)
   const effortArgs = effort ? ['-c', `model_reasoning_effort=${effort}`] : []
+  const perm: RunnerPermissionMode = input.permissionMode ?? 'acceptEdits'
+  const isBypass = perm === 'bypassPermissions'
+  const isPlan = perm === 'plan'
+  const subReadOnlyArgs = isPlan ? ['-c', 'sandbox_mode="read-only"'] : []
+  const useStdin = Boolean(compat.useStdin && prompt)
+
   if (input.reviewMode) {
-    return [
+    // 实测 codex-cli 0.174.0 的 `exec review` 不接受 `-C` 参数，工作目录由 spawn cwd 生效
+    const args: string[] = [
       'exec',
       'review',
       '--json',
       '--skip-git-repo-check',
-      '-C', input.cwd,
+      ...(isBypass ? ['--dangerously-bypass-approvals-and-sandbox'] : []),
+      ...subReadOnlyArgs,
       ...(input.model ? ['-m', input.model] : []),
       ...effortArgs,
-      ...(prompt ? [prompt] : []),
     ]
+    appendCodexPrompt(args, prompt, useStdin)
+    return args
   }
+
   if (input.resumeSessionId) {
-    return [
+    const sub = input.forkSession ? 'fork' : 'resume'
+    // 实测 `exec resume` / `exec fork` 不接受 `-C` 与 `--approve-for-me`，支持 `--dangerously-bypass-approvals-and-sandbox` 与 `-c sandbox_mode="read-only"`
+    const args: string[] = [
       'exec',
-      'resume',
+      sub,
       input.resumeSessionId,
       '--json',
       '--skip-git-repo-check',
+      ...(isBypass ? ['--dangerously-bypass-approvals-and-sandbox'] : []),
+      ...subReadOnlyArgs,
       ...(input.model ? ['-m', input.model] : []),
       ...effortArgs,
-      prompt,
     ]
+    appendCodexPrompt(args, prompt, useStdin)
+    return args
   }
-  return [
+
+  let permArgs: string[]
+  if (isBypass) {
+    permArgs = ['--dangerously-bypass-approvals-and-sandbox']
+  } else if (perm === 'plan') {
+    permArgs = ['-s', 'read-only']
+  } else if (perm === 'manual') {
+    permArgs = ['-s', 'workspace-write']
+  } else if (compat.autoMode === 'full-auto') {
+    permArgs = ['--full-auto']
+  } else if (compat.autoMode === 'sandbox') {
+    permArgs = ['-s', 'workspace-write']
+  } else {
+    permArgs = ['--approve-for-me']
+  }
+
+  const addDirArgs = compat.omitAddDir ? [] : (input.addDirs ?? []).flatMap(d => ['--add-dir', d])
+  const args: string[] = [
     'exec',
     '--json',
     '--skip-git-repo-check',
     '-C', input.cwd,
-    '--approve-for-me',
+    ...permArgs,
+    ...addDirArgs,
     ...(input.model ? ['-m', input.model] : []),
     ...effortArgs,
-    prompt,
   ]
+  appendCodexPrompt(args, prompt, useStdin)
+  return args
 }
 
 export class CodexRunner implements RunnerAdapter {
@@ -84,11 +136,11 @@ export class CodexRunner implements RunnerAdapter {
   }
 
   available(): boolean {
-    return codexExists(this.cmd)
+    return this.cmd.includes('/') || this.cmd.includes('\\') || commandExists(this.cmd)
   }
 
   detail(): string {
-    return this.available() ? `已检测到 ${this.cmd} CLI（支持 exec / review / resume）` : `未在 PATH 中检测到 ${this.cmd}`
+    return this.available() ? `已检测到 ${this.cmd} CLI（支持 exec / review / resume / fork 与全权限模式）` : `未在 PATH 中检测到 ${this.cmd}`
   }
 
   capabilities() {
@@ -99,45 +151,89 @@ export class CodexRunner implements RunnerAdapter {
       { id: 'o4-mini', label: 'o4-mini（高性价比）', description: '高速推理与批量改动', supportsThinking: true, defaultThinking: 'medium' },
     ]
     return {
-      description: 'OpenAI Codex 宿主机 CLI 执行器（支持 exec / review / resume 与 reasoning effort 调节）',
+      description: 'OpenAI Codex 宿主机 CLI 执行器（支持 exec / review / resume / fork、reasoning effort 与全权限模式）',
       supportsThinking: true,
       thinkingLevels: ['minimal', 'low', 'medium', 'high', 'xhigh'] as ThinkingLevel[],
       supportsCustomDir: true,
+      supportedPermissionModes: ['plan', 'manual', 'acceptEdits', 'auto', 'bypassPermissions'] as RunnerPermissionMode[],
+      defaultPermissionMode: 'acceptEdits' as RunnerPermissionMode,
+      compat: AI_TOOL_COMPAT_PROFILES.codex,
       recommendedModels,
     }
   }
 
+  private detectInitialCompat(): CodexCliCompatOptions {
+    if (this.extraArgs.length > 0) return {}
+    const flags = probeCliHelpFlags(this.cmd, ['exec'], buildSafeCliEnv())
+    if (!flags) return {}
+    const omitAddDir = !flags.has('--add-dir')
+    if (flags.has('--approve-for-me')) return { autoMode: 'approve-for-me', omitAddDir }
+    if (flags.has('--full-auto')) return { autoMode: 'full-auto', omitAddDir }
+    return { autoMode: 'sandbox', omitAddDir }
+  }
+
   async runOnce(input: RunnerExecutionInput): Promise<RunnerExecutionResult> {
-    const effort = this.extraArgs.length === 0 ? mapCodexReasoningEffort(input.thinkingLevel) : undefined
-    const first = await this.runAttempt(input)
+    const baseCompat = this.detectInitialCompat()
+    const first = await this.runAttempt(input, baseCompat)
     if (
-      effort
-      && !first.ok
-      && !first.cancelled
-      && !first.timedOut
-      && isUnknownCliFlagError(first.stderr, first.stdout)
+      this.extraArgs.length > 0
+      || first.ok
+      || first.cancelled
+      || first.timedOut
+      || !isUnknownCliFlagError(first.stderr, first.stdout)
+    ) {
+      return first
+    }
+
+    // 针对未知参数按顺序降级：先去掉 reasoning_effort 与不识别的自动审批参数，必要时退回 workspace-write 沙箱
+    const perm = input.permissionMode ?? 'acceptEdits'
+    const fallbackAutoMode: CodexCliCompatOptions['autoMode'] =
+      baseCompat.autoMode === 'approve-for-me' || !baseCompat.autoMode
+        ? (/--approve-for-me/i.test(first.stderr) ? 'full-auto' : 'sandbox')
+        : 'sandbox'
+    const fallbackCompat: CodexCliCompatOptions = {
+      ...baseCompat,
+      omitEffort: true,
+      ...(/--add-dir/i.test(`${first.stderr}\n${first.stdout}`) ? { omitAddDir: true } : {}),
+      ...(perm !== 'bypassPermissions' && perm !== 'plan' && perm !== 'manual' ? { autoMode: fallbackAutoMode } : {}),
+    }
+    input.onEvent?.({
+      runnerId: this.id,
+      type: 'stderr_line',
+      text: `[兼容降级] 当前 ${this.cmd} 版本不支持部分扩展参数，已自动按兼容参数重试一次。`,
+    })
+    const second = await this.runAttempt({ ...input, thinkingLevel: undefined }, fallbackCompat)
+    if (
+      !second.ok
+      && !second.cancelled
+      && !second.timedOut
+      && fallbackAutoMode === 'full-auto'
+      && isUnknownCliFlagError(second.stderr, second.stdout)
     ) {
       input.onEvent?.({
         runnerId: this.id,
         type: 'stderr_line',
-        text: `[兼容降级] 当前 ${this.cmd} 版本不支持 -c model_reasoning_effort=${effort}，已自动去掉思考参数重试一次。`,
+        text: `[兼容降级] 当前 ${this.cmd} 版本不支持 --full-auto，已回退至 -s workspace-write 重试。`,
       })
-      return this.runAttempt({ ...input, thinkingLevel: undefined })
+      return this.runAttempt({ ...input, thinkingLevel: undefined }, { ...fallbackCompat, autoMode: 'sandbox' })
     }
-    return first
+    return second
   }
 
-  private runAttempt(input: RunnerExecutionInput): Promise<RunnerExecutionResult> {
+  private runAttempt(input: RunnerExecutionInput, compat: CodexCliCompatOptions): Promise<RunnerExecutionResult> {
     const prompt = (input.prompt ?? '').trim()
+    const useStdin = this.extraArgs.length === 0 && prompt.length > LARGE_PROMPT_STDIN_THRESHOLD
     const args: string[] = this.extraArgs.length > 0
       ? [...this.extraArgs, prompt]
-      : buildCodexCliArgs(input, prompt)
+      : buildCodexCliArgs(input, prompt, { ...compat, useStdin })
 
     let threadId: string | undefined = input.resumeSessionId
     let model: string | undefined = input.model
     let finalText = ''
+    let turnFailed = false
     let costUsd: number | undefined
     let usage: { inputTokens: number; cachedTokens: number; outputTokens: number } | undefined
+    const plainLines: string[] = []
     const seenOutputLen = new Map<string, number>()
 
     const emit = (ev: RunnerStreamEventInput): void => {
@@ -150,11 +246,29 @@ export class CodexRunner implements RunnerAdapter {
       command: this.cmd,
       args,
       input,
+      ...(useStdin ? { stdin: prompt } : {}),
       onStderrLine: line => emit({ type: 'stderr_line', text: line }),
       onStdoutLine: line => {
         let obj: Record<string, unknown>
-        try { obj = JSON.parse(line) as Record<string, unknown> } catch { return }
+        try {
+          obj = JSON.parse(line) as Record<string, unknown>
+        } catch {
+          plainLines.push(line)
+          return
+        }
         const type = typeof obj.type === 'string' ? obj.type : ''
+
+        if (type === 'error' || type === 'turn.failed') {
+          if (type === 'turn.failed') turnFailed = true
+          const errObj = obj.error && typeof obj.error === 'object' ? obj.error as Record<string, unknown> : undefined
+          const msg = typeof obj.message === 'string'
+            ? obj.message
+            : typeof errObj?.message === 'string'
+              ? errObj.message
+              : JSON.stringify(obj).slice(0, 300)
+          emit({ type: 'stderr_line', text: `[codex error] ${msg}` })
+          return
+        }
 
         if (type === 'thread.started' && typeof obj.thread_id === 'string' && obj.thread_id) {
           threadId = obj.thread_id
@@ -265,13 +379,17 @@ export class CodexRunner implements RunnerAdapter {
           }
         }
       },
-      finalize: () => ({
-        ...(finalText ? { stdout: finalText } : {}),
-        ...(costUsd !== undefined ? { costUsd } : {}),
-        ...(threadId ? { sessionId: threadId } : {}),
-        ...(model ? { model } : {}),
-        ...(usage ? { usage } : {}),
-      }),
+      finalize: ({ stdout }) => {
+        const fallbackStdout = finalText || (plainLines.length > 0 ? plainLines.join('\n') : stdout)
+        return {
+          ...(turnFailed ? { ok: false } : {}),
+          ...(fallbackStdout ? { stdout: fallbackStdout } : {}),
+          ...(costUsd !== undefined ? { costUsd } : {}),
+          ...(threadId ? { sessionId: threadId } : {}),
+          ...(model ? { model } : {}),
+          ...(usage ? { usage } : {}),
+        }
+      },
     })
   }
 }

@@ -10,15 +10,10 @@ import { createHash } from 'node:crypto'
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, statSync, writeFileSync } from 'node:fs'
 import { isAbsolute, join, relative, resolve } from 'node:path'
 import { z } from 'zod'
-import type { RunnerDescriptor, RunnerModelOption, ThinkingLevel } from '../shared/api-types.ts'
+import type { RunnerDescriptor, RunnerModelOption, RunnerPermissionMode, ThinkingLevel } from '../shared/api-types.ts'
+import { AI_TOOL_COMPAT_PROFILES } from './cli-compat.ts'
 
-export type RunnerPermissionMode =
-  | 'acceptEdits'
-  | 'auto'
-  | 'bypassPermissions'
-  | 'plan'
-  | 'manual'
-  | 'dontAsk'
+export type { RunnerPermissionMode }
 
 export interface RunnerUsage {
   inputTokens: number
@@ -82,7 +77,12 @@ export interface RunnerExecutionInput {
   env?: Record<string, string>
   /** 可选代理解析环境变量（如 HTTP_PROXY / HTTPS_PROXY）。 */
   proxyEnv?: Record<string, string>
+  /** 总执行超时上限（毫秒）；0 表示不限总时长，未传时由各执行器按默认策略处理（CLI 默认不限总时长）。 */
   timeoutMs?: number
+  /** 静默看门狗时长（毫秒）：仅在连续无任何输出/事件时触发，有输出自动续期；0 表示关闭。 */
+  idleTimeoutMs?: number
+  /** 允许额外访问的目录路径列表（映射为 `--add-dir`）。 */
+  addDirs?: string[]
   signal?: AbortSignal
   /** 断点恢复/幂等关联 ID。 */
   recoveryId?: string
@@ -119,6 +119,8 @@ export interface RunnerExecutionResult {
   artifacts: string[]
   cancelled?: boolean
   timedOut?: boolean
+  /** 触发超时的具体类型：`wall` 表示触及总耗时上限，`idle` 表示长时间静默无输出。 */
+  timeoutReason?: 'wall' | 'idle'
   recoveryId?: string
   sessionId?: string
   model?: string
@@ -135,7 +137,17 @@ export interface RunnerAdapter {
   available(): boolean
   detail?(): string
   /** 可选能力元数据（用于 `GET /api/runners` 与工作台能力展示）。 */
-  capabilities?(): Partial<Pick<RunnerDescriptor, 'description' | 'supportsThinking' | 'thinkingLevels' | 'supportsCustomDir' | 'recommendedModels'>>
+  capabilities?(): Partial<Pick<
+    RunnerDescriptor,
+    | 'description'
+    | 'supportsThinking'
+    | 'thinkingLevels'
+    | 'supportsCustomDir'
+    | 'supportedPermissionModes'
+    | 'defaultPermissionMode'
+    | 'compat'
+    | 'recommendedModels'
+  >>
   /** 统一的一次性执行接口（支持超时、取消、恢复标识、费用核算与产物清单）。 */
   runOnce?(input: RunnerExecutionInput): Promise<RunnerExecutionResult>
 }
@@ -209,6 +221,9 @@ export class RegisteredScriptRunner implements RunnerAdapter {
       supportsThinking: false,
       thinkingLevels: [] as ThinkingLevel[],
       supportsCustomDir: true,
+      supportedPermissionModes: ['acceptEdits'] as RunnerPermissionMode[],
+      defaultPermissionMode: 'acceptEdits' as RunnerPermissionMode,
+      compat: AI_TOOL_COMPAT_PROFILES.script,
       recommendedModels: [] as RunnerModelOption[],
     }
   }
@@ -293,8 +308,13 @@ export class RegisteredScriptRunner implements RunnerAdapter {
       }
       input.signal.addEventListener('abort', onParentAbort, { once: true })
     }
-    const timeoutMs = Math.max(200, Math.min(300_000, input.timeoutMs ?? 60_000))
-    const timer = setTimeout(() => { timedOut = true; ctl.abort() }, timeoutMs)
+    const rawTimeout = input.timeoutMs
+    const timeoutMs = rawTimeout === 0
+      ? 0
+      : Math.max(200, Math.min(24 * 3_600_000, rawTimeout ?? 1_800_000))
+    const timer = timeoutMs > 0
+      ? setTimeout(() => { timedOut = true; ctl.abort() }, timeoutMs)
+      : undefined
 
     try {
       const res = await Promise.race([
@@ -329,11 +349,11 @@ export class RegisteredScriptRunner implements RunnerAdapter {
         costUsd: 0,
         artifacts: scanArtifacts(artifactsDir),
         ...(cancelled ? { cancelled: true } : {}),
-        ...(timedOut ? { timedOut: true } : {}),
+        ...(timedOut ? { timedOut: true, timeoutReason: 'wall' as const } : {}),
         ...(input.recoveryId ? { recoveryId: input.recoveryId } : {}),
       }
     } finally {
-      clearTimeout(timer)
+      if (timer) clearTimeout(timer)
       input.signal?.removeEventListener('abort', onParentAbort)
     }
   }
@@ -469,10 +489,13 @@ export class PiRunnerDescriptor implements RunnerAdapter {
   detail(): string { return '默认多轮 RPC 容器执行器（支持完整 MCP、目标门禁与子代理协作）' }
   capabilities() {
     return {
-      description: '默认多轮隔离容器执行器（支持网关模型切换、思考深度调节与自定义项目挂载）',
+      description: '默认多轮隔离容器执行器（支持网关模型切换、思考深度调节、权限选择与自定义项目挂载）',
       supportsThinking: true,
       thinkingLevels: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as ThinkingLevel[],
       supportsCustomDir: true,
+      supportedPermissionModes: ['plan', 'manual', 'acceptEdits', 'auto', 'bypassPermissions'] as RunnerPermissionMode[],
+      defaultPermissionMode: 'acceptEdits' as RunnerPermissionMode,
+      compat: AI_TOOL_COMPAT_PROFILES.pi,
       recommendedModels: [] as RunnerModelOption[],
     }
   }
@@ -513,6 +536,9 @@ export class RunnerRegistry {
         ...(caps?.supportsThinking !== undefined ? { supportsThinking: caps.supportsThinking } : {}),
         ...(caps?.thinkingLevels ? { thinkingLevels: caps.thinkingLevels } : {}),
         ...(caps?.supportsCustomDir !== undefined ? { supportsCustomDir: caps.supportsCustomDir } : {}),
+        ...(caps?.supportedPermissionModes ? { supportedPermissionModes: caps.supportedPermissionModes } : {}),
+        ...(caps?.defaultPermissionMode ? { defaultPermissionMode: caps.defaultPermissionMode } : {}),
+        ...(caps?.compat ? { compat: caps.compat } : {}),
         ...(caps?.recommendedModels ? { recommendedModels: caps.recommendedModels } : {}),
       }
     })

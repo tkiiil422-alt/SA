@@ -24,6 +24,7 @@ export function NewTask() {
     return m === 'direct' ? 'direct' : m === 'copy' ? 'copy' : 'worktree'
   })
   const [runnerId, setRunnerId] = useState('pi')
+  const [permissionMode, setPermissionMode] = useState('')
   const [scriptId, setScriptId] = useState('')
   const [scriptParamsText, setScriptParamsText] = useState('')
   const [secrets, setSecrets] = useState<Set<string>>(new Set())
@@ -73,6 +74,7 @@ export function NewTask() {
       ...(model ? { model } : {}),
       ...(projectId ? { projectId, projectMode } : {}),
       ...(runnerId && runnerId !== 'pi' ? { runnerId } : {}),
+      ...(permissionMode && runnerId !== 'script' ? { permissionMode } : {}),
       ...(runnerId === 'script' && scriptId ? { scriptId } : {}),
       ...(runnerId === 'script' && parsedScriptParams ? { scriptParams: parsedScriptParams } : {}),
       ...(secrets.size ? { secrets: [...secrets] } : {}),
@@ -105,14 +107,27 @@ export function NewTask() {
         <select value={runnerId} onChange={e => setRunnerId(e.target.value)}>
           {runnerList.map((rn: any) => <option key={rn.id} value={rn.id} disabled={rn.available === false}>{rn.name}{rn.kind === 'script' ? '（0 Token）' : ''}{rn.available === false ? '（未安装）' : ''}</option>)}
         </select></label>
-      {projectId
-        ? <label className="field">项目工作模式
-          <select value={projectMode} onChange={e => setProjectMode(e.target.value as 'worktree' | 'copy' | 'direct')}>
-            <option value="worktree">Git 隔离分支（推荐：支持并行审查、返工与安全合并）</option>
-            <option value="copy">独立副本（不改动项目原件）</option>
-            <option value="direct">直接修改项目原件（自动快照，可回滚）</option>
+      {runnerId !== 'script'
+        ? <label className="field">AI 执行权限
+          <select value={permissionMode} onChange={e => setPermissionMode(e.target.value)}>
+            <option value="">默认（跟随全局执行设置）</option>
+            <option value="bypassPermissions">完全权限（最高权限：跳过审批与沙箱，完全执行所有操作）</option>
+            <option value="auto">智能全自动（自动放行常规修改与命令）</option>
+            <option value="acceptEdits">自动编辑（自动修改工作区文件）</option>
+            <option value="dontAsk">非交互免确认</option>
+            <option value="manual">谨慎受限（沙箱保护）</option>
+            <option value="plan">仅规划只读（禁止修改文件）</option>
           </select></label>
         : <div />}
+    </div>}
+    {!council && projectId && <div className="grid2">
+      <label className="field">项目工作模式
+        <select value={projectMode} onChange={e => setProjectMode(e.target.value as 'worktree' | 'copy' | 'direct')}>
+          <option value="worktree">Git 隔离分支（推荐：支持并行审查、返工与安全合并）</option>
+          <option value="copy">独立副本（不改动项目原件）</option>
+          <option value="direct">直接修改项目原件（自动快照，可回滚）</option>
+        </select></label>
+      <div />
     </div>}
     {!council && runnerId === 'script' && <div className="card" style={{ marginBottom: 12 }}>
       <label className="field">已登记的确定性脚本（0 Token，仅允许白名单脚本 ID）

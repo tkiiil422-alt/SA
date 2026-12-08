@@ -113,11 +113,12 @@ export function buildDirectorToolDefinitions(
           projectId: { type: 'string', description: '可选：项目库 ID（先经 projects_list 或实时态势快照确认存在且就绪；与 customDir 互斥）' },
           projectMode: { type: 'string', enum: ['copy', 'direct', 'worktree'], description: '可选：copy（默认）副本模式；worktree 推荐用于同一 Git 仓库并发开发（秒级隔离分支，改完可审 Diff 并一键合并）；direct 直接改项目原件（同一项目同时只能有一个 direct 任务）' },
           customDir: { type: 'string', description: '可选：宿主机自定义项目工作目录绝对路径（与 projectId 互斥；系统会按安全白名单/黑名单校验并防止软链接逃逸）' },
-          runnerId: { type: 'string', enum: ['pi', 'claude-code', 'codex', 'opencode', 'script'], description: '可选：执行引擎（默认 pi；复杂架构与多文件改造可用 claude-code；快速定点修复/单测/审查可用 codex；零 Token 确定性核对用 script）' },
+          runnerId: { type: 'string', enum: ['pi', 'claude-code', 'codex', 'opencode', 'agy', 'script'], description: '可选：执行引擎（默认 pi；复杂架构与多文件改造可用 claude-code / agy；快速定点修复/单测/审查可用 codex；多模型开源代理用 opencode；零 Token 确定性核对用 script）' },
           scriptId: { type: 'string', description: '可选：当 runnerId="script" 时必填的已登记脚本 ID（如 sales-report-check、workspace-manifest）' },
           scriptParams_json: { type: 'string', description: '可选：当 runnerId="script" 时的结构化参数 JSON 对象字符串' },
-          model: { type: 'string', description: '可选：指定执行模型 ref（Pi 需为已启用 provider/model，外部 CLI 可传原生模型标识如 sonnet/opus/gpt-5.4）' },
+          model: { type: 'string', description: '可选：指定执行模型 ref（Pi 需为已启用 provider/model，外部 CLI 可传原生模型标识如 sonnet/opus/gpt-5.4/gemini-2.5-pro）' },
           thinkingLevel: { type: 'string', enum: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'], description: '可选：思考深度等级（按执行引擎与模型自动映射或降级）' },
+          permissionMode: { type: 'string', enum: ['plan', 'manual', 'acceptEdits', 'auto', 'bypassPermissions', 'dontAsk'], description: '可选：AI 工具执行权限档位（plan 仅规划只读 / manual 谨慎受限 / acceptEdits 自动编辑 / auto 智能全自动 / bypassPermissions 完全执行所有权限·跳过审批与沙箱·最高权限 / dontAsk 非交互免确认）' },
           collab: { type: 'boolean', description: '可选：是否开启工单内多模型协作，默认 true' },
           secrets: { type: 'array', items: { type: 'string' }, description: '可选：需授予该工单的已有密钥名称（触发二次确认）' },
           goal_json: { type: 'string', description: '可选：目标验收 JSON 字符串，格式 {"description":"...","criteria":["..."],"commands":["..."],"requireEvidence":true,"maxRounds":8,"maxUsd":3}' },
@@ -142,7 +143,7 @@ export function buildDirectorToolDefinitions(
           ticketId: { type: 'string', description: '目标工单 ID' },
           params_json: {
             type: 'string',
-            description: '附加参数 JSON 字符串（无参数传 "{}"）：reply 传 {"text":"...","model":"?","thinkingLevel":"off|minimal|low|medium|high|xhigh|max","goal":{"description":"...","criteria":[],"commands":[]},"onComplete":"?","onFailure":"report|continue"}（原工单续做时 goal/onComplete 可选）；note 传 {"text":"..."}；stop 传 {"reason":"..."}；goal_set 传 {"description":"...","criteria":[],"commands":[]}',
+            description: '附加参数 JSON 字符串（无参数传 "{}"）：reply 传 {"text":"...","model":"?","thinkingLevel":"off|minimal|low|medium|high|xhigh|max","permissionMode":"plan|manual|acceptEdits|auto|bypassPermissions|dontAsk","goal":{"description":"...","criteria":[],"commands":[]},"onComplete":"?","onFailure":"report|continue"}（原工单续做时 goal/onComplete 可选）；note 传 {"text":"..."}；stop 传 {"reason":"..."}；goal_set 传 {"description":"...","criteria":[],"commands":[]}',
           },
         },
         required: ['action', 'ticketId', 'params_json'],
@@ -150,7 +151,7 @@ export function buildDirectorToolDefinitions(
     },
     {
       name: 'subsystem_action',
-      description: '调用控制台各子系统与扩展插件的常规执行动作：多引擎工作台对比/改向/热交接（均支持 thinkingLevel，workbench_compare 额外支持 customDir）、AI 工具版本检测、构建 Pi 版本镜像、构建或极速复用开发环境镜像、会商发起/取消/提交开票、防御与渗透工作台、记忆与技能沉淀、定时任务与主动巡检管理、通道重连、发邮件或微信通知、立即备份平台状态。',
+      description: '调用控制台各子系统与扩展插件的常规执行动作：多引擎工作台对比/改向/热交接（均支持 thinkingLevel 与 permissionMode，workbench_compare 额外支持 customDir）、AI 工具版本检测（含 AGY）、构建 Pi 版本镜像、构建或极速复用开发环境镜像、会商发起/取消/提交开票、防御与渗透工作台、记忆与技能沉淀、定时任务与主动巡检管理、通道重连、发邮件或微信通知、立即备份平台状态。',
       parameters: {
         type: 'object',
         properties: {

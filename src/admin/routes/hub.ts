@@ -25,6 +25,8 @@ const HubLaunchSchema = z.object({
   projectMode: z.enum(['copy', 'direct', 'worktree']).optional(),
   runnerId: z.string().trim().max(40).optional(),
   model: z.string().max(200).optional(),
+  thinkingLevel: z.enum(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']).optional(),
+  permissionMode: z.enum(['plan', 'manual', 'acceptEdits', 'auto', 'bypassPermissions', 'dontAsk']).optional(),
 }).strict()
 
 const CustomPluginTestSchema = z.object({
@@ -99,6 +101,7 @@ export async function handleHubRoutes(deps: AdminRouteDeps, { req, res, method, 
     const fullPrompt = preset
       ? `【角色预设：${preset.name}】\n${preset.rolePrompt}\n\n【具体任务目标】\n${parsed.data.prompt}`
       : parsed.data.prompt
+    const hasRunnerOpts = runnerId !== 'pi' || Boolean(parsed.data.thinkingLevel) || Boolean(parsed.data.permissionMode)
     const created = await host.createTicket(
       fullPrompt,
       parsed.data.model ?? preset?.defaultModel,
@@ -107,7 +110,13 @@ export async function handleHubRoutes(deps: AdminRouteDeps, { req, res, method, 
       undefined,
       undefined,
       parsed.data.projectId ? (parsed.data.projectMode ?? 'worktree') : undefined,
-      runnerId !== 'pi' ? { runnerId } : undefined,
+      hasRunnerOpts
+        ? {
+            runnerId,
+            ...(parsed.data.thinkingLevel ? { thinkingLevel: parsed.data.thinkingLevel } : {}),
+            ...(parsed.data.permissionMode ? { permissionMode: parsed.data.permissionMode } : {}),
+          }
+        : undefined,
     )
     events.add({
       kind: 'hub.launched',

@@ -8,7 +8,7 @@
  *   3. 结构化上下文胶囊：项目 / 自定义宿主机目录 / 执行引擎 / 思考等级 / 策略，不污染消息正文
  *   4. 顶栏模型 + 思考等级切换、会话内联重命名、斜杠命令补全菜单（含 /总控 向后兼容别名）
  */
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject, type ReactNode } from 'react'
 import { API, del, get, patch, post } from './api'
 import './director.css'
 import { usePluginState } from './components/AppShell'
@@ -26,6 +26,7 @@ import type {
   MissionRecord,
   ProjectWorkspaceMode,
   RunnerDescriptor,
+  RunnerPermissionMode,
   ThinkingLevel,
 } from '../../src/shared/api-types.ts'
 
@@ -54,9 +55,22 @@ interface DirectorChatContext {
   runnerId?: string
   model?: string
   thinkingLevel?: ThinkingLevel
+  permissionMode?: RunnerPermissionMode | null
   strategy?: 'auto' | 'plan_first' | 'council_first'
   requireVerify?: boolean
 }
+
+const PERMISSION_MODES: { value: RunnerPermissionMode; label: string; optionLabel: string; desc: string }[] = [
+  { value: 'bypassPermissions', label: '⚡ 完全权限', optionLabel: '⚡ 完全权限（最高：跳过全部审批与沙箱，完全执行所有操作）', desc: '最高权限：跳过全部审批与沙箱限制，允许完全执行所有操作' },
+  { value: 'auto', label: '智能全自动', optionLabel: '智能全自动（自动放行常规修改与命令）', desc: '自动执行常规修改、命令与测试' },
+  { value: 'acceptEdits', label: '自动编辑', optionLabel: '自动编辑（自动读写工作区文件）', desc: '自动读写工作区文件，平衡效率与安全' },
+  { value: 'dontAsk', label: '免确认', optionLabel: '免确认（非交互静默执行已授权动作）', desc: '非交互静默执行已授权动作' },
+  { value: 'manual', label: '谨慎受限', optionLabel: '谨慎受限（工作区沙箱保护）', desc: '受限工作区沙箱，降低潜在副作用' },
+  { value: 'plan', label: '仅规划只读', optionLabel: '仅规划只读（只分析与出方案，不改文件）', desc: '只阅读分析与输出方案，不直接改文件或执行写命令' },
+]
+
+const PERMISSION_LABEL_MAP: Record<string, string> = Object.fromEntries(PERMISSION_MODES.map(x => [x.value, x.label]))
+const VALID_PERMISSION_SET = new Set<string>(PERMISSION_MODES.map(x => x.value))
 
 const THINKING_LEVELS: { value: ThinkingLevel; label: string; short: string; desc: string }[] = [
   { value: 'off', label: '关闭思考', short: '关闭', desc: '直接作答，延迟最低' },
@@ -270,6 +284,7 @@ function summarizeContextTags(ctx?: DirectorChatContext | Record<string, unknown
     tags.push(`目录：${shortDir}`)
   }
   if (c.runnerId) tags.push(`引擎：${c.runnerId}`)
+  if (c.permissionMode) tags.push(`权限：${PERMISSION_LABEL_MAP[c.permissionMode] || c.permissionMode}`)
   if (c.thinkingLevel) tags.push(`思考：${THINKING_LABEL_MAP[c.thinkingLevel] || c.thinkingLevel}`)
   if (c.strategy === 'plan_first') tags.push('先出 DAG 方案')
   if (c.strategy === 'council_first') tags.push('先多角色会商')
@@ -805,7 +820,7 @@ const MessageItem = memo(function MessageItem({
           {parsed.metaTags.length > 0 && (
             <div className="dir-msg-ctx">
               {parsed.metaTags.map(tag => (
-                <span key={tag} className="dir-msg-ctxchip">{tag}</span>
+                <span key={tag} className={tag.includes('完全权限') ? 'dir-msg-ctxchip is-bypass' : 'dir-msg-ctxchip'}>{tag}</span>
               ))}
             </div>
           )}
@@ -1043,15 +1058,24 @@ function HostDirBrowserModal({
   )
 }
 
+interface DirectorComposerContextHandle {
+  build: () => DirectorChatContext | undefined
+  markSent: () => void
+}
+
 interface DirectorComposerProps {
   sending: boolean
+  sessionId?: string
   activeChannel?: string
   thinkingLevel: ThinkingLevel
+  sessionPermissionMode?: RunnerPermissionMode | ''
   modelOverride?: string
   readyProjects: { id: string; name: string }[]
   runners: RunnerDescriptor[]
   draftSeed: { id: number; text: string } | null
   focusNonce: number
+  contextGetterRef?: MutableRefObject<DirectorComposerContextHandle | null>
+  onChangeSessionPermission?: (next: RunnerPermissionMode | null) => Promise<boolean>
   onSend: (text: string, attachments?: DirectorAttachmentDraft[], context?: DirectorChatContext) => Promise<boolean>
   onStop: () => void
   onOpenTemplates: () => void
@@ -1060,13 +1084,17 @@ interface DirectorComposerProps {
 
 const DirectorComposer = memo(function DirectorComposer({
   sending,
+  sessionId,
   activeChannel,
   thinkingLevel,
+  sessionPermissionMode,
   modelOverride,
   readyProjects,
   runners,
   draftSeed,
   focusNonce,
+  contextGetterRef,
+  onChangeSessionPermission,
   onSend,
   onStop,
   onOpenTemplates,
@@ -1083,6 +1111,14 @@ const DirectorComposer = memo(function DirectorComposer({
   const [bindMode, setBindMode] = useState<ProjectWorkspaceMode>(initialCtx.projectMode || 'worktree')
   const [customDir, setCustomDir] = useState(initialCtx.customDir || '')
   const [runnerId, setRunnerId] = useState(initialCtx.runnerId || '')
+  const [draftPermissionMode, setDraftPermissionMode] = useState<RunnerPermissionMode | ''>(() => (
+    typeof initialCtx.permissionMode === 'string' && VALID_PERMISSION_SET.has(initialCtx.permissionMode)
+      ? initialCtx.permissionMode as RunnerPermissionMode
+      : ''
+  ))
+  const activeSid = sessionId || '__new__'
+  const [sessionOverride, setSessionOverride] = useState<{ sid: string; mode: RunnerPermissionMode | '' } | null>(null)
+  const [pendingClearSid, setPendingClearSid] = useState<string | null>(null)
   const [strategy, setStrategy] = useState<'auto' | 'plan_first' | 'council_first'>(initialCtx.strategy || 'auto')
   const [requireVerify, setRequireVerify] = useState(initialCtx.requireVerify !== false)
 
@@ -1090,16 +1126,69 @@ const DirectorComposer = memo(function DirectorComposer({
   const [slashDismissed, setSlashDismissed] = useState(false)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
+  const prevSessionPermRef = useRef<{ sid: string; perm: RunnerPermissionMode | '' }>({
+    sid: activeSid,
+    perm: sessionPermissionMode || '',
+  })
+
+  useEffect(() => {
+    const nextPerm = sessionPermissionMode || ''
+    const prev = prevSessionPermRef.current
+    prevSessionPermRef.current = { sid: activeSid, perm: nextPerm }
+    if (prev.sid !== activeSid) {
+      setSessionOverride(cur => (cur && cur.sid === activeSid ? cur : null))
+      setPendingClearSid(cur => (cur === activeSid ? cur : null))
+      return
+    }
+    if (prev.perm !== nextPerm) {
+      setSessionOverride(null)
+    }
+  }, [activeSid, sessionPermissionMode])
+
+  const supportedPermissionModes = useMemo((): RunnerPermissionMode[] => {
+    if (runnerId === 'script') return []
+    if (!runnerId) return PERMISSION_MODES.map(x => x.value)
+    const r = runners.find(x => x.id === runnerId)
+    if (r?.supportedPermissionModes?.length) return r.supportedPermissionModes
+    return PERMISSION_MODES.map(x => x.value)
+  }, [runnerId, runners])
+
+  // 优先尊重本会话内的用户显式操作；切换至已有服务端偏好的会话时优先遵循该会话服务端设置，避免 localStorage 残留的完全权限越权覆盖只读会话
+  const hasLocalSessionOverride = sessionOverride !== null && sessionOverride.sid === activeSid
+  const rawEffectivePermission: RunnerPermissionMode | '' = hasLocalSessionOverride
+    ? sessionOverride.mode
+    : (sessionPermissionMode || draftPermissionMode || '')
+  const displayPermission: RunnerPermissionMode | '' = runnerId === 'script'
+    ? ''
+    : (rawEffectivePermission && supportedPermissionModes.includes(rawEffectivePermission)
+        ? rawEffectivePermission
+        : '')
+  const incompatibleSessionPerm = Boolean(
+    sessionPermissionMode
+    && runnerId
+    && runnerId !== 'script'
+    && !supportedPermissionModes.includes(sessionPermissionMode),
+  )
+
+  const updatePermissionMode = useCallback((next: RunnerPermissionMode | '') => {
+    setDraftPermissionMode(next)
+    setSessionOverride({ sid: activeSid, mode: next })
+    setPendingClearSid(next ? null : activeSid)
+    if (sessionId && onChangeSessionPermission) {
+      void onChangeSessionPermission(next || null)
+    }
+  }, [activeSid, sessionId, onChangeSessionPermission])
 
   useEffect(() => {
     saveContextPrefs({
       ...(bindProjectId ? { projectId: bindProjectId, projectMode: bindMode } : {}),
       ...(customDir.trim() ? { customDir: customDir.trim() } : {}),
       ...(runnerId ? { runnerId } : {}),
+      ...(draftPermissionMode && runnerId !== 'script' ? { permissionMode: draftPermissionMode } : {}),
       ...(strategy !== 'auto' ? { strategy } : {}),
       requireVerify,
     })
-  }, [bindProjectId, bindMode, customDir, runnerId, strategy, requireVerify])
+  }, [bindProjectId, bindMode, customDir, runnerId, draftPermissionMode, strategy, requireVerify])
 
   const addFiles = useCallback(async (files: FileList | File[]) => {
     const list = Array.from(files)
@@ -1174,15 +1263,34 @@ const DirectorComposer = memo(function DirectorComposer({
     if (runnerId) ctx.runnerId = runnerId
     if (modelOverride) ctx.model = modelOverride
     ctx.thinkingLevel = thinkingLevel
+    if (displayPermission) {
+      ctx.permissionMode = displayPermission
+    } else if (runnerId !== 'script' && (pendingClearSid === activeSid || incompatibleSessionPerm)) {
+      ctx.permissionMode = null
+    }
     if (strategy !== 'auto') ctx.strategy = strategy
     if (bindProjectId || customDir.trim() || strategy !== 'auto') {
       ctx.requireVerify = requireVerify
     }
     return Object.keys(ctx).length > 0 ? ctx : undefined
-  }, [bindProjectId, bindMode, customDir, runnerId, modelOverride, thinkingLevel, strategy, requireVerify, readyProjects])
+  }, [bindProjectId, bindMode, customDir, runnerId, modelOverride, thinkingLevel, displayPermission, pendingClearSid, activeSid, incompatibleSessionPerm, strategy, requireVerify, readyProjects])
+
+  const markContextSent = useCallback(() => {
+    setPendingClearSid(prev => (prev === activeSid ? null : prev))
+  }, [activeSid])
+
+  useLayoutEffect(() => {
+    if (!contextGetterRef) return
+    contextGetterRef.current = { build: buildStructuredContext, markSent: markContextSent }
+    return () => {
+      if (contextGetterRef.current?.build === buildStructuredContext) {
+        contextGetterRef.current = null
+      }
+    }
+  }, [contextGetterRef, buildStructuredContext, markContextSent])
 
   const activeChips = useMemo(() => {
-    const chips: { key: string; label: string; onClear?: () => void }[] = []
+    const chips: { key: string; label: string; tone?: 'bypass'; onClear?: () => void }[] = []
     if (bindProjectId) {
       const pName = readyProjects.find(p => p.id === bindProjectId)?.name || bindProjectId
       chips.push({ key: 'project', label: `项目：${pName} · ${bindMode}`, onClear: () => setBindProjectId('') })
@@ -1194,6 +1302,14 @@ const DirectorComposer = memo(function DirectorComposer({
       const rName = runners.find(r => r.id === runnerId)?.name || runnerId
       chips.push({ key: 'runner', label: `引擎：${rName}`, onClear: () => setRunnerId('') })
     }
+    if (displayPermission) {
+      chips.push({
+        key: 'permission',
+        label: `权限：${PERMISSION_LABEL_MAP[displayPermission] || displayPermission}`,
+        tone: displayPermission === 'bypassPermissions' ? 'bypass' : undefined,
+        onClear: () => updatePermissionMode(''),
+      })
+    }
     if (strategy === 'plan_first') {
       chips.push({ key: 'strategy', label: '先出 DAG 方案', onClear: () => setStrategy('auto') })
     } else if (strategy === 'council_first') {
@@ -1203,7 +1319,7 @@ const DirectorComposer = memo(function DirectorComposer({
       chips.push({ key: 'think', label: `思考：${THINKING_LABEL_MAP[thinkingLevel] || thinkingLevel}` })
     }
     return chips
-  }, [bindProjectId, bindMode, customDir, runnerId, strategy, thinkingLevel, readyProjects, runners])
+  }, [bindProjectId, bindMode, customDir, runnerId, displayPermission, updatePermissionMode, strategy, thinkingLevel, readyProjects, runners])
 
   const submit = async (overrideCmd?: string) => {
     const raw = (overrideCmd ?? input).trim()
@@ -1217,6 +1333,9 @@ const DirectorComposer = memo(function DirectorComposer({
       setSlashDismissed(false)
     }
     const ok = await onSend(raw, currentAtts.length > 0 ? currentAtts : undefined, ctx)
+    if (ok && !isSlash) {
+      markContextSent()
+    }
     if (!ok && !overrideCmd) {
       setInput(prev => (prev ? prev : raw))
       if (currentAtts.length > 0) setAttachments(prev => (prev.length > 0 ? prev : currentAtts))
@@ -1250,7 +1369,7 @@ const DirectorComposer = memo(function DirectorComposer({
         {activeChips.length > 0 && (
           <div className="dir-ctxbar" aria-label="已激活上下文胶囊">
             {activeChips.map(ch => (
-              <span key={ch.key} className="dir-ctxchip">
+              <span key={ch.key} className={ch.tone === 'bypass' ? 'dir-ctxchip is-bypass' : 'dir-ctxchip'}>
                 <span>{ch.label}</span>
                 {ch.onClear && (
                   <button type="button" className="dir-ctxchip__x" aria-label={`移除 ${ch.label}`} onClick={ch.onClear}>×</button>
@@ -1305,12 +1424,43 @@ const DirectorComposer = memo(function DirectorComposer({
               )}
               <label className="dir-ctxfield">
                 <span>偏好执行引擎</span>
-                <select value={runnerId} onChange={e => setRunnerId(e.target.value)}>
+                <select
+                  value={runnerId}
+                  onChange={e => {
+                    const nextRunner = e.target.value
+                    setRunnerId(nextRunner)
+                    if (nextRunner === 'script') {
+                      setDraftPermissionMode('')
+                    } else if (nextRunner && rawEffectivePermission) {
+                      const nextDesc = runners.find(r => r.id === nextRunner)
+                      if (nextDesc?.supportedPermissionModes?.length && !nextDesc.supportedPermissionModes.includes(rawEffectivePermission)) {
+                        updatePermissionMode('')
+                      }
+                    }
+                  }}
+                >
                   <option value="">由 SA助手 自动挑选</option>
                   {runners.map(r => (
                     <option key={r.id} value={r.id} disabled={!r.available}>
                       {r.name}{r.available ? '' : '（未就绪）'}
                     </option>
+                  ))}
+                </select>
+              </label>
+              <label className="dir-ctxfield">
+                <span>偏好执行权限（最高完全权限）</span>
+                <select
+                  aria-label="偏好执行权限"
+                  className={displayPermission === 'bypassPermissions' ? 'is-bypass' : undefined}
+                  disabled={runnerId === 'script'}
+                  value={displayPermission}
+                  onChange={e => updatePermissionMode((e.target.value || '') as RunnerPermissionMode | '')}
+                >
+                  <option value="">
+                    {runnerId === 'script' ? '脚本执行器不使用 AI 权限模式' : '默认（跟随全局执行设置）'}
+                  </option>
+                  {PERMISSION_MODES.filter(m => supportedPermissionModes.includes(m.value)).map(m => (
+                    <option key={m.value} value={m.value}>{m.optionLabel}</option>
                   ))}
                 </select>
               </label>
@@ -1606,6 +1756,8 @@ export function Director() {
   const lastSessionScrolledRef = useRef('')
   const lastMsgIdRef = useRef(0)
   const seedSeqRef = useRef(0)
+  const composerCtxRef = useRef<DirectorComposerContextHandle | null>(null)
+  const permPatchSeqRef = useRef(0)
 
   const scrollToBottom = (behavior: 'auto' | 'smooth' = 'auto') => {
     const el = feedRef.current
@@ -1933,7 +2085,7 @@ export function Director() {
     } catch { /* ignore */ }
   }, [])
 
-  const activeSession = detail?.session ?? items.find(s => s.id === selectedId)
+  const activeSession = (detail?.session?.id === selectedId ? detail.session : undefined) ?? items.find(s => s.id === selectedId) ?? detail?.session
   const messages = detail?.messages ?? []
   const visibleMessages = useMemo(() => messages.filter(m => m.role !== 'tool'), [messages])
   const lastMsgId = visibleMessages.length > 0 ? visibleMessages[visibleMessages.length - 1]!.id : 0
@@ -2069,15 +2221,53 @@ export function Director() {
     }, '已中止后台进行中的推理')
   }, [selectedId, activeSession?.id, run, loadDetail, sessionsPoll.reload])
 
-  const sessionModelOverride = typeof (detail?.session?.preferences?.modelOverride ?? activeSession?.preferences?.modelOverride) === 'string'
-    ? String(detail?.session?.preferences?.modelOverride ?? activeSession?.preferences?.modelOverride)
+  const sessionPrefs = (detail?.session?.id === selectedId ? detail.session.preferences : undefined)
+    ?? activeSession?.preferences
+
+  const sessionModelOverride = typeof sessionPrefs?.modelOverride === 'string'
+    ? sessionPrefs.modelOverride
     : ''
 
   const sessionThinkingLevel: ThinkingLevel = (() => {
-    const raw = detail?.session?.preferences?.thinkingLevel ?? activeSession?.preferences?.thinkingLevel
+    const raw = sessionPrefs?.thinkingLevel
     const found = THINKING_LEVELS.find(x => x.value === raw)
     return found ? found.value : 'medium'
   })()
+
+  const sessionPermissionMode: RunnerPermissionMode | '' = (() => {
+    const raw = sessionPrefs?.permissionMode
+    return typeof raw === 'string' && VALID_PERMISSION_SET.has(raw) ? raw as RunnerPermissionMode : ''
+  })()
+
+  const changeSessionPermission = useCallback(async (nextPerm: RunnerPermissionMode | null): Promise<boolean> => {
+    const sid = selectedId || activeSession?.id
+    if (!sid) return false
+    const seq = ++permPatchSeqRef.current
+    setDetail(prev => {
+      if (!prev || prev.session.id !== sid) return prev
+      const nextPrefs: Record<string, unknown> = { ...(prev.session.preferences ?? {}) }
+      if (nextPerm) nextPrefs.permissionMode = nextPerm
+      else delete nextPrefs.permissionMode
+      const updated: SessionDetailState = {
+        ...prev,
+        session: { ...prev.session, preferences: nextPrefs },
+      }
+      detailSigRef.current = detailSignature(updated, detailLimitRef.current) + (fullToolsRef.current ? '|full' : '')
+      return updated
+    })
+    try {
+      await patch(`api/director/sessions/${encodeURIComponent(sid)}`, { permissionMode: nextPerm })
+      if (permPatchSeqRef.current === seq) {
+        sessionsPoll.reload()
+      }
+      return true
+    } catch (e: any) {
+      if (permPatchSeqRef.current === seq) {
+        toast(e?.message || '同步会话执行权限失败，将在下次发消息时自动重试', true)
+      }
+      return false
+    }
+  }, [selectedId, activeSession?.id, sessionsPoll.reload])
 
   const sendMessage = useCallback(async (
     text: string,
@@ -2969,7 +3159,16 @@ export function Director() {
                       key={card.title}
                       type="button"
                       className="dir-starter"
-                      onClick={() => card.sendNow ? void sendMessage(card.prompt) : fillInput(card.prompt)}
+                      onClick={() => {
+                        if (card.sendNow) {
+                          const ctx = composerCtxRef.current?.build()
+                          void sendMessage(card.prompt, undefined, ctx).then(ok => {
+                            if (ok) composerCtxRef.current?.markSent()
+                          })
+                        } else {
+                          fillInput(card.prompt)
+                        }
+                      }}
                     >
                       <div className="dir-starter__top">
                         <b>{card.title}</b>
@@ -3009,7 +3208,12 @@ export function Director() {
                       type="button"
                       className="dir-choice"
                       disabled={sending || busy}
-                      onClick={() => { void sendMessage(c.text) }}
+                      onClick={() => {
+                        const ctx = composerCtxRef.current?.build()
+                        void sendMessage(c.text, undefined, ctx).then(ok => {
+                          if (ok) composerCtxRef.current?.markSent()
+                        })
+                      }}
                     >
                       {c.label}
                     </button>
@@ -3026,7 +3230,7 @@ export function Director() {
                       {summarizeContextTags(liveTurn.userContext).length > 0 && (
                         <div className="dir-msg-ctx">
                           {summarizeContextTags(liveTurn.userContext).map(tag => (
-                            <span key={tag} className="dir-msg-ctxchip">{tag}</span>
+                            <span key={tag} className={tag.includes('完全权限') ? 'dir-msg-ctxchip is-bypass' : 'dir-msg-ctxchip'}>{tag}</span>
                           ))}
                         </div>
                       )}
@@ -3067,13 +3271,17 @@ export function Director() {
       {/* 底部雕塑悬浮输入框（独立 memo 组件，避免敲字重渲染历史消息） */}
       <DirectorComposer
         sending={sending}
+        sessionId={selectedId || activeSession?.id}
         activeChannel={activeSession?.channel}
         thinkingLevel={sessionThinkingLevel}
+        sessionPermissionMode={sessionPermissionMode}
         modelOverride={sessionModelOverride}
         readyProjects={readyProjects}
         runners={runners}
         draftSeed={draftSeed}
         focusNonce={focusNonce}
+        contextGetterRef={composerCtxRef}
+        onChangeSessionPermission={changeSessionPermission}
         onSend={sendMessage}
         onStop={stopSending}
         onOpenTemplates={() => setTemplatesOpen(true)}

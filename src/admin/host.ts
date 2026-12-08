@@ -10,7 +10,7 @@ import type { AcceptMode, ActorRef, AssignmentState, DecisionKind, ReportState, 
 import type { Reason } from '../core/reasons.ts'
 import type { TicketStage } from '../core/stage.ts'
 import type { GoalSpec } from '../goal/service.ts'
-import type { ThinkingLevel } from '../shared/api-types.ts'
+import type { RunnerPermissionMode, ThinkingLevel, TicketBrowseRootsInfo } from '../shared/api-types.ts'
 
 /** A field-level problem attached to a rejected admin request. */
 export interface AdminIssue {
@@ -187,8 +187,12 @@ export interface TicketPreviewView {
   path: string
   /** Absolute URL when a public base is configured, otherwise the relative path. */
   url: string
-  /** Whether the ticket's container is running now. */
+  /** Whether the ticket's container is running now (or static copy is reachable for static previews). */
   active: boolean
+  /** 静态预览时返回 `'static'`，动态端口预览默认省略。 */
+  kind?: 'port' | 'static'
+  /** 静态预览入口文件名。 */
+  entryFile?: string
 }
 
 /** The domain part of a ticket detail. The API adds usage, calls, ticket events and the Chinese stage label. */
@@ -238,23 +242,26 @@ export interface TicketDetailView extends TicketSummaryView {
   workspace: WorkspaceInfo
   /** Present when the ticket was started from a project in the library. */
   project?: TicketProjectView
-  /** 实际绑定的执行引擎标识（如 `pi` / `claude-code` / `codex` / `opencode` / `script`）。 */
+  /** 实际绑定的执行引擎标识（如 `pi` / `claude-code` / `codex` / `opencode` / `agy` / `script`）。 */
   runnerId?: string
   /** 当前生效的思考深度等级。 */
   thinkingLevel?: ThinkingLevel
+  /** 当前生效的 AI 工具执行权限档位。 */
+  permissionMode?: RunnerPermissionMode
   /** 实际运行目录（含宿主机自定义目录或项目工作目录）。 */
   cwd?: string
   /** 外部 CLI 会话或线程 ID（如 Claude session_id / Codex thread_id）。 */
   externalSessionId?: string
 }
 
-/** 工单级执行器与启动参数选择（留空默认走 Pi；可选 `script` / `claude-code` / `codex` / `opencode`）。 */
+/** 工单级执行器与启动参数选择（留空默认走 Pi；可选 `script` / `claude-code` / `codex` / `opencode` / `agy`）。 */
 export interface TicketRunnerInput {
   runnerId?: string
   scriptId?: string
   scriptParams?: Record<string, unknown>
   model?: string
   thinkingLevel?: ThinkingLevel
+  permissionMode?: RunnerPermissionMode
   customDir?: string
 }
 
@@ -615,6 +622,12 @@ export interface AdminHost {
   /** The ticket's published preview links; empty when it never published one or has none. */
   ticketPreviews(id: string): TicketPreviewView[]
 
+  /** 扫描工单工作区或运行端口并注册网页预览（支持手动触发与指定目录/端口）。 */
+  scanTicketPreview?(
+    id: string,
+    opts?: { port?: number; dir?: string; title?: string },
+  ): Promise<{ ok: true; registered: boolean; previews: TicketPreviewView[] }>
+
   /**
    * Accept a sentence as a new ticket, exactly like `sa ask`; returns the trigger/thread/ticket identifiers.
    * `secrets` grants existing secret names to the new ticket when one was created; an unknown name is a 400.
@@ -658,13 +671,14 @@ export interface AdminHost {
   noteTicket(id: string, text: string): void
 
   /** Answer the worker on the ticket's original thread, as a person. Throws `AdminError` when it has no thread to answer on. */
-  replyTicket(id: string, text: string, model?: string, thinkingLevel?: ThinkingLevel): void
+  replyTicket(id: string, text: string, model?: string, thinkingLevel?: ThinkingLevel, permissionMode?: RunnerPermissionMode): void
 
   /** 查询工单持久化启动偏好与执行元数据（用于工作台舰队 O(1) 读取）。 */
   ticketPrefs?(id: string): {
     runnerId: string
     model?: string
     thinkingLevel?: ThinkingLevel
+    permissionMode?: RunnerPermissionMode
     customDir?: string
     cwd?: string
     externalSessionId?: string
@@ -804,6 +818,9 @@ export interface AdminHost {
 
   /** The resolved absolute workspace root of a ticket, or undefined when the ticket has none; the API confines reads to it. */
   workspaceRoot(id: string): string | undefined
+
+  /** 解析工单允许浏览的目录作用域（project / workspace / output），并自动去重指向同一真实路径的作用域。 */
+  ticketBrowseRoots?(id: string): TicketBrowseRootsInfo | undefined
 
   /** 某张工单的 Pi 配置目录（内含 `sessions/` 历史会话）；工单或目录不存在时返回 undefined。 */
   piConfigDir?(id: string): string | undefined

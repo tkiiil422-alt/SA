@@ -690,6 +690,43 @@ describe('gateway model allowlist', () => {
     expect(JSON.parse(response.body.toString('utf8'))).toMatchObject({ error: { type: 'model_not_allowed' } })
     expect(upstream.calls).toHaveLength(0)
   })
+
+  it('applies resolveModelOverride before allowlist validation and forwards mapped model for pricing & ledger', async () => {
+    const usage: Usage = { prompt_tokens: 1000, completion_tokens: 100, prompt_cache_hit_tokens: 0, prompt_cache_miss_tokens: 1000 }
+    const upstream = track(await startUpstream(okJson(JSON.stringify({ ok: true, usage }))))
+    const { port, records, providers } = await gatewayFor(upstream, {
+      authorize: token => token === 'ticket-claude' ? { ticketId: 'TK-1', role: 'host-runner', toolId: 'claude-code' } : { denied: 'unknown' },
+      resolveModelOverride: (providerId, requestedModel, auth) => {
+        if (providerId === 'main' && auth.toolId === 'claude-code') {
+          if (requestedModel === 'claude-haiku-4-5') return 'deepseek-flash'
+          if (requestedModel === 'claude-sonnet-4-6') return 'deepseek-v4.1-flash'
+        }
+        return undefined
+      },
+    })
+    providers.set('main', targetFor(upstream, { api: 'anthropic-messages', models: ['deepseek-flash', 'deepseek-v4.1-flash'] }))
+
+    const resMain = await call(port, 'ticket-claude', '{"model":"claude-sonnet-4-6","messages":[]}', `${P}/v1/messages`)
+    expect(resMain.status).toBe(200)
+    const sentMain = JSON.parse(upstream.calls[0]!.body.toString('utf8')) as { model: string }
+    expect(sentMain.model).toBe('deepseek-v4.1-flash')
+
+    const resSub = await call(port, 'ticket-claude', '{"model":"claude-haiku-4-5","messages":[]}', `${P}/v1/messages`)
+    expect(resSub.status).toBe(200)
+    const sentSub = JSON.parse(upstream.calls[1]!.body.toString('utf8')) as { model: string }
+    expect(sentSub.model).toBe('deepseek-flash')
+
+    expect(records.map(r => r.model)).toEqual(['deepseek-v4.1-flash', 'deepseek-flash'])
+    expect(records[0]!.costUsd).toBeGreaterThan(0)
+
+    // 映射到仍不在 allowlist 中的模型时依然被 400 拦截
+    const { port: portStrict } = await gatewayFor(upstream, {
+      resolveModelOverride: () => 'still-not-allowed',
+    })
+    providers.set('main', targetFor(upstream, { models: ['deepseek-flash'] }))
+    const blocked = await call(portStrict, 'ticket-abc', '{"model":"claude-sonnet-4-6","messages":[]}')
+    expect(blocked.status).toBe(400)
+  })
 })
 
 describe('gateway interrupted streams', () => {

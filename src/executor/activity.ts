@@ -191,6 +191,8 @@ interface TicketLog {
   model?: string
   runnerId?: string
   sessionId?: string
+  /** 最近一次收到任意活动（步进、流式增量或终端输出）的时间戳，防止长耗时输出期间被看门狗误判卡死。 */
+  lastTouchAt?: string
 }
 
 const MAX_TERMINAL_CHARS = 96_000
@@ -255,12 +257,19 @@ export class ActivityLog {
     }
   }
 
+  private touch(ticketId: string, atIso?: string): void {
+    const log = this.log(ticketId)
+    log.lastTouchAt = atIso ?? this.now().toISOString()
+  }
+
   emitDelta(ticketId: string, delta: Omit<ActivityDeltaEvent, 'ticketId' | 'seq' | 'at'>): void {
     this.deltaSeq += 1
+    const at = this.now().toISOString()
+    this.touch(ticketId, at)
     const full: ActivityDeltaEvent = {
       ticketId,
       seq: this.deltaSeq,
-      at: this.now().toISOString(),
+      at,
       ...delta,
     }
     this.emitBus({ ticketId, type: 'delta', delta: full })
@@ -272,7 +281,9 @@ export class ActivityLog {
     const cur = this.terminalBuffers.get(ticketId) ?? { text: '' }
     const combined = cur.text + text
     const trimmed = combined.length > MAX_TERMINAL_CHARS ? combined.slice(-MAX_TERMINAL_CHARS) : combined
-    this.terminalBuffers.set(ticketId, { text: trimmed, updatedAt: this.now().toISOString() })
+    const at = this.now().toISOString()
+    this.terminalBuffers.set(ticketId, { text: trimmed, updatedAt: at })
+    this.touch(ticketId, at)
   }
 
   getTerminal(ticketId: string): { text: string; updatedAt?: string } {
@@ -336,10 +347,12 @@ export class ActivityLog {
 
   private push(log: TicketLog, entry: Omit<ActivityEntry, 'id' | 'seq' | 'at'>): ActivityEntry {
     this.seq += 1
+    const at = this.now().toISOString()
+    log.lastTouchAt = at
     const full: ActivityEntry = {
       id: this.seq,
       seq: this.seq,
-      at: this.now().toISOString(),
+      at,
       ...(log.runnerId ? { runnerId: log.runnerId } : {}),
       ...(log.sessionId ? { sessionId: log.sessionId } : {}),
       ...entry,
@@ -383,6 +396,9 @@ export class ActivityLog {
         if (output) this.appendTerminal(ticketId, output + '\n', failed ? 'stderr' : 'stdout')
         if (open) {
           log.open.delete(id)
+          const at = this.now().toISOString()
+          log.lastTouchAt = at
+          open.entry.at = at
           open.entry.status = failed ? 'error' : 'done'
           open.entry.ms = Math.max(0, this.now().getTime() - open.startedAt)
           if (output) open.entry.detail = output
@@ -522,6 +538,9 @@ export class ActivityLog {
     if (output) this.appendTerminal(ticketId, output.endsWith('\n') ? output : `${output}\n`, failed ? 'stderr' : 'stdout')
     if (open) {
       log.open.delete(input.callId!)
+      const at = this.now().toISOString()
+      log.lastTouchAt = at
+      open.entry.at = at
       open.entry.status = failed ? 'error' : 'done'
       open.entry.ms = Math.max(0, this.now().getTime() - open.startedAt)
       if (output) open.entry.detail = output
@@ -643,10 +662,15 @@ export class ActivityLog {
     const newer = log.entries.filter(entry => entry.seq > after)
     const items = newer.slice(-Math.max(1, Math.min(MAX_ENTRIES, limit)))
     const lastEntry = log.entries[log.entries.length - 1]
+    const termAt = this.terminalBuffers.get(ticketId)?.updatedAt
+    const updatedAt = [lastEntry?.at, log.lastTouchAt, termAt]
+      .filter((v): v is string => Boolean(v))
+      .sort()
+      .at(-1)
     return {
       items: items.map(entry => ({ ...entry })),
       last: log.entries.reduce((max, entry) => Math.max(max, entry.seq), 0),
-      ...(lastEntry ? { updatedAt: lastEntry.at } : {}),
+      ...(updatedAt ? { updatedAt } : {}),
     }
   }
 

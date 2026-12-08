@@ -10,6 +10,7 @@
 import { randomBytes } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import type {
+  MissionNodeConfig,
   MissionNodeKind,
   MissionNodeRecord,
   MissionNodeStatus,
@@ -17,7 +18,7 @@ import type {
   MissionStatus,
 } from '../shared/api-types.ts'
 
-export type { MissionNodeKind, MissionNodeRecord, MissionNodeStatus, MissionRecord, MissionStatus }
+export type { MissionNodeConfig, MissionNodeKind, MissionNodeRecord, MissionNodeStatus, MissionRecord, MissionStatus }
 
 export interface MissionNodeInput {
   key: string
@@ -25,7 +26,7 @@ export interface MissionNodeInput {
   kind?: MissionNodeKind
   prompt: string
   dependsOn?: string[]
-  config?: Record<string, unknown>
+  config?: MissionNodeConfig
 }
 
 export interface MissionCreateInput {
@@ -64,6 +65,8 @@ interface NodeRow {
   council_id: string | null
   artifacts_json: string
   commit_sha: string | null
+  runner_id: string | null
+  cwd: string | null
   approved_by: string | null
   approved_plan_version: number | null
   approval_idempotency_key: string | null
@@ -98,7 +101,29 @@ function parseJsonObj(raw: string): Record<string, unknown> {
   }
 }
 
+function normalizeRunnerId(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const trimmed = raw.trim()
+  if (!trimmed) return undefined
+  return trimmed === 'pi-cli' ? 'pi' : trimmed
+}
+
+function normalizeNodeConfig(raw?: MissionNodeConfig | Record<string, unknown>): Record<string, unknown> {
+  const cfg: Record<string, unknown> = raw ? { ...raw } : {}
+  const runnerId = normalizeRunnerId(cfg.runnerId ?? cfg.engine)
+  if (runnerId) {
+    cfg.runnerId = runnerId
+  }
+  if ('engine' in cfg) {
+    delete cfg.engine
+  }
+  return cfg
+}
+
 function rowToNode(row: NodeRow): MissionNodeRecord {
+  const config = parseJsonObj(row.config_json)
+  const runnerId = normalizeRunnerId(row.runner_id) ?? normalizeRunnerId(config.runnerId ?? config.engine)
+  const model = typeof config.model === 'string' && config.model.trim() ? config.model.trim() : undefined
   return {
     id: row.id,
     missionId: row.mission_id,
@@ -107,11 +132,13 @@ function rowToNode(row: NodeRow): MissionNodeRecord {
     kind: row.kind as MissionNodeKind,
     prompt: row.prompt,
     dependsOn: parseJsonArray(row.depends_on_json),
-    config: parseJsonObj(row.config_json),
+    config,
     status: row.status as MissionNodeStatus,
     executionId: row.execution_id ?? null,
     ticketId: row.ticket_id,
     councilId: row.council_id,
+    ...(runnerId ? { runnerId } : {}),
+    ...(model ? { model } : {}),
     artifacts: parseJsonArray(row.artifacts_json),
     commitSha: row.commit_sha ?? null,
     approvedBy: row.approved_by ?? null,
@@ -201,6 +228,8 @@ export class MissionStore {
         council_id TEXT,
         artifacts_json TEXT NOT NULL DEFAULT '[]',
         commit_sha TEXT,
+        runner_id TEXT,
+        cwd TEXT,
         approved_by TEXT,
         approved_plan_version INTEGER,
         approval_idempotency_key TEXT,
@@ -248,6 +277,8 @@ export class MissionStore {
     addN('execution_id', 'execution_id TEXT')
     addN('artifacts_json', `artifacts_json TEXT NOT NULL DEFAULT '[]'`)
     addN('commit_sha', 'commit_sha TEXT')
+    addN('runner_id', 'runner_id TEXT')
+    addN('cwd', 'cwd TEXT')
     addN('approved_by', 'approved_by TEXT')
     addN('approved_plan_version', 'approved_plan_version INTEGER')
     addN('approval_idempotency_key', 'approval_idempotency_key TEXT')
@@ -292,15 +323,17 @@ export class MissionStore {
     const insNode = this.db.prepare(`
       INSERT INTO mission_nodes (
         id, mission_id, node_key, title, kind, prompt, depends_on_json, config_json,
-        status, execution_id, ticket_id, council_id, artifacts_json, commit_sha,
+        status, execution_id, ticket_id, council_id, artifacts_json, commit_sha, runner_id, cwd,
         approved_by, approved_plan_version, approval_idempotency_key,
         output_summary, error, retries, started_at, finished_at, order_index
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, NULL, '[]', NULL, NULL, NULL, NULL, '', NULL, 0, NULL, NULL, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, NULL, '[]', NULL, ?, NULL, NULL, NULL, NULL, '', NULL, 0, NULL, NULL, ?)
     `)
 
     input.nodes.forEach((n, index) => {
       const kind: MissionNodeKind = n.kind === 'council' || n.kind === 'director' || n.kind === 'approval' ? n.kind : 'ticket'
       const deps = [...new Set((n.dependsOn ?? []).map(d => d.trim()).filter(Boolean))]
+      const normalizedCfg = normalizeNodeConfig(n.config)
+      const initialRunnerId = normalizeRunnerId(normalizedCfg.runnerId) ?? null
       insNode.run(
         makeId('nd'),
         id,
@@ -309,7 +342,8 @@ export class MissionStore {
         kind,
         n.prompt.trim().slice(0, 10_000),
         JSON.stringify(deps),
-        JSON.stringify(n.config ?? {}),
+        JSON.stringify(normalizedCfg),
+        initialRunnerId,
         index,
       )
     })
@@ -366,6 +400,8 @@ export class MissionStore {
       councilId?: string | null
       artifacts?: string[]
       commitSha?: string | null
+      runnerId?: string | null
+      cwd?: string | null
       approvedBy?: string | null
       approvedPlanVersion?: number | null
       approvalIdempotencyKey?: string | null
@@ -386,6 +422,10 @@ export class MissionStore {
     const councilId = patch.councilId !== undefined ? patch.councilId : cur.councilId
     const artifacts = patch.artifacts !== undefined ? patch.artifacts : cur.artifacts
     const commitSha = patch.commitSha !== undefined ? patch.commitSha : cur.commitSha
+    const runnerId = patch.runnerId !== undefined
+      ? (normalizeRunnerId(patch.runnerId) ?? null)
+      : row.runner_id
+    const cwd = patch.cwd !== undefined ? (patch.cwd ? patch.cwd.trim() : null) : row.cwd
     const approvedBy = patch.approvedBy !== undefined ? patch.approvedBy : cur.approvedBy
     const approvedPlanVersion = patch.approvedPlanVersion !== undefined ? patch.approvedPlanVersion : cur.approvedPlanVersion
     const approvalIdempotencyKey = patch.approvalIdempotencyKey !== undefined ? patch.approvalIdempotencyKey : cur.approvalIdempotencyKey
@@ -398,6 +438,7 @@ export class MissionStore {
     this.db.prepare(`
       UPDATE mission_nodes
       SET status = ?, execution_id = ?, ticket_id = ?, council_id = ?, artifacts_json = ?, commit_sha = ?,
+          runner_id = ?, cwd = ?,
           approved_by = ?, approved_plan_version = ?, approval_idempotency_key = ?,
           output_summary = ?, error = ?, retries = ?, started_at = ?, finished_at = ?
       WHERE id = ?
@@ -408,6 +449,8 @@ export class MissionStore {
       councilId,
       JSON.stringify(artifacts),
       commitSha,
+      runnerId,
+      cwd,
       approvedBy,
       approvedPlanVersion,
       approvalIdempotencyKey,
@@ -422,6 +465,19 @@ export class MissionStore {
 
     const updated = this.db.prepare('SELECT * FROM mission_nodes WHERE id = ?').get(cur.id) as NodeRow | undefined
     return updated ? rowToNode(updated) : undefined
+  }
+
+  /** 读取节点持久化的执行器标识与运行目录（供跨工具下游交接使用）。 */
+  getNodeRuntimeMeta(missionId: string, nodeKey: string): { runnerId?: string; cwd?: string } | undefined {
+    const row = this.db.prepare('SELECT runner_id, cwd FROM mission_nodes WHERE mission_id = ? AND node_key = ?')
+      .get(missionId, nodeKey) as { runner_id: string | null; cwd: string | null } | undefined
+    if (!row) return undefined
+    const runnerId = normalizeRunnerId(row.runner_id)
+    const cwd = row.cwd?.trim() || undefined
+    return {
+      ...(runnerId ? { runnerId } : {}),
+      ...(cwd ? { cwd } : {}),
+    }
   }
 
   /** 原子记录幂等审批；若同一 `(missionId, nodeKey, planVersion, idempotencyKey)` 已存在，返回 `{ inserted: false }`。 */

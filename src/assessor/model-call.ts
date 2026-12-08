@@ -4,6 +4,7 @@
  * Never throws: timeouts, network errors and bad responses come back as `ok: false`. The API key never appears in `error`.
  */
 import { createSseUsageParser, usageFrom, type Usage } from '../gateway/usage.ts'
+import { nodeHttpFetch } from '../net/long-fetch.ts'
 
 export interface ModelTarget {
   api: 'openai-completions' | 'anthropic-messages' | 'openai-responses'
@@ -237,7 +238,8 @@ export async function callModel(target: ModelTarget, request: ModelRequest, opts
   if (target.sessionHeader && opts.sessionId) headers[target.sessionHeader] = opts.sessionId
 
   const payload = JSON.stringify(body)
-  const doFetch = opts.fetch ?? fetch
+  // 当超时大于 4 分钟时切换 nodeHttpFetch，彻底绕开 Node 22 undici 默认 300 秒 headersTimeout/bodyTimeout 限制
+  const doFetch = opts.fetch ?? (opts.timeoutMs > 240_000 ? nodeHttpFetch : fetch)
   const maxRetries = Math.max(0, opts.maxRetries ?? DEFAULT_MAX_RETRIES)
   const retryDelayMs = Math.max(0, opts.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS)
 

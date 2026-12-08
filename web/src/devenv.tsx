@@ -23,6 +23,15 @@ interface SharedBucket {
   exists: boolean
 }
 
+interface SharedBrowserInfo {
+  available: boolean
+  browsersPath: string
+  chromiumPath?: string
+  playwrightCliPath?: string
+  playwrightModuleDir?: string
+  containerHasBrowser?: boolean
+}
+
 interface SharedEnvInfo {
   enabled: boolean
   mirrorsEnabled: boolean
@@ -32,6 +41,9 @@ interface SharedEnvInfo {
   totalToolsBytes: number
   buckets: SharedBucket[]
   tools: string[]
+  sdks?: string[]
+  venvs?: string[]
+  browser?: SharedBrowserInfo
 }
 
 interface HostToolStatusInfo {
@@ -120,6 +132,22 @@ export function DevEnv() {
     }, undefined, s.reload)
   }
 
+  const [syncingBrowser, setSyncingBrowser] = useState(false)
+  const syncBrowser = async (force = false) => {
+    if (syncingBrowser) return
+    setSyncingBrowser(true)
+    try {
+      const r = await post<any>('api/devenv/browser/sync', { force })
+      const srcLabel = r?.source === 'container' ? '从本地容器镜像极速导出' : r?.source === 'cached' ? '复用已有共享浏览器并补齐 CLI' : '在线安装'
+      toast(`共享测试浏览器已就绪（${srcLabel}）`)
+      s.reload()
+    } catch (e: any) {
+      toast(e?.message || '同步共享测试浏览器失败')
+    } finally {
+      setSyncingBrowser(false)
+    }
+  }
+
   return <div className="page">
     <header className="phead">
       <div>
@@ -160,7 +188,7 @@ export function DevEnv() {
           <div>
             <h2>跨任务共享缓存与全局工具链</h2>
             <p className="meta">
-              任一工单或 AI 引擎（Pi 容器 / Claude Code / Codex / OpenCode）下载的依赖包与全局 CLI 工具自动持久化到宿主机，后续所有引擎秒级复用，大幅降低重复下载耗时。
+              任一工单或 AI 引擎（Pi 容器 / Claude Code / Codex / OpenCode / AGY）下载的依赖包与全局 CLI 工具自动持久化到宿主机，后续所有引擎秒级复用，大幅降低重复下载耗时。
             </p>
           </div>
           <div className="actions">
@@ -219,11 +247,55 @@ export function DevEnv() {
           ))}
         </div>
 
+        {shared.browser && (
+          <div className="env-browser">
+            <div className="headrow">
+              <div>
+                <h4>共享测试浏览器（容器与宿主机 AI 引擎共用）</h4>
+                <p className="meta">
+                  {shared.browser.available
+                    ? <>Chromium 已就绪（<code className="mono">{shared.browser.chromiumPath}</code>）；{shared.browser.playwrightCliPath ? <>Playwright CLI 已就绪（<code className="mono">playwright</code> / <code className="mono">chromium</code> 可直接调用）</> : '可点击右侧同步补齐共享 Playwright CLI'}。</>
+                    : shared.browser.containerHasBrowser
+                      ? '检测到容器开发镜像已预装 Chromium，但宿主机共享缓存目录尚未同步；点击右侧按钮可免下载直接导出供 Claude Code / Codex / AGY 等引擎识别调用。'
+                      : '宿主机共享缓存中尚未安装 Chromium；点击右侧按钮安装后，容器与宿主机全部 AI 引擎即可共享复用。'}
+                </p>
+              </div>
+              <div className="actions">
+                <span className="tag" data-tone={shared.browser.available ? 'run' : 'human'}>
+                  {shared.browser.available ? '浏览器已就绪' : '待同步到宿主机'}
+                </span>
+                <button
+                  type="button"
+                  className={shared.browser.available ? 'small' : 'primary small'}
+                  disabled={busy || syncingBrowser}
+                  onClick={() => void syncBrowser(Boolean(shared.browser?.available))}
+                >
+                  {syncingBrowser ? '同步中…' : shared.browser.available ? '重新同步 / 修复 CLI' : '同步/安装共享测试浏览器'}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
         {shared.tools.length > 0 && (
           <div className="env-tools">
             <h4>已共享全局 CLI（容器 <span className="mono">/opt/sa</span> 与宿主机 <span className="mono">~/superagent-tools</span>）</h4>
             <div className="env-toollist">
               {shared.tools.map(t => <code key={t} className="env-tool">{t}</code>)}
+            </div>
+          </div>
+        )}
+
+        {((shared.sdks && shared.sdks.length > 0) || (shared.venvs && shared.venvs.length > 0)) && (
+          <div className="env-tools">
+            <h4>AI 任务持久化的共享 SDK 与虚拟环境（可跨任务直接复用）</h4>
+            <div className="env-toollist">
+              {(shared.sdks ?? []).map(sdk => (
+                <code key={`sdk:${sdk}`} className="env-tool" title={`${shared.toolsDir}/sdks/${sdk}`}>SDK: {sdk}</code>
+              ))}
+              {(shared.venvs ?? []).map(v => (
+                <code key={`venv:${v}`} className="env-tool" title={`${shared.toolsDir}/venvs/${v}`}>Venv: {v}</code>
+              ))}
             </div>
           </div>
         )}

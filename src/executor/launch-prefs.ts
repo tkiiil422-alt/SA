@@ -6,7 +6,8 @@
  * 24h 自动清理未建单孤儿记录，以及历史工单无记录时的默认 `{ runnerId: 'pi' }` 回退。
  */
 import type { DatabaseSync } from 'node:sqlite'
-import type { ThinkingLevel } from '../shared/api-types.ts'
+import type { RunnerPermissionMode, ThinkingLevel } from '../shared/api-types.ts'
+import { normalizePermissionMode } from './cli-compat.ts'
 
 export interface TicketLaunchPrefs {
   triggerId: string
@@ -14,6 +15,7 @@ export interface TicketLaunchPrefs {
   runnerId: string
   model?: string
   thinkingLevel?: ThinkingLevel
+  permissionMode?: RunnerPermissionMode
   customDir?: string
   createdAt: string
   updatedAt: string
@@ -25,6 +27,8 @@ export interface TicketLaunchPrefsPatch {
   model?: string | null
   /** 传入 `null` 表示显式清除思考等级；`undefined` 表示保持原值。 */
   thinkingLevel?: ThinkingLevel | null
+  /** 传入 `null` 表示显式清除执行权限覆盖；`undefined` 表示保持原值。 */
+  permissionMode?: RunnerPermissionMode | null
   /** 传入 `null` 表示显式清除自定义目录；`undefined` 表示保持原值。 */
   customDir?: string | null
 }
@@ -35,6 +39,7 @@ interface PrefsRow {
   runner_id: string
   model: string | null
   thinking_level: string | null
+  permission_mode: string | null
   custom_dir: string | null
   created_at: string
   updated_at: string
@@ -74,17 +79,28 @@ export class TicketLaunchPrefsStore {
   constructor(private readonly db: DatabaseSync, options: { now?: () => Date } = {}) {
     this.now = options.now ?? (() => new Date())
     this.db.exec(SCHEMA)
+    this.ensureColumns()
     this.cleanupOrphans()
+  }
+
+  private ensureColumns(): void {
+    const cols = this.db.prepare('PRAGMA table_info(ticket_launch_prefs)').all() as Array<{ name?: string }>
+    const existing = new Set(cols.map(c => c.name).filter((n): n is string => typeof n === 'string'))
+    if (!existing.has('permission_mode')) {
+      this.db.exec('ALTER TABLE ticket_launch_prefs ADD COLUMN permission_mode TEXT')
+    }
   }
 
   private rowToPrefs(row: PrefsRow): TicketLaunchPrefs {
     const thinkingLevel = normalizeThinkingLevel(row.thinking_level)
+    const permissionMode = normalizePermissionMode(row.permission_mode)
     return {
       triggerId: row.trigger_id,
       ...(row.ticket_id ? { ticketId: row.ticket_id } : {}),
       runnerId: row.runner_id || 'pi',
       ...(row.model ? { model: row.model } : {}),
       ...(thinkingLevel ? { thinkingLevel } : {}),
+      ...(permissionMode ? { permissionMode } : {}),
       ...(row.custom_dir ? { customDir: row.custom_dir } : {}),
       createdAt: row.created_at,
       updatedAt: row.updated_at,
@@ -97,6 +113,7 @@ export class TicketLaunchPrefsStore {
     runnerId?: string
     model?: string | null
     thinkingLevel?: ThinkingLevel | null
+    permissionMode?: RunnerPermissionMode | null
     customDir?: string | null
   }): TicketLaunchPrefs {
     const nowDate = this.now()
@@ -107,18 +124,20 @@ export class TicketLaunchPrefsStore {
     const runnerId = input.runnerId?.trim() || 'pi'
     const model = input.model?.trim() || null
     const thinkingLevel = input.thinkingLevel && VALID_THINKING_LEVELS.has(input.thinkingLevel) ? input.thinkingLevel : null
+    const permissionMode = normalizePermissionMode(input.permissionMode) ?? null
     const customDir = input.customDir?.trim() || null
 
     this.db.prepare(`
-      INSERT INTO ticket_launch_prefs (trigger_id, ticket_id, runner_id, model, thinking_level, custom_dir, created_at, updated_at)
-      VALUES (?, NULL, ?, ?, ?, ?, ?, ?)
+      INSERT INTO ticket_launch_prefs (trigger_id, ticket_id, runner_id, model, thinking_level, permission_mode, custom_dir, created_at, updated_at)
+      VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(trigger_id) DO UPDATE SET
         runner_id = excluded.runner_id,
         model = excluded.model,
         thinking_level = excluded.thinking_level,
+        permission_mode = excluded.permission_mode,
         custom_dir = excluded.custom_dir,
         updated_at = excluded.updated_at
-    `).run(input.triggerId, runnerId, model, thinkingLevel, customDir, nowIso, nowIso)
+    `).run(input.triggerId, runnerId, model, thinkingLevel, permissionMode, customDir, nowIso, nowIso)
 
     return this.getByTriggerId(input.triggerId)!
   }
@@ -158,6 +177,7 @@ export class TicketLaunchPrefsStore {
     runnerId: string
     model?: string
     thinkingLevel?: ThinkingLevel
+    permissionMode?: RunnerPermissionMode
     customDir?: string
   } {
     const found = this.getByTicketId(ticketId, fallbackTriggerId)
@@ -166,6 +186,7 @@ export class TicketLaunchPrefsStore {
       runnerId: found.runnerId,
       ...(found.model ? { model: found.model } : {}),
       ...(found.thinkingLevel ? { thinkingLevel: found.thinkingLevel } : {}),
+      ...(found.permissionMode ? { permissionMode: found.permissionMode } : {}),
       ...(found.customDir ? { customDir: found.customDir } : {}),
     }
   }
@@ -185,11 +206,12 @@ export class TicketLaunchPrefsStore {
       const thinkingLevel = patch.thinkingLevel === null
         ? null
         : (patch.thinkingLevel && VALID_THINKING_LEVELS.has(patch.thinkingLevel) ? patch.thinkingLevel : null)
+      const permissionMode = patch.permissionMode === null ? null : (normalizePermissionMode(patch.permissionMode) ?? null)
       const customDir = patch.customDir === null ? null : (patch.customDir?.trim() || null)
       this.db.prepare(`
-        INSERT OR REPLACE INTO ticket_launch_prefs (trigger_id, ticket_id, runner_id, model, thinking_level, custom_dir, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(fallbackTriggerId, ticketId, runnerId, model, thinkingLevel, customDir, nowIso, nowIso)
+        INSERT OR REPLACE INTO ticket_launch_prefs (trigger_id, ticket_id, runner_id, model, thinking_level, permission_mode, custom_dir, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(fallbackTriggerId, ticketId, runnerId, model, thinkingLevel, permissionMode, customDir, nowIso, nowIso)
       return this.getByTicketId(ticketId, fallbackTriggerId)
     }
 
@@ -198,6 +220,9 @@ export class TicketLaunchPrefsStore {
     const nextThinking = patch.thinkingLevel === undefined
       ? (current.thinkingLevel ?? null)
       : (patch.thinkingLevel && VALID_THINKING_LEVELS.has(patch.thinkingLevel) ? patch.thinkingLevel : null)
+    const nextPerm = patch.permissionMode === undefined
+      ? (current.permissionMode ?? null)
+      : (normalizePermissionMode(patch.permissionMode) ?? null)
     const nextCustomDir = patch.customDir === undefined ? (current.customDir ?? null) : (patch.customDir?.trim() || null)
 
     this.db.prepare(`
@@ -206,10 +231,11 @@ export class TicketLaunchPrefsStore {
           runner_id = ?,
           model = ?,
           thinking_level = ?,
+          permission_mode = ?,
           custom_dir = ?,
           updated_at = ?
       WHERE trigger_id = ?
-    `).run(ticketId, nextRunnerId, nextModel, nextThinking, nextCustomDir, nowIso, current.triggerId)
+    `).run(ticketId, nextRunnerId, nextModel, nextThinking, nextPerm, nextCustomDir, nowIso, current.triggerId)
 
     return this.getByTriggerId(current.triggerId)
   }

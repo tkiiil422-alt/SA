@@ -67,6 +67,9 @@ export interface MemoryListResponse {
 /** 技能适用范围。 */
 export type SkillScope = 'director' | 'worker' | 'both'
 
+/** 支持统一跨工具 MCP/SKILL 同步与服务商策略绑定的目标 AI 工具标识。 */
+export type SyncToolId = 'pi' | 'claude-code' | 'codex' | 'opencode' | 'agy'
+
 /** 单条可复用技能/SOP 记录。 */
 export interface SkillRecord {
   id: string
@@ -78,6 +81,8 @@ export interface SkillRecord {
   tags: string[]
   content: string
   enabled: boolean
+  /** 启用并同步分发到的目标 AI 工具列表。 */
+  enabledTools?: SyncToolId[]
   /** 可选：命中该技能时默认优先使用的执行器 ID（如 `pi` / `script` / `claude-code` / `opencode`）。 */
   preferredRunnerId?: string | null
   activeVersion: number
@@ -237,6 +242,30 @@ export interface ActivityDeltaEvent {
 /** 统一的思考深度等级（按具体执行器与模型自动降级/映射）。 */
 export type ThinkingLevel = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
 
+/** 统一的 AI 工具执行权限档位（从只读规划到最高级完全执行所有权限）。 */
+export type RunnerPermissionMode =
+  | 'plan'
+  | 'manual'
+  | 'acceptEdits'
+  | 'auto'
+  | 'bypassPermissions'
+  | 'dontAsk'
+
+/** AI 工具 CLI 参数与调用协议兼容画像（供前端展示与 SA助手自检诊断）。 */
+export interface RunnerCompatInfo {
+  binary: string
+  invocation: string
+  outputProtocol: 'stream-json' | 'jsonl' | 'rpc' | 'script'
+  thinkingParam?: string
+  permissionMapping: Partial<Record<RunnerPermissionMode, string>>
+  supportsResume: boolean
+  supportsFork: boolean
+  supportsReview?: boolean
+  supportsSystemPrompt: 'flag' | 'prepend' | 'none'
+  supportsStdinPrompt: boolean
+  detectedFlags?: string[]
+}
+
 /** 执行引擎推荐模型条目。 */
 export interface RunnerModelOption {
   id: string
@@ -295,6 +324,7 @@ export interface WorkbenchFleetItem {
   externalSessionId?: string
   model?: string
   thinkingLevel?: ThinkingLevel
+  permissionMode?: RunnerPermissionMode
   cwd?: string
   projectId?: string
   projectName?: string
@@ -388,6 +418,23 @@ export type MissionNodeKind = 'ticket' | 'council' | 'director' | 'approval'
 /** 单个任务节点状态。 */
 export type MissionNodeStatus = 'pending' | 'dispatching' | 'running' | 'waiting_approval' | 'completed' | 'failed' | 'skipped' | 'cancelled'
 
+/** 单个任务节点配置（强类型化，支持多 AI 工具协同、项目挂载与脚本参数）。 */
+export interface MissionNodeConfig {
+  runnerId?: 'pi' | 'claude-code' | 'codex' | 'opencode' | 'agy' | 'script'
+  model?: string
+  thinkingLevel?: ThinkingLevel
+  permissionMode?: RunnerPermissionMode
+  customDir?: string
+  inheritUpstreamWorkdir?: boolean
+  projectId?: string
+  projectMode?: ProjectWorkspaceMode
+  collab?: boolean
+  goal?: Record<string, unknown>
+  scriptId?: string
+  scriptParams?: Record<string, unknown>
+  [key: string]: unknown
+}
+
 export interface MissionNodeRecord {
   id: string
   missionId: string
@@ -402,6 +449,12 @@ export interface MissionNodeRecord {
   executionId: string | null
   ticketId: string | null
   councilId: string | null
+  /** 关联工单当前使用的执行引擎 ID（只读回显字段）。 */
+  runnerId?: string
+  /** 关联工单当前使用的模型标识（只读回显字段）。 */
+  model?: string
+  /** 关联工单当前运行状态（只读回显字段）。 */
+  ticketStatus?: string
   /** 节点实际产出的文件路径或产物引用（直接透传给下游节点）。 */
   artifacts: string[]
   /** 代码改动类节点的产出提交 SHA（透传给下游节点核对或合并）。 */
@@ -564,6 +617,9 @@ export interface RunnerDescriptor {
   supportsThinking?: boolean
   thinkingLevels?: ThinkingLevel[]
   supportsCustomDir?: boolean
+  supportedPermissionModes?: RunnerPermissionMode[]
+  defaultPermissionMode?: RunnerPermissionMode
+  compat?: RunnerCompatInfo
   recommendedModels?: RunnerModelOption[]
 }
 
@@ -654,7 +710,7 @@ export interface DeliveryReceipt {
 }
 
 /** 宿主机多 AI 命令行工具受控标识。 */
-export type AiToolId = 'claude-code' | 'codex' | 'pi-cli' | 'opencode'
+export type AiToolId = 'claude-code' | 'codex' | 'pi-cli' | 'opencode' | 'agy'
 
 /** npm Registry 单个可安装版本条目。 */
 export interface AiToolReleaseView {
@@ -686,6 +742,9 @@ export interface AiToolStatusView {
   bin: string
   binPath?: string
   pkg: string
+  /** 安装来源：`npm` 表示走全局 npm 包版本管理；`binary` 表示官方独立二进制脚本/自更新。 */
+  installKind?: 'npm' | 'binary'
+  installHint?: string
   installed: boolean
   version?: string
   versionError?: string
@@ -698,6 +757,7 @@ export interface AiToolStatusView {
   registryError?: string
   checkedAt?: string
   job?: AiToolJobView
+  compat?: RunnerCompatInfo
 }
 
 /** `GET /api/tools/status` 统一响应（含宿主机 AI CLI 工具与 Podman Pi 容器镜像状态）。 */
@@ -706,6 +766,240 @@ export interface AiToolsStatusResponse {
   checkedAt: string
   tools: AiToolStatusView[]
   piContainer?: unknown
+}
+
+/* ==================== R1: 工作台文件检查器共享类型 ==================== */
+
+/** 工单文件浏览器允许的作用域。 */
+export type TicketFileScope = 'project' | 'workspace' | 'output'
+
+/** 工单目录树单层条目。 */
+export interface TicketFileTreeEntry {
+  name: string
+  path: string
+  kind: 'dir' | 'file'
+  size: number
+  mtime: string
+  ext?: string
+  hasChildren?: boolean
+  ignored?: boolean
+}
+
+/** `GET /api/tickets/:id/files/tree` 响应结构。 */
+export interface TicketFileTreeResponse {
+  scope: TicketFileScope
+  availableScopes: TicketFileScope[]
+  rootLabel: string
+  path: string
+  items: TicketFileTreeEntry[]
+  truncated: boolean
+}
+
+/** `GET /api/tickets/:id/files/content` 响应结构。 */
+export interface TicketFileContentResponse {
+  ok: boolean
+  kind: 'text' | 'image' | 'binary'
+  path: string
+  size: number
+  mime: string
+  language?: string
+  content?: string
+  truncated?: boolean
+  rawUrl?: string
+  downloadUrl?: string
+  mtime?: string
+}
+
+/** `PUT /api/tickets/:id/files/content` 请求体。 */
+export interface TicketFileSaveRequest {
+  scope: TicketFileScope
+  path: string
+  content: string
+  expectedMtime?: string
+}
+
+/** `PUT /api/tickets/:id/files/content` 响应体。 */
+export interface TicketFileSaveResponse {
+  ok: boolean
+  path: string
+  size: number
+  mtime: string
+}
+
+/** 工单可用浏览根目录元信息。 */
+export interface TicketBrowseRootsInfo {
+  availableScopes: TicketFileScope[]
+  roots: Partial<Record<TicketFileScope, { path: string; label: string }>>
+}
+
+/* ==================== R2: SA 助手记忆与技能预算可观测指标 ==================== */
+
+/** `/api/director/status` 扩展返回的上下文注入统计。 */
+export interface MemoryContextStats {
+  pinnedInjected: number
+  recalledInjected: number
+  skillsIndexed: number
+  skillsLoadedFull: number
+  totalPluginChars: number
+  budgetChars: number
+  compactedCount: number
+}
+
+/* ==================== R3: 统一 MCP/SKILL 跨工具同步与服务商双模式 ==================== */
+
+/** AI 工具模型服务商接入模式：`official`（官方账号登录）或 `third_party`（系统配置的三方服务商）。 */
+export type ToolProviderMode = 'official' | 'third_party'
+
+/** 三方服务商模式下推荐的本地路由策略。 */
+export type ToolProxyPreferredStrategy = 'local_mitm_proxy' | 'env_baseurl_gateway' | 'native_config_override'
+
+/** 单个 AI 工具的模型服务商绑定配置。 */
+export interface ToolProviderBinding {
+  mode: ToolProviderMode
+  providerId?: string
+  model?: string
+  /** 可选模型名重写映射（如将官方 CLI 默认发起的 `claude-sonnet-*` 改写为三方服务商模型 ID）。 */
+  modelOverride?: Record<string, string>
+}
+
+/** 全局及分工具的模型服务商双模式策略配置（持久化于 `tool-provider-policy.json`）。 */
+export interface ToolProviderPolicyConfig {
+  defaultMode: ToolProviderMode
+  defaultProviderId?: string
+  defaultModel?: string
+  tools: Partial<Record<SyncToolId, ToolProviderBinding>>
+  updatedAt?: string
+}
+
+/** 单个工具的本地代理与 BaseURL 网关实测能力结论。 */
+export interface ToolProxyCapability {
+  toolId: SyncToolId
+  mitmSupported: boolean
+  baseUrlEnvSupported: boolean
+  preferredStrategy: ToolProxyPreferredStrategy
+  testedAt: string
+  reason: string
+}
+
+/** 单个工具执行 `POST /api/tools/proxy-probe` 的两阶段实测明细。 */
+export interface ToolProxyProbeResult {
+  toolId: SyncToolId
+  installed: boolean
+  binPath?: string
+  mitmChannel: {
+    ok: boolean
+    status?: number
+    intercepted?: boolean
+    upstreamModel?: string
+    error?: string
+    latencyMs: number
+  }
+  baseUrlChannel: {
+    ok: boolean
+    status?: number
+    gatewayReached?: boolean
+    error?: string
+    latencyMs: number
+  }
+  capability: ToolProxyCapability
+}
+
+/** `POST /api/tools/proxy-probe` 响应体。 */
+export interface ToolProxyProbeResponse {
+  ok: boolean
+  testedAt: string
+  results: ToolProxyProbeResult[]
+  capabilities: Partial<Record<SyncToolId, ToolProxyCapability>>
+}
+
+/** 单个 AI 工具的原生 MCP/SKILL 同步路径探测与受管状态摘要。 */
+export interface ToolSyncTargetSummary {
+  toolId: SyncToolId
+  label: string
+  mcpPath: string
+  mcpExists: boolean
+  mcpFormat: 'json' | 'jsonc' | 'toml'
+  skillsDir: string
+  skillsDirExists: boolean
+  managedMcpIds: string[]
+  managedSkillSlugs: string[]
+  pathDetected: boolean
+  warning?: string
+}
+
+/** MCP 服务跨工具勾选视图。 */
+export interface ToolMcpAssignmentItem {
+  id: string
+  name: string
+  transport: 'http' | 'sse' | 'stdio'
+  enabled: boolean
+  tools: SyncToolId[]
+}
+
+/** SKILL 跨工具勾选视图。 */
+export interface ToolSkillAssignmentItem {
+  id: string
+  slug: string
+  name: string
+  description: string
+  scope: SkillScope
+  enabled: boolean
+  enabledTools: SyncToolId[]
+}
+
+/** `GET /api/tools/sync/state` 完整状态响应。 */
+export interface ToolSyncStateResponse {
+  tools: ToolSyncTargetSummary[]
+  mcps: ToolMcpAssignmentItem[]
+  skills: ToolSkillAssignmentItem[]
+  policy: ToolProviderPolicyConfig
+  proxyCapabilities: Partial<Record<SyncToolId, ToolProxyCapability>>
+  lastSyncedAt?: string
+}
+
+/** `PUT /api/tools/assignments` 批量更新勾选请求体。 */
+export interface ToolAssignmentUpdateRequest {
+  mcps?: Array<{ id: string; tools: Array<SyncToolId | 'pi-cli'> }>
+  skills?: Array<{ id: string; enabledTools: Array<SyncToolId | 'pi-cli'> }>
+}
+
+/** `POST /api/tools/sync/preview` 单项 Diff 预览条目。 */
+export interface ToolSyncPreviewItem {
+  toolId: SyncToolId
+  kind: 'mcp' | 'skill'
+  targetPath: string
+  action: 'create' | 'update' | 'delete' | 'unchanged' | 'error'
+  diff: string
+  added: string[]
+  removed: string[]
+  error?: string
+}
+
+/** `POST /api/tools/sync/preview` 响应体。 */
+export interface ToolSyncPreviewResponse {
+  ok: boolean
+  items: ToolSyncPreviewItem[]
+  warnings: string[]
+}
+
+/** 单个工具执行同步的结果。 */
+export interface ToolSyncExecuteResult {
+  toolId: SyncToolId
+  ok: boolean
+  mcpUpdated: boolean
+  skillsWritten: string[]
+  skillsRemoved: string[]
+  backupPaths: string[]
+  error?: string
+  warnings: string[]
+}
+
+/** `POST /api/tools/sync` 同步执行响应体。 */
+export interface ToolSyncExecuteResponse {
+  ok: boolean
+  syncedAt: string
+  results: ToolSyncExecuteResult[]
+  state: ToolSyncStateResponse
 }
 
 

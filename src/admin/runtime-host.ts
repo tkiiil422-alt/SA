@@ -8,7 +8,7 @@
 import { execFile } from 'node:child_process'
 import { lstatSync, readdirSync, realpathSync, rmSync, statfsSync, statSync, unlinkSync } from 'node:fs'
 import { cpus, freemem, loadavg, totalmem } from 'node:os'
-import { join, resolve, sep } from 'node:path'
+import { basename, dirname, join, resolve, sep } from 'node:path'
 import { z } from 'zod'
 import { UserError } from '../core/errors.ts'
 import { latestAssignment, runningAssignment, ticketOutcome, waitsForPerson } from '../core/model.ts'
@@ -24,7 +24,12 @@ import type { Outbox } from '../outbox/outbox.ts'
 import type { SqliteRepositories } from '../store/sqlite.ts'
 import { findModel, type OptionsStore } from './options.ts'
 import { InvalidModelError } from '../executor/pi-models.ts'
-import type { ThinkingLevel } from '../shared/api-types.ts'
+import type {
+  RunnerPermissionMode,
+  ThinkingLevel,
+  TicketBrowseRootsInfo,
+  TicketFileScope,
+} from '../shared/api-types.ts'
 import { validateCustomDir } from '../shared/path-guard.ts'
 import type { GoalSpec } from '../goal/service.ts'
 import { SettingsSchema, policyEffects, policyVersion } from '../policy.ts'
@@ -126,6 +131,8 @@ export interface RuntimeAdminDeps {
   links?: TicketLinks
   /** The project library; absent in tests that do not exercise projects. */
   projects?: ProjectService
+  /** 可选：项目库根目录覆盖（默认取 `projects.root`）。 */
+  projectsRoot?: string
   /** The live settings the runtime holds: `set` persists and swaps the object the engine's `policy()` reads. */
   settings: { get(): Settings; set(next: Settings): void }
   /** The Source scope used when a policy change revalidates open mandates. */
@@ -192,16 +199,24 @@ export interface RuntimeAdminDeps {
     runnerId: string
     model?: string
     thinkingLevel?: ThinkingLevel
+    permissionMode?: RunnerPermissionMode
     customDir?: string
     cwd?: string
     externalSessionId?: string
   } | undefined
   /** 更新工单的思考深度偏好。 */
   chooseThinkingLevel?(ticket: Ticket, level: ThinkingLevel): void
+  /** 更新工单的执行权限偏好。 */
+  choosePermissionMode?(ticket: Ticket, mode: RunnerPermissionMode): void
   /** 工单删除后同步清理启动偏好等扩展状态。 */
   onTicketDeleted?(ticketId: string, triggerId: string): void
   /** A person wrote on the ticket (reply or retry): a ticket goal stopped at a cap goes on with another batch. */
   goalReplied?(ticketId: string): void
+  /** 扫描并登记工单网页预览。 */
+  scanTicketPreview?: (
+    id: string,
+    opts?: { port?: number; dir?: string; title?: string },
+  ) => Promise<{ ok: true; registered: boolean; previews: TicketPreviewView[] }>
   now?: () => Date
   /** Runs `podman ps`; injectable for tests. Rejects on failure; `system` turns that into a warning. */
   run?: (file: string, args: string[], timeoutMs: number) => Promise<string>
@@ -301,6 +316,28 @@ function lstatSafe(path: string): ReturnType<typeof lstatSync> | undefined {
     return lstatSync(path)
   } catch {
     return undefined
+  }
+}
+
+function safeRealpath(target: string): string {
+  const abs = resolve(target)
+  try {
+    return realpathSync(abs)
+  } catch {
+    const parent = dirname(abs)
+    if (parent !== abs) {
+      const realParent = safeRealpath(parent)
+      return join(realParent, basename(abs))
+    }
+    return abs
+  }
+}
+
+function statDirSafe(target: string): boolean {
+  try {
+    return statSync(target).isDirectory()
+  } catch {
+    return false
   }
 }
 
@@ -808,6 +845,7 @@ export function createRuntimeAdminHost(deps: RuntimeAdminDeps): AdminHost {
         ...(project === undefined ? {} : { project }),
         ...(prefs?.runnerId ? { runnerId: prefs.runnerId } : {}),
         ...(prefs?.thinkingLevel ? { thinkingLevel: prefs.thinkingLevel } : {}),
+        ...(prefs?.permissionMode ? { permissionMode: prefs.permissionMode } : {}),
         ...(prefs?.cwd || prefs?.customDir ? { cwd: prefs.cwd ?? prefs.customDir } : {}),
         ...(prefs?.externalSessionId ? { externalSessionId: prefs.externalSessionId } : {}),
         secrets: deps.vault.grants(ticket.id),
@@ -831,6 +869,15 @@ export function createRuntimeAdminHost(deps: RuntimeAdminDeps): AdminHost {
 
     ticketPreviews(id: string): TicketPreviewView[] {
       return deps.previews?.list(id) ?? []
+    },
+
+    async scanTicketPreview(id: string, opts?: { port?: number; dir?: string; title?: string }) {
+      const ticket = deps.repo.tickets.get(id)
+      if (!ticket) throw new AdminError('not_found', '找不到这张任务票。', 404)
+      if (deps.scanTicketPreview) {
+        return deps.scanTicketPreview(id, opts)
+      }
+      return { ok: true as const, registered: false, previews: deps.previews?.list(id) ?? [] }
     },
 
     ticketPrefs(id: string) {
@@ -997,7 +1044,7 @@ export function createRuntimeAdminHost(deps: RuntimeAdminDeps): AdminHost {
       }
     },
 
-    replyTicket(id: string, text: string, model?: string, thinkingLevel?: ThinkingLevel): void {
+    replyTicket(id: string, text: string, model?: string, thinkingLevel?: ThinkingLevel, permissionMode?: RunnerPermissionMode): void {
       const current = deps.repo.tickets.get(id)
       if (!current) throw new AdminError('not_found', '找不到这张任务票。', 404)
       const prefs = deps.getTicketPrefs?.(current)
@@ -1019,6 +1066,13 @@ export function createRuntimeAdminHost(deps: RuntimeAdminDeps): AdminHost {
       }
       if (thinkingLevel !== undefined) {
         deps.chooseThinkingLevel?.(current, thinkingLevel)
+      }
+      if (permissionMode !== undefined) {
+        deps.choosePermissionMode?.(current, permissionMode)
+        // Pi 容器权限模式变更需要下一回合重启容器进程才能应用新的 CLI 标志
+        if (activeRunnerId === 'pi' && permissionMode !== prefs?.permissionMode) {
+          switched = true
+        }
       }
       // Whatever its state, a message written on the ticket page is an instruction for this ticket. Sending it down the
       // ticket's thread instead lets Eval read it as a new request and open an unrelated ticket (seen on the host).
@@ -1557,6 +1611,83 @@ export function createRuntimeAdminHost(deps: RuntimeAdminDeps): AdminHost {
 
     workspaceRoot(id: string): string | undefined {
       return workspacePath(id)
+    },
+
+    ticketBrowseRoots(id: string): TicketBrowseRootsInfo | undefined {
+      if (!TICKET_ID.test(id)) return undefined
+      const ticket = deps.repo.tickets.get(id)
+      if (!ticket) return undefined
+
+      const ws = resolve(deps.workspaceRoot, id)
+      const wsReal = safeRealpath(ws)
+      const prefs = deps.getTicketPrefs?.(ticket)
+      const project = deps.projects?.ticketProject(id, ticket.origin.triggerId)
+
+      let projectEntry: { path: string; label: string } | undefined
+
+      // 1. 宿主机自定义目录（须通过安全校验）
+      if (prefs?.customDir) {
+        const checked = validateCustomDir(prefs.customDir, {
+          stateDir: deps.stateDir,
+          workspaceRoot: deps.workspaceRoot,
+        })
+        if (checked.ok) {
+          projectEntry = { path: checked.realPath, label: '自定义目录' }
+        }
+      }
+
+      // 2. 项目库直改原件目录（direct 模式）
+      if (!projectEntry && project?.mode === 'direct') {
+        const projRoot = deps.projectsRoot ?? deps.projects?.root
+        if (projRoot) {
+          const directTree = join(projRoot, project.id, 'tree')
+          if (statDirSafe(directTree)) {
+            projectEntry = {
+              path: safeRealpath(directTree),
+              label: project.name ? `项目 · ${project.name}（原件）` : '项目原件',
+            }
+          }
+        }
+      }
+
+      // 3. 工作区内挂载的项目目录（copy / worktree）
+      if (!projectEntry) {
+        const wsProj = join(ws, 'project')
+        if (statDirSafe(wsProj)) {
+          projectEntry = {
+            path: safeRealpath(wsProj),
+            label: project?.name ? `项目 · ${project.name}` : '项目目录',
+          }
+        }
+      }
+
+      // 4. 兜底回退至工单工作区
+      if (!projectEntry) {
+        projectEntry = { path: wsReal, label: '工作区' }
+      }
+
+      const workspaceEntry = { path: wsReal, label: '工作区' }
+      const outputEntry = { path: safeRealpath(join(ws, 'output')), label: '产出' }
+
+      const candidates: Array<[TicketFileScope, { path: string; label: string }]> = [
+        ['project', projectEntry],
+        ['workspace', workspaceEntry],
+        ['output', outputEntry],
+      ]
+
+      const availableScopes: TicketFileScope[] = []
+      const roots: Partial<Record<TicketFileScope, { path: string; label: string }>> = {}
+      const seenPaths = new Set<string>()
+
+      for (const [scope, entry] of candidates) {
+        const key = canonical(entry.path)
+        if (seenPaths.has(key)) continue
+        seenPaths.add(key)
+        availableScopes.push(scope)
+        roots[scope] = entry
+      }
+
+      return { availableScopes, roots }
     },
 
     piConfigDir(id: string): string | undefined {

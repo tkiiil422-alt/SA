@@ -1,8 +1,19 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { delimiter, join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { buildSharedHostDevEnv, DEV_REPO, DevEnvError, DevEnvService, inspectHostToolchain, pickRecommendedDev, selfTestScript } from '../src/executor/dev-env.ts'
+import {
+  buildSharedHostDevEnv,
+  DEV_REPO,
+  detectSharedBrowser,
+  DevEnvError,
+  DevEnvService,
+  inspectHostToolchain,
+  inspectSharedEnv,
+  pickRecommendedDev,
+  selfTestScript,
+} from '../src/executor/dev-env.ts'
+import { agentsFileText, buildHostRunnerEnvPrompt } from '../src/projects/agents-md.ts'
 import { PI_REPO, type Runner } from '../src/executor/pi-versions.ts'
 
 const tempDirs: string[] = []
@@ -237,8 +248,181 @@ describe('DevEnvService', () => {
     for (const bucket of ['npm', 'pnpm-store', 'yarn', 'bun', 'pip', 'uv', 'go-mod', 'go-build', 'cargo', 'huggingface', 'playwright']) {
       expect(existsSync(join(realCache, bucket))).toBe(true)
     }
-    for (const sub of ['bin', join('npm', 'bin'), 'pnpm', join('go', 'bin'), 'python', 'uv-tools']) {
+    for (const sub of ['bin', join('npm', 'bin'), 'pnpm', join('go', 'bin'), 'python', 'uv-tools', 'sdks', 'venvs', join('pyuser', 'bin'), join('cargo', 'bin')]) {
       expect(existsSync(join(realTools, sub))).toBe(true)
     }
+  })
+
+  it('detectSharedBrowser detects chromium-linux64 and legacy chromium-linux plus Playwright CLI, and injects paths into buildSharedHostDevEnv', () => {
+    const root = mkdtempSync(join(tmpdir(), 'sa-browser-detect-'))
+    tempDirs.push(root)
+    const cacheDir = join(root, 'cache')
+    const toolsDir = join(root, 'tools')
+
+    // 1. 探测 chrome-linux64/chrome（版本较高）与旧版 chrome-linux/chrome、sdks/*/bin 和 venvs
+    const oldBinDir = join(cacheDir, 'playwright', 'chromium-1140', 'chrome-linux')
+    const newBinDir = join(cacheDir, 'playwright', 'chromium-1255', 'chrome-linux64')
+    mkdirSync(oldBinDir, { recursive: true })
+    mkdirSync(newBinDir, { recursive: true })
+    writeFileSync(join(oldBinDir, 'chrome'), 'old')
+    const newChrome = join(newBinDir, 'chrome')
+    writeFileSync(newChrome, 'new')
+
+    const pwCliDir = join(toolsDir, 'npm', 'bin')
+    mkdirSync(pwCliDir, { recursive: true })
+    const pwCli = join(pwCliDir, process.platform === 'win32' ? 'playwright.cmd' : 'playwright')
+    writeFileSync(pwCli, 'pw')
+
+    const customSdkBin = join(toolsDir, 'sdks', 'flutter', 'bin')
+    mkdirSync(customSdkBin, { recursive: true })
+    writeFileSync(join(customSdkBin, 'flutter'), 'bin')
+    mkdirSync(join(toolsDir, 'venvs', 'ml-py312'), { recursive: true })
+
+    const detected = detectSharedBrowser(cacheDir, toolsDir)
+    expect(detected.available).toBe(true)
+    expect(detected.chromiumPath).toBe(newChrome)
+    expect(detected.playwrightCliPath).toBe(pwCli)
+
+    const inspected = inspectSharedEnv(cacheDir, toolsDir)
+    expect(inspected.browser?.available).toBe(true)
+    expect(inspected.browser?.chromiumPath).toBe(newChrome)
+    expect(inspected.sdks).toEqual(['flutter'])
+    expect(inspected.venvs).toEqual(['ml-py312'])
+    expect(inspected.tools).toContain('flutter')
+
+    const sharedEnv = buildSharedHostDevEnv({
+      homeDir: root,
+      cacheDir,
+      toolsDir,
+      baseEnv: {},
+      ensureDirs: true,
+    })
+    expect(sharedEnv.pathDirs).toContain(customSdkBin)
+    expect(sharedEnv.pathDirs).toContain(join(toolsDir, 'pyuser', 'bin'))
+    expect(sharedEnv.pathDirs).toContain(join(toolsDir, 'bun', 'bin'))
+    expect(sharedEnv.env).toMatchObject({
+      PLAYWRIGHT_BROWSERS_PATH: join(cacheDir, 'playwright'),
+      PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH: newChrome,
+      CHROME_PATH: newChrome,
+      CHROMIUM_PATH: newChrome,
+      PUPPETEER_EXECUTABLE_PATH: newChrome,
+      PUPPETEER_SKIP_DOWNLOAD: 'true',
+      PYTHONUSERBASE: join(toolsDir, 'pyuser'),
+      PIPX_HOME: join(toolsDir, 'pipx'),
+      PIPX_BIN_DIR: join(toolsDir, 'bin'),
+      GOBIN: join(toolsDir, 'go', 'bin'),
+      CARGO_INSTALL_ROOT: join(toolsDir, 'cargo'),
+      RUSTUP_HOME: join(toolsDir, 'rustup'),
+      BUN_INSTALL: join(toolsDir, 'bun'),
+      DENO_INSTALL_ROOT: join(toolsDir, 'deno'),
+      DENO_DIR: join(cacheDir, 'deno'),
+      YARN_GLOBAL_FOLDER: join(toolsDir, 'yarn'),
+      COREPACK_HOME: join(toolsDir, 'corepack'),
+      GRADLE_USER_HOME: join(cacheDir, 'gradle'),
+      GEM_HOME: join(toolsDir, 'gem'),
+      COMPOSER_HOME: join(toolsDir, 'composer'),
+      SA_SHARED_BIN_DIR: join(toolsDir, 'bin'),
+      SA_SHARED_SDK_DIR: join(toolsDir, 'sdks'),
+      SA_SHARED_VENVS_DIR: join(toolsDir, 'venvs'),
+    })
+    expect(sharedEnv.env.NODE_PATH?.split(delimiter)[0]).toBe(join(toolsDir, 'npm', 'lib', 'node_modules'))
+  })
+
+  it('syncHostBrowser exports browser from container image when host cache is empty', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'sa-browser-sync-'))
+    tempDirs.push(root)
+    const cacheDir = join(root, 'cache')
+    const toolsDir = join(root, 'tools')
+    const devImg = `${DEV_REPO}:20261206-173515`
+    const piImg = `${PI_REPO}:1.8.0-dev20261206-173515`
+    const cmds: string[] = []
+
+    const run: Runner = async (file, args) => {
+      cmds.push([file, ...args].join(' '))
+      if (args[0] === 'image' && args[1] === 'inspect') {
+        return {
+          code: 0,
+          out: JSON.stringify({ 'io.superagent.base': devImg, 'io.superagent.dev.features': 'browser dbserver' }),
+        }
+      }
+      if (args.includes('sa-sync-browser')) {
+        const chromeBin = join(cacheDir, 'playwright', 'chromium-1255', 'chrome-linux64', 'chrome')
+        mkdirSync(join(cacheDir, 'playwright', 'chromium-1255', 'chrome-linux64'), { recursive: true })
+        writeFileSync(chromeBin, 'mock-chrome')
+        return { code: 0, out: '' }
+      }
+      if (args.includes('sa-install-pw-cli')) {
+        const pwBin = join(toolsDir, 'npm', 'bin', process.platform === 'win32' ? 'playwright.cmd' : 'playwright')
+        mkdirSync(join(toolsDir, 'npm', 'bin'), { recursive: true })
+        writeFileSync(pwBin, 'mock-pw')
+        return { code: 0, out: '' }
+      }
+      return { code: 0, out: '' }
+    }
+
+    const svc = new DevEnvService({
+      getImage: () => piImg,
+      setImage: () => {},
+      devContainerfile: '/x/Containerfile.dev',
+      piContainerfile: '/x/Containerfile.pi',
+      context: '/x',
+      extensions: [],
+      cacheDir,
+      toolsDir,
+      run,
+    })
+
+    const res = await svc.syncHostBrowser()
+    expect(res.ok).toBe(true)
+    expect(res.source).toBe('container')
+    expect(res.browser.available).toBe(true)
+    expect(res.browser.chromiumPath).toContain('chromium-1255')
+    expect(res.browser.playwrightCliPath).toContain('playwright')
+    expect(cmds.some(c => c.includes('sa-sync-browser') && c.includes(piImg))).toBe(true)
+    expect(cmds.some(c => c.includes('sa-install-pw-cli'))).toBe(true)
+  })
+
+  it('builds dynamic host-runner context prompt and container AGENTS.md with browser, SDK reuse, and preview rules', () => {
+    const containerAgents = agentsFileText(true, 'direct')
+    expect(containerAgents).toContain('PLAYWRIGHT_BROWSERS_PATH')
+    expect(containerAgents).toContain('/opt/sa/sdks')
+    expect(containerAgents).toContain('sa_preview')
+    expect(containerAgents).toContain('/workspace/output/index.html')
+
+    const hostPrompt = buildHostRunnerEnvPrompt({
+      runnerId: 'claude-code',
+      cwd: '/srv/app',
+      workspaceDir: '/ws/tk_1',
+      outputDir: '/ws/tk_1/output',
+      withProject: true,
+      mode: 'direct',
+      previewPorts: [19000, 19001],
+      hasMcpPreview: true,
+      shared: {
+        enabled: true,
+        mirrorsEnabled: true,
+        cacheDir: '/home/ghost/superagent-cache',
+        toolsDir: '/home/ghost/superagent-tools',
+        totalCacheBytes: 0,
+        totalToolsBytes: 0,
+        buckets: [],
+        tools: ['uv', 'rg', 'chromium'],
+        sdks: ['flutter'],
+        venvs: ['ml-py312'],
+        browser: {
+          available: true,
+          browsersPath: '/home/ghost/superagent-cache/playwright',
+          chromiumPath: '/home/ghost/superagent-cache/playwright/chromium-1255/chrome-linux64/chrome',
+          playwrightCliPath: '/home/ghost/superagent-tools/npm/bin/playwright',
+        },
+      },
+    })
+    expect(hostPrompt).toContain('/srv/app')
+    expect(hostPrompt).toContain('PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH=/home/ghost/superagent-cache/playwright/chromium-1255/chrome-linux64/chrome')
+    expect(hostPrompt).toContain('SA_PREVIEW_PORTS=19000,19001')
+    expect(hostPrompt).toContain('sa_preview')
+    expect(hostPrompt).toContain('SA_SHARED_SDK_DIR')
+    expect(hostPrompt).toContain('flutter')
+    expect(hostPrompt).toContain('ml-py312')
   })
 })

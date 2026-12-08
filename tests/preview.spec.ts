@@ -6,7 +6,7 @@
  * allocation skips it.
  */
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -20,6 +20,7 @@ import {
   PreviewStore,
   baseHrefFor,
   createPreviewProxy,
+  discoverWebPreview,
   injectBase,
   isPortFree,
 } from '../src/admin/preview.ts'
@@ -259,6 +260,7 @@ describe('sa_preview MCP tool', () => {
       engine: stubEngine(),
       authorize: token => token === 'ticket-a' ? { ticketId: 'TK-A' } : undefined,
       preview: (ticketId, input) => {
+        if (input.port === undefined) return { ok: false, message: '缺少端口参数' }
         const result = store.register(ticketId, input.port, input.title ?? '预览')
         return result.ok ? { ok: true, url: result.url, path: result.path } : result
       },
@@ -481,5 +483,127 @@ describe('pi-container.sh', () => {
     const script = fileURLToPath(new URL('../deploy/pi-container.sh', import.meta.url))
     const result = spawnSync('bash', ['-n', script], { encoding: 'utf8' })
     expect(result.status, result.stderr).toBe(0)
+  })
+})
+
+describe('static preview registration, discovery & host-runner MCP isolation', () => {
+  it('registers static preview with custom entryFile, serves it while active, and keeps port views untouched', async () => {
+    const siteDir = tempDir()
+    writeFileSync(join(siteDir, 'landing.html'), '<html><head><title>着陆页</title></head><body><h1>Static OK</h1></body></html>')
+    writeFileSync(join(siteDir, 'style.css'), 'body{color:#111}')
+
+    const store = makeStore({ running: () => true, preview: previewOptions({ perTicket: 1 }) })
+    const res = store.registerStatic('TK-S1', { staticDir: siteDir, entryFile: 'landing.html', title: '着陆页' })
+    expect(res.ok).toBe(true)
+    if (!res.ok) return
+
+    const listed = store.list('TK-S1')
+    expect(listed).toEqual([{
+      port: 0,
+      title: '着陆页',
+      path: res.path,
+      url: res.url,
+      active: true,
+      kind: 'static',
+      entryFile: 'landing.html',
+    }])
+
+    // 静态预览不应占用端口池
+    const [alloc] = await store.allocate('TK-S2')
+    expect(alloc).toBe(20000)
+
+    const proxy = createPreviewProxy({ store, publicBase: () => 'http://example.test/sa' })
+    const admin = httpServer((req, resHttp) => { void proxy(req, resHttp).catch(() => resHttp.destroy()) })
+    const base = `http://127.0.0.1:${await listen(admin)}`
+
+    const htmlResp = await fetch(`${base}/p/${res.token}/`)
+    expect(htmlResp.status).toBe(200)
+    expect(htmlResp.headers.get('x-sa-preview')).toBe('static-copy')
+    const htmlBody = await htmlResp.text()
+    expect(htmlBody).toContain('Static OK')
+    expect(htmlBody).toContain(`<base href="/sa/p/${res.token}/">`)
+
+    const cssResp = await fetch(`${base}/p/${res.token}/style.css`)
+    expect(cssResp.status).toBe(200)
+    expect(await cssResp.text()).toBe('body{color:#111}')
+  })
+
+  it('discovers output webpages, respects sinceMs freshness in existing project repos, and detects live ports', async () => {
+    const ws = tempDir()
+    const cwd = join(ws, 'project')
+    mkdirSync(cwd, { recursive: true })
+    mkdirSync(join(ws, 'output'), { recursive: true })
+
+    // 旧项目里本就有 legacy.html，应被 sinceMs 过滤掉
+    const oldHtml = join(cwd, 'legacy.html')
+    writeFileSync(oldHtml, '<html><head><title>Old Page</title></head></html>')
+    const oldTime = new Date(Date.now() - 120_000)
+    utimesSync(oldHtml, oldTime, oldTime)
+
+    const turnStartedAt = Date.now()
+    expect(await discoverWebPreview({ workspaceDir: ws, cwd, sinceMs: turnStartedAt })).toBeUndefined()
+
+    // 手动扫描（sinceMs 省略）时可以发现 dist/index.html
+    mkdirSync(join(cwd, 'dist'), { recursive: true })
+    writeFileSync(join(cwd, 'dist', 'index.html'), '<html><head><title>Dist Dashboard</title></head></html>')
+    utimesSync(join(cwd, 'dist', 'index.html'), oldTime, oldTime)
+    const manualFound = await discoverWebPreview({ workspaceDir: ws, cwd })
+    expect(manualFound).toMatchObject({ kind: 'static', entryFile: 'index.html', title: 'Dist Dashboard' })
+
+    // 当 output/site/demo.html 生成后优先命中并把 staticDir 定位于子目录以保证相对路径
+    mkdirSync(join(ws, 'output', 'site'), { recursive: true })
+    writeFileSync(join(ws, 'output', 'site', 'demo.html'), '<html><head><title>新生成官网</title></head><body>ok</body></html>')
+    const outFound = await discoverWebPreview({ workspaceDir: ws, cwd, sinceMs: turnStartedAt })
+    expect(outFound).toEqual({
+      kind: 'static',
+      staticDir: join(ws, 'output', 'site'),
+      entryFile: 'demo.html',
+      title: '新生成官网',
+    })
+
+    // 若已分配端口实际在监听，最高优先级返回 port 类型
+    const app = httpServer((_req, resHttp) => resHttp.end('live'))
+    const livePort = await listen(app)
+    const liveFound = await discoverWebPreview({ workspaceDir: ws, cwd, allocatedPorts: [livePort] })
+    expect(liveFound).toEqual({ kind: 'port', port: livePort, title: 'Web 应用预览' })
+  })
+
+  it('isolates host-runner MCP tokens away from sa_report while allowing static sa_preview calls', async () => {
+    const outDir = tempDir()
+    writeFileSync(join(outDir, 'demo.html'), '<h1>hi</h1>')
+    const store = makeStore({ preview: previewOptions({ perTicket: 1 }) })
+    const server = createWorkerMcpServer({
+      engine: stubEngine(),
+      authorize: token => token === 'host-tok' ? { ticketId: 'TK-H1', role: 'host-runner' } : undefined,
+      preview: (ticketId, input) => {
+        if (!input.dir) return { ok: false, message: 'missing dir' }
+        const r = store.registerStatic(ticketId, {
+          staticDir: outDir,
+          ...(input.entry ? { entryFile: input.entry } : {}),
+          title: input.title ?? '宿主机预览',
+        })
+        return r.ok ? { ok: true, url: r.url, path: r.path } : r
+      },
+    })
+    const { port } = await server.listen()
+    cleanups.push(() => server.close())
+
+    const transport = new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${port}/mcp`), {
+      requestInit: { headers: { authorization: 'Bearer host-tok' } },
+    })
+    const client = new Client({ name: 'host-runner-test', version: '1.0.0' })
+    await client.connect(transport)
+    cleanups.push(() => client.close())
+
+    const { tools } = await client.listTools()
+    const names = tools.map(t => t.name)
+    expect(names).toContain('sa_preview')
+    expect(names).not.toContain('sa_report')
+    expect(names).not.toContain('sa_handback')
+
+    const call = await client.callTool({ name: 'sa_preview', arguments: { dir: 'output', entry: 'demo.html', title: '静态页' } })
+    expect(call.isError).toBeFalsy()
+    expect(store.list('TK-H1')).toHaveLength(1)
+    expect(store.list('TK-H1')[0]?.kind).toBe('static')
   })
 })

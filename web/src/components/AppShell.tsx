@@ -7,7 +7,7 @@
 import { createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { put } from '../api'
 import { usePoll } from '../hooks'
-import { Icon, Logo } from '../icons'
+import { GhosynMark, Icon } from '../icons'
 import {
   NAV_BY_KEY,
   NAV_GROUPS_ORDER,
@@ -36,6 +36,8 @@ import {
 import { LiveContext, useLiveSource } from '../useLive'
 import type { PluginDescriptor } from '../../../src/shared/api-types.ts'
 import { CommandPalette } from './CommandPalette'
+import { GhosynPet } from './GhosynPet'
+import '../styles/ghosyn.css'
 
 const SIDEBAR_COLLAPSE_KEY = 'sa-sidebar-collapsed-v1'
 const EMPTY_PLUGIN_SET: ReadonlySet<string> = new Set()
@@ -243,7 +245,7 @@ export function AppShell({ hash, routeKey, isTicketDetail, onLogout, children }:
   const prevNeedRef = useRef(0)
 
   useEffect(() => {
-    const base = `SuperAgent · ${pageLabel}`
+    const base = `${pageLabel} — Ghosyn`
     document.title = need > 0 ? `(${need} 待处理) ${base}` : base
   }, [need, pageLabel])
 
@@ -254,7 +256,7 @@ export function AppShell({ hash, routeKey, isTicketDetail, onLogout, children }:
     playGentleBeep()
     if (typeof Notification !== 'undefined' && Notification.permission === 'granted' && document.hidden) {
       try {
-        const n = new Notification('SuperAgent 需要你处理', {
+        const n = new Notification('Ghosyn 需要你处理', {
           body: `当前有 ${need} 条任务正在等待人工回复或审批。`,
           tag: 'sa-needs-person',
         })
@@ -341,11 +343,11 @@ export function AppShell({ hash, routeKey, isTicketDetail, onLogout, children }:
         {/* ============ PC 端可折叠商业级应用侧边栏 ============ */}
         <aside className={themePopOpen ? 'aside only-desktop has-pop' : 'aside only-desktop'} aria-label="主导航">
           <div className="aside__head">
-            <a className="aside__brand" href="#/director" title="SuperAgent 指挥台">
-              <Logo size={28} />
+            <a className="aside__brand" href="#/director" title="Ghosyn 指挥台">
+              <GhosynMark size={28} />
               {!collapsed && (
                 <span className="aside__brandtxt">
-                  <b>SuperAgent</b>
+                  <b>Ghosyn</b>
                   <small>
                     <i className="live-dot" data-on={live.live} />
                     {liveWord}
@@ -512,7 +514,7 @@ export function AppShell({ hash, routeKey, isTicketDetail, onLogout, children }:
                 </a>
               ) : (
                 <a className="mbar__brand" href="#/director" aria-label="回到SA助手首页">
-                  <Logo size={24} />
+                  <GhosynMark size={24} />
                 </a>
               )}
               <div className="mbar__titlewrap">
@@ -687,9 +689,9 @@ export function AppShell({ hash, routeKey, isTicketDetail, onLogout, children }:
             <aside className="sdrawer" role="dialog" aria-modal="true" aria-label="全部功能与设置">
               <div className="sdrawer__head">
                 <div className="sdrawer__brand">
-                  <Logo size={26} />
+                  <GhosynMark size={26} />
                   <div>
-                    <b>SuperAgent</b>
+                    <b>Ghosyn</b>
                     <span className="meta">
                       {live.live ? '实时在线' : liveWord}
                       {b ? ` · 工位 ${b.slots.used}/${b.slots.max}` : ''}
@@ -764,6 +766,11 @@ export function AppShell({ hash, routeKey, isTicketDetail, onLogout, children }:
           </div>
         )}
 
+        <GhosynPet
+          kbOpen={kbOpen}
+          modalOpen={toolsOpen || drawerOpen || cmdOpen || themePopOpen}
+          routeKey={routeKey}
+        />
         <CommandPalette
           open={cmdOpen}
           onClose={() => setCmdOpen(false)}

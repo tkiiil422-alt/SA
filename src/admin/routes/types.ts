@@ -27,6 +27,8 @@ import type { ModelHealthTracker } from '../../gateway/health.ts'
 import type { ExternalMcpManager } from '../../mcp/external.ts'
 import type { RunnerRegistry } from '../../executor/runner.ts'
 import type { MultiRunnerExecutor } from '../../executor/runner-executor.ts'
+import type { ToolSyncService } from '../../tools/sync-service.ts'
+import type { ProxyProbeService } from '../../tools/proxy-probe.ts'
 
 export interface AdminRouteDeps {
   host: AdminHost
@@ -56,6 +58,8 @@ export interface AdminRouteDeps {
   modelHealth?: ModelHealthTracker
   externalMcp?: ExternalMcpManager
   webhooks?: WebhookService
+  toolSync?: ToolSyncService
+  proxyProbe?: ProxyProbeService
   redact?: (text: string) => string
   defaultTerminalCwd?: string
   recordSettings: (section: SettingsSection, changed: string[], text: string) => void

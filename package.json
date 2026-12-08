@@ -1,7 +1,7 @@
 {
   "name": "superagent",
   "version": "0.1.0",
-  "description": "SuperAgent 3.0 — Self-hosted multi-engine AI control plane & ORCA workbench: unify Claude Code, Codex, Pi (Rootless Podman + pasta), OpenCode & 0-token scripts with live compare/steer/handoff/preview feedback, all-in-one Hub & zero-code hot-pluggable plugins, AI CLI version manager, tri-protocol (OpenAI Chat/Responses/Anthropic) Prefix-Cache gateway, DAG Missions, Goal/browser_verify gates & WeChat/Feishu/QQ/PWA orchestration.",
+  "description": "SuperAgent 3.0 — Self-hosted multi-engine AI control plane unifying Claude Code, Codex, Antigravity (agy), Pi (Rootless Podman + pasta), OpenCode & 0-token scripts with live workbench, zero-code plugins, cross-tool MCP/Skill sync, tri-protocol Prefix-Cache gateway, DAG Missions, Goal/browser_verify gates & WeChat/Feishu/QQ/PWA consoles.",
   "keywords": [
     "superagent",
     "ai-agent",

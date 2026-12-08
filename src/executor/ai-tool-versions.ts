@@ -11,7 +11,7 @@
 import { spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { delimiter, dirname, join } from 'node:path'
+import { delimiter, join } from 'node:path'
 import type {
   AiToolId,
   AiToolJobView,
@@ -19,6 +19,7 @@ import type {
   AiToolStatusView,
   AiToolsStatusResponse,
 } from '../shared/api-types.ts'
+import { AI_TOOL_COMPAT_PROFILES, clearCliHelpCache, resolveSpawnCommand } from './cli-compat.ts'
 import { compareVersions, isPiVersion, parsePiVersion, type RunResult, type Runner } from './pi-versions.ts'
 
 export interface AiToolCatalogEntry {
@@ -29,6 +30,9 @@ export interface AiToolCatalogEntry {
   color: string
   bin: string
   pkg: string
+  /** 安装来源：`npm` 表示全局 npm 包，`binary` 表示官方独立二进制安装脚本/自更新。 */
+  installKind: 'npm' | 'binary'
+  installHint?: string
   configDirs: readonly string[]
   configHint: string
 }
@@ -42,6 +46,7 @@ export const AI_TOOL_CATALOG: readonly AiToolCatalogEntry[] = [
     color: '#E08B5B',
     bin: 'claude',
     pkg: '@anthropic-ai/claude-code',
+    installKind: 'npm',
     configDirs: ['.claude'],
     configHint: '请在宿主机运行一次 `claude` 完成认证登录（凭据存放在 ~/.claude）',
   },
@@ -53,6 +58,7 @@ export const AI_TOOL_CATALOG: readonly AiToolCatalogEntry[] = [
     color: '#34C782',
     bin: 'codex',
     pkg: '@openai/codex',
+    installKind: 'npm',
     configDirs: ['.codex'],
     configHint: '请在宿主机运行一次 `codex` 完成登录认证（配置存放在 ~/.codex）',
   },
@@ -64,6 +70,7 @@ export const AI_TOOL_CATALOG: readonly AiToolCatalogEntry[] = [
     color: '#6B9EFF',
     bin: 'pi',
     pkg: '@earendil-works/pi-coding-agent',
+    installKind: 'npm',
     configDirs: ['.pi'],
     configHint: '可通过控制台模型路由或宿主机 ~/.pi 进行本机调试',
   },
@@ -71,12 +78,26 @@ export const AI_TOOL_CATALOG: readonly AiToolCatalogEntry[] = [
     id: 'opencode',
     name: 'OpenCode CLI',
     runnerId: 'opencode',
-    description: '开源多模型终端编程助手（支持非交互式 run 调度）。',
+    description: '开源多模型终端编程助手（支持非交互式 run 调度与全权限模式）。',
     color: '#A78BFA',
     bin: 'opencode',
     pkg: 'opencode-ai',
+    installKind: 'npm',
     configDirs: ['.config/opencode'],
     configHint: '首次运行 `opencode` 或配置 ~/.config/opencode 后即可接单',
+  },
+  {
+    id: 'agy',
+    name: 'Antigravity CLI (AGY)',
+    runnerId: 'agy',
+    description: 'Google Antigravity 官方独立二进制终端代理，支持多模型编排、stream-json 实时流与会话续接。',
+    color: '#38BDF8',
+    bin: 'agy',
+    pkg: 'antigravity-cli',
+    installKind: 'binary',
+    installHint: '官方独立 Go 二进制，支持一键脚本安装与 `agy update` 原地自更新',
+    configDirs: ['.gemini/antigravity-cli', '.gemini/antigravity', '.antigravity'],
+    configHint: '请在宿主机运行一次 `agy` 完成 Google 账号登录认证（凭据存放在 ~/.gemini/antigravity-cli）',
   },
 ] as const
 
@@ -157,19 +178,12 @@ function createScopedRunner(getEnv: () => Record<string, string>): Runner {
     const finish = (result: RunResult): void => {
       if (!settled) { settled = true; resolveRun(result) }
     }
-    let spawnFile = file
-    let spawnArgs = args
-    // Windows 下 .cmd/.bat shim 无法在 shell:false 下直接创建进程，如是 npm-cli.js 可直接由 node 拉起
-    if (process.platform === 'win32' && /\.cmd$/i.test(file)) {
-      const npmCli = join(dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js')
-      if (/npm\.cmd$/i.test(file) && existsSync(npmCli)) {
-        spawnFile = process.execPath
-        spawnArgs = [npmCli, ...args]
-      }
-    }
+    const env = getEnv()
+    // Windows 下将 npm/pnpm/yarn `.cmd`/`.bat` shim 安全解包为 node <entry.js>，确保 shell:false 稳定拉起
+    const resolved = resolveSpawnCommand(file, args, env)
     let child: ReturnType<typeof spawn>
     try {
-      child = spawn(spawnFile, spawnArgs, { env: getEnv(), shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
+      child = spawn(resolved.command, resolved.args, { env, shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
     } catch (error) {
       finish({ code: 127, out: describe(error) })
       return
@@ -312,6 +326,17 @@ export class AiToolVersionService {
     const cached = this.registries.get(entry.id)
     if (cached && !force && Date.now() - cached.at < REGISTRY_TTL_MS) return cached
     const checkedAt = this.now().toISOString()
+    // 官方独立二进制工具（如 AGY）不托管在 npm registry，直接返回干净缓存避免无效 404 报错
+    if (entry.installKind === 'binary') {
+      const next: RegistryCache = {
+        releases: [],
+        all: new Set<string>(),
+        checkedAt,
+        at: Date.now(),
+      }
+      this.registries.set(entry.id, next)
+      return next
+    }
     const targets = [this.registryUrl, ...this.fallbackRegistries]
     let lastErr: unknown
     for (const reg of targets) {
@@ -382,6 +407,8 @@ export class AiToolVersionService {
           bin: entry.bin,
           ...(local.binPath ? { binPath: local.binPath } : {}),
           pkg: entry.pkg,
+          installKind: entry.installKind,
+          ...(entry.installHint ? { installHint: entry.installHint } : {}),
           installed: local.installed,
           ...(local.version ? { version: local.version } : {}),
           ...(local.versionError ? { versionError: local.versionError } : {}),
@@ -394,6 +421,7 @@ export class AiToolVersionService {
           ...(reg.error ? { registryError: reg.error } : {}),
           checkedAt: reg.checkedAt,
           ...(job ? { job: { ...job, log: [...job.log] } } : {}),
+          ...(AI_TOOL_COMPAT_PROFILES[entry.runnerId] ? { compat: AI_TOOL_COMPAT_PROFILES[entry.runnerId] } : {}),
         }
       })),
     ])
@@ -430,13 +458,19 @@ export class AiToolVersionService {
     }
 
     const rawVer = (opts.version ?? 'latest').trim() || 'latest'
-    if (rawVer !== 'latest' && !isPiVersion(rawVer)) {
-      throw new AiToolVersionError('版本号格式不对，请填写如 1.8.0 或使用 latest。')
-    }
-    if (rawVer !== 'latest') {
-      const reg = await this.registryInfo(entry, false)
-      if (reg.all.size > 0 && !reg.all.has(rawVer)) {
-        throw new AiToolVersionError(`npm 上未找到 ${entry.pkg}@${rawVer}。`)
+    if (entry.installKind === 'binary') {
+      if (rawVer !== 'latest') {
+        throw new AiToolVersionError(`${entry.name} 为官方独立二进制发行，请使用 latest 进行安装或更新。`)
+      }
+    } else {
+      if (rawVer !== 'latest' && !isPiVersion(rawVer)) {
+        throw new AiToolVersionError('版本号格式不对，请填写如 1.8.0 或使用 latest。')
+      }
+      if (rawVer !== 'latest') {
+        const reg = await this.registryInfo(entry, false)
+        if (reg.all.size > 0 && !reg.all.has(rawVer)) {
+          throw new AiToolVersionError(`npm 上未找到 ${entry.pkg}@${rawVer}。`)
+        }
       }
     }
 
@@ -478,46 +512,86 @@ export class AiToolVersionService {
     }
 
     try {
-      const npmBin = this.resolveBinFn('npm') ?? 'npm'
-      const spec = `${entry.pkg}@${job.targetVersion}`
-      const registries = job.mirrors
-        ? [...this.fallbackRegistries, this.registryUrl]
-        : [this.registryUrl]
-
-      let installedOk = false
-      let lastCode = 1
-      let lastOut = ''
-
-      for (let i = 0; i < registries.length; i++) {
-        const reg = registries[i]!
-        const args = [
-          'install', '-g',
-          `--registry=${reg}`,
-          '--fetch-retries=5',
-          '--fetch-retry-mintimeout=2000',
-          '--fetch-retry-maxtimeout=15000',
-          spec,
-        ]
-        push(`$ npm ${args.join(' ')}`)
-        const res = await this.run(npmBin, args, { timeoutMs: INSTALL_TIMEOUT_MS, onLine: push })
-        lastCode = res.code
-        lastOut = res.out
-        if (res.code === 0) {
-          installedOk = true
-          break
+      if (entry.installKind === 'binary') {
+        let installedOk = false
+        let lastCode = 1
+        let lastOut = ''
+        const existingBin = this.resolveBinFn(entry.bin)
+        if (existingBin) {
+          push(`$ ${entry.bin} update（检测到已安装，优先执行官方原地升级）`)
+          const upd = await this.run(existingBin, ['update'], { timeoutMs: INSTALL_TIMEOUT_MS, onLine: push })
+          lastCode = upd.code
+          lastOut = upd.out
+          if (upd.code === 0) {
+            installedOk = true
+          } else {
+            push(`! ${entry.bin} update 返回退出码 ${upd.code}，自动回退官方安装脚本重新安装…`)
+          }
         }
-        if (i < registries.length - 1) {
-          push(`! 镜像源 ${reg} 安装失败（退出码 ${res.code}），自动回退下一源重试…`)
+        if (!installedOk) {
+          if (process.platform === 'win32') {
+            const psCmd = 'irm https://antigravity.google/cli/install.ps1 | iex'
+            push(`$ powershell -NoProfile -Command "${psCmd}"`)
+            const res = await this.run('powershell', ['-NoProfile', '-Command', psCmd], { timeoutMs: INSTALL_TIMEOUT_MS, onLine: push })
+            lastCode = res.code
+            lastOut = res.out
+            installedOk = res.code === 0
+          } else {
+            const shCmd = 'curl -fsSL https://antigravity.google/cli/install.sh | bash'
+            push(`$ bash -lc "${shCmd}"`)
+            const res = await this.run('bash', ['-lc', shCmd], { timeoutMs: INSTALL_TIMEOUT_MS, onLine: push })
+            lastCode = res.code
+            lastOut = res.out
+            installedOk = res.code === 0
+          }
         }
-      }
+        if (!installedOk) {
+          fail(`${entry.name} 安装/更新失败（退出码 ${lastCode}）：${lastLines(lastOut)}`)
+          return
+        }
+      } else {
+        const npmBin = this.resolveBinFn('npm') ?? 'npm'
+        const spec = `${entry.pkg}@${job.targetVersion}`
+        const registries = job.mirrors
+          ? [...this.fallbackRegistries, this.registryUrl]
+          : [this.registryUrl]
 
-      if (!installedOk) {
-        fail(`npm install 失败（退出码 ${lastCode}）：${lastLines(lastOut)}`)
-        return
+        let installedOk = false
+        let lastCode = 1
+        let lastOut = ''
+
+        for (let i = 0; i < registries.length; i++) {
+          const reg = registries[i]!
+          const args = [
+            'install', '-g',
+            `--registry=${reg}`,
+            '--fetch-retries=5',
+            '--fetch-retry-mintimeout=2000',
+            '--fetch-retry-maxtimeout=15000',
+            spec,
+          ]
+          push(`$ npm ${args.join(' ')}`)
+          const res = await this.run(npmBin, args, { timeoutMs: INSTALL_TIMEOUT_MS, onLine: push })
+          lastCode = res.code
+          lastOut = res.out
+          if (res.code === 0) {
+            installedOk = true
+            break
+          }
+          if (i < registries.length - 1) {
+            push(`! 镜像源 ${reg} 安装失败（退出码 ${res.code}），自动回退下一源重试…`)
+          }
+        }
+
+        if (!installedOk) {
+          fail(`npm install 失败（退出码 ${lastCode}）：${lastLines(lastOut)}`)
+          return
+        }
       }
 
       push(`$ ${entry.bin} --version（安装后自检）`)
       this.localCache.delete(entry.id)
+      clearCliHelpCache()
       const verify = await this.probeToolVersion(entry, true)
       if (!verify.installed || !verify.version) {
         fail(verify.versionError || `未能在 PATH 中运行 ${entry.bin}（请检查全局 bin 目录）`)

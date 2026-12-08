@@ -5,7 +5,7 @@
  * Pure functions only; the runtime writes the result. Workers never see a real key: `apiKey` is the ticket token.
  */
 import type { ModelRef, Provider } from '../admin/options.ts'
-import type { ThinkingLevel } from '../shared/api-types.ts'
+import type { RunnerPermissionMode, ThinkingLevel } from '../shared/api-types.ts'
 
 export interface PiModelEntry {
   id: string
@@ -93,15 +93,19 @@ export function resolvePiThinkingLevel(
 
 /**
  * The launcher's argument list: every `--provider X` / `--model X` / `--thinking X` (or `=` form) pair is removed
- * from the base args, then the ticket's provider, model and optional thinking level are appended; `--continue` is added on resume, as before.
+ * from the base args, then the ticket's provider, model, optional thinking level and permission mode are applied;
+ * `--continue` is added on resume, as before.
  */
 export function launchArgs(
   baseArgs: readonly string[],
   ref: ModelRef,
   resume: boolean,
   thinkingLevel?: string,
+  permissionMode?: RunnerPermissionMode,
 ): string[] {
   const kept: string[] = []
+  const wantApprove = permissionMode === 'bypassPermissions' || permissionMode === 'auto' || permissionMode === 'dontAsk'
+  const wantReadOnly = permissionMode === 'plan'
   for (let index = 0; index < baseArgs.length; index += 1) {
     const arg = baseArgs[index]!
     if (arg === '--provider' || arg === '--model' || arg === '--thinking') {
@@ -109,7 +113,21 @@ export function launchArgs(
       continue
     }
     if (arg.startsWith('--provider=') || arg.startsWith('--model=') || arg.startsWith('--thinking=')) continue
+    // 全自动或最高完全权限模式下用 --approve 替换默认 --no-approve（信任项目本地配置与全部工具）
+    if (wantApprove && (arg === '--no-approve' || arg === '-na')) continue
+    // 规划只读模式下剔除冲突的 --tools，改由下方统一注入只读工具集合
+    if (wantReadOnly && (arg === '--tools' || arg === '-t')) {
+      index += 1
+      continue
+    }
+    if (wantReadOnly && arg.startsWith('--tools=')) continue
     kept.push(arg)
+  }
+  if (wantApprove && !kept.includes('--approve') && !kept.includes('-a')) {
+    kept.push('--approve')
+  }
+  if (wantReadOnly) {
+    kept.push('--tools', 'read,grep,find,ls')
   }
   kept.push('--provider', piProviderId(ref.provider), '--model', ref.model)
   if (thinkingLevel && thinkingLevel.trim() !== '') {

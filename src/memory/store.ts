@@ -11,11 +11,15 @@
  *   即便后续写入 300+ 条无关记录，含唯一关键词的旧记忆依然可稳定召回，且严格遵守 `projectId` 作用域隔离；
  * - 已被更新记忆纠正替代（`superseded_by IS NOT NULL`）的旧记忆自动退出默认召回。
  */
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import type { MemoryKind, MemoryRecord, MemoryScope } from '../shared/api-types.ts'
 
 export type { MemoryKind, MemoryRecord, MemoryScope }
+
+export const MAX_ACTIVE_PINNED = 12
+export const MEMORY_SIMILARITY_THRESHOLD = 0.65
+export const MIN_RECALL_SCORE = 1.5
 
 export interface MemoryCreateInput {
   scope: MemoryScope
@@ -66,8 +70,25 @@ export interface MemoryRecallOptions {
   limit?: number
   includePinned?: boolean
   includeSuperseded?: boolean
+  /** 最低多因子相关性分数阈值（未传时不做额外阈值过滤，传入如 `MIN_RECALL_SCORE` 时宁缺毋滥）。 */
+  minScore?: number
   /** 命中后是否自动递增 `useCount`（默认 false，仅实际注入 Prompt 时置 true）。 */
   recordUse?: boolean
+}
+
+export interface MemoryCompactOptions {
+  maxActiveMemories?: number
+  maxPinned?: number
+  staleDays?: number
+}
+
+export interface MemoryCompactResult {
+  compactedCount: number
+  mergedCount: number
+  archivedCount: number
+  unpinnedCount: number
+  activeBefore: number
+  activeAfter: number
 }
 
 interface MemoryRow {
@@ -180,6 +201,177 @@ function buildFtsQuery(terms: readonly string[]): string | undefined {
   return safe.length > 0 ? safe.join(' OR ') : undefined
 }
 
+function normalizeSimilarityText(text: string): string {
+  return text
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}_.-]+/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+function buildCharTrigrams(normText: string): Set<string> {
+  const compact = normText.replace(/\s+/g, '')
+  const set = new Set<string>()
+  if (!compact) return set
+  if (compact.length <= 3) {
+    set.add(compact)
+    return set
+  }
+  for (let i = 0; i <= compact.length - 3; i += 1) {
+    set.add(compact.slice(i, i + 3))
+  }
+  return set
+}
+
+function buildTokenSet(normText: string): Set<string> {
+  const set = new Set<string>()
+  for (const m of normText.matchAll(/[a-z0-9_.-]+/g)) {
+    set.add(m[0])
+  }
+  for (const m of normText.matchAll(/[\u4e00-\u9fa5]+/g)) {
+    const seg = m[0]
+    if (seg.length <= 2) {
+      set.add(seg)
+    } else {
+      for (let i = 0; i <= seg.length - 2; i += 1) {
+        set.add(seg.slice(i, i + 2))
+      }
+    }
+  }
+  return set
+}
+
+function jaccardSimilarity(a: ReadonlySet<string>, b: ReadonlySet<string>): number {
+  if (a.size === 0 || b.size === 0) return 0
+  let hit = 0
+  const [small, large] = a.size <= b.size ? [a, b] : [b, a]
+  for (const item of small) {
+    if (large.has(item)) hit += 1
+  }
+  const union = a.size + b.size - hit
+  return union > 0 ? hit / union : 0
+}
+
+/** 计算两段文本的归一化相似度（取字符 trigram 与词元/CJK 2-gram Jaccard 的较大值）。 */
+export function computeTextSimilarity(a: string, b: string): number {
+  const na = normalizeSimilarityText(a)
+  const nb = normalizeSimilarityText(b)
+  if (!na || !nb) return 0
+  if (na === nb) return 1
+  const trigramSim = jaccardSimilarity(buildCharTrigrams(na), buildCharTrigrams(nb))
+  const tokenSim = jaccardSimilarity(buildTokenSet(na), buildTokenSet(nb))
+  return Math.max(trigramSim, tokenSim)
+}
+
+/** 计算两条记忆条目的标题与内容综合相似度。 */
+export function computeMemorySimilarity(aTitle: string, aContent: string, bTitle: string, bContent: string): number {
+  const combinedSim = computeTextSimilarity(`${aTitle} ${aContent}`, `${bTitle} ${bContent}`)
+  const contentSim = computeTextSimilarity(aContent, bContent)
+  return Math.max(combinedSim, contentSim)
+}
+
+function computeContentHash(content: string): string {
+  const norm = normalizeSimilarityText(content)
+  return createHash('sha256').update(norm || content.trim().toLowerCase()).digest('hex')
+}
+
+const NORMATIVE_NEG_RE = /(?:禁止|严禁|切忌|切勿|不可|不得|不要|别再|不能|避免|不准|勿用|不许|否定)|\b(?:never|forbid|forbidden|prohibit|prohibited|ban|banned|disallow|disallowed|avoid|reject|don't|do not|must not|cannot|can't)\b/i
+const NORMATIVE_POS_RE = /(?:允许|放行|准许|必须|务必|应当|应该|强制)|\b(?:allow|allowed|permit|permitted|must|require|required|always|approve|approved)\b/i
+const TOGGLE_NEG_RE = /(?:关闭|停用|禁用|取消)|\b(?:disable|disabled|turn off|off)\b/i
+const TOGGLE_POS_RE = /(?:开启|启用|打开)|\b(?:enable|enabled|turn on)\b/i
+
+function extractNumbers(text: string): Set<string> {
+  const out = new Set<string>()
+  for (const m of text.matchAll(/\d+(?:\.\d+)?/g)) {
+    out.add(m[0])
+  }
+  return out
+}
+
+function extractEntityTokens(text: string): Set<string> {
+  const out = new Set<string>()
+  // 提取专有英文词（首字母大写/全大写）、带连接符/下划线/数字的标识符及独立大写字母代号
+  for (const m of text.matchAll(/\b(?:[A-Z][a-zA-Z0-9_.-]{1,}|[A-Z]|[a-z0-9]+(?:[_-][a-z0-9]+)+|[a-z]+\d+[a-z0-9]*)\b/g)) {
+    out.add(m[0].toLowerCase())
+  }
+  return out
+}
+
+function setsEqual(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+  if (a.size !== b.size) return false
+  for (const v of a) {
+    if (!b.has(v)) return false
+  }
+  return true
+}
+
+/**
+ * 检测两条记忆在合并前是否存在极性冲突、数值/端口差异或专有实体替换冲突：
+ * - 极性冲突（如“禁止使用 rm -rf” vs “允许使用 rm -rf”、“关闭调试” vs “开启调试”）禁止合并；
+ * - 关键数字/端口冲突（如 `8081` vs `8082`、`3001` vs `3002`）禁止合并；
+ * - 对称专有实体冲突（如 `Alpha` vs `Beta`、`Redis` vs `MySQL`）禁止合并。
+ */
+export function hasMemoryMergeConflict(aTitle: string, aContent: string, bTitle: string, bContent: string): boolean {
+  const aFull = `${aTitle} ${aContent}`
+  const bFull = `${bTitle} ${bContent}`
+
+  const negA = NORMATIVE_NEG_RE.test(aFull)
+  const negB = NORMATIVE_NEG_RE.test(bFull)
+  const posA = NORMATIVE_POS_RE.test(aFull)
+  const posB = NORMATIVE_POS_RE.test(bFull)
+  if (negA !== negB) return true
+  if (!negA && !negB && posA !== posB) return true
+
+  if (!negA && !negB) {
+    const tNegA = TOGGLE_NEG_RE.test(aFull)
+    const tNegB = TOGGLE_NEG_RE.test(bFull)
+    const tPosA = TOGGLE_POS_RE.test(aFull)
+    const tPosB = TOGGLE_POS_RE.test(bFull)
+    if (tNegA !== tNegB || tPosA !== tPosB) return true
+  }
+
+  const numsA = extractNumbers(aFull)
+  const numsB = extractNumbers(bFull)
+  if (numsA.size > 0 && numsB.size > 0 && !setsEqual(numsA, numsB)) {
+    return true
+  }
+
+  const entA = extractEntityTokens(aFull)
+  const entB = extractEntityTokens(bFull)
+  if (entA.size > 0 && entB.size > 0) {
+    const onlyA = [...entA].filter(e => !entB.has(e) && ![...entB].some(eb => eb.includes(e) || e.includes(eb)))
+    const onlyB = [...entB].filter(e => !entA.has(e) && ![...entA].some(ea => ea.includes(e) || e.includes(ea)))
+    if (onlyA.length > 0 && onlyB.length > 0) return true
+  }
+
+  return false
+}
+
+function protectedPinRank(tagsJsonOrArr: string | readonly string[]): number {
+  const tags = (typeof tagsJsonOrArr === 'string' ? parseStrings(tagsJsonOrArr) : tagsJsonOrArr)
+    .map(t => t.trim().toLowerCase())
+  if (tags.includes('redline')) return 2
+  if (tags.includes('explicit_pin')) return 1
+  return 0
+}
+
+function isProtectedPriorityMemory(tagsJsonOrArr: string | readonly string[]): boolean {
+  return protectedPinRank(tagsJsonOrArr) > 0
+}
+
+function computeHotnessScore(row: Pick<MemoryRow, 'use_count' | 'last_used_at' | 'updated_at'>, nowMs: number): {
+  hotScore: number
+  recencyScore: number
+} {
+  const refMs = Date.parse(row.last_used_at || row.updated_at) || nowMs
+  const ageDays = Math.max(0, (nowMs - refMs) / 86_400_000)
+  const recencyScore = Math.max(0.01, 1 / (1 + ageDays / 30))
+  return {
+    hotScore: row.use_count * recencyScore,
+    recencyScore,
+  }
+}
+
 export class MemoryStore {
   private readonly ftsEnabled: boolean
 
@@ -193,6 +385,7 @@ export class MemoryStore {
         ticket_id TEXT,
         title TEXT NOT NULL,
         content TEXT NOT NULL,
+        content_hash TEXT,
         tags_json TEXT NOT NULL DEFAULT '[]',
         confidence REAL NOT NULL DEFAULT 0.85,
         pinned INTEGER NOT NULL DEFAULT 0,
@@ -227,6 +420,8 @@ export class MemoryStore {
     addColumn('supersedes_id', 'TEXT')
     addColumn('superseded_by', 'TEXT')
     addColumn('evidence_json', "TEXT NOT NULL DEFAULT '[]'")
+    addColumn('content_hash', 'TEXT')
+    this.db.exec('CREATE INDEX IF NOT EXISTS idx_memories_content_hash ON memories(scope, kind, project_id, content_hash)')
 
     let fts = false
     try {
@@ -256,7 +451,12 @@ export class MemoryStore {
     this.ftsEnabled = fts
   }
 
-  /** 新增一条记忆；若未指定 `supersedesId` 且同作用域/同项目存在未过时的同名标题，则合并更新。 */
+  /**
+   * 新增一条记忆；若未指定 `supersedesId`：
+   * 1. 同作用域/同项目存在未过时的同名标题时原地合并更新；
+   * 2. 同 `scope + kind + projectId` 下标题/内容相似度 >= `MEMORY_SIMILARITY_THRESHOLD` (0.65) 时原地合并（提升 `confidence` 与 `evidence`），不新增重复条目；
+   * 3. 全局活跃置顶数量严格受 `MAX_ACTIVE_PINNED` (12) 限制，超出时自动将最冷置顶降级为 `pinned = false`。
+   */
   save(input: MemoryCreateInput, now = new Date()): MemoryRecord {
     const title = input.title.trim().slice(0, 160)
     const content = input.content.trim().slice(0, 8_000)
@@ -273,24 +473,67 @@ export class MemoryStore {
     const acceptanceStatus = input.acceptanceStatus?.trim() || null
     const userFeedback = input.userFeedback?.trim().slice(0, 1000) || null
     const supersedesId = input.supersedesId?.trim() || null
+    const contentHash = computeContentHash(content)
     const iso = now.toISOString()
 
-    // 若非显式纠正旧记忆，按 (scope, projectId, title) 去重合并活跃记忆
+    // 若非显式纠正旧记忆，按同标题、精确内容哈希或无冲突的高相似度原地合并活跃记忆
     if (!supersedesId) {
-      const existing = this.db.prepare(`
+      let existing = this.db.prepare(`
         SELECT * FROM memories
         WHERE scope = ? AND COALESCE(project_id, '') = COALESCE(?, '')
           AND lower(title) = lower(?) AND superseded_by IS NULL
         LIMIT 1
       `).get(input.scope, projectId, title) as MemoryRow | undefined
 
+      let matchedBySimilarity = false
+      if (!existing) {
+        // 精确正文哈希 / 规范化正文查重（不设 250 条截断，防止海量记忆下完全重复条目漏合并）
+        existing = this.db.prepare(`
+          SELECT * FROM memories
+          WHERE scope = ? AND kind = ? AND COALESCE(project_id, '') = COALESCE(?, '')
+            AND superseded_by IS NULL
+            AND (content_hash = ? OR lower(trim(content)) = lower(?))
+          LIMIT 1
+        `).get(input.scope, input.kind, projectId, contentHash, content) as MemoryRow | undefined
+      }
+
+      if (!existing) {
+        const candidates = this.db.prepare(`
+          SELECT * FROM memories
+          WHERE scope = ? AND kind = ? AND COALESCE(project_id, '') = COALESCE(?, '')
+            AND superseded_by IS NULL
+          ORDER BY updated_at DESC
+          LIMIT 500
+        `).all(input.scope, input.kind, projectId) as unknown as MemoryRow[]
+
+        let bestSim = 0
+        for (const cand of candidates) {
+          if (hasMemoryMergeConflict(title, content, cand.title, cand.content)) continue
+          const sim = computeMemorySimilarity(title, content, cand.title, cand.content)
+          if (sim >= MEMORY_SIMILARITY_THRESHOLD && sim > bestSim) {
+            bestSim = sim
+            existing = cand
+            matchedBySimilarity = true
+          }
+        }
+      }
+
       if (existing) {
         const prev = rowToRecord(existing)
         const mergedTags = cleanStrings([...prev.tags, ...tags], 20, 40)
-        const mergedEvidence = cleanStrings([...(prev.evidence ?? []), ...evidence], 12, 300)
+        const mergeNote = matchedBySimilarity ? `merged:${source}@${iso.slice(0, 10)}` : `updated:${source}@${iso.slice(0, 10)}`
+        const mergedEvidence = cleanStrings([...(prev.evidence ?? []), ...evidence, mergeNote], 12, 300)
+        const boostedConfidence = Math.min(1, Number((Math.max(existing.confidence, confidence) + 0.03).toFixed(4)))
+        const nextContent = content.length >= prev.content.length * 0.7 ? content : prev.content
+        const nextContentHash = computeContentHash(nextContent)
+        const nextPinned = input.pinned === true
+          ? 1
+          : input.pinned === false && !matchedBySimilarity && source !== 'auto_intent'
+            ? 0
+            : existing.pinned
         this.db.prepare(`
           UPDATE memories
-          SET kind = ?, content = ?, tags_json = ?, confidence = ?, pinned = ?,
+          SET kind = ?, content = ?, content_hash = ?, tags_json = ?, confidence = ?, pinned = ?,
               ticket_id = COALESCE(?, ticket_id), source = ?,
               ticket_outcome = COALESCE(?, ticket_outcome),
               acceptance_status = COALESCE(?, acceptance_status),
@@ -299,10 +542,11 @@ export class MemoryStore {
           WHERE id = ?
         `).run(
           input.kind,
-          content,
+          nextContent,
+          nextContentHash,
           JSON.stringify(mergedTags),
-          Math.max(existing.confidence, confidence),
-          input.pinned === undefined ? existing.pinned : pinned,
+          boostedConfidence,
+          nextPinned,
           ticketId,
           source,
           ticketOutcome,
@@ -312,6 +556,9 @@ export class MemoryStore {
           iso,
           existing.id,
         )
+        if (nextPinned === 1) {
+          this.enforceMaxPinned(MAX_ACTIVE_PINNED, existing.id, now)
+        }
         return this.get(existing.id)!
       }
     }
@@ -319,13 +566,13 @@ export class MemoryStore {
     const id = makeId()
     this.db.prepare(`
       INSERT INTO memories (
-        id, scope, kind, project_id, ticket_id, title, content, tags_json,
+        id, scope, kind, project_id, ticket_id, title, content, content_hash, tags_json,
         confidence, pinned, use_count, last_used_at, source,
         ticket_outcome, acceptance_status, user_feedback, supersedes_id, superseded_by, evidence_json,
         created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
     `).run(
-      id, input.scope, input.kind, projectId, ticketId, title, content,
+      id, input.scope, input.kind, projectId, ticketId, title, content, contentHash,
       JSON.stringify(tags), confidence, pinned, source,
       ticketOutcome, acceptanceStatus, userFeedback, supersedesId,
       JSON.stringify(evidence), iso, iso,
@@ -336,6 +583,10 @@ export class MemoryStore {
       this.db.prepare(`
         UPDATE memories SET superseded_by = ?, pinned = 0, updated_at = ? WHERE id = ?
       `).run(id, iso, supersedesId)
+    }
+
+    if (pinned === 1) {
+      this.enforceMaxPinned(MAX_ACTIVE_PINNED, id, now)
     }
 
     return this.get(id)!
@@ -392,11 +643,203 @@ export class MemoryStore {
 
     this.db.prepare(`
       UPDATE memories
-      SET scope = ?, kind = ?, project_id = ?, title = ?, content = ?, tags_json = ?,
+      SET scope = ?, kind = ?, project_id = ?, title = ?, content = ?, content_hash = ?, tags_json = ?,
           confidence = ?, pinned = ?, user_feedback = ?, evidence_json = ?, updated_at = ?
       WHERE id = ?
-    `).run(scope, kind, projectId, title, content, JSON.stringify(tags), confidence, pinned, userFeedback, JSON.stringify(evidence), iso, id)
+    `).run(scope, kind, projectId, title, content, computeContentHash(content), JSON.stringify(tags), confidence, pinned, userFeedback, JSON.stringify(evidence), iso, id)
+    if (pinned === 1) {
+      this.enforceMaxPinned(MAX_ACTIVE_PINNED, id, now)
+    }
     return this.get(id)
+  }
+
+  /**
+   * 强制限制全局活跃置顶数量不超过 `maxPinned`（默认 `MAX_ACTIVE_PINNED = 12`）：
+   * 超出时优先淘汰普通置顶（保护 `tags` 含 `redline` 与 `explicit_pin` 的高优规则排在最后保底），
+   * 并按 `useCount * recencyScore` 从冷到热降级为 `pinned = false`（不删除，仍可按需召回）。
+   */
+  enforceMaxPinned(maxPinned = MAX_ACTIVE_PINNED, protectId?: string, now = new Date()): number {
+    const cap = Math.max(0, Math.floor(maxPinned))
+    const rows = this.db.prepare(`
+      SELECT * FROM memories WHERE pinned = 1 AND superseded_by IS NULL
+    `).all() as unknown as MemoryRow[]
+    if (rows.length <= cap) return 0
+
+    const nowMs = now.getTime()
+    const candidates = rows
+      .filter(r => r.id !== protectId)
+      .map(r => {
+        const { hotScore, recencyScore } = computeHotnessScore(r, nowMs)
+        return {
+          row: r,
+          protectRank: protectedPinRank(r.tags_json),
+          hotScore,
+          recencyScore,
+        }
+      })
+      .sort((a, b) =>
+        a.protectRank - b.protectRank
+        || a.hotScore - b.hotScore
+        || a.recencyScore - b.recencyScore
+        || a.row.confidence - b.row.confidence
+        || a.row.updated_at.localeCompare(b.row.updated_at)
+        || a.row.id.localeCompare(b.row.id),
+      )
+
+    const needDemote = rows.length - cap
+    const toDemote = candidates.slice(0, needDemote)
+    if (toDemote.length === 0) return 0
+    const stmt = this.db.prepare('UPDATE memories SET pinned = 0 WHERE id = ?')
+    for (const item of toDemote) {
+      stmt.run(item.row.id)
+    }
+    return toDemote.length
+  }
+
+  /**
+   * 记忆整理与压缩归档（Compaction）：
+   * 1. 强制把全局置顶数裁剪至 `maxPinned` 以内；
+   * 2. 合并同作用域下重复/高度相似的 `auto_intent` 活跃条目；
+   * 3. 将超过 `staleDays` 未被命中且 `useCount <= 1` 的低置信度/自动碎片降级归档（从热检索隔离）；
+   * 4. 若活跃总量仍超过 `maxActiveMemories`，按热度淘汰最冷的非置顶碎片至归档。
+   */
+  compact(opts: MemoryCompactOptions = {}, now = new Date()): MemoryCompactResult {
+    const maxActiveMemories = Math.max(12, Math.floor(opts.maxActiveMemories ?? 120))
+    const maxPinned = Math.max(1, Math.floor(opts.maxPinned ?? MAX_ACTIVE_PINNED))
+    const staleDays = Math.max(1, Math.floor(opts.staleDays ?? 30))
+    const nowMs = now.getTime()
+    const iso = now.toISOString()
+
+    const activeBefore = this.stats().total
+    let unpinnedCount = this.enforceMaxPinned(maxPinned, undefined, now)
+    let mergedCount = 0
+    let archivedCount = 0
+
+    // 1. 合并重复的 auto_intent 活跃条目
+    const autoRows = this.db.prepare(`
+      SELECT * FROM memories
+      WHERE superseded_by IS NULL AND source = 'auto_intent'
+      ORDER BY pinned DESC, use_count DESC, confidence DESC, updated_at DESC
+    `).all() as unknown as MemoryRow[]
+
+    const groups = new Map<string, MemoryRow[]>()
+    for (const r of autoRows) {
+      const key = `${r.scope}|${r.kind}|${r.project_id ?? ''}`
+      const list = groups.get(key)
+      if (list) list.push(r)
+      else groups.set(key, [r])
+    }
+
+    const updateMergedStmt = this.db.prepare(`
+      UPDATE memories
+      SET tags_json = ?, evidence_json = ?, use_count = ?, confidence = ?, pinned = ?, updated_at = ?
+      WHERE id = ?
+    `)
+    const markSupersededStmt = this.db.prepare(`
+      UPDATE memories SET superseded_by = ?, pinned = 0 WHERE id = ?
+    `)
+
+    for (const list of groups.values()) {
+      const survivors: MemoryRow[] = []
+      for (const cur of list) {
+        let mergedInto: MemoryRow | undefined
+        for (const surv of survivors) {
+          if (hasMemoryMergeConflict(cur.title, cur.content, surv.title, surv.content)) continue
+          if (computeMemorySimilarity(cur.title, cur.content, surv.title, surv.content) >= MEMORY_SIMILARITY_THRESHOLD) {
+            mergedInto = surv
+            break
+          }
+        }
+        if (!mergedInto) {
+          survivors.push(cur)
+          continue
+        }
+        const mergedTags = cleanStrings([...parseStrings(mergedInto.tags_json), ...parseStrings(cur.tags_json)], 20, 40)
+        const mergedEvidence = cleanStrings([
+          ...parseStrings(mergedInto.evidence_json),
+          ...parseStrings(cur.evidence_json),
+          `compact:${cur.id}`,
+        ], 12, 300)
+        const nextUseCount = mergedInto.use_count + cur.use_count
+        const nextConfidence = Math.min(1, Number((Math.max(mergedInto.confidence, cur.confidence) + 0.03).toFixed(4)))
+        const nextPinned = mergedInto.pinned === 1 || cur.pinned === 1 ? 1 : 0
+        mergedInto.tags_json = JSON.stringify(mergedTags)
+        mergedInto.evidence_json = JSON.stringify(mergedEvidence)
+        mergedInto.use_count = nextUseCount
+        mergedInto.confidence = nextConfidence
+        mergedInto.pinned = nextPinned
+        updateMergedStmt.run(
+          mergedInto.tags_json,
+          mergedInto.evidence_json,
+          nextUseCount,
+          nextConfidence,
+          nextPinned,
+          iso,
+          mergedInto.id,
+        )
+        markSupersededStmt.run(mergedInto.id, cur.id)
+        mergedCount += 1
+      }
+    }
+
+    // 2. 降级归档超过 staleDays 未命中且 useCount <= 1 的低置信度/自动碎片（豁免 redline / explicit_pin 高优规则）
+    const archiveStmt = this.db.prepare(`
+      UPDATE memories SET superseded_by = 'compact:archived', pinned = 0 WHERE id = ? AND superseded_by IS NULL
+    `)
+    const unpinnedActive = this.db.prepare(`
+      SELECT * FROM memories
+      WHERE superseded_by IS NULL AND pinned = 0
+      ORDER BY updated_at ASC
+    `).all() as unknown as MemoryRow[]
+
+    const remainingUnpinned: MemoryRow[] = []
+    for (const r of unpinnedActive) {
+      if (isProtectedPriorityMemory(r.tags_json)) {
+        remainingUnpinned.push(r)
+        continue
+      }
+      const refMs = Date.parse(r.last_used_at || r.updated_at) || nowMs
+      const ageDays = Math.max(0, (nowMs - refMs) / 86_400_000)
+      const isLowValueFragment = r.confidence < 0.9 || r.source === 'auto_intent' || r.source === 'auto_retro'
+      if (ageDays >= staleDays && r.use_count <= 1 && isLowValueFragment) {
+        archiveStmt.run(r.id)
+        archivedCount += 1
+      } else {
+        remainingUnpinned.push(r)
+      }
+    }
+
+    // 3. 若活跃总量仍超过 maxActiveMemories，按最冷排序归档超出的非置顶普通条目（豁免 redline / explicit_pin）
+    unpinnedCount += this.enforceMaxPinned(maxPinned, undefined, now)
+    const activeMid = this.stats().total
+    if (activeMid > maxActiveMemories) {
+      const excess = activeMid - maxActiveMemories
+      const coldList = (this.db.prepare(`
+        SELECT * FROM memories WHERE superseded_by IS NULL AND pinned = 0
+      `).all() as unknown as MemoryRow[])
+        .filter(r => !isProtectedPriorityMemory(r.tags_json))
+        .map(r => ({ row: r, ...computeHotnessScore(r, nowMs) }))
+        .sort((a, b) =>
+          a.hotScore - b.hotScore
+          || a.recencyScore - b.recencyScore
+          || a.row.confidence - b.row.confidence
+          || a.row.updated_at.localeCompare(b.row.updated_at),
+        )
+      for (const item of coldList.slice(0, excess)) {
+        archiveStmt.run(item.row.id)
+        archivedCount += 1
+      }
+    }
+
+    const activeAfter = this.stats().total
+    return {
+      compactedCount: mergedCount + archivedCount + unpinnedCount,
+      mergedCount,
+      archivedCount,
+      unpinnedCount,
+      activeBefore,
+      activeAfter,
+    }
   }
 
   delete(id: string): boolean {
@@ -523,37 +966,52 @@ export class MemoryStore {
       const contentL = rec.content.toLowerCase()
       const tagsL = rec.tags.map(t => t.toLowerCase())
 
-      let score = 0
+      let lexicalScore = 0
       let lexicalHit = false
       if (ftsHitIds.has(rec.id)) {
-        score += 2.5
+        lexicalScore += 2.0
         lexicalHit = true
       }
       if (rawNeedle.length >= 2) {
         const nl = rawNeedle.toLowerCase()
-        if (titleL.includes(nl)) { score += 4.0; lexicalHit = true }
-        else if (contentL.includes(nl)) { score += 2.8; lexicalHit = true }
+        if (titleL.includes(nl)) { lexicalScore += 4.0; lexicalHit = true }
+        else if (contentL.includes(nl)) { lexicalScore += 2.8; lexicalHit = true }
       }
       for (const term of terms) {
-        if (titleL.includes(term)) { score += 3.0; lexicalHit = true }
-        if (tagsL.some(t => t.includes(term))) { score += 2.5; lexicalHit = true }
-        if (contentL.includes(term)) { score += 1.2; lexicalHit = true }
+        const termWeight = term.length >= 6 && /^[a-z0-9_.-]+$/.test(term) ? 2.2 : 1.0
+        if (titleL.includes(term)) { lexicalScore += 2.6 * termWeight; lexicalHit = true }
+        if (tagsL.some(t => t.includes(term))) { lexicalScore += 2.1 * termWeight; lexicalHit = true }
+        if (contentL.includes(term)) { lexicalScore += 1.0 * termWeight; lexicalHit = true }
       }
 
-      if (rec.pinned && (opts.includePinned ?? true)) score += 2.0
-      if (opts.projectId && rec.projectId === opts.projectId) score += 2.4
-      if (rec.scope === 'user' && rec.kind === 'preference' && rec.pinned) score += 1.0
-      // 用户主动纠正生成的新约定给予高优先级加成
-      if (rec.supersedesId) score += 1.2
+      const includePinned = opts.includePinned ?? true
+      if (terms.length > 0 && !lexicalHit && !(rec.pinned && includePinned) && !(opts.projectId && rec.projectId === opts.projectId && opts.minScore === undefined)) {
+        continue
+      }
 
-      if (terms.length > 0 && !lexicalHit && !rec.pinned && !(opts.projectId && rec.projectId === opts.projectId)) {
+      // 多因子打分：词法相关性 * 作用域加权 * 时间衰减 * 置信度 + 置顶/纠正加成
+      const scopeBoost = opts.projectId && rec.projectId === opts.projectId
+        ? 1.35
+        : rec.scope === 'user'
+          ? 1.1
+          : 1.0
+      const refMs = Date.parse(rec.lastUsedAt || rec.updatedAt) || nowMs
+      const ageDays = Math.max(0, (nowMs - refMs) / 86_400_000)
+      const recencyDecay = Math.max(0.55, 1 / (1 + ageDays / 60))
+      const confidenceFactor = 0.5 + 0.5 * rec.confidence
+
+      let score = lexicalScore * scopeBoost * recencyDecay * confidenceFactor
+      if (rec.pinned && includePinned) score += 1.6
+      if (opts.projectId && rec.projectId === opts.projectId && (lexicalHit || opts.minScore === undefined)) score += 0.8
+      if (rec.scope === 'user' && rec.kind === 'preference' && rec.pinned && includePinned) score += 0.5
+      // 用户主动纠正生成的新约定给予高优先级加成
+      if (rec.supersedesId && lexicalHit) score += 0.8
+
+      if (opts.minScore !== undefined && score < opts.minScore) {
         continue
       }
       if (score <= 0) continue
 
-      const ageDays = Math.max(0, (nowMs - Date.parse(rec.updatedAt)) / 86_400_000)
-      const recency = Math.max(0, 1 - ageDays / 90) * 0.6
-      score += rec.confidence * 0.8 + recency
       scored.push({ rec, score })
     }
 

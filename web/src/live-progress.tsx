@@ -41,6 +41,7 @@ const TOOL_WORD: Record<string, string> = {
 const ENGINE_SHORT: Record<string, { label: string; color: string }> = {
   'claude-code': { label: 'Claude', color: '#E08B5B' },
   codex: { label: 'Codex', color: '#34C782' },
+  agy: { label: 'AGY', color: '#38BDF8' },
   pi: { label: 'Pi', color: '#6B9EFF' },
   opencode: { label: 'OpenCode', color: '#A78BFA' },
   script: { label: '脚本', color: '#9B968D' },

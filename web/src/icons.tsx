@@ -93,17 +93,93 @@ export function Icon({ name, size = 18, stroke = 1.75 }: { name: string; size?: 
 }
 
 /**
- * SuperAgent 精密轨道品牌标识：三条并发工位轨道与活跃调度节点。
- * 配色由 CSS Token（.logo__bg / .logo__rail / .logo__ink / .logo__acc）驱动，自动适配明暗三主题。
+ * Ghosyn 品牌核心徽标（Ghost 幽灵轮廓 + Syn 多节点协同核心）：
+ * 使用 currentColor、var(--surface)、var(--line2)、var(--accent) 与 var(--accent-hi)，
+ * 零外部依赖且自动适配 carbon / obsidian / light 三套主题。
  */
-export function Logo({ size = 28 }: { size?: number }) {
+export function GhosynMark({ size = 28, className }: { size?: number; className?: string }) {
   return (
-    <svg className="logo" width={size} height={size} viewBox="0 0 32 32" aria-hidden="true" focusable="false">
-      <rect className="logo__bg" width="32" height="32" rx="9" />
-      <path className="logo__rail" d="M8 10.5h16M8 16h16M8 21.5h16" strokeWidth="2" strokeLinecap="round" />
-      <circle className="logo__acc" cx="20" cy="10.5" r="3" />
-      <circle className="logo__ink" cx="12" cy="16" r="3" />
-      <circle className="logo__acc" cx="17.5" cy="21.5" r="3" />
+    <svg
+      className={className ? `logo ghosyn-mark ${className}` : 'logo ghosyn-mark'}
+      width={size}
+      height={size}
+      viewBox="0 0 32 32"
+      aria-hidden="true"
+      focusable="false"
+    >
+      {/* 精密圆角底框 */}
+      <rect
+        className="logo__bg"
+        x="1"
+        y="1"
+        width="30"
+        height="30"
+        rx="8.5"
+        fill="var(--surface, #1C2028)"
+        stroke="var(--line2, rgba(237, 240, 245, .14))"
+        strokeWidth="1.15"
+      />
+      {/* 顶部协同节点连线 */}
+      <path
+        d="M16 5.8v4.8"
+        stroke="var(--accent, #4C8DFF)"
+        strokeWidth="1.4"
+        strokeLinecap="round"
+        fill="none"
+      />
+      {/* 灵巧幽灵（Ghost）主轮廓 */}
+      <path
+        d="M9 15.6a7 7 0 0 1 14 0v7.2c0 .85-.95 1.35-1.65.85l-1.8-1.3a1.2 1.2 0 0 0-1.45 0l-1.38 1.05a1.2 1.2 0 0 1-1.44 0l-1.38-1.05a1.2 1.2 0 0 0-1.45 0l-1.8 1.3c-.7.5-1.65 0-1.65-.85z"
+        fill="currentColor"
+        fillOpacity="0.11"
+        stroke="currentColor"
+        strokeWidth="1.65"
+        strokeLinejoin="round"
+      />
+      {/* 幽灵内部节点连线（Synapses） */}
+      <path
+        d="M12.8 14.3 16 17.5l3.2-3.2"
+        stroke="var(--accent, #4C8DFF)"
+        strokeWidth="1.35"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        fill="none"
+      />
+      {/* 顶部同步节点、双眸节点与协同核心 */}
+      <circle cx="16" cy="5.6" r="1.45" fill="var(--accent, #4C8DFF)" />
+      <circle cx="12.8" cy="14.3" r="1.4" fill="var(--accent-hi, #6BA2FF)" />
+      <circle cx="19.2" cy="14.3" r="1.4" fill="var(--accent-hi, #6BA2FF)" />
+      <circle cx="16" cy="17.6" r="1.8" fill="var(--accent, #4C8DFF)" />
     </svg>
   )
+}
+
+/**
+ * Ghosyn 完整品牌标识（图形徽标 + 品牌名 + 可选副标题）。
+ */
+export function GhosynLogo({
+  size = 32,
+  subtitle,
+  heading = false,
+  className,
+}: {
+  size?: number
+  subtitle?: string
+  heading?: boolean
+  className?: string
+}) {
+  return (
+    <span className={className ? `ghosyn-logo ${className}` : 'ghosyn-logo'}>
+      <GhosynMark size={size} />
+      <span className="ghosyn-logo__text">
+        {heading ? <h1 className="ghosyn-logo__title">Ghosyn</h1> : <b className="ghosyn-logo__title">Ghosyn</b>}
+        {subtitle && <p className="ghosyn-logo__sub">{subtitle}</p>}
+      </span>
+    </span>
+  )
+}
+
+/** 兼容既有引用的品牌标识别名（已升级为 Ghosyn 视觉）。 */
+export function Logo({ size = 28 }: { size?: number }) {
+  return <GhosynMark size={size} />
 }

@@ -4,6 +4,7 @@
  * - 统一任务约定与版本修订（`ContractStore` + `contracts` 插件）
  * - 主动定时与巡检调度引擎（`SchedulerStore` + `SchedulerService` + `scheduler` 插件）
  */
+import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import type { AdminHost } from '../admin/host.ts'
@@ -25,6 +26,7 @@ import { createSchedulerPlugin } from '../scheduler/plugin.ts'
 import { PiRunnerDescriptor, RegisteredScriptRunner, RunnerRegistry } from '../executor/runner.ts'
 import { ClaudeCodeRunner, OpenCodeRunner } from '../executor/adapters.ts'
 import { CodexRunner } from '../executor/codex-runner.ts'
+import { AgyRunner } from '../executor/agy-runner.ts'
 import { createEngineeringFactoryPlugin } from '../verify/factory-plugin.ts'
 import { MissionStore } from '../missions/store.ts'
 import { MissionService, type TicketHandoffInfo } from '../missions/service.ts'
@@ -104,17 +106,104 @@ export function wireCorePlugins(opts: WireCorePluginsOptions): CorePluginsBundle
     .register(new ClaudeCodeRunner())
     .register(new CodexRunner())
     .register(new OpenCodeRunner())
+    .register(new AgyRunner())
   const missionStore = new MissionStore(opts.db)
+  const normalizeWiredRunner = (raw: string | undefined): string | undefined => {
+    const trimmed = raw?.trim()
+    if (!trimmed) return undefined
+    return trimmed === 'pi-cli' ? 'pi' : trimmed
+  }
+  const resolveTicketRuntimeMeta = (ticketId: string): {
+    runnerId?: string
+    model?: string
+    cwd?: string
+    ticketStatus?: string
+  } => {
+    const host = opts.getAdminHost()
+    if (!host) return {}
+    const prefs = host.ticketPrefs?.(ticketId)
+    const detail = host.ticket(ticketId)
+    const runnerId = normalizeWiredRunner(prefs?.runnerId ?? detail?.runnerId)
+    const model = prefs?.model?.trim() || detail?.model?.ref?.trim() || undefined
+    let cwd = prefs?.cwd?.trim() || detail?.cwd?.trim() || prefs?.customDir?.trim() || undefined
+    if (!cwd && detail?.workspace?.exists && detail.workspace.path) {
+      const projSub = join(detail.workspace.path, 'project')
+      cwd = detail.project && existsSync(projSub) ? projSub : detail.workspace.path
+    }
+    const rawStage = detail
+      ? (typeof detail.stage === 'string'
+          ? detail.stage
+          : 'action' in detail.stage && detail.stage.action
+            ? `${detail.stage.stage}:${detail.stage.action}`
+            : detail.stage?.stage)
+      : undefined
+    const ticketStatus = detail
+      ? (detail.status === 'ended'
+          ? (detail.outcome ?? 'ended')
+          : (detail.needsPerson ? 'needs_person' : (rawStage || 'open')))
+      : undefined
+    return {
+      ...(runnerId ? { runnerId } : {}),
+      ...(model ? { model } : {}),
+      ...(cwd ? { cwd } : {}),
+      ...(ticketStatus ? { ticketStatus } : {}),
+    }
+  }
+  const enrichHandoff = (base: TicketHandoffInfo | undefined): TicketHandoffInfo | undefined => {
+    if (!base) return undefined
+    const meta = resolveTicketRuntimeMeta(base.ticketId)
+    return {
+      ...base,
+      ...(!base.cwd && meta.cwd ? { cwd: meta.cwd } : {}),
+      ...(!base.runnerId && meta.runnerId ? { runnerId: meta.runnerId } : {}),
+      ...(!base.model && meta.model ? { model: meta.model } : {}),
+      ...(!base.ticketStatus && meta.ticketStatus ? { ticketStatus: meta.ticketStatus } : {}),
+    }
+  }
+
   const missions = new MissionService({
     store: missionStore,
     events: opts.events,
+    pathGuardOptions: {
+      stateDir: opts.stateDir,
+      workspaceRoot: opts.workspaceRoot,
+    },
     dispatchTicket: async input => {
       const host = opts.getAdminHost()
       if (!host) throw new Error('控制台宿主尚未就绪')
-      return host.createTicket(input.text, input.model, undefined, input.projectId, input.collab, input.goal, input.projectMode)
+      return host.createTicket(
+        input.text,
+        input.model,
+        undefined,
+        input.projectId,
+        input.collab,
+        input.goal,
+        input.projectMode,
+        input.runner,
+      )
     },
-    ...(opts.reconcileTicketByExecutionId ? { reconcileTicketByExecutionId: opts.reconcileTicketByExecutionId } : {}),
-    ...(opts.getTicketHandoff ? { getTicketHandoff: opts.getTicketHandoff } : {}),
+    stopTicket: (ticketId, reason) => {
+      opts.getAdminHost()?.stopTicket(ticketId, reason)
+    },
+    ...(opts.reconcileTicketByExecutionId
+      ? { reconcileTicketByExecutionId: executionId => enrichHandoff(opts.reconcileTicketByExecutionId!(executionId)) }
+      : {}),
+    getTicketHandoff: ticketId => {
+      const base = opts.getTicketHandoff?.(ticketId)
+      if (base) return enrichHandoff(base)
+      const meta = resolveTicketRuntimeMeta(ticketId)
+      const summary = opts.getTicketSummary(ticketId)
+      if (!summary && !meta.runnerId && !meta.cwd && !meta.ticketStatus) return undefined
+      return {
+        ticketId,
+        ended: summary?.outcome !== undefined,
+        ...(summary?.outcome ? { outcome: summary.outcome } : {}),
+        ...(summary?.summary ? { summary: summary.summary } : {}),
+        ...(summary?.artifacts ? { artifacts: summary.artifacts } : {}),
+        ...(summary?.commitSha ? { commitSha: summary.commitSha } : {}),
+        ...meta,
+      }
+    },
     startCouncil: async input => {
       const councils = opts.getCouncils?.()
       if (!councils) throw new Error('会商模块未启用')
@@ -228,11 +317,25 @@ export function wireCorePlugins(opts: WireCorePluginsOptions): CorePluginsBundle
     getTicketResult: ticketId => {
       const info = opts.getTicketSummary(ticketId)
       if (!info) return undefined
+      const meta = resolveTicketRuntimeMeta(ticketId)
       return {
         outcome: info.outcome ?? 'closed',
         summary: info.summary ?? '',
         ...(info.artifacts ? { artifacts: info.artifacts } : {}),
         ...(info.commitSha ? { commitSha: info.commitSha } : {}),
+        ...(meta.cwd ? { cwd: meta.cwd } : {}),
+        ...(meta.runnerId ? { runnerId: meta.runnerId } : {}),
+      }
+    },
+    getTicketInfo: ticketId => {
+      const meta = resolveTicketRuntimeMeta(ticketId)
+      const summary = opts.getTicketSummary(ticketId)
+      const ticketStatus = meta.ticketStatus ?? summary?.outcome
+      if (!meta.runnerId && !meta.model && !ticketStatus) return undefined
+      return {
+        ...(meta.runnerId ? { runnerId: meta.runnerId } : {}),
+        ...(meta.model ? { model: meta.model } : {}),
+        ...(ticketStatus ? { ticketStatus } : {}),
       }
     },
     afterCommit: opts.afterCommit,

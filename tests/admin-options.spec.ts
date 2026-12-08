@@ -80,7 +80,15 @@ describe('defaultOptions', () => {
   it('provides one DeepSeek provider with flash metadata and routes the worker to it', () => {
     const options = defaultOptions({})
     expect(options).toEqual({
-      executor: { maxWorkers: 2, cpus: '2', memory: '6g', image: 'localhost/superagent-pi:1.5.0' },
+      executor: {
+        maxWorkers: 2,
+        cpus: '2',
+        memory: '6g',
+        image: 'localhost/superagent-pi:1.5.0',
+        runnerTimeoutSec: 0,
+        idleTimeoutMin: 120,
+        defaultPermissionMode: 'acceptEdits',
+      },
       models: {
         providers: [{
           id: 'default',

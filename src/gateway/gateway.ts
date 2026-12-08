@@ -18,6 +18,8 @@ export interface Authorized {
   role: string
   /** Sub-agent role when the token carried a `.<role>` suffix; absent for the ticket's main worker. */
   agent?: string
+  /** 可选工具标识（当令牌为外部 CLI 签发时附带，供 `resolveModelOverride` 精确匹配策略）。 */
+  toolId?: string
 }
 
 /** An authorization result: accepted, or denied because the token is unknown or the ticket's budget is spent. */
@@ -69,6 +71,10 @@ export interface GatewayOptions {
    * so an upstream prompt cache still sees a stable prefix. A throwing rewrite is ignored.
    */
   rewriteBody?(providerId: string, model: string, body: Buffer): Buffer | undefined
+  /**
+   * 可选按服务商/工具解析请求模型名覆盖（在 `target.models` 白名单校验之前生效，用于 `env_baseurl_gateway` 回退路径的 `modelOverride`）。
+   */
+  resolveModelOverride?(providerId: string, requestedModel: string, auth: Authorized): string | undefined
   /**
    * Host-side web tools for workers: `POST /web/search` and `POST /web/fetch` (quota only; the fetch itself runs in the
    * worker's container). Called with the authorized caller and the parsed JSON body; the result is sent back as JSON.
@@ -229,6 +235,20 @@ function modelOf(body: Buffer): string {
     // A non-JSON body has no model; usage and cost stay empty for it.
   }
   return ''
+}
+
+/** 将 JSON 请求体中的顶层 `model` 字段替换为映射后的目标模型 ID。 */
+function replaceModelInJsonBody(body: Buffer, nextModel: string): Buffer | undefined {
+  try {
+    const parsed: unknown = JSON.parse(body.toString('utf8'))
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return undefined
+    const obj = parsed as Record<string, unknown>
+    if (typeof obj.model !== 'string') return undefined
+    obj.model = nextModel
+    return Buffer.from(JSON.stringify(obj), 'utf8')
+  } catch {
+    return undefined
+  }
 }
 
 const IMAGE_PART_TYPES = new Set(['image_url', 'image', 'input_image'])
@@ -586,7 +606,23 @@ export function createGateway(options: GatewayOptions): Gateway {
       return
     }
 
-    const requestedModel = modelOf(read.body)
+    let bodyForForward = read.body
+    let requestedModel = modelOf(bodyForForward)
+    if (options.resolveModelOverride && requestedModel !== '') {
+      let mapped: string | undefined
+      try {
+        mapped = options.resolveModelOverride(route.providerId, requestedModel, auth)?.trim()
+      } catch {
+        mapped = undefined
+      }
+      if (mapped && mapped !== requestedModel) {
+        const updatedBody = replaceModelInJsonBody(bodyForForward, mapped)
+        if (updatedBody) {
+          bodyForForward = updatedBody
+          requestedModel = mapped
+        }
+      }
+    }
     const incomingPath = new URL(route.path, 'http://gateway.invalid').pathname
     const requiresModel = req.method === 'POST' && /\/(?:chat\/completions|completions|messages|responses)$/i.test(incomingPath)
     if ((requestedModel !== '' || requiresModel) && !target.models.includes(requestedModel)) {
@@ -595,11 +631,11 @@ export function createGateway(options: GatewayOptions): Gateway {
       return
     }
 
-    let outgoing = read.body
+    let outgoing = bodyForForward
     try {
-      outgoing = options.rewriteBody?.(route.providerId, requestedModel, read.body) ?? read.body
+      outgoing = options.rewriteBody?.(route.providerId, requestedModel, bodyForForward) ?? bodyForForward
     } catch {
-      outgoing = read.body
+      outgoing = bodyForForward
     }
     forward(req, res, auth, outgoing, started, at, route, target)
   }

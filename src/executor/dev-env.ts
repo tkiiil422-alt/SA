@@ -13,7 +13,7 @@
  * of toolchains, and the Pi version page can automatically inherit the current dev base when upgrading Pi.
  */
 import { execFileSync } from 'node:child_process'
-import { accessSync, constants, existsSync, lstatSync, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs'
+import { accessSync, constants, existsSync, lstatSync, mkdirSync, readdirSync, rmSync, statSync, symlinkSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { delimiter, join } from 'node:path'
 import { defaultRunner, parsePiVersion, PI_REPO, type Runner } from './pi-versions.ts'
@@ -80,6 +80,22 @@ export interface SharedCacheBucketView {
   exists: boolean
 }
 
+export interface SharedBrowserView {
+  available: boolean
+  browsersPath: string
+  chromiumPath?: string
+  playwrightCliPath?: string
+  playwrightModuleDir?: string
+  containerHasBrowser?: boolean
+}
+
+export interface HostBrowserSyncResult {
+  ok: true
+  source: 'cached' | 'container' | 'npx'
+  browser: SharedBrowserView
+  shared: SharedEnvView
+}
+
 export interface SharedEnvView {
   enabled: boolean
   mirrorsEnabled: boolean
@@ -89,6 +105,9 @@ export interface SharedEnvView {
   totalToolsBytes: number
   buckets: SharedCacheBucketView[]
   tools: string[]
+  sdks?: string[]
+  venvs?: string[]
+  browser?: SharedBrowserView
 }
 
 export interface HostToolStatusView {
@@ -222,6 +241,98 @@ function dirStats(root: string, maxEntries = 8_000): { bytes: number; files: num
   return { bytes, files, exists: true }
 }
 
+function parseRevNumber(name: string): number {
+  const m = /-(\d+)$/.exec(name)
+  return m ? Number(m[1]) : 0
+}
+
+/** 探测共享环境（`~/superagent-cache/playwright` 与 `~/superagent-tools`）中的 Chromium 浏览器与 Playwright CLI。 */
+export function detectSharedBrowser(
+  cacheDir: string,
+  toolsDir: string,
+  pathExists: (p: string) => boolean = existsSync,
+): SharedBrowserView {
+  const browsersPath = join(cacheDir, 'playwright')
+  let chromiumPath: string | undefined
+
+  if (pathExists(browsersPath)) {
+    let entries: string[] = []
+    try { entries = readdirSync(browsersPath) } catch { entries = [] }
+    const fullDirs = entries
+      .filter(n => /^chromium-\d+/i.test(n))
+      .sort((a, b) => parseRevNumber(b) - parseRevNumber(a))
+    const headlessDirs = entries
+      .filter(n => /^chromium_headless_shell-\d+/i.test(n))
+      .sort((a, b) => parseRevNumber(b) - parseRevNumber(a))
+
+    const relCandidates = [
+      ['chrome-linux64', 'chrome'],
+      ['chrome-linux', 'chrome'],
+      ['chrome-headless-shell-linux64', 'chrome-headless-shell'],
+      ['chrome-linux', 'headless_shell'],
+      ['chrome-win64', 'chrome.exe'],
+      ['chrome-win', 'chrome.exe'],
+    ]
+    for (const dirName of [...fullDirs, ...headlessDirs]) {
+      for (const rel of relCandidates) {
+        const candidate = join(browsersPath, dirName, ...rel)
+        try {
+          if (!pathExists(candidate)) continue
+          if (pathExists === existsSync && !statSync(candidate).isFile()) continue
+          chromiumPath = candidate
+          break
+        } catch { /* ignore */ }
+      }
+      if (chromiumPath) break
+    }
+  }
+
+  const cliCandidates = process.platform === 'win32'
+    ? [join(toolsDir, 'npm', 'bin', 'playwright.cmd'), join(toolsDir, 'bin', 'playwright')]
+    : [join(toolsDir, 'npm', 'bin', 'playwright'), join(toolsDir, 'bin', 'playwright')]
+  let playwrightCliPath: string | undefined
+  for (const c of cliCandidates) {
+    try {
+      if (pathExists(c)) {
+        playwrightCliPath = c
+        break
+      }
+    } catch { /* ignore */ }
+  }
+
+  const moduleCandidate = join(toolsDir, 'npm', 'lib', 'node_modules', 'playwright')
+  let playwrightModuleDir: string | undefined
+  try {
+    if (pathExists(moduleCandidate)) playwrightModuleDir = moduleCandidate
+  } catch { /* ignore */ }
+
+  return {
+    available: Boolean(chromiumPath),
+    browsersPath,
+    ...(chromiumPath ? { chromiumPath } : {}),
+    ...(playwrightCliPath ? { playwrightCliPath } : {}),
+    ...(playwrightModuleDir ? { playwrightModuleDir } : {}),
+  }
+}
+
+function listImmediateSubdirs(rootDir: string, pathExists: (p: string) => boolean = existsSync): string[] {
+  if (!pathExists(rootDir)) return []
+  try {
+    return readdirSync(rootDir)
+      .filter(name => {
+        if (!name || name.startsWith('.')) return false
+        try {
+          return statSync(join(rootDir, name)).isDirectory()
+        } catch {
+          return false
+        }
+      })
+      .sort()
+  } catch {
+    return []
+  }
+}
+
 /** Pure inspection of shared worker cache & global tools directories on the host. */
 export function inspectSharedEnv(cacheDir: string, toolsDir: string): SharedEnvView {
   const buckets: SharedCacheBucketView[] = SHARED_CACHE_BUCKETS.map(b => {
@@ -231,21 +342,32 @@ export function inspectSharedEnv(cacheDir: string, toolsDir: string): SharedEnvV
   const totalCacheBytes = buckets.reduce((acc, b) => acc + b.bytes, 0)
   const toolsStat = dirStats(toolsDir, 6_000)
 
+  const sdks = listImmediateSubdirs(join(toolsDir, 'sdks'))
+  const venvs = listImmediateSubdirs(join(toolsDir, 'venvs'))
+
   const binDirs = [
     join(toolsDir, 'bin'),
     join(toolsDir, 'npm', 'bin'),
     join(toolsDir, 'pnpm'),
     join(toolsDir, 'go', 'bin'),
+    join(toolsDir, 'pyuser', 'bin'),
+    join(toolsDir, 'cargo', 'bin'),
+    join(toolsDir, 'bun', 'bin'),
+    join(toolsDir, 'deno', 'bin'),
+    join(toolsDir, 'gem', 'bin'),
+    join(toolsDir, 'composer', 'vendor', 'bin'),
+    ...sdks.map(name => join(toolsDir, 'sdks', name, 'bin')),
   ]
   const toolNames = new Set<string>()
   for (const d of binDirs) {
     if (!existsSync(d)) continue
     try {
       for (const entry of readdirSync(d)) {
-        if (!entry.startsWith('.') && toolNames.size < 60) toolNames.add(entry)
+        if (!entry.startsWith('.') && toolNames.size < 80) toolNames.add(entry)
       }
     } catch { /* ignore */ }
   }
+  const browser = detectSharedBrowser(cacheDir, toolsDir)
 
   return {
     enabled: process.env.SA_DEV_SHARED !== '0',
@@ -256,6 +378,9 @@ export function inspectSharedEnv(cacheDir: string, toolsDir: string): SharedEnvV
     totalToolsBytes: toolsStat.bytes,
     buckets,
     tools: [...toolNames].sort(),
+    sdks,
+    venvs,
+    browser,
   }
 }
 
@@ -312,8 +437,21 @@ export function buildSharedHostDevEnv(opts?: SharedHostDevEnvOptions): SharedHos
       join(toolsDir, 'npm', 'bin'),
       join(toolsDir, 'pnpm'),
       join(toolsDir, 'go', 'bin'),
+      join(toolsDir, 'pyuser', 'bin'),
+      join(toolsDir, 'cargo', 'bin'),
+      join(toolsDir, 'bun', 'bin'),
+      join(toolsDir, 'deno', 'bin'),
+      join(toolsDir, 'gem', 'bin'),
+      join(toolsDir, 'composer', 'vendor', 'bin'),
       join(cacheDir, 'cargo', 'bin'),
     )
+    const sdksRoot = join(toolsDir, 'sdks')
+    for (const name of listImmediateSubdirs(sdksRoot, exists)) {
+      const sdkBin = join(sdksRoot, name, 'bin')
+      try {
+        if (exists(sdkBin)) rawPathDirs.push(sdkBin)
+      } catch { /* ignore */ }
+    }
   }
 
   const hostToolchainDirs = [
@@ -348,6 +486,18 @@ export function buildSharedHostDevEnv(opts?: SharedHostDevEnvOptions): SharedHos
     env.CARGO_HOME = hasHostCargo ? join(homeDir, '.cargo') : join(cacheDir, 'cargo')
     env.SA_SHARED_CACHE_DIR = cacheDir
     env.SA_SHARED_TOOLS_DIR = toolsDir
+    env.SA_SHARED_BIN_DIR = join(toolsDir, 'bin')
+    env.SA_SHARED_SDK_DIR = join(toolsDir, 'sdks')
+    env.SA_SHARED_VENVS_DIR = join(toolsDir, 'venvs')
+
+    const browser = detectSharedBrowser(cacheDir, toolsDir, exists)
+    if (browser.chromiumPath) {
+      env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH = browser.chromiumPath
+      env.CHROME_PATH = browser.chromiumPath
+      env.CHROMIUM_PATH = browser.chromiumPath
+      env.PUPPETEER_EXECUTABLE_PATH = browser.chromiumPath
+      env.PUPPETEER_SKIP_DOWNLOAD = 'true'
+    }
 
     if (opts?.includeGlobalInstallPrefixes !== false) {
       env.UV_PYTHON_INSTALL_DIR = join(toolsDir, 'python')
@@ -356,6 +506,25 @@ export function buildSharedHostDevEnv(opts?: SharedHostDevEnvOptions): SharedHos
       env.npm_config_prefix = join(toolsDir, 'npm')
       env.PNPM_HOME = join(toolsDir, 'pnpm')
       env.GOPATH = join(toolsDir, 'go')
+      env.GOBIN = join(toolsDir, 'go', 'bin')
+      env.PYTHONUSERBASE = join(toolsDir, 'pyuser')
+      env.PIPX_HOME = join(toolsDir, 'pipx')
+      env.PIPX_BIN_DIR = join(toolsDir, 'bin')
+      env.CARGO_INSTALL_ROOT = join(toolsDir, 'cargo')
+      env.RUSTUP_HOME = join(toolsDir, 'rustup')
+      env.BUN_INSTALL = join(toolsDir, 'bun')
+      env.DENO_INSTALL_ROOT = join(toolsDir, 'deno')
+      env.DENO_DIR = join(cacheDir, 'deno')
+      env.YARN_GLOBAL_FOLDER = join(toolsDir, 'yarn')
+      env.COREPACK_HOME = join(toolsDir, 'corepack')
+      env.GRADLE_USER_HOME = join(cacheDir, 'gradle')
+      env.GEM_HOME = join(toolsDir, 'gem')
+      env.GEM_PATH = join(toolsDir, 'gem')
+      env.COMPOSER_HOME = join(toolsDir, 'composer')
+      const sharedNodeModules = join(toolsDir, 'npm', 'lib', 'node_modules')
+      env.NODE_PATH = baseEnv.NODE_PATH
+        ? `${sharedNodeModules}${delimiter}${baseEnv.NODE_PATH}`
+        : sharedNodeModules
     }
   }
 
@@ -369,12 +538,26 @@ export function buildSharedHostDevEnv(opts?: SharedHostDevEnvOptions): SharedHos
   if (opts?.ensureDirs === true && enabled) {
     const dirsToEnsure = [
       ...SHARED_CACHE_BUCKETS.map(b => join(cacheDir, b.id)),
+      join(cacheDir, 'deno'),
+      join(cacheDir, 'gradle'),
       join(toolsDir, 'bin'),
       join(toolsDir, 'npm', 'bin'),
       join(toolsDir, 'pnpm'),
       join(toolsDir, 'go', 'bin'),
       join(toolsDir, 'python'),
       join(toolsDir, 'uv-tools'),
+      join(toolsDir, 'pyuser', 'bin'),
+      join(toolsDir, 'pipx'),
+      join(toolsDir, 'cargo', 'bin'),
+      join(toolsDir, 'rustup'),
+      join(toolsDir, 'bun', 'bin'),
+      join(toolsDir, 'deno', 'bin'),
+      join(toolsDir, 'yarn'),
+      join(toolsDir, 'corepack'),
+      join(toolsDir, 'gem', 'bin'),
+      join(toolsDir, 'composer', 'vendor', 'bin'),
+      join(toolsDir, 'sdks'),
+      join(toolsDir, 'venvs'),
     ]
     for (const dir of dirsToEnsure) {
       try {
@@ -435,6 +618,8 @@ const HOST_TOOL_SPECS: Array<{ name: string; label: string; category: HostToolSt
   { name: 'pnpm', label: 'pnpm', category: 'runtime' },
   { name: 'sqlite3', label: 'SQLite3', category: 'runtime' },
   { name: 'tmux', label: 'tmux', category: 'runtime' },
+  { name: 'chromium', label: 'Chromium 测试浏览器', category: 'runtime' },
+  { name: 'playwright', label: 'Playwright CLI', category: 'runtime' },
   { name: 'podman', label: 'Podman 容器引擎', category: 'container' },
 ]
 
@@ -485,6 +670,7 @@ export function inspectHostToolchain(homeDir = homedir(), toolsDir = join(homeDi
   const extraDirs = [
     join(homeDir, '.local', 'bin'),
     join(toolsDir, 'bin'),
+    join(toolsDir, 'npm', 'bin'),
     '/usr/local/bin',
   ]
   const tools = HOST_TOOL_SPECS.map(spec => {
@@ -512,6 +698,7 @@ export class DevEnvService {
   private readonly now: () => Date
   private readonly labelCache = new Map<string, Record<string, string>>()
   private job: DevJobView | undefined
+  private browserSyncing: Promise<HostBrowserSyncResult> | undefined
 
   constructor(private readonly deps: DevEnvDeps) {
     this.run = deps.run ?? defaultRunner
@@ -586,12 +773,17 @@ export class DevEnvService {
     const hasBase = Boolean(base && base.startsWith(`${DEV_REPO}:`))
     const recommendedDev = !hasBase ? pickRecommendedDev(devList.items) : undefined
     const shared = inspectSharedEnv(this.resolveCacheDir(), this.resolveToolsDir())
+    const activeFeatures = words(labels['io.superagent.dev.features'])
+    const containerHasBrowser = activeFeatures.includes('browser') || devList.items.some(i => i.features.includes('browser'))
+    if (shared.browser) {
+      shared.browser.containerHasBrowser = containerHasBrowser
+    }
     const hostTools = inspectHostToolchain(homedir(), this.resolveToolsDir())
     return {
       image,
       ...(hasBase ? { base } : {}),
       packages: words(labels['io.superagent.dev.packages']),
-      features: words(labels['io.superagent.dev.features']),
+      features: activeFeatures,
       devImages: devList.items,
       ...(recommendedDev ? { recommendedDev } : {}),
       ...(devList.error ? { imagesError: devList.error } : {}),
@@ -600,6 +792,111 @@ export class DevEnvService {
       hostTools,
       ...(this.job ? { job: { ...this.job, log: [...this.job.log] } } : {}),
     }
+  }
+
+  /**
+   * 同步/安装宿主机共享测试浏览器（Chromium + Playwright CLI）到 `~/superagent-cache/playwright` 与 `~/superagent-tools`，
+   * 优先从本地含 `browser` 特性的容器镜像免下载导出 /opt/playwright，未命中时再走 npm/playwright 安装。
+   */
+  async syncHostBrowser(opts?: { force?: boolean; sourceImage?: string }): Promise<HostBrowserSyncResult> {
+    if (this.browserSyncing) return this.browserSyncing
+    const task = this.syncHostBrowserInner(opts).finally(() => {
+      if (this.browserSyncing === task) this.browserSyncing = undefined
+    })
+    this.browserSyncing = task
+    return task
+  }
+
+  private async syncHostBrowserInner(opts?: { force?: boolean; sourceImage?: string }): Promise<HostBrowserSyncResult> {
+    const cacheDir = this.resolveCacheDir()
+    const toolsDir = this.resolveToolsDir()
+    const playwrightDir = join(cacheDir, 'playwright')
+    const binDir = join(toolsDir, 'bin')
+    const npmPrefix = join(toolsDir, 'npm')
+    const npmBinDir = join(npmPrefix, 'bin')
+    mkdirSync(playwrightDir, { recursive: true })
+    mkdirSync(binDir, { recursive: true })
+    mkdirSync(npmBinDir, { recursive: true })
+
+    let browser = detectSharedBrowser(cacheDir, toolsDir)
+    let source: HostBrowserSyncResult['source'] = 'cached'
+    const registry = (process.env.SA_DEV_MIRRORS ?? '1') !== '0' ? 'https://registry.npmmirror.com' : ''
+
+    if (!browser.available || opts?.force) {
+      let exported = false
+      let candidateImage = opts?.sourceImage?.trim()
+      if (!candidateImage) {
+        const current = this.deps.getImage()
+        const curLabels = await this.labels(current)
+        if (words(curLabels['io.superagent.dev.features']).includes('browser')) {
+          candidateImage = current
+        } else {
+          const devImages = await this.listDevImages()
+          candidateImage = devImages.items.find(i => i.features.includes('browser'))?.image
+        }
+      }
+
+      if (candidateImage) {
+        const res = await this.run('sh', [
+          '-c',
+          'podman run --rm --network=none --pull=never --entrypoint sh "$1" -c "test -d /opt/playwright && ls -A /opt/playwright >/dev/null 2>&1 && tar -C /opt/playwright -cf - ." | tar -C "$2" -xf -',
+          'sa-sync-browser',
+          candidateImage,
+          playwrightDir,
+        ], { timeoutMs: 10 * 60_000 })
+        if (res.code === 0) {
+          browser = detectSharedBrowser(cacheDir, toolsDir)
+          if (browser.available) {
+            exported = true
+            source = 'container'
+          }
+        }
+      }
+
+      if (!exported) {
+        const installCmd = registry
+          ? 'PLAYWRIGHT_BROWSERS_PATH="$1" npm_config_registry="$2" npx -y playwright install chromium'
+          : 'PLAYWRIGHT_BROWSERS_PATH="$1" npx -y playwright install chromium'
+        const installArgs = registry
+          ? ['-c', installCmd, 'sa-install-browser', playwrightDir, registry]
+          : ['-c', installCmd, 'sa-install-browser', playwrightDir]
+        const res = await this.run('sh', installArgs, { timeoutMs: 15 * 60_000 })
+        if (res.code !== 0) {
+          throw new DevEnvError(`宿主机同步/安装测试浏览器失败：${lastLines(res.out) || `退出码 ${res.code}`}`, 502)
+        }
+        browser = detectSharedBrowser(cacheDir, toolsDir)
+        source = 'npx'
+      }
+    }
+
+    if (process.platform !== 'win32' && browser.chromiumPath) {
+      for (const linkName of ['chromium', 'chromium-browser']) {
+        const linkPath = join(binDir, linkName)
+        try {
+          rmSync(linkPath, { force: true })
+          symlinkSync(browser.chromiumPath, linkPath)
+        } catch { /* best effort */ }
+      }
+    }
+
+    if (!browser.playwrightCliPath || opts?.force) {
+      const cliCmd = registry
+        ? 'PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm_config_registry="$2" npm install -g --prefix "$1" playwright'
+        : 'PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm install -g --prefix "$1" playwright'
+      const cliArgs = registry
+        ? ['-c', cliCmd, 'sa-install-pw-cli', npmPrefix, registry]
+        : ['-c', cliCmd, 'sa-install-pw-cli', npmPrefix]
+      await this.run('sh', cliArgs, { timeoutMs: 5 * 60_000 })
+      browser = detectSharedBrowser(cacheDir, toolsDir)
+    }
+
+    const shared = inspectSharedEnv(cacheDir, toolsDir)
+    this.deps.note?.('info', `共享测试浏览器同步就绪（来源：${source}）`, {
+      source,
+      available: browser.available,
+      ...(browser.chromiumPath ? { chromiumPath: browser.chromiumPath } : {}),
+    })
+    return { ok: true, source, browser, shared }
   }
 
   cleanSharedCache(bucket: string): { ok: true; cleaned: string[]; freedBytes: number; shared: SharedEnvView } {
@@ -737,6 +1034,9 @@ export class DevEnvService {
       job.endedAt = this.now().toISOString()
       push(`完成。点“应用”后新任务改用 ${job.piImage}。`)
       this.deps.note?.('info', `开发环境构建完成：${job.piImage}`, { image: job.piImage, mode: job.mode })
+      if (job.features.includes('browser')) {
+        void this.syncHostBrowser({ sourceImage: job.devImage }).catch(() => undefined)
+      }
     } catch (error) {
       fail(describe(error))
     }
@@ -752,6 +1052,10 @@ export class DevEnvService {
     if (previous !== image) {
       this.deps.setImage(image)
       this.deps.note?.('info', `新任务改用 ${image}（之前是 ${previous}）`, { image, previous })
+    }
+    const labels = await this.labels(image)
+    if (words(labels['io.superagent.dev.features']).includes('browser')) {
+      void this.syncHostBrowser({ sourceImage: image }).catch(() => undefined)
     }
     return { image, previous }
   }

@@ -7,11 +7,16 @@ export const ago = (t?: string) => {
   return s < 60 ? '刚刚' : s < 3600 ? `${Math.floor(s / 60)} 分钟前` : s < 86400 ? `${Math.floor(s / 3600)} 小时前` : `${Math.floor(s / 86400)} 天前`
 }
 export const money = (n?: number) => (typeof n === 'number' ? `$${n.toFixed(n < 1 ? 4 : 2)}` : '—')
+interface PollState<T> {
+  path: string | null
+  d: T | undefined
+  err: string
+  status: number
+}
+
 /** GET with periodic refresh, refresh on return to the page, no overlapping requests, and a manual reload. */
 export function usePoll<T>(path: string | null, ms = 5000) {
-  const [d, setD] = useState<T>()
-  const [err, setErr] = useState('')
-  const [status, setStatus] = useState(0)
+  const [state, setState] = useState<PollState<T>>(() => ({ path, d: undefined, err: '', status: 0 }))
   const busy = useRef(false)
   const alive = useRef(true)
   const ctlRef = useRef<AbortController | null>(null)
@@ -36,16 +41,25 @@ export function usePoll<T>(path: string | null, ms = 5000) {
       if (alive.current && !ctl.signal.aborted) {
         let nextJson = ''
         try { nextJson = JSON.stringify(v) } catch { nextJson = '' }
-        if (!nextJson || nextJson !== lastJsonRef.current) {
-          lastJsonRef.current = nextJson
-          setD(v)
-        }
-        setErr(prev => prev === '' ? prev : '')
-        setStatus(prev => prev === 200 ? prev : 200)
+        const dataChanged = !nextJson || nextJson !== lastJsonRef.current
+        if (dataChanged) lastJsonRef.current = nextJson
+        setState(prev => {
+          const base = prev.path === path ? prev : { path, d: undefined, err: '', status: 0 }
+          const nextD = dataChanged ? v : base.d
+          if (base.path === path && nextD === base.d && base.err === '' && base.status === 200) return prev
+          return { path, d: nextD, err: '', status: 200 }
+        })
       }
     } catch (e: any) {
       if (e?.name === 'AbortError' || ctl.signal.aborted) return
-      if (alive.current) { setErr(String(e.message)); setStatus(e.status || 0) }
+      if (alive.current) {
+        const msg = String(e.message)
+        const st = e.status || 0
+        setState(prev => {
+          const base = prev.path === path ? prev : { path, d: undefined, err: '', status: 0 }
+          return { ...base, path, err: msg, status: st }
+        })
+      }
     } finally {
       if (ctlRef.current === ctl) {
         ctlRef.current = null
@@ -67,7 +81,7 @@ export function usePoll<T>(path: string | null, ms = 5000) {
     alive.current = true
     lastJsonRef.current = ''
     pendingReloadRef.current = false
-    setD(undefined); setErr(''); setStatus(0)
+    setState({ path, d: undefined, err: '', status: 0 })
     void run(false)
     const t = setInterval(() => { if (!document.hidden) void run(false) }, ms)
     const v = () => { if (!document.hidden) void run(false) }
@@ -84,6 +98,14 @@ export function usePoll<T>(path: string | null, ms = 5000) {
       document.removeEventListener('visibilitychange', v)
       window.removeEventListener('pageshow', v)
     }
-  }, [run, ms])
-  return { d, err, status, reload }
+  }, [run, ms, path])
+
+  // 路径切换时同步归零旧缓存，避免首帧闪现前一工单数据
+  const isCurrent = state.path === path
+  return {
+    d: isCurrent ? state.d : undefined,
+    err: isCurrent ? state.err : '',
+    status: isCurrent ? state.status : 0,
+    reload,
+  }
 }

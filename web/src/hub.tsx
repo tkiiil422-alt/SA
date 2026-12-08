@@ -26,6 +26,7 @@ const CATEGORY_LABEL: Record<string, string> = {
 const ENGINE_NAME: Record<string, string> = {
   'claude-code': 'Claude Code',
   codex: 'Codex',
+  agy: 'Antigravity (AGY)',
   pi: 'Pi 容器',
   opencode: 'OpenCode',
   script: '0 Token 脚本',
@@ -664,6 +665,7 @@ function HubLaunchModal({
   const projects = usePoll<any>('api/projects', 60000)
   const [prompt, setPrompt] = useState('')
   const [runnerId, setRunnerId] = useState(preset.defaultRunnerId || 'pi')
+  const [permissionMode, setPermissionMode] = useState('')
   const [projectId, setProjectId] = useState('')
   const [projectMode, setProjectMode] = useState<'worktree' | 'copy' | 'direct'>('worktree')
   const { busy, run } = useAction()
@@ -675,6 +677,7 @@ function HubLaunchModal({
         presetId: preset.id,
         prompt: prompt.trim(),
         runnerId,
+        ...(permissionMode ? { permissionMode } : {}),
         ...(projectId ? { projectId, projectMode } : {}),
       })
       onLaunched(r?.ticketId)
@@ -690,6 +693,7 @@ function HubLaunchModal({
           <select value={runnerId} onChange={e => setRunnerId(e.target.value)}>
             <option value="claude-code">Claude Code（擅长架构与编程设计）</option>
             <option value="codex">Codex（擅长定点修复与测试审查）</option>
+            <option value="agy">Antigravity (AGY)（Google 代理编程与规划）</option>
             <option value="pi">Pi 容器（全能安全沙箱与办公处理）</option>
             <option value="opencode">OpenCode CLI</option>
           </select>
@@ -704,6 +708,18 @@ function HubLaunchModal({
           </select>
         </label>
       </div>
+      <label className="field">
+        <span>AI 执行权限（最高完全权限）</span>
+        <select value={permissionMode} onChange={e => setPermissionMode(e.target.value)}>
+          <option value="">默认（跟随全局执行设置）</option>
+          <option value="bypassPermissions">⚡ 完全权限（最高权限：跳过全部审批与沙箱，完全执行所有操作）</option>
+          <option value="auto">智能全自动（自动放行常规修改与命令）</option>
+          <option value="acceptEdits">自动编辑（自动修改工作区文件）</option>
+          <option value="dontAsk">非交互免确认</option>
+          <option value="manual">谨慎受限（工作区沙箱保护）</option>
+          <option value="plan">仅规划只读（禁止修改文件）</option>
+        </select>
+      </label>
       {projectId && (
         <label className="field">
           <span>工作区模式</span>
@@ -758,6 +774,7 @@ function NewPresetModal({ onClose, onSaved }: { onClose: () => void; onSaved: ()
         <select value={defaultRunnerId} onChange={e => setDefaultRunnerId(e.target.value)}>
           <option value="claude-code">Claude Code</option>
           <option value="codex">Codex</option>
+          <option value="agy">Antigravity (AGY)</option>
           <option value="pi">Pi 容器</option>
           <option value="opencode">OpenCode</option>
         </select>

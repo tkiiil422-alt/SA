@@ -1,14 +1,24 @@
 /**
  * 外部编码代理 CLI 适配器：Claude Code CLI (`claude-code`) 与 OpenCode (`opencode`)。
  *
- * 与 `RegisteredScriptRunner` 和 `PiExecutor` 共用同一套 `RunnerAdapter` 契约：
- * - 统一超时（`timeoutMs`）、取消（`AbortSignal`）、恢复标识（`recoveryId`）、费用解析（`costUsd`）与产物目录扫描；
- * - 支持通过构造参数注入自定义 `command` / `extraArgs` 以便在任何机器上进行可重复的契约测试。
+ * 与 `CodexRunner`、`AgyRunner`、`RegisteredScriptRunner` 和 `PiExecutor` 共用同一套 `RunnerAdapter` 契约：
+ * - 长耗时友好超时机制：默认取消 300 秒硬顶（总时长默认不限），改用随 stdout/stderr 输出自动续期的静默看门狗，
+ *   同时兼容显式 `timeoutMs`、取消（`AbortSignal`）、恢复标识（`recoveryId`）、费用解析（`costUsd`）与产物目录扫描；
+ * - 统一执行权限映射（含最高级 `bypassPermissions` 完全执行所有权限）；
+ * - 主动 `--help` 参数探测 + 未知参数渐进式降级重试，全面兼容新旧 CLI 版本与超长提示词 stdin 通道。
  */
 import { spawn, spawnSync } from 'node:child_process'
 import { mkdirSync } from 'node:fs'
-import { join } from 'node:path'
-import type { RunnerModelOption, ThinkingLevel } from '../shared/api-types.ts'
+import { delimiter, join } from 'node:path'
+import type { RunnerModelOption, RunnerPermissionMode, ThinkingLevel, ToolProviderMode } from '../shared/api-types.ts'
+import {
+  AI_TOOL_COMPAT_PROFILES,
+  LARGE_PROMPT_STDIN_THRESHOLD,
+  formatDurationZh,
+  isCliFlagCompatError,
+  probeCliHelpFlags,
+  resolveSpawnCommand,
+} from './cli-compat.ts'
 import { buildSharedHostDevEnv } from './dev-env.ts'
 import {
   scanArtifacts,
@@ -24,39 +34,72 @@ export interface CliRunnerOptions {
   extraArgs?: string[]
 }
 
-const UNKNOWN_FLAG_RE = /unknown option|unrecognized arguments|unknown configuration|unexpected argument|unknown flag|unknown argument|invalid option/i
+/** 默认静默看门狗时长（120 分钟）：只要子进程持续输出日志或事件就会自动续期，绝不误杀几十上百分钟长任务。 */
+export const DEFAULT_CLI_IDLE_TIMEOUT_MS = 120 * 60_000
+/** 显式指定总超时时的上限（24 小时）。 */
+const MAX_EXPLICIT_TIMEOUT_MS = 24 * 3_600_000
 
-/** 判断外部 CLI 是否因版本过旧而不识别新增的思考参数。 */
+/** 判断外部 CLI 是否因版本差异而不识别某个可选参数。 */
 export function isUnknownCliFlagError(stderr: string, stdout = ''): boolean {
-  return UNKNOWN_FLAG_RE.test(stderr) || UNKNOWN_FLAG_RE.test(stdout)
+  return isCliFlagCompatError(stderr, stdout)
 }
 
-/** 将统一思考等级映射为 Claude Code CLI `--effort` 参数值（`off` 返回 undefined 以省略参数）。 */
-export function mapClaudeEffort(level?: ThinkingLevel): 'low' | 'medium' | 'high' | 'max' | undefined {
+/** 将统一思考等级映射为 Claude Code CLI `--effort` 参数值（`off` 返回 undefined，支持 `xhigh`）。 */
+export function mapClaudeEffort(level?: ThinkingLevel): 'low' | 'medium' | 'high' | 'xhigh' | 'max' | undefined {
   if (!level || level === 'off') return undefined
   if (level === 'minimal' || level === 'low') return 'low'
   if (level === 'medium') return 'medium'
   if (level === 'high') return 'high'
+  if (level === 'xhigh') return 'xhigh'
   return 'max'
 }
 
 const SAFE_ENV_KEYS_UPPER = new Set([
   'PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'TERM', 'COLORTERM', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TZ',
-  'TMPDIR', 'TEMP', 'TMP', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'XDG_DATA_HOME',
+  'TMPDIR', 'TEMP', 'TMP', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME',
+  'CODEX_HOME', 'CLAUDE_CONFIG_DIR', 'OPENCODE_CONFIG_DIR', 'AGY_HOME',
   'SYSTEMROOT', 'COMSPEC', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'PATHEXT', 'WINDIR',
   'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY',
-  'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE',
+  'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'REQUESTS_CA_BUNDLE', 'CURL_CA_BUNDLE',
 ])
+
+/** 平台网关 / 覆写模型服务的环境变量名集合（在 `official` 官方账号登录模式下必须显式剥离）。 */
+export const GATEWAY_OVERRIDE_ENV_KEYS = new Set([
+  'ANTHROPIC_BASE_URL',
+  'ANTHROPIC_AUTH_TOKEN',
+  'ANTHROPIC_API_KEY',
+  'OPENAI_BASE_URL',
+  'OPENAI_API_BASE',
+  'OPENAI_API_KEY',
+  'GEMINI_API_BASE_URL',
+  'GOOGLE_GEMINI_BASE_URL',
+  'GEMINI_API_KEY',
+])
+
+/** 剥离平台网关覆盖变量，防止官方账号登录模式受三方环境变量污染。 */
+export function stripGatewayEnv(env?: Record<string, string>): Record<string, string> {
+  if (!env) return {}
+  const out: Record<string, string> = {}
+  for (const [key, val] of Object.entries(env)) {
+    if (GATEWAY_OVERRIDE_ENV_KEYS.has(key.toUpperCase())) continue
+    out[key] = val
+  }
+  return out
+}
 
 /** 构造外部 CLI / MCP 子进程的最小安全环境变量（严格白名单，绝不裸透传宿主敏感凭据）。 */
 export function buildSafeCliEnv(
   extraEnv?: Record<string, string>,
   baseEnv: NodeJS.ProcessEnv = process.env,
+  opts?: { providerMode?: ToolProviderMode },
 ): Record<string, string> {
+  const isOfficial = opts?.providerMode === 'official'
   const out: Record<string, string> = {}
   for (const [key, val] of Object.entries(baseEnv)) {
     if (typeof val !== 'string') continue
-    if (SAFE_ENV_KEYS_UPPER.has(key.toUpperCase())) {
+    const upper = key.toUpperCase()
+    if (isOfficial && GATEWAY_OVERRIDE_ENV_KEYS.has(upper)) continue
+    if (SAFE_ENV_KEYS_UPPER.has(upper)) {
       out[key] = val
     }
   }
@@ -74,9 +117,20 @@ export function buildSafeCliEnv(
       if (dir && !merged.includes(dir)) merged.push(dir)
     }
     out.PATH = merged.join(':')
+  } else if (process.platform === 'win32') {
+    const home = out.USERPROFILE ?? out.HOME
+    if (home) {
+      const pathKey = Object.keys(out).find(k => k.toUpperCase() === 'PATH') ?? 'PATH'
+      const curParts = (out[pathKey] ?? '').split(delimiter).filter(Boolean)
+      const localBin = join(home, '.local', 'bin')
+      if (!curParts.some(p => p.toLowerCase() === localBin.toLowerCase())) {
+        out[pathKey] = [localBin, ...curParts].join(delimiter)
+      }
+    }
   }
   if (extraEnv) {
     for (const [key, val] of Object.entries(extraEnv)) {
+      if (isOfficial && GATEWAY_OVERRIDE_ENV_KEYS.has(key.toUpperCase())) continue
       if (
         typeof val === 'string' &&
         !/^(?:SA_(?:ADMIN|MCP|CLI|COOKIE|SESSION|AUTH)|LD_PRELOAD|LD_LIBRARY_PATH|NODE_OPTIONS)/i.test(key)
@@ -88,7 +142,7 @@ export function buildSafeCliEnv(
   return out
 }
 
-function commandExists(cmd: string): boolean {
+export function commandExists(cmd: string): boolean {
   const probe = process.platform === 'win32' ? 'where' : 'which'
   try {
     const res = spawnSync(probe, [cmd], {
@@ -131,12 +185,17 @@ export interface SpawnCliContractOptions {
   command: string
   args: string[]
   input: RunnerExecutionInput
+  /** 可选通过 stdin 传入超长提示词，写入后自动关闭 EOF，避免触发操作系统命令行长度上限。 */
+  stdin?: string
+  /** 可选附加到子进程环境的受控变量（如 OpenCode 权限变量）。 */
+  extraEnv?: Record<string, string>
   /** 逐行解析 stdout（如 NDJSON/JSONL 流式事件）。 */
   onStdoutLine?: (line: string) => void
   /** 逐行捕获 stderr 输出。 */
   onStderrLine?: (line: string) => void
-  /** 可选对最终产出提取结构化摘要、sessionId、model、usage 与费用覆盖。 */
+  /** 可选对最终产出提取结构化摘要、sessionId、model、usage、成功覆写与费用覆盖。 */
   finalize?: (ctx: { stdout: string; stderr: string; exitCode: number }) => {
+    ok?: boolean
     stdout?: string
     costUsd?: number
     sessionId?: string
@@ -172,26 +231,46 @@ export function spawnCliProcess(opts: SpawnCliContractOptions): Promise<RunnerEx
     let lineBuf = ''
     let stderrLineBuf = ''
     let timedOut = false
+    let timeoutReason: 'wall' | 'idle' | undefined
     let cancelled = false
     let settled = false
 
-    const child = spawn(opts.command, opts.args, {
+    const childEnv = buildSafeCliEnv({
+      ...(opts.input.proxyEnv ?? {}),
+      ...(opts.input.env ?? {}),
+      ...(opts.extraEnv ?? {}),
+      SA_ARTIFACTS_DIR: artifactsDir,
+      SA_WORKSPACE_OUTPUT_DIR: opts.input.env?.SA_WORKSPACE_OUTPUT_DIR ?? artifactsDir,
+      ...(opts.input.recoveryId ? { SA_RECOVERY_ID: opts.input.recoveryId } : {}),
+    })
+    const resolvedSpawn = resolveSpawnCommand(opts.command, opts.args, childEnv)
+    const hasStdin = opts.stdin !== undefined
+    const child = spawn(resolvedSpawn.command, resolvedSpawn.args, {
       cwd: opts.input.cwd,
       detached: process.platform !== 'win32',
-      env: buildSafeCliEnv({
-        ...(opts.input.proxyEnv ?? {}),
-        ...(opts.input.env ?? {}),
-        SA_ARTIFACTS_DIR: artifactsDir,
-        ...(opts.input.recoveryId ? { SA_RECOVERY_ID: opts.input.recoveryId } : {}),
-      }),
+      env: childEnv,
       windowsHide: true,
-      stdio: ['ignore', 'pipe', 'pipe'],
+      stdio: [hasStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'],
     })
+
+    if (hasStdin && child.stdin) {
+      child.stdin.on('error', () => { /* 忽略子进程提前退出引发的 EPIPE */ })
+      try {
+        child.stdin.end(opts.stdin, 'utf8')
+      } catch { /* ignore */ }
+    }
+
+    let wallTimer: ReturnType<typeof setTimeout> | undefined
+    let idleTimer: ReturnType<typeof setTimeout> | undefined
+    const clearTimers = (): void => {
+      if (wallTimer) { clearTimeout(wallTimer); wallTimer = undefined }
+      if (idleTimer) { clearTimeout(idleTimer); idleTimer = undefined }
+    }
 
     const finish = (exitCode: number): void => {
       if (settled) return
       settled = true
-      clearTimeout(timer)
+      clearTimers()
       opts.input.signal?.removeEventListener('abort', onAbort)
       if (lineBuf.trim() && opts.onStdoutLine) {
         try { opts.onStdoutLine(lineBuf.trim()) } catch { /* ignore parse error */ }
@@ -203,7 +282,7 @@ export function spawnCliProcess(opts: SpawnCliContractOptions): Promise<RunnerEx
       const finalStdout = fin?.stdout ?? stdout
       const finalCost = fin?.costUsd ?? parseCostUsd(stdout)
       resolve({
-        ok: exitCode === 0 && !timedOut && !cancelled,
+        ok: exitCode === 0 && !timedOut && !cancelled && fin?.ok !== false,
         runnerId: opts.runnerId,
         exitCode,
         stdout: finalStdout,
@@ -212,7 +291,7 @@ export function spawnCliProcess(opts: SpawnCliContractOptions): Promise<RunnerEx
         costUsd: finalCost,
         artifacts: scanArtifacts(artifactsDir),
         ...(cancelled ? { cancelled: true } : {}),
-        ...(timedOut ? { timedOut: true } : {}),
+        ...(timedOut ? { timedOut: true, ...(timeoutReason ? { timeoutReason } : {}) } : {}),
         ...(opts.input.recoveryId ? { recoveryId: opts.input.recoveryId } : {}),
         ...(fin?.sessionId ? { sessionId: fin.sessionId } : {}),
         ...(fin?.model ? { model: fin.model } : {}),
@@ -249,13 +328,46 @@ export function spawnCliProcess(opts: SpawnCliContractOptions): Promise<RunnerEx
     }
     opts.input.signal?.addEventListener('abort', onAbort, { once: true })
 
-    const timeoutMs = Math.max(200, Math.min(3_600_000, opts.input.timeoutMs ?? 300_000))
-    const timer = setTimeout(() => {
-      timedOut = true
-      killChild()
-    }, timeoutMs)
+    // 1. 总耗时上限：默认 0（不限总时长），仅当显式传入 > 0 时启用（适配几十上百分钟长任务）
+    const rawWall = opts.input.timeoutMs
+    const wallTimeoutMs = rawWall !== undefined && rawWall > 0
+      ? Math.max(200, Math.min(MAX_EXPLICIT_TIMEOUT_MS, rawWall))
+      : 0
+    if (wallTimeoutMs > 0) {
+      wallTimer = setTimeout(() => {
+        timedOut = true
+        timeoutReason = 'wall'
+        const note = `[超时终止] 触及总执行时长上限（${formatDurationZh(wallTimeoutMs)}），已终止子进程。`
+        stderr += (stderr && !stderr.endsWith('\n') ? '\n' : '') + note + '\n'
+        try { opts.onStderrLine?.(note) } catch { /* ignore */ }
+        killChild()
+      }, wallTimeoutMs)
+    }
+
+    // 2. 静默看门狗：只要 stdout/stderr 有任何输出就立即续期；0 表示彻底关闭
+    const rawIdle = opts.input.idleTimeoutMs
+    const idleTimeoutMs = rawIdle === 0
+      ? 0
+      : rawIdle !== undefined && rawIdle > 0
+        ? Math.max(200, Math.min(MAX_EXPLICIT_TIMEOUT_MS, rawIdle))
+        : (wallTimeoutMs > 0 ? 0 : DEFAULT_CLI_IDLE_TIMEOUT_MS)
+
+    const resetIdleTimer = (): void => {
+      if (idleTimeoutMs <= 0 || settled) return
+      if (idleTimer) clearTimeout(idleTimer)
+      idleTimer = setTimeout(() => {
+        timedOut = true
+        timeoutReason = 'idle'
+        const note = `[超时终止] 连续 ${formatDurationZh(idleTimeoutMs)} 无任何输出（静默超时，总运行 ${formatDurationZh(Date.now() - started)}），已终止子进程。`
+        stderr += (stderr && !stderr.endsWith('\n') ? '\n' : '') + note + '\n'
+        try { opts.onStderrLine?.(note) } catch { /* ignore */ }
+        killChild()
+      }, idleTimeoutMs)
+    }
+    resetIdleTimer()
 
     child.stdout?.on('data', chunk => {
+      resetIdleTimer()
       const piece = String(chunk)
       if (stdout.length < 2 * 1024 * 1024) stdout += piece
       if (opts.onStdoutLine) {
@@ -272,6 +384,7 @@ export function spawnCliProcess(opts: SpawnCliContractOptions): Promise<RunnerEx
       }
     })
     child.stderr?.on('data', chunk => {
+      resetIdleTimer()
       const piece = String(chunk)
       if (stderr.length < 1024 * 1024) stderr += piece
       if (opts.onStderrLine) {
@@ -297,27 +410,34 @@ export function spawnCliProcess(opts: SpawnCliContractOptions): Promise<RunnerEx
   })
 }
 
-/** 生成 Claude Code 单个工具调用的可读摘要与潜在编辑文件路径。 */
-function summarizeClaudeTool(name: string, inp: Record<string, unknown>): { summary: string; filePath?: string } {
+/** 生成外部代理单个工具调用的可读摘要与潜在编辑文件路径（兼容 Claude / OpenCode / AGY 工具参数命名）。 */
+export function summarizeAgentTool(name: string, inp: Record<string, unknown>): { summary: string; filePath?: string } {
   const filePath = typeof inp.file_path === 'string'
     ? inp.file_path
     : typeof inp.path === 'string'
       ? inp.path
-      : typeof inp.target_file === 'string'
-        ? inp.target_file
-        : undefined
-  if (name === 'Grep' || name === 'Glob') {
-    const pat = typeof inp.pattern === 'string' ? inp.pattern : ''
-    const where = typeof inp.path === 'string' ? ` · ${inp.path}` : ''
+      : typeof inp.Path === 'string'
+        ? inp.Path
+        : typeof inp.target_file === 'string'
+          ? inp.target_file
+          : typeof inp.TargetFile === 'string'
+            ? inp.TargetFile
+            : typeof inp.AbsolutePath === 'string'
+              ? inp.AbsolutePath
+              : undefined
+  if (/^(?:Grep|Glob|grep_search|find_by_name)$/i.test(name)) {
+    const pat = typeof inp.pattern === 'string' ? inp.pattern : typeof inp.Query === 'string' ? inp.Query : ''
+    const where = typeof inp.path === 'string' ? ` · ${inp.path}` : typeof inp.SearchPath === 'string' ? ` · ${inp.SearchPath}` : ''
     return { summary: `${pat}${where}`.trim() || JSON.stringify(inp).slice(0, 180) }
   }
-  if (name === 'WebSearch') {
+  if (/^(?:WebSearch|search_web)$/i.test(name)) {
     return { summary: typeof inp.query === 'string' && inp.query ? inp.query : JSON.stringify(inp).slice(0, 180) }
   }
-  if (name === 'WebFetch') {
-    return { summary: typeof inp.url === 'string' && inp.url ? inp.url : JSON.stringify(inp).slice(0, 180) }
+  if (/^(?:WebFetch|read_url_content)$/i.test(name)) {
+    const u = typeof inp.url === 'string' ? inp.url : typeof inp.Url === 'string' ? inp.Url : ''
+    return { summary: u || JSON.stringify(inp).slice(0, 180) }
   }
-  if (name === 'Agent' || name === 'Task') {
+  if (/^(?:Agent|Task|subagent)$/i.test(name)) {
     const who = typeof inp.subagent_type === 'string' && inp.subagent_type ? `[${inp.subagent_type}] ` : ''
     const desc = typeof inp.description === 'string'
       ? inp.description
@@ -326,38 +446,82 @@ function summarizeClaudeTool(name: string, inp: Record<string, unknown>): { summ
         : ''
     return { summary: `${who}${desc}`.trim().slice(0, 180) || name }
   }
-  const summary = typeof inp.command === 'string'
+  const cmdStr = typeof inp.command === 'string'
     ? inp.command
-    : filePath
-      ?? (typeof inp.pattern === 'string' ? inp.pattern : undefined)
-      ?? (typeof inp.query === 'string' ? inp.query : undefined)
-      ?? (typeof inp.url === 'string' ? inp.url : undefined)
-      ?? JSON.stringify(inp).slice(0, 180)
+    : typeof inp.CommandLine === 'string'
+      ? inp.CommandLine
+      : undefined
+  const summary = cmdStr
+    ?? filePath
+    ?? (typeof inp.pattern === 'string' ? inp.pattern : undefined)
+    ?? (typeof inp.query === 'string' ? inp.query : undefined)
+    ?? (typeof inp.url === 'string' ? inp.url : undefined)
+    ?? JSON.stringify(inp).slice(0, 180)
   return { summary, ...(filePath ? { filePath } : {}) }
 }
 
-/** Claude Code CLI 执行器适配器（支持 `stream-json` 实时思考/工具/费用/会话持久化及 `--resume` 续接）。 */
-/** 构造 Claude Code CLI 非交互实时流式参数。 */
-export function buildClaudeCliArgs(input: RunnerExecutionInput, prompt: string): string[] {
-  const effort = mapClaudeEffort(input.thinkingLevel)
-  return [
-    '-p',
-    prompt,
-    '--output-format', 'stream-json',
-    '--verbose',
-    '--include-partial-messages',
-    '--forward-subagent-text',
-    '--permission-mode', input.permissionMode ?? 'acceptEdits',
-    ...(input.resumeSessionId ? ['--resume', input.resumeSessionId] : []),
-    ...(input.forkSession ? ['--fork-session'] : []),
-    ...(input.model ? ['--model', input.model] : []),
-    ...(effort ? ['--effort', effort] : []),
-    ...(input.mcpConfigPath ? ['--mcp-config', input.mcpConfigPath] : []),
-    ...(input.appendSystemPrompt ? ['--append-system-prompt', input.appendSystemPrompt] : []),
-    ...(typeof input.maxBudgetUsd === 'number' && input.maxBudgetUsd > 0 ? ['--max-budget-usd', String(input.maxBudgetUsd)] : []),
-  ]
+export interface ClaudeCliCompatOptions {
+  /** 是否省略 `--effort`。 */
+  omitEffort?: boolean
+  /** 是否省略 `--forward-subagent-text`。 */
+  omitForwardSubagent?: boolean
+  /** 是否省略 `--include-partial-messages`。 */
+  omitPartialMessages?: boolean
+  /** 是否省略 `--permission-prompts none`。 */
+  omitPermissionPrompts?: boolean
+  /** 若旧版 CLI 不支持 `--mcp-config`，降级重试时省略。 */
+  omitMcpConfig?: boolean
+  /** 若 `bypassPermissions` 不被旧版 `--permission-mode` 支持，仅传 `--dangerously-skip-permissions`。 */
+  bypassFlagOnly?: boolean
+  /** 若旧版 Claude CLI 不支持 `--permission-mode manual`，自动降级为 `default`。 */
+  manualFallbackDefault?: boolean
+  /** 超长提示词改走 stdin 时不写入位置参数。 */
+  useStdin?: boolean
 }
 
+/** 构造 Claude Code CLI 非交互实时流式参数（支持完整权限档位、防 `-` 前缀误解析与旧版参数兼容）。 */
+export function buildClaudeCliArgs(
+  input: RunnerExecutionInput,
+  prompt: string,
+  compat: ClaudeCliCompatOptions = {},
+): string[] {
+  const effort = compat.omitEffort ? undefined : mapClaudeEffort(input.thinkingLevel)
+  const perm: RunnerPermissionMode = input.permissionMode ?? 'acceptEdits'
+  const permArgs: string[] = perm === 'bypassPermissions'
+    ? (compat.bypassFlagOnly
+        ? ['--dangerously-skip-permissions']
+        : ['--dangerously-skip-permissions', '--permission-mode', 'bypassPermissions'])
+    : perm === 'manual'
+      ? [
+          '--permission-mode',
+          compat.manualFallbackDefault ? 'default' : 'manual',
+          ...(compat.omitPermissionPrompts ? [] : ['--permission-prompts', 'none']),
+        ]
+      : ['--permission-mode', perm]
+
+  const args: string[] = [
+    '-p',
+    '--output-format', 'stream-json',
+    '--verbose',
+    ...(compat.omitPartialMessages ? [] : ['--include-partial-messages']),
+    ...(compat.omitForwardSubagent ? [] : ['--forward-subagent-text']),
+    ...permArgs,
+    ...(input.resumeSessionId ? ['--resume', input.resumeSessionId] : []),
+    ...(input.forkSession && input.resumeSessionId ? ['--fork-session'] : []),
+    ...(input.model ? ['--model', input.model] : []),
+    ...(effort ? ['--effort', effort] : []),
+    ...(!compat.omitMcpConfig && input.mcpConfigPath ? ['--mcp-config', input.mcpConfigPath] : []),
+    ...(input.appendSystemPrompt ? ['--append-system-prompt', input.appendSystemPrompt] : []),
+    ...(typeof input.maxBudgetUsd === 'number' && input.maxBudgetUsd > 0 ? ['--max-budget-usd', String(input.maxBudgetUsd)] : []),
+    ...(input.addDirs && input.addDirs.length > 0 ? ['--add-dir', ...input.addDirs] : []),
+  ]
+  if (!compat.useStdin && prompt) {
+    args.push('--', prompt)
+  }
+  return args
+}
+
+/** Claude Code CLI 执行器适配器（支持 `stream-json` 实时思考/工具/费用/会话持久化、`--resume` 续接与全权限选择）。 */
 export class ClaudeCodeRunner implements RunnerAdapter {
   readonly id = 'claude-code'
   readonly name = 'Claude Code CLI'
@@ -375,7 +539,7 @@ export class ClaudeCodeRunner implements RunnerAdapter {
   }
 
   detail(): string {
-    return this.available() ? `已检测到 ${this.cmd} CLI` : `未在 PATH 中检测到 ${this.cmd}`
+    return this.available() ? `已检测到 ${this.cmd} CLI（支持 stream-json / resume / fork / 全权限模式）` : `未在 PATH 中检测到 ${this.cmd}`
   }
 
   capabilities() {
@@ -387,45 +551,78 @@ export class ClaudeCodeRunner implements RunnerAdapter {
       { id: 'claude-opus-4-6', label: 'Claude Opus 4.6', supportsThinking: true, defaultThinking: 'high' },
     ]
     return {
-      description: 'Anthropic Claude Code 宿主机 CLI 执行器（支持 stream-json 实时流与 --effort 思考调节）',
+      description: 'Anthropic Claude Code 宿主机 CLI 执行器（支持 stream-json 实时流、--effort 思考调节与全权限选择）',
       supportsThinking: true,
-      thinkingLevels: ['off', 'low', 'medium', 'high', 'max'] as ThinkingLevel[],
+      thinkingLevels: ['off', 'low', 'medium', 'high', 'xhigh', 'max'] as ThinkingLevel[],
       supportsCustomDir: true,
+      supportedPermissionModes: ['plan', 'manual', 'acceptEdits', 'auto', 'dontAsk', 'bypassPermissions'] as RunnerPermissionMode[],
+      defaultPermissionMode: 'acceptEdits' as RunnerPermissionMode,
+      compat: AI_TOOL_COMPAT_PROFILES['claude-code'],
       recommendedModels,
     }
   }
 
-  async runOnce(input: RunnerExecutionInput): Promise<RunnerExecutionResult> {
-    const effort = this.extraArgs.length === 0 ? mapClaudeEffort(input.thinkingLevel) : undefined
-    const first = await this.runAttempt(input)
-    if (
-      effort
-      && !first.ok
-      && !first.cancelled
-      && !first.timedOut
-      && isUnknownCliFlagError(first.stderr, first.stdout)
-    ) {
-      input.onEvent?.({
-        runnerId: this.id,
-        type: 'stderr_line',
-        text: `[兼容降级] 当前 ${this.cmd} 版本不支持 --effort ${effort} 参数，已自动去掉思考参数重试一次。`,
-      })
-      return this.runAttempt({ ...input, thinkingLevel: undefined })
+  private detectInitialCompat(): ClaudeCliCompatOptions {
+    if (this.extraArgs.length > 0) return {}
+    const flags = probeCliHelpFlags(this.cmd, [], buildSafeCliEnv())
+    if (!flags) return {}
+    return {
+      omitEffort: !flags.has('--effort'),
+      omitForwardSubagent: !flags.has('--forward-subagent-text'),
+      omitPartialMessages: !flags.has('--include-partial-messages'),
+      omitPermissionPrompts: !flags.has('--permission-prompts'),
+      omitMcpConfig: !flags.has('--mcp-config'),
     }
-    return first
   }
 
-  private runAttempt(input: RunnerExecutionInput): Promise<RunnerExecutionResult> {
+  async runOnce(input: RunnerExecutionInput): Promise<RunnerExecutionResult> {
+    const baseCompat = this.detectInitialCompat()
+    const first = await this.runAttempt(input, baseCompat)
+    if (
+      this.extraArgs.length > 0
+      || first.ok
+      || first.cancelled
+      || first.timedOut
+      || !isUnknownCliFlagError(first.stderr, first.stdout)
+    ) {
+      return first
+    }
+
+    // 渐进式兼容降级：先去掉可选思考与流式扩展参数，若仍报权限或 mcp 参数不识别再降级重试
+    const fallbackCompat: ClaudeCliCompatOptions = {
+      ...baseCompat,
+      omitEffort: true,
+      omitForwardSubagent: true,
+      omitPartialMessages: true,
+      omitPermissionPrompts: true,
+      ...(first.stderr.toLowerCase().includes('mcp') || first.stdout.toLowerCase().includes('mcp')
+        ? { omitMcpConfig: true }
+        : {}),
+      ...(input.permissionMode === 'bypassPermissions' ? { bypassFlagOnly: true } : {}),
+      ...(input.permissionMode === 'manual' ? { manualFallbackDefault: true } : {}),
+    }
+    input.onEvent?.({
+      runnerId: this.id,
+      type: 'stderr_line',
+      text: `[兼容降级] 当前 ${this.cmd} 版本不识别部分可选扩展参数，已自动按兼容参数集重试一次。`,
+    })
+    return this.runAttempt({ ...input, thinkingLevel: undefined }, fallbackCompat)
+  }
+
+  private runAttempt(input: RunnerExecutionInput, compat: ClaudeCliCompatOptions): Promise<RunnerExecutionResult> {
     const prompt = (input.prompt ?? '').trim()
+    const useStdin = this.extraArgs.length === 0 && prompt.length > LARGE_PROMPT_STDIN_THRESHOLD
     const args: string[] = this.extraArgs.length > 0
       ? [...this.extraArgs, prompt]
-      : buildClaudeCliArgs(input, prompt)
+      : buildClaudeCliArgs(input, prompt, { ...compat, useStdin })
 
     let sessionId: string | undefined = input.resumeSessionId
     let model: string | undefined = input.model
     let resultText = ''
+    let resultIsError = false
     let resultCost: number | undefined
     let usage: { inputTokens: number; cachedTokens: number; outputTokens: number } | undefined
+    const plainLines: string[] = []
     const toolNames = new Map<string, string>()
     const toolFiles = new Map<string, string>()
     const emit = (ev: RunnerStreamEventInput): void => {
@@ -438,10 +635,16 @@ export class ClaudeCodeRunner implements RunnerAdapter {
       command: this.cmd,
       args,
       input,
+      ...(useStdin ? { stdin: prompt } : {}),
       onStderrLine: line => emit({ type: 'stderr_line', text: line }),
       onStdoutLine: line => {
         let obj: Record<string, unknown>
-        try { obj = JSON.parse(line) as Record<string, unknown> } catch { return }
+        try {
+          obj = JSON.parse(line) as Record<string, unknown>
+        } catch {
+          plainLines.push(line)
+          return
+        }
         const type = typeof obj.type === 'string' ? obj.type : ''
         if (typeof obj.session_id === 'string' && obj.session_id && obj.session_id !== sessionId) {
           sessionId = obj.session_id
@@ -477,7 +680,7 @@ export class ClaudeCodeRunner implements RunnerAdapter {
             } else if (b.type === 'tool_use' && typeof b.name === 'string') {
               const callId = typeof b.id === 'string' ? b.id : ''
               const inp = b.input && typeof b.input === 'object' ? b.input as Record<string, unknown> : {}
-              const { summary, filePath } = summarizeClaudeTool(b.name, inp)
+              const { summary, filePath } = summarizeAgentTool(b.name, inp)
               if (callId) {
                 toolNames.set(callId, b.name)
                 if (filePath) toolFiles.set(callId, filePath)
@@ -513,6 +716,12 @@ export class ClaudeCodeRunner implements RunnerAdapter {
         }
         if (type === 'result') {
           if (typeof obj.result === 'string' && obj.result.trim()) resultText = obj.result
+          if (obj.is_error === true) {
+            resultIsError = true
+            if (typeof obj.result === 'string' && obj.result.trim()) {
+              emit({ type: 'stderr_line', text: obj.result.trim() })
+            }
+          }
           if (typeof obj.total_cost_usd === 'number' && Number.isFinite(obj.total_cost_usd)) resultCost = obj.total_cost_usd
           if (obj.usage && typeof obj.usage === 'object') {
             const u = obj.usage as Record<string, unknown>
@@ -524,36 +733,65 @@ export class ClaudeCodeRunner implements RunnerAdapter {
           }
         }
       },
-      finalize: () => ({
-        ...(resultText ? { stdout: resultText } : {}),
-        ...(resultCost !== undefined ? { costUsd: resultCost } : {}),
-        ...(sessionId ? { sessionId } : {}),
-        ...(model ? { model } : {}),
-        ...(usage ? { usage } : {}),
-      }),
+      finalize: ({ stdout }) => {
+        const fallbackStdout = resultText || (plainLines.length > 0 ? plainLines.join('\n') : stdout)
+        return {
+          ...(resultIsError ? { ok: false } : {}),
+          ...(fallbackStdout ? { stdout: fallbackStdout } : {}),
+          ...(resultCost !== undefined ? { costUsd: resultCost } : {}),
+          ...(sessionId ? { sessionId } : {}),
+          ...(model ? { model } : {}),
+          ...(usage ? { usage } : {}),
+        }
+      },
     })
   }
 }
 
-/** 构造 OpenCode CLI 非交互 JSONL 流式参数（兼容 `opencode run --format json --thinking`）。 */
-export function buildOpenCodeCliArgs(input: RunnerExecutionInput, prompt: string): string[] {
-  const autoApprove = input.permissionMode !== 'plan' && input.permissionMode !== 'manual'
-  const skipThinking = input.thinkingLevel === 'off'
-  const variant = input.thinkingLevel && input.thinkingLevel !== 'off' ? input.thinkingLevel : undefined
-  return [
+export interface OpenCodeCliCompatOptions {
+  omitThinking?: boolean
+  omitVariant?: boolean
+  omitAuto?: boolean
+}
+
+/** 构造 OpenCode CLI 非交互 JSONL 流式参数（兼容 `opencode run --format json --thinking` 与全权限模式）。 */
+export function buildOpenCodeCliArgs(
+  input: RunnerExecutionInput,
+  prompt: string,
+  compat: OpenCodeCliCompatOptions = {},
+): string[] {
+  const autoApprove = !compat.omitAuto && input.permissionMode !== 'plan' && input.permissionMode !== 'manual'
+  const skipThinking = compat.omitThinking || input.thinkingLevel === 'off'
+  const variant = !compat.omitVariant && input.thinkingLevel && input.thinkingLevel !== 'off' ? input.thinkingLevel : undefined
+  const args: string[] = [
     'run',
     '--format', 'json',
     ...(skipThinking ? [] : ['--thinking']),
     ...(variant ? ['--variant', variant] : []),
     ...(input.resumeSessionId ? ['-s', input.resumeSessionId] : []),
-    ...(input.forkSession ? ['--fork'] : []),
+    ...(input.forkSession && input.resumeSessionId ? ['--fork'] : []),
     ...(input.model ? ['-m', input.model] : []),
     ...(autoApprove ? ['--auto'] : []),
-    prompt,
   ]
+  if (prompt) {
+    if (prompt.startsWith('-')) args.push('--', prompt)
+    else args.push(prompt)
+  }
+  return args
 }
 
-/** OpenCode CLI 执行器适配器（`opencode run --format json --thinking` 实时 JSONL 事件解析）。 */
+/** 构造 OpenCode 权限控制环境变量（最高级 `bypassPermissions` 下放开全部工具权限，`plan` 模式显式只读）。 */
+export function buildOpenCodePermissionEnv(permissionMode?: RunnerPermissionMode): Record<string, string> | undefined {
+  if (permissionMode === 'bypassPermissions') {
+    return { OPENCODE_PERMISSION: '{"*":"allow"}' }
+  }
+  if (permissionMode === 'plan') {
+    return { OPENCODE_PERMISSION: '{"edit":"deny","write":"deny","bash":"deny"}' }
+  }
+  return undefined
+}
+
+/** OpenCode CLI 执行器适配器（`opencode run --format json --thinking` 实时 JSONL 事件解析与全权限兼容）。 */
 export class OpenCodeRunner implements RunnerAdapter {
   readonly id = 'opencode'
   readonly name = 'OpenCode CLI'
@@ -571,48 +809,70 @@ export class OpenCodeRunner implements RunnerAdapter {
   }
 
   detail(): string {
-    return this.available() ? `已检测到 ${this.cmd} CLI` : `未在 PATH 中检测到 ${this.cmd}`
+    return this.available() ? `已检测到 ${this.cmd} CLI（支持 run --format json / 全权限模式）` : `未在 PATH 中检测到 ${this.cmd}`
   }
 
   capabilities() {
     return {
-      description: 'OpenCode 多模型宿主机 CLI 执行器（支持网关模型与本机已配置模型）',
+      description: 'OpenCode 多模型宿主机 CLI 执行器（支持网关与本机已配置模型、思考调节与全权限选择）',
       supportsThinking: true,
       thinkingLevels: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as ThinkingLevel[],
       supportsCustomDir: true,
+      supportedPermissionModes: ['plan', 'manual', 'acceptEdits', 'auto', 'dontAsk', 'bypassPermissions'] as RunnerPermissionMode[],
+      defaultPermissionMode: 'acceptEdits' as RunnerPermissionMode,
+      compat: AI_TOOL_COMPAT_PROFILES.opencode,
       recommendedModels: [] as RunnerModelOption[],
     }
   }
 
-  async runOnce(input: RunnerExecutionInput): Promise<RunnerExecutionResult> {
-    const hasVariant = this.extraArgs.length === 0 && Boolean(input.thinkingLevel && input.thinkingLevel !== 'off')
-    const first = await this.runAttempt(input)
-    if (
-      hasVariant
-      && !first.ok
-      && !first.cancelled
-      && !first.timedOut
-      && isUnknownCliFlagError(first.stderr, first.stdout)
-    ) {
-      input.onEvent?.({
-        runnerId: this.id,
-        type: 'stderr_line',
-        text: `[兼容降级] 当前 ${this.cmd} 版本不支持 --variant/--thinking 参数，已自动去掉思考参数重试一次。`,
-      })
-      return this.runAttempt({ ...input, thinkingLevel: 'off' })
+  private detectInitialCompat(): OpenCodeCliCompatOptions {
+    if (this.extraArgs.length > 0) return {}
+    const flags = probeCliHelpFlags(this.cmd, ['run'], buildSafeCliEnv())
+    if (!flags) return {}
+    return {
+      omitThinking: !flags.has('--thinking'),
+      omitVariant: !flags.has('--variant'),
+      omitAuto: !flags.has('--auto'),
     }
-    return first
   }
 
-  private runAttempt(input: RunnerExecutionInput): Promise<RunnerExecutionResult> {
+  async runOnce(input: RunnerExecutionInput): Promise<RunnerExecutionResult> {
+    const baseCompat = this.detectInitialCompat()
+    const first = await this.runAttempt(input, baseCompat)
+    if (
+      this.extraArgs.length > 0
+      || first.ok
+      || first.cancelled
+      || first.timedOut
+      || !isUnknownCliFlagError(first.stderr, first.stdout)
+    ) {
+      return first
+    }
+
+    const fallbackCompat: OpenCodeCliCompatOptions = {
+      omitThinking: true,
+      omitVariant: true,
+      omitAuto: true,
+    }
+    input.onEvent?.({
+      runnerId: this.id,
+      type: 'stderr_line',
+      text: `[兼容降级] 当前 ${this.cmd} 版本不支持 --variant/--thinking/--auto 中部分参数，已自动按基础兼容参数重试一次。`,
+    })
+    return this.runAttempt({ ...input, thinkingLevel: 'off' }, fallbackCompat)
+  }
+
+  private runAttempt(input: RunnerExecutionInput, compat: OpenCodeCliCompatOptions): Promise<RunnerExecutionResult> {
     const prompt = (input.prompt ?? '').trim()
     const args = this.extraArgs.length > 0
       ? [...this.extraArgs, prompt]
-      : buildOpenCodeCliArgs(input, prompt)
+      : buildOpenCodeCliArgs(input, prompt, compat)
+    const permEnv = buildOpenCodePermissionEnv(input.permissionMode)
 
     let sessionId: string | undefined = input.resumeSessionId
     let model: string | undefined = input.model
     let resultText = ''
+    let resultIsError = false
     let costUsd: number | undefined
     let usage: { inputTokens: number; cachedTokens: number; outputTokens: number } | undefined
     const plainLines: string[] = []
@@ -628,6 +888,7 @@ export class OpenCodeRunner implements RunnerAdapter {
       command: this.cmd,
       args,
       input,
+      ...(permEnv ? { extraEnv: permEnv } : {}),
       onStderrLine: line => emit({ type: 'stderr_line', text: line }),
       onStdoutLine: line => {
         let obj: Record<string, unknown>
@@ -640,6 +901,18 @@ export class OpenCodeRunner implements RunnerAdapter {
         const part = obj.part && typeof obj.part === 'object' ? obj.part as Record<string, unknown> : undefined
         const evType = typeof obj.type === 'string' ? obj.type : ''
         const partType = typeof part?.type === 'string' ? part.type : ''
+
+        if (evType === 'error') {
+          resultIsError = true
+          const errObj = obj.error && typeof obj.error === 'object' ? obj.error as Record<string, unknown> : undefined
+          const errMsg = typeof errObj?.message === 'string'
+            ? errObj.message
+            : typeof obj.message === 'string'
+              ? obj.message
+              : JSON.stringify(obj.error ?? obj).slice(0, 300)
+          emit({ type: 'stderr_line', text: `[opencode error] ${errMsg}` })
+          return
+        }
 
         const nextSid = typeof obj.sessionID === 'string'
           ? obj.sessionID
@@ -707,7 +980,7 @@ export class OpenCodeRunner implements RunnerAdapter {
             : part?.input && typeof part.input === 'object'
               ? part.input as Record<string, unknown>
               : {}
-          const { summary, filePath } = summarizeClaudeTool(toolName, toolInput)
+          const { summary, filePath } = summarizeAgentTool(toolName, toolInput)
           if (!startedTools.has(callId)) {
             startedTools.add(callId)
             emit({ type: 'tool_start', callId, tool: toolName, summary, ...(model ? { model } : {}) })
@@ -754,6 +1027,7 @@ export class OpenCodeRunner implements RunnerAdapter {
       finalize: ({ stdout }) => {
         const fallbackStdout = resultText || (plainLines.length > 0 ? plainLines.join('\n') : stdout)
         return {
+          ...(resultIsError && !resultText ? { ok: false } : {}),
           ...(fallbackStdout ? { stdout: fallbackStdout } : {}),
           ...(costUsd !== undefined ? { costUsd } : {}),
           ...(sessionId ? { sessionId } : {}),

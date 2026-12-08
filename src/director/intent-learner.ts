@@ -5,6 +5,7 @@
  *    注入 SA助手与执行者提示词，让系统越用越懂主人意图（同时向后兼容历史记忆中的旧称谓匹配）。
  */
 import type { MemoryKind, MemoryRecord } from '../shared/api-types.ts'
+import { computeTextSimilarity, MEMORY_SIMILARITY_THRESHOLD } from '../memory/store.ts'
 
 export interface DetectedIntentSignal {
   kind: MemoryKind
@@ -25,36 +26,73 @@ export interface OwnerProfileSummary {
   promptBlock: string
 }
 
-const PREF_PATTERNS: { re: RegExp; kind: MemoryKind; tag: string; pinned: boolean }[] = [
+interface IntentRule {
+  re: RegExp
+  kind: MemoryKind
+  tags: string[]
+  pinned: boolean
+  confidence: number
+}
+
+const PREF_PATTERNS: IntentRule[] = [
+  // 显式红线约束：允许直接置顶
   {
-    re: /(?:以后|之后|往后|下次|今后|每次)(?:都|统一|默认|优先|一律|尽量|必须|记住)(?:用|使用|采用|按|以|保持|输出|走)?([^。！？\n]{4,140})/,
-    kind: 'preference',
-    tag: 'habit',
-    pinned: true,
-  },
-  {
-    re: /(?:请记住|记住一点|记住|记下来|牢记)[：:，,\s]*([^。！？\n]{4,140})/,
-    kind: 'preference',
-    tag: 'remember',
-    pinned: true,
-  },
-  {
-    re: /(?:不要再|别再|切忌|禁止|千万别|以后不要|以后别)([^。！？\n]{4,140})/,
+    re: /(?:不要再|别再|切忌|禁止|严禁|千万别|以后不要|以后别)([^。！？\n]{4,140})/,
     kind: 'pitfall',
-    tag: 'redline',
+    tags: ['redline'],
     pinned: true,
+    confidence: 0.94,
+  },
+  // 高优先显式置顶偏好（都默认 / 必须 / 务必 / 一律 / 牢记 / 置顶 / 请记住）
+  {
+    re: /(?:以后|之后|往后|下次|今后|每次)(?:都默认|都必须|统一|一律|必须|务必|牢记)(?:用|使用|采用|按|以|保持|输出|走)?([^。！？\n]{4,140})/,
+    kind: 'preference',
+    tags: ['explicit_pin', 'habit'],
+    pinned: true,
+    confidence: 0.92,
+  },
+  {
+    re: /(?:请记住|记住一点|牢记|置顶规则|置顶)[：:，,\s]*([^。！？\n]{4,140})/,
+    kind: 'preference',
+    tags: ['explicit_pin', 'remember'],
+    pinned: true,
+    confidence: 0.92,
+  },
+  // 常规习惯/偏好/避坑/口径：不再默认无节制设 pinned=true，按需召回即可
+  {
+    re: /(?:以后|之后|往后|下次|今后|每次)(?:都|默认|优先|尽量|记住)?(?:用|使用|采用|按|以|保持|输出|走)([^。！？\n]{4,140})/,
+    kind: 'preference',
+    tags: ['habit'],
+    pinned: false,
+    confidence: 0.86,
+  },
+  {
+    re: /(?:记住|记下来)[：:，,\s]*([^。！？\n]{4,140})/,
+    kind: 'preference',
+    tags: ['remember'],
+    pinned: false,
+    confidence: 0.85,
   },
   {
     re: /(?:我的习惯是|我习惯|我更喜欢|我偏好|默认偏好)[：:，,\s]*([^。！？\n]{4,140})/,
     kind: 'preference',
-    tag: 'style',
-    pinned: true,
+    tags: ['style'],
+    pinned: false,
+    confidence: 0.84,
+  },
+  {
+    re: /(?:注意避坑|踩过坑|尽量别|少用|避免)[：:，,\s]*([^。！？\n]{4,140})/,
+    kind: 'pitfall',
+    tags: ['pitfall'],
+    pinned: false,
+    confidence: 0.84,
   },
   {
     re: /(?:按这个规范|按这个口径|统一规范|统一口径)[：:，,\s]*([^。！？\n]{4,140})/,
     kind: 'decision',
-    tag: 'standard',
+    tags: ['standard'],
     pinned: false,
+    confidence: 0.88,
   },
 ]
 
@@ -92,21 +130,71 @@ export function detectIntentSignals(userText: string): DetectedIntentSignal[] {
       if (!m) continue
       const body = sentence.slice(0, 260).trim()
       const key = `${rule.kind}:${body.toLowerCase()}`
-      if (seen.has(key)) continue
+      if (seen.has(key)) break
+      const isSimilarToExisting = signals.some(
+        prev => prev.kind === rule.kind && computeTextSimilarity(prev.content, body) >= MEMORY_SIMILARITY_THRESHOLD,
+      )
+      if (isSimilarToExisting) break
       seen.add(key)
       signals.push({
         kind: rule.kind,
         title: deriveTitle(rule.kind, m[1] || body),
         content: body,
-        tags: ['auto_intent', rule.tag],
+        tags: ['auto_intent', ...rule.tags],
         pinned: rule.pinned,
-        confidence: rule.kind === 'pitfall' ? 0.94 : 0.9,
+        confidence: rule.confidence,
       })
       if (signals.length >= 3) return signals
       break
     }
   }
   return signals
+}
+
+/**
+ * 构建严格有界的主人核心偏好/高频规则紧凑摘要（<= `maxChars` 字符，默认 500 字符）。
+ * 仅消费少量 Top 高优条目（不再全量拉取 120 条拼接），避免上下文膨胀。
+ */
+export function buildCompactIntentSummary(
+  memories: readonly MemoryRecord[],
+  opts: { maxChars?: number; excludeIds?: ReadonlySet<string> } = {},
+): string {
+  const maxChars = Math.max(120, Math.min(800, opts.maxChars ?? 500))
+  const excludeIds = opts.excludeIds
+  const active = memories.filter(m =>
+    !m.supersededBy
+    && (!excludeIds || !excludeIds.has(m.id))
+    && (m.kind === 'preference' || m.kind === 'pitfall' || m.kind === 'decision'),
+  )
+  if (active.length === 0) return ''
+
+  const sorted = [...active].sort((a, b) =>
+    Number(b.pinned) - Number(a.pinned)
+    || Number(Boolean(b.supersedesId)) - Number(Boolean(a.supersedesId))
+    || (b.useCount * 0.5 + b.confidence * 2) - (a.useCount * 0.5 + a.confidence * 2)
+    || b.updatedAt.localeCompare(a.updatedAt),
+  ).slice(0, 5)
+
+  const kindLabel: Record<string, string> = { preference: '偏好', pitfall: '避坑', decision: '口径' }
+  const lines: string[] = ['### 主人意图摘要（Top-5 精炼）']
+  let used = lines[0]!.length
+
+  for (const m of sorted) {
+    const cleanTitle = m.title.replace(/\s+/g, ' ').slice(0, 32)
+    const cleanBody = m.content.replace(/\s+/g, ' ').slice(0, 72)
+    const line = `- [${kindLabel[m.kind] ?? m.kind}] ${cleanTitle}：${cleanBody}`
+    if (used + 1 + line.length > maxChars) {
+      const remain = maxChars - used - 2
+      if (remain >= 24) {
+        lines.push(`${line.slice(0, remain)}…`)
+      }
+      break
+    }
+    lines.push(line)
+    used += 1 + line.length
+  }
+
+  return lines.length > 1 ? lines.join('\n').slice(0, maxChars) : ''
 }
 
 /**

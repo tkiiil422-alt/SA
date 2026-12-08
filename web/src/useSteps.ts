@@ -13,7 +13,7 @@ export interface Step {
   ms?: number
   /** 执行这一步的模型（或子代理引擎报告的模型）。 */
   model?: string
-  /** 引擎标识（`pi` / `claude-code` / `codex` / `opencode` / `script`）。 */
+  /** 引擎标识（`pi` / `claude-code` / `codex` / `opencode` / `agy` / `script`）。 */
   runnerId?: string
   /** 外部引擎会话/线程 ID。 */
   sessionId?: string
@@ -54,38 +54,56 @@ interface RawDeltaEvent {
   usage?: { inputTokens?: number; cachedTokens?: number; outputTokens?: number; costUsd?: number }
 }
 
+interface StepsStreamState {
+  ownerId: string
+  steps: Step[]
+  live: boolean
+  streamingThought: string
+  streamingText: string
+  liveToolOutput: LiveToolOutput | null
+  liveUsage: LiveUsageSnapshot | null
+}
+
+const emptyStepsState = (ownerId: string): StepsStreamState => ({
+  ownerId,
+  steps: [],
+  live: false,
+  streamingThought: '',
+  streamingText: '',
+  liveToolOutput: null,
+  liveUsage: null,
+})
+
 const MAX_DELTA_CHARS = 16_384
 const capTail = (s: string) => (s.length > MAX_DELTA_CHARS ? s.slice(-MAX_DELTA_CHARS) : s)
 
-/** 订阅工单步进活动流与实时增量 delta（思考/回复/工具 stdout/用量）；SSE 断开时自动退回 3 秒轮询。 */
+/** 订阅工单步进活动流与实时增量 delta（思考/回复/工具 stdout/用量）；SSE 断开时自动退回 3 秒轮询，严格按工单 id 隔离避免跨会话串流。 */
 export function useSteps(id: string) {
-  const [steps, setSteps] = useState<Step[]>([])
-  const [live, setLive] = useState(false)
-  const [streamingThought, setStreamingThought] = useState('')
-  const [streamingText, setStreamingText] = useState('')
-  const [liveToolOutput, setLiveToolOutput] = useState<LiveToolOutput | null>(null)
-  const [liveUsage, setLiveUsage] = useState<LiveUsageSnapshot | null>(null)
-  const last = useRef(0)
+  const [state, setState] = useState<StepsStreamState>(() => emptyStepsState(id))
 
   useEffect(() => {
-    setSteps([])
-    setLive(false)
-    setStreamingThought('')
-    setStreamingText('')
-    setLiveToolOutput(null)
-    setLiveUsage(null)
-    last.current = 0
+    setState(emptyStepsState(id))
     if (!id) return
 
     let es: EventSource | undefined
     let timer: number | undefined
     let retryTimer: number | undefined
+    let pullCtl: AbortController | undefined
     let probeCtl: AbortController | undefined
     let probing = false
     let lastProbeAt = 0
+    let lastSeq = 0
     let dead = false
     let notFound = false
     let streaming = false
+
+    const updateOwned = (updater: (cur: StepsStreamState) => StepsStreamState) => {
+      if (dead) return
+      setState(prev => {
+        const base = prev.ownerId === id ? prev : emptyStepsState(id)
+        return updater(base)
+      })
+    }
 
     const probeUnauthorized = async () => {
       if (dead || probing || Date.now() - lastProbeAt < 3000) return
@@ -112,29 +130,42 @@ export function useSteps(id: string) {
       }
     }
 
-    const merge = (items: Step[]) => setSteps(prev => {
-      const m = new Map(prev.map(s => [s.id, s]))
+    const merge = (items: Step[]) => updateOwned(cur => {
+      const m = new Map(cur.steps.map(s => [s.id, s]))
       items.forEach(s => m.set(s.id, s))
-      return [...m.values()].sort((a, b) => a.seq - b.seq).slice(-500)
+      return {
+        ...cur,
+        steps: [...m.values()].sort((a, b) => a.seq - b.seq).slice(-500),
+      }
     })
 
     const pull = async () => {
-      if (notFound) return
+      if (dead || notFound) return
+      pullCtl?.abort()
+      const ctl = new AbortController()
+      pullCtl = ctl
       try {
-        const d = await get(`api/tickets/${encodeURIComponent(id)}/activity?${last.current ? `after=${last.current}` : 'limit=200'}`)
-        if ((d.last || 0) < last.current) {
-          last.current = 0
-          setSteps([])
+        const d = await get(
+          `api/tickets/${encodeURIComponent(id)}/activity?${lastSeq ? `after=${lastSeq}` : 'limit=200'}`,
+          ctl.signal,
+        )
+        if (dead || ctl.signal.aborted) return
+        if ((d.last || 0) < lastSeq) {
+          lastSeq = 0
+          updateOwned(cur => ({ ...cur, steps: [] }))
         }
-        last.current = Math.max(last.current, d.last || 0)
+        lastSeq = Math.max(lastSeq, d.last || 0)
         if (d.items?.length) merge(d.items)
       } catch (e) {
+        if (dead || ctl.signal.aborted || (e instanceof Error && e.name === 'AbortError')) return
         if (e instanceof HttpError && (e.status === 404 || e.status === 400)) notFound = true
         else if (e instanceof HttpError && e.status === 401) {
           dead = true
           es?.close()
           es = undefined
         }
+      } finally {
+        if (pullCtl === ctl) pullCtl = undefined
       }
     }
 
@@ -151,65 +182,88 @@ export function useSteps(id: string) {
         void poll()
         return
       }
-      es = new EventSource(API(`api/tickets/${encodeURIComponent(id)}/activity/stream?after=${last.current}`))
+      es = new EventSource(API(`api/tickets/${encodeURIComponent(id)}/activity/stream?after=${lastSeq}`))
       es.onopen = () => {
+        if (dead) return
         streaming = true
-        setLive(true)
+        updateOwned(cur => ({ ...cur, live: true }))
         if (timer) {
           clearTimeout(timer)
           timer = undefined
         }
       }
       es.addEventListener('step', e => {
+        if (dead) return
         let s: Step
         try { s = JSON.parse((e as MessageEvent).data) as Step } catch { return }
-        last.current = Math.max(last.current, s.seq)
-        merge([s])
-        if (s.kind === 'think') {
-          setStreamingThought('')
-        } else if (s.kind === 'say') {
-          setStreamingText('')
-        } else if (s.kind === 'user') {
-          setStreamingThought('')
-          setStreamingText('')
-          setLiveToolOutput(null)
-        } else if (s.kind === 'tool' && s.status !== 'running') {
-          setLiveToolOutput(prev => (prev && (!s.tool || prev.tool === s.tool) ? null : prev))
-        } else if (s.kind === 'turn') {
-          setStreamingThought('')
-          setStreamingText('')
-          setLiveToolOutput(null)
-        }
+        lastSeq = Math.max(lastSeq, s.seq)
+        updateOwned(cur => {
+          const m = new Map(cur.steps.map(x => [x.id, x]))
+          m.set(s.id, s)
+          const stepsNext = [...m.values()].sort((a, b) => a.seq - b.seq).slice(-500)
+          let thought = cur.streamingThought
+          let text = cur.streamingText
+          let toolOut = cur.liveToolOutput
+          if (s.kind === 'think') {
+            thought = ''
+          } else if (s.kind === 'say') {
+            text = ''
+          } else if (s.kind === 'user' || s.kind === 'turn') {
+            thought = ''
+            text = ''
+            toolOut = null
+          } else if (s.kind === 'tool' && s.status !== 'running') {
+            toolOut = toolOut && (!s.tool || toolOut.tool === s.tool) ? null : toolOut
+          }
+          return {
+            ...cur,
+            steps: stepsNext,
+            streamingThought: thought,
+            streamingText: text,
+            liveToolOutput: toolOut,
+          }
+        })
       })
       es.addEventListener('delta', e => {
+        if (dead) return
         let d: RawDeltaEvent
         try { d = JSON.parse((e as MessageEvent).data) as RawDeltaEvent } catch { return }
-        if (d.kind === 'thought' && d.text) {
-          setStreamingThought(prev => capTail(prev + d.text))
-        } else if (d.kind === 'message' && d.text) {
-          setStreamingText(prev => capTail(prev + d.text))
-        } else if (d.kind === 'tool_output' && d.text) {
-          setLiveToolOutput(prev => {
-            if (!prev || (d.callId && prev.callId && prev.callId !== d.callId)) {
-              return { ...(d.tool ? { tool: d.tool } : {}), ...(d.callId ? { callId: d.callId } : {}), text: capTail(d.text!) }
-            }
+        if (d.ticketId && d.ticketId !== id) return
+        updateOwned(cur => {
+          if (d.kind === 'thought' && d.text) {
+            return { ...cur, streamingThought: capTail(cur.streamingThought + d.text) }
+          }
+          if (d.kind === 'message' && d.text) {
+            return { ...cur, streamingText: capTail(cur.streamingText + d.text) }
+          }
+          if (d.kind === 'tool_output' && d.text) {
+            const prev = cur.liveToolOutput
+            const liveToolOutput: LiveToolOutput = !prev || (d.callId && prev.callId && prev.callId !== d.callId)
+              ? { ...(d.tool ? { tool: d.tool } : {}), ...(d.callId ? { callId: d.callId } : {}), text: capTail(d.text) }
+              : {
+                  tool: d.tool ?? prev.tool,
+                  callId: d.callId ?? prev.callId,
+                  text: capTail(`${prev.text}${d.text}`),
+                }
+            return { ...cur, liveToolOutput }
+          }
+          if (d.kind === 'usage' && d.usage) {
             return {
-              tool: d.tool ?? prev.tool,
-              callId: d.callId ?? prev.callId,
-              text: capTail(`${prev.text}${d.text}`),
+              ...cur,
+              liveUsage: {
+                ...d.usage,
+                ...(d.runnerId ? { runnerId: d.runnerId } : {}),
+                ...(d.model ? { model: d.model } : {}),
+              },
             }
-          })
-        } else if (d.kind === 'usage' && d.usage) {
-          setLiveUsage({
-            ...d.usage,
-            ...(d.runnerId ? { runnerId: d.runnerId } : {}),
-            ...(d.model ? { model: d.model } : {}),
-          })
-        }
+          }
+          return cur
+        })
       })
       es.onerror = () => {
+        if (dead) return
         streaming = false
-        setLive(false)
+        updateOwned(cur => ({ ...cur, live: false }))
         es?.close()
         es = undefined
         void probeUnauthorized()
@@ -229,7 +283,7 @@ export function useSteps(id: string) {
     })
 
     const vis = () => {
-      if (document.hidden || notFound) return
+      if (dead || document.hidden || notFound) return
       void pull()
       if (!es && !dead && !notFound) open()
     }
@@ -239,7 +293,10 @@ export function useSteps(id: string) {
 
     return () => {
       dead = true
+      pullCtl?.abort()
+      pullCtl = undefined
       es?.close()
+      es = undefined
       probeCtl?.abort()
       probeCtl = undefined
       if (timer) clearTimeout(timer)
@@ -250,5 +307,13 @@ export function useSteps(id: string) {
     }
   }, [id])
 
-  return { steps, live, streamingThought, streamingText, liveToolOutput, liveUsage }
+  const isCurrent = state.ownerId === id
+  return {
+    steps: isCurrent ? state.steps : [],
+    live: isCurrent ? state.live : false,
+    streamingThought: isCurrent ? state.streamingThought : '',
+    streamingText: isCurrent ? state.streamingText : '',
+    liveToolOutput: isCurrent ? state.liveToolOutput : null,
+    liveUsage: isCurrent ? state.liveUsage : null,
+  }
 }

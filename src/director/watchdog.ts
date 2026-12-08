@@ -117,7 +117,7 @@ export class DirectorWatchdog {
       if (!openIds.has(id)) this.milestoneSent.delete(id)
     }
 
-    const stallMs = Math.max(2, stallMinutes) * 60_000
+    const stallMs = stallMinutes > 0 ? Math.max(2, stallMinutes) * 60_000 : 0
     const milestoneMs = milestoneMinutes > 0 ? milestoneMinutes * 60_000 : 0
 
     for (const tk of open) {
@@ -139,8 +139,8 @@ export class DirectorWatchdog {
         ? `${lastStepItem.tool ? `[${lastStepItem.tool}] ` : ''}${lastStepItem.summary || ''}`.trim()
         : undefined
 
-      // 1. 静默卡死判定 -> 唤醒 SA助手主动诊断并解决
-      if (idleMs >= stallMs) {
+      // 1. 静默卡死判定 -> 唤醒 SA助手主动诊断并解决（stallMinutes=0 时关闭）
+      if (stallMs > 0 && idleMs >= stallMs) {
         const lastAlert = this.stallNotifiedAt.get(tk.id) ?? 0
         if (nowMs - lastAlert >= STALL_COOLDOWN_MS) {
           this.stallNotifiedAt.set(tk.id, nowMs)

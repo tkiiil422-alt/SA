@@ -105,7 +105,21 @@ if [[ "${SA_DEV_SHARED:-1}" != "0" ]]; then
     "$CACHE_ROOT/npm" "$CACHE_ROOT/pnpm-store" "$CACHE_ROOT/yarn" "$CACHE_ROOT/bun" \
     "$CACHE_ROOT/pip" "$CACHE_ROOT/uv" "$CACHE_ROOT/go-mod" "$CACHE_ROOT/go-build" \
     "$CACHE_ROOT/cargo" "$CACHE_ROOT/huggingface" "$CACHE_ROOT/playwright" \
-    "$TOOLS_ROOT/bin" "$TOOLS_ROOT/npm/bin" "$TOOLS_ROOT/pnpm" "$TOOLS_ROOT/go/bin"
+    "$CACHE_ROOT/deno" "$CACHE_ROOT/gradle" \
+    "$TOOLS_ROOT/bin" "$TOOLS_ROOT/npm/bin" "$TOOLS_ROOT/pnpm" "$TOOLS_ROOT/go/bin" \
+    "$TOOLS_ROOT/pyuser/bin" "$TOOLS_ROOT/pipx" "$TOOLS_ROOT/cargo/bin" "$TOOLS_ROOT/rustup" \
+    "$TOOLS_ROOT/bun/bin" "$TOOLS_ROOT/deno/bin" "$TOOLS_ROOT/yarn" "$TOOLS_ROOT/corepack" \
+    "$TOOLS_ROOT/gem/bin" "$TOOLS_ROOT/composer/vendor/bin" "$TOOLS_ROOT/sdks" "$TOOLS_ROOT/venvs"
+
+  SA_PATH="/opt/sa/bin:/opt/sa/npm/bin:/opt/sa/pnpm:/opt/sa/go/bin:/opt/sa/pyuser/bin:/opt/sa/cargo/bin:/opt/sa/bun/bin:/opt/sa/deno/bin:/opt/sa/gem/bin:/opt/sa/composer/vendor/bin"
+  if [[ -d "$TOOLS_ROOT/sdks" ]]; then
+    for sdk_bin in "$TOOLS_ROOT/sdks"/*/bin; do
+      [[ -d "$sdk_bin" ]] || continue
+      sdk_rel="${sdk_bin#"$TOOLS_ROOT/"}"
+      SA_PATH+=":/opt/sa/$sdk_rel"
+    done
+  fi
+
   DEV_ARGS+=(
     --volume "$CACHE_ROOT:/cache:rw"
     --volume "$TOOLS_ROOT:/opt/sa:rw"
@@ -114,11 +128,43 @@ if [[ "${SA_DEV_SHARED:-1}" != "0" ]]; then
     --env YARN_CACHE_FOLDER=/cache/yarn --env BUN_INSTALL_CACHE_DIR=/cache/bun
     --env GOMODCACHE=/cache/go-mod --env GOCACHE=/cache/go-build
     --env CARGO_HOME=/cache/cargo --env HF_HOME=/cache/huggingface
-    --env PLAYWRIGHT_BROWSERS_PATH=/cache/playwright
+    --env DENO_DIR=/cache/deno --env GRADLE_USER_HOME=/cache/gradle
     --env UV_PYTHON_INSTALL_DIR=/opt/sa/python --env UV_TOOL_DIR=/opt/sa/uv-tools --env UV_TOOL_BIN_DIR=/opt/sa/bin
-    --env npm_config_prefix=/opt/sa/npm --env PNPM_HOME=/opt/sa/pnpm --env GOPATH=/opt/sa/go
-    --env PATH=/opt/sa/bin:/opt/sa/npm/bin:/opt/sa/pnpm:/opt/sa/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+    --env npm_config_prefix=/opt/sa/npm --env PNPM_HOME=/opt/sa/pnpm --env GOPATH=/opt/sa/go --env GOBIN=/opt/sa/go/bin
+    --env PYTHONUSERBASE=/opt/sa/pyuser --env PIPX_HOME=/opt/sa/pipx --env PIPX_BIN_DIR=/opt/sa/bin
+    --env CARGO_INSTALL_ROOT=/opt/sa/cargo --env RUSTUP_HOME=/opt/sa/rustup
+    --env BUN_INSTALL=/opt/sa/bun --env DENO_INSTALL_ROOT=/opt/sa/deno
+    --env YARN_GLOBAL_FOLDER=/opt/sa/yarn --env COREPACK_HOME=/opt/sa/corepack
+    --env GEM_HOME=/opt/sa/gem --env GEM_PATH=/opt/sa/gem --env COMPOSER_HOME=/opt/sa/composer
+    --env NODE_PATH=/opt/sa/npm/lib/node_modules
+    --env SA_SHARED_CACHE_DIR=/cache --env SA_SHARED_TOOLS_DIR=/opt/sa
+    --env SA_SHARED_BIN_DIR=/opt/sa/bin --env SA_SHARED_SDK_DIR=/opt/sa/sdks --env SA_SHARED_VENVS_DIR=/opt/sa/venvs
+    --env "PATH=${SA_PATH}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
   )
+
+  # 仅当宿主机 /cache/playwright 实际放有浏览器时才覆写 PLAYWRIGHT_BROWSERS_PATH，避免把镜像内置 /opt/playwright 盖空
+  PW_BIN=""
+  if compgen -G "$CACHE_ROOT/playwright/chromium*" >/dev/null; then
+    DEV_ARGS+=(--env PLAYWRIGHT_BROWSERS_PATH=/cache/playwright)
+    for cand in \
+      "$CACHE_ROOT/playwright"/chromium-*/chrome-linux64/chrome \
+      "$CACHE_ROOT/playwright"/chromium-*/chrome-linux/chrome \
+      "$CACHE_ROOT/playwright"/chromium_headless_shell-*/chrome-headless-shell-linux64/chrome-headless-shell; do
+      if [[ -f "$cand" ]]; then
+        PW_BIN="/cache/playwright/${cand#"$CACHE_ROOT/playwright/"}"
+        break
+      fi
+    done
+  fi
+  if [[ -n "$PW_BIN" ]]; then
+    DEV_ARGS+=(
+      --env "PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH=$PW_BIN"
+      --env "CHROME_PATH=$PW_BIN"
+      --env "CHROMIUM_PATH=$PW_BIN"
+      --env "PUPPETEER_EXECUTABLE_PATH=$PW_BIN"
+      --env PUPPETEER_SKIP_DOWNLOAD=true
+    )
+  fi
 fi
 if [[ "${SA_DEV_MIRRORS:-1}" != "0" ]]; then
   DEV_ARGS+=(
@@ -238,6 +284,7 @@ exec podman run \
   --env SA_TICKET_TOKEN \
   --env SA_MCP_URL \
   --env SA_GATEWAY_URL \
+  ${SA_COLLAB_IDLE_TIMEOUT_MS:+--env SA_COLLAB_IDLE_TIMEOUT_MS} \
   "${SECRET_ENV[@]}" \
   "${PREVIEW_ENV[@]}" \
   "${PROXY_ENV[@]}" \

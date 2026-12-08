@@ -161,8 +161,8 @@ export class GoalError extends Error {
 }
 
 const CHECKS_KEPT = 20
-/** No acceptance command of one check starts after this long, so a check ends well inside the MCP timeout. */
-const COMMANDS_BUDGET_MS = 15 * 60_000
+/** 单次验收命令总时长下限（至少 60 分钟；若单条命令超时更大则自动取 2 倍，适配长耗时编译与端到端测试）。 */
+const MIN_COMMANDS_BUDGET_MS = 60 * 60_000
 const PASS: GateDecision = { action: 'pass' }
 
 const clip = (text: string, limit: number): string => text.length <= limit ? text : `${text.slice(0, limit)}…`
@@ -668,9 +668,10 @@ export class GoalService {
 
     if (spec.mode !== 'ai') {
       const started = Date.now()
+      const commandsBudgetMs = Math.max(MIN_COMMANDS_BUDGET_MS, timeoutSec * 1000 * 2)
       for (const command of spec.commands) {
-        if (Date.now() - started > COMMANDS_BUDGET_MS) {
-          commands.push({ command, code: -1, ms: 0, tail: '没有运行：这次检查的验收命令总时长已超过 15 分钟' })
+        if (Date.now() - started > commandsBudgetMs) {
+          commands.push({ command, code: -1, ms: 0, tail: `没有运行：这次检查的验收命令总时长已超过 ${Math.round(commandsBudgetMs / 60_000)} 分钟` })
           continue
         }
         try {

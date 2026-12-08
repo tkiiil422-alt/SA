@@ -268,6 +268,8 @@ export function createControlServer(host: ControlHost, options: ControlServerOpt
       else if (!res.writableEnded) res.destroy()
     })
   })
+  // 取消 Node 默认 300 秒请求总超时，避免本地控制面长连接/慢请求被服务端提前强断
+  server.requestTimeout = 0
   let listening = false
 
   return {

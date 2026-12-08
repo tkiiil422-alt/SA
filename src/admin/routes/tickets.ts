@@ -5,13 +5,17 @@
 import { lstatSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
 import { z } from 'zod'
-import { AdminError, type TicketRunnerInput, type TicketStatusFilter } from '../host.ts'
+import { AdminError, type AdminHost, type TicketRunnerInput, type TicketStatusFilter } from '../host.ts'
+import type { TicketFileScope } from '../../shared/api-types.ts'
 import { validateCustomDir } from '../../shared/path-guard.ts'
 import {
   SECURITY_HEADERS,
   SecretNameSchema,
   clampInt,
   decodeSegment,
+  handleTicketFileContent,
+  handleTicketFileSave,
+  handleTicketFileTree,
   invalid,
   isInside,
   issuesOf,
@@ -42,7 +46,7 @@ const GoalInputSchema = z.object({
   text: z.string().trim().min(1, '请写清目标').max(4000, '目标不能超过 4000 字'),
   commands: z.array(z.string().trim().min(1, '验收命令不能是空的').max(1000, '一条验收命令不能超过 1000 字')).max(20, '最多 20 条验收命令').optional(),
   mode: z.enum(['commands+ai', 'commands', 'ai']).optional(),
-  maxRounds: z.number().int('必须是整数').min(1, '至少 1 轮').max(50, '最多 50 轮').optional(),
+  maxRounds: z.number().int('必须是整数').min(1, '至少 1 轮').max(200, '最多 200 轮').optional(),
   maxUsd: z.number().min(0.01, '至少 $0.01').max(100, '最多 $100').optional(),
   maxHours: z.number().min(0.1, '至少 0.1 小时').max(72, '最多 72 小时').optional(),
   criteria: z.array(CriterionSchema).max(30).optional(),
@@ -60,6 +64,7 @@ const EvidenceInputSchema = z.object({
 }).strict()
 
 const ThinkingLevelSchema = z.enum(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
+const PermissionModeSchema = z.enum(['plan', 'manual', 'acceptEdits', 'auto', 'bypassPermissions', 'dontAsk'])
 
 const CreateTicketSchema = z.object({
   text: z.string().trim().min(1, '请写一句任务内容').max(10_000, '任务内容不能超过 10000 字'),
@@ -73,6 +78,7 @@ const CreateTicketSchema = z.object({
   scriptId: z.string().trim().max(80).optional(),
   scriptParams: z.record(z.string(), z.unknown()).optional(),
   thinkingLevel: ThinkingLevelSchema.optional(),
+  permissionMode: PermissionModeSchema.optional(),
   customDir: z.string().trim().min(1, '自定义目录不能为空').max(500, '目录路径不能超过 500 字符').optional(),
 }).strict()
 
@@ -110,6 +116,12 @@ const BrowserVerifyPostSchema = z.object({
   preferPlaywright: z.boolean().optional(),
 }).strict()
 
+const PreviewScanSchema = z.object({
+  port: z.number().int().min(1024).max(65535).optional(),
+  dir: z.string().trim().min(1).max(300).optional(),
+  title: z.string().trim().min(1).max(60).optional(),
+}).strict()
+
 const ArchiveQuerySchema = z.enum(['project', 'output'])
 const SecretCreateSchema = z.object({
   name: SecretNameSchema,
@@ -128,6 +140,7 @@ const ReplySchema = z.object({
   text: z.string().trim().min(1, '内容不能为空').max(10_000, '内容不能超过 10000 字'),
   model: z.string().max(200, '模型名过长').optional(),
   thinkingLevel: ThinkingLevelSchema.optional(),
+  permissionMode: PermissionModeSchema.optional(),
 }).strict()
 const DeleteTicketSchema = z.object({
   deleteWorkspace: z.boolean().optional(),
@@ -138,6 +151,45 @@ const BatchDeleteSchema = z.object({
   deleteWorkspace: z.boolean().optional(),
   force: z.boolean().optional(),
 }).strict()
+
+const FileScopeSchema = z.enum(['project', 'workspace', 'output'])
+const FileSaveSchema = z.object({
+  scope: FileScopeSchema,
+  path: z.string().min(1, '文件路径不能为空').max(1000, '文件路径过长'),
+  content: z.string(),
+  expectedMtime: z.string().max(80).optional(),
+}).strict()
+
+function resolveTicketBrowseTarget(
+  host: AdminHost,
+  ticketId: string,
+  scope: TicketFileScope,
+): { root: string; rootLabel: string; availableScopes: TicketFileScope[] } | undefined {
+  const info = host.ticketBrowseRoots?.(ticketId)
+  if (info) {
+    const exact = info.roots[scope]
+    if (exact) {
+      return { root: exact.path, rootLabel: exact.label, availableScopes: info.availableScopes }
+    }
+    if (scope === 'workspace') {
+      const ws = host.workspaceRoot(ticketId)
+      if (ws !== undefined) return { root: ws, rootLabel: '工作区', availableScopes: info.availableScopes }
+    }
+    if (scope === 'output') {
+      const ws = host.workspaceRoot(ticketId)
+      if (ws !== undefined) return { root: join(ws, 'output'), rootLabel: '产出', availableScopes: info.availableScopes }
+    }
+    const first = info.availableScopes[0]
+    if (first && info.roots[first]) {
+      return { root: info.roots[first]!.path, rootLabel: info.roots[first]!.label, availableScopes: info.availableScopes }
+    }
+  }
+  const ws = host.workspaceRoot(ticketId)
+  if (ws === undefined) return undefined
+  const availableScopes: TicketFileScope[] = ['project', 'output']
+  if (scope === 'output') return { root: join(ws, 'output'), rootLabel: '产出', availableScopes }
+  return { root: ws, rootLabel: '工作区', availableScopes }
+}
 
 export async function handleTicketsAndAuditRoutes(deps: AdminRouteDeps, { req, res, url, method, route }: AdminRouteRequest): Promise<boolean> {
   const { host, store, ledger, events, projects, councils, activity, goals, contracts, createTicketPr, handleFiles, multiRunner, redact } = deps
@@ -234,13 +286,14 @@ export async function handleTicketsAndAuditRoutes(deps: AdminRouteDeps, { req, r
     }
     const cleanModel = parsed.data.model?.trim() || undefined
     const runner: TicketRunnerInput | undefined =
-      parsed.data.runnerId || parsed.data.thinkingLevel || validCustomDir
+      parsed.data.runnerId || parsed.data.thinkingLevel || parsed.data.permissionMode || validCustomDir
         ? {
             runnerId: parsed.data.runnerId || 'pi',
             ...(parsed.data.scriptId ? { scriptId: parsed.data.scriptId } : {}),
             ...(parsed.data.scriptParams ? { scriptParams: parsed.data.scriptParams } : {}),
             ...(cleanModel ? { model: cleanModel } : {}),
             ...(parsed.data.thinkingLevel ? { thinkingLevel: parsed.data.thinkingLevel } : {}),
+            ...(parsed.data.permissionMode ? { permissionMode: parsed.data.permissionMode } : {}),
             ...(validCustomDir ? { customDir: validCustomDir } : {}),
           }
         : undefined
@@ -425,6 +478,27 @@ export async function handleTicketsAndAuditRoutes(deps: AdminRouteDeps, { req, r
     }
     if (method === 'DELETE') { sendJson(res, 200, { ok: goals.cancel(id) }); return true }
     sendJson(res, 404, { error: 'not_found', message: '没有这个接口。' })
+    return true
+  }
+
+  const previewScanMatch = /^\/tickets\/([^/]+)\/preview\/scan$/.exec(route)
+  if (previewScanMatch !== null && method === 'POST') {
+    const id = decodeSegment(previewScanMatch[1] ?? '')
+    if (id === undefined) { sendJson(res, 400, { error: 'invalid_path', message: '任务票编号不合法。' }); return true }
+    if (host.ticket(id) === undefined) { sendJson(res, 404, { error: 'not_found', message: '找不到这张任务票。' }); return true }
+    const rawBody = await parseJsonBody(req)
+    const parsed = PreviewScanSchema.safeParse(rawBody === undefined ? {} : rawBody)
+    if (!parsed.success) { invalid(res, issuesOf(parsed.error)); return true }
+    if (!host.scanTicketPreview) {
+      sendJson(res, 200, { ok: true, registered: false, previews: host.ticketPreviews(id) })
+      return true
+    }
+    const result = await host.scanTicketPreview(id, {
+      ...(parsed.data.port !== undefined ? { port: parsed.data.port } : {}),
+      ...(parsed.data.dir !== undefined ? { dir: parsed.data.dir } : {}),
+      ...(parsed.data.title !== undefined ? { title: parsed.data.title } : {}),
+    })
+    sendJson(res, 200, result)
     return true
   }
 
@@ -622,6 +696,68 @@ export async function handleTicketsAndAuditRoutes(deps: AdminRouteDeps, { req, r
     return true
   }
 
+  const filesTreeMatch = /^\/tickets\/([^/]+)\/files\/tree$/.exec(route)
+  if (filesTreeMatch !== null && method === 'GET') {
+    const id = decodeSegment(filesTreeMatch[1] ?? '')
+    if (id === undefined) { sendJson(res, 400, { error: 'invalid_path', message: '任务票编号不合法。' }); return true }
+    if (host.ticket(id) === undefined) { sendJson(res, 404, { error: 'not_found', message: '找不到这张任务票。' }); return true }
+    const scopeRaw = url.searchParams.get('scope') ?? 'project'
+    const scopeParsed = FileScopeSchema.safeParse(scopeRaw)
+    if (!scopeParsed.success) {
+      sendJson(res, 400, { error: 'invalid', message: 'scope 只能是 project、workspace 或 output。' })
+      return true
+    }
+    const target = resolveTicketBrowseTarget(host, id, scopeParsed.data)
+    if (!target) { sendJson(res, 404, { error: 'not_found', message: '找不到该工单的文件目录。' }); return true }
+    const showHidden = url.searchParams.get('showHidden') === '1' || url.searchParams.get('showHidden') === 'true'
+    handleTicketFileTree(res, {
+      root: target.root,
+      rootLabel: target.rootLabel,
+      scope: scopeParsed.data,
+      availableScopes: target.availableScopes,
+      requestedPath: url.searchParams.get('path') ?? '',
+      showHidden,
+    })
+    return true
+  }
+
+  const filesContentMatch = /^\/tickets\/([^/]+)\/files\/content$/.exec(route)
+  if (filesContentMatch !== null && (method === 'GET' || method === 'PUT')) {
+    const id = decodeSegment(filesContentMatch[1] ?? '')
+    if (id === undefined) { sendJson(res, 400, { error: 'invalid_path', message: '任务票编号不合法。' }); return true }
+    if (host.ticket(id) === undefined) { sendJson(res, 404, { error: 'not_found', message: '找不到这张任务票。' }); return true }
+    if (method === 'GET') {
+      const scopeRaw = url.searchParams.get('scope') ?? 'project'
+      const scopeParsed = FileScopeSchema.safeParse(scopeRaw)
+      if (!scopeParsed.success) {
+        sendJson(res, 400, { error: 'invalid', message: 'scope 只能是 project、workspace 或 output。' })
+        return true
+      }
+      const target = resolveTicketBrowseTarget(host, id, scopeParsed.data)
+      if (!target) { sendJson(res, 404, { error: 'not_found', message: '找不到该工单的文件目录。' }); return true }
+      handleTicketFileContent(res, {
+        ticketId: id,
+        root: target.root,
+        scope: scopeParsed.data,
+        requestedPath: url.searchParams.get('path') ?? '',
+        raw: url.searchParams.get('raw') === '1',
+        download: url.searchParams.get('download') === '1',
+      })
+      return true
+    }
+    const parsed = FileSaveSchema.safeParse(await parseJsonBody(req))
+    if (!parsed.success) { invalid(res, issuesOf(parsed.error)); return true }
+    const target = resolveTicketBrowseTarget(host, id, parsed.data.scope)
+    if (!target) { sendJson(res, 404, { error: 'not_found', message: '找不到该工单的文件目录。' }); return true }
+    handleTicketFileSave(res, {
+      root: target.root,
+      requestedPath: parsed.data.path,
+      content: parsed.data.content,
+      ...(parsed.data.expectedMtime !== undefined ? { expectedMtime: parsed.data.expectedMtime } : {}),
+    })
+    return true
+  }
+
   const actionMatch = /^\/tickets\/([^/]+)\/(stop|retry|note|reply|files|secrets|deliverables|archive)$/.exec(route)
   const ticketMatch = /^\/tickets\/([^/]+)$/.exec(route)
   if (ticketMatch !== null && method === 'GET') {
@@ -739,7 +875,9 @@ export async function handleTicketsAndAuditRoutes(deps: AdminRouteDeps, { req, r
       const parsed = ReplySchema.safeParse(await parseJsonBody(req))
       if (!parsed.success) { invalid(res, issuesOf(parsed.error)); return true }
       const cleanModel = parsed.data.model?.trim() || undefined
-      if (parsed.data.thinkingLevel !== undefined) {
+      if (parsed.data.permissionMode !== undefined) {
+        host.replyTicket(id, parsed.data.text, cleanModel, parsed.data.thinkingLevel, parsed.data.permissionMode)
+      } else if (parsed.data.thinkingLevel !== undefined) {
         host.replyTicket(id, parsed.data.text, cleanModel, parsed.data.thinkingLevel)
       } else if (cleanModel) {
         host.replyTicket(id, parsed.data.text, cleanModel)

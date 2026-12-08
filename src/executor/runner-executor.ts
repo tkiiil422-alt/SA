@@ -9,12 +9,19 @@
  *   以及目标门禁（`GoalService.gate` 的 `pass` / `replace` / `reply` 多轮续跑回环）。
  */
 import { existsSync, mkdirSync, readFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { homedir } from 'node:os'
+import { join, resolve } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import type { Assignment, EngineForExecutor, Executor, Ticket, Trigger, WorkerReport } from '../core/index.ts'
-import type { ThinkingLevel } from '../shared/api-types.ts'
+import type { SyncToolId, ThinkingLevel, ToolProviderMode, ToolProxyPreferredStrategy } from '../shared/api-types.ts'
 import { validateCustomDir } from '../shared/path-guard.ts'
-import { buildSharedHostDevEnv } from './dev-env.ts'
+import { discoverWebPreview } from '../admin/preview.ts'
+import { buildHostRunnerEnvPrompt } from '../projects/agents-md.ts'
+import { buildBaseUrlGatewayEnv } from '../tools/proxy-probe.ts'
+import { normalizeSyncToolId } from '../tools/sync-service.ts'
+import { stripGatewayEnv } from './adapters.ts'
+import { formatDurationZh, normalizePermissionMode } from './cli-compat.ts'
+import { buildSharedHostDevEnv, inspectSharedEnv } from './dev-env.ts'
 import type { RunnerPermissionMode, RunnerRegistry, RunnerStreamEvent } from './runner.ts'
 import type { Ledger } from '../ledger/ledger.ts'
 import type { EventLog } from '../ledger/events.ts'
@@ -66,10 +73,22 @@ export interface TicketRunnerMeta {
   externalSessionId?: string
   model?: string
   thinkingLevel?: ThinkingLevel
+  permissionMode?: RunnerPermissionMode
   status: TicketRunnerStatus
   cwd?: string
   customDir?: string
   updatedAt?: string
+}
+
+export interface ToolProviderRuntimeConfig {
+  mode: ToolProviderMode
+  providerId?: string
+  model?: string
+  preferredStrategy?: ToolProxyPreferredStrategy
+  /** 当策略为 `local_mitm_proxy` 时提供的受控代理与局部 CA 环境变量。 */
+  proxyEnv?: Record<string, string>
+  /** 本地网关地址（如 `http://127.0.0.1:18082`），用于 `env_baseurl_gateway` 回退。 */
+  gatewayBaseUrl?: string
 }
 
 export interface MultiRunnerExecutorDeps {
@@ -91,8 +110,30 @@ export interface MultiRunnerExecutorDeps {
   sharedDevEnv?: () => Record<string, string>
   resolveRunnerModel?: (runnerId: string, model: string | undefined) => string | undefined
   getCustomDir?: (ticketId: string) => string | undefined
-  onHandoff?: (ticketId: string, toRunnerId: string, opts?: { model?: string; thinkingLevel?: ThinkingLevel; customDir?: string }) => void
-  onConfigUpdated?: (ticketId: string, patch: { model?: string; thinkingLevel?: ThinkingLevel }) => void
+  onHandoff?: (ticketId: string, toRunnerId: string, opts?: { model?: string; thinkingLevel?: ThinkingLevel; permissionMode?: RunnerPermissionMode; customDir?: string }) => void
+  onConfigUpdated?: (ticketId: string, patch: { model?: string; thinkingLevel?: ThinkingLevel; permissionMode?: RunnerPermissionMode }) => void
+  /** 读取执行器动态超时配置（总超时毫秒 0=不限，静默看门狗毫秒 0=关闭）。 */
+  getExecutionTimeouts?: () => { timeoutMs: number; idleTimeoutMs: number }
+  /** 读取平台默认执行权限档位（未在工单显式指定时生效）。 */
+  getDefaultPermissionMode?: () => RunnerPermissionMode | undefined
+  /** 分配任务级预览端口列表（由 runtime `PreviewStore` 提供）。 */
+  allocatePreviewPorts?: (ticketId: string) => Promise<number[]>
+  /** 任务结束时释放端口占位。 */
+  releasePreviewPorts?: (ticketId: string) => void
+  /** 注册/更新实时端口预览。 */
+  registerLivePreview?: (ticketId: string, port: number, title?: string) => { ok: boolean; url?: string; path?: string }
+  /** 注册/更新静态目录网页预览。 */
+  registerStaticPreview?: (ticketId: string, opts: { staticDir: string; entryFile?: string; title?: string }) => { ok: boolean; url?: string; path?: string }
+  /** 为支持的 CLI（如 Claude Code）准备受控 MCP 配置与一次性清理句柄。 */
+  prepareHostMcpConfig?: (ticketId: string, assignmentId: string) => { configPath: string; cleanup: () => void } | undefined
+  /** 为三方服务商回退网关签发短生命周期工单令牌，并在工单回合结束时调用 cleanup 回收。 */
+  prepareGatewayToken?: (ticketId: string, assignmentId: string) => { token: string; cleanup: () => void } | undefined
+  /** 解析当前 AI 工具的服务商双模式运行态配置（official vs third_party 及本地代理/网关回退策略）。 */
+  resolveToolProviderRuntime?: (toolId: SyncToolId) => ToolProviderRuntimeConfig | undefined
+  /** 读取工单绑定的项目元数据（copy / direct / worktree）。 */
+  getProjectMeta?: (ticketId: string) => { withProject: boolean; mode: 'copy' | 'direct' | 'worktree'; name?: string } | undefined
+  /** 是否全局开启网页预览功能。 */
+  isPreviewEnabled?: () => boolean
   collectPromptSections?: (ticket: Ticket) => string[]
   onError?: (error: unknown) => void
 }
@@ -106,6 +147,7 @@ interface RunnerRow {
   external_session_id: string | null
   model: string | null
   thinking_level: string | null
+  permission_mode: string | null
   status: string | null
   cwd: string | null
   custom_dir: string | null
@@ -119,9 +161,11 @@ interface ActiveRun {
   assignmentId: string
   overrideModel?: string
   overrideThinkingLevel?: ThinkingLevel
+  overridePermissionMode?: RunnerPermissionMode
 }
 
-const MAX_TURNS = 20
+/** 放宽单工单内部续跑轮次上限，避免长耗时多阶段目标门禁任务在 20 轮被提前打断。 */
+const MAX_TURNS = 100
 const MAX_AGENTS_MD_CHARS = 6000
 const STATUS_VALUES: readonly TicketRunnerStatus[] = ['idle', 'running', 'completed', 'failed', 'cancelled']
 
@@ -150,6 +194,7 @@ export class MultiRunnerExecutor implements Executor {
       ['external_session_id', 'TEXT'],
       ['model', 'TEXT'],
       ['thinking_level', 'TEXT'],
+      ['permission_mode', 'TEXT'],
       ['status', "TEXT NOT NULL DEFAULT 'idle'"],
       ['cwd', 'TEXT'],
       ['custom_dir', 'TEXT'],
@@ -172,6 +217,7 @@ export class MultiRunnerExecutor implements Executor {
     try { scriptParams = JSON.parse(row.script_params_json) } catch { /* ignore */ }
     const status = STATUS_VALUES.includes(row.status as TicketRunnerStatus) ? (row.status as TicketRunnerStatus) : 'idle'
     const thinkingLevel = row.thinking_level as ThinkingLevel | null
+    const permissionMode = normalizePermissionMode(row.permission_mode)
     return {
       triggerId: row.trigger_id,
       ...(row.ticket_id ? { ticketId: row.ticket_id } : {}),
@@ -181,6 +227,7 @@ export class MultiRunnerExecutor implements Executor {
       ...(row.external_session_id ? { externalSessionId: row.external_session_id } : {}),
       ...(row.model ? { model: row.model } : {}),
       ...(thinkingLevel ? { thinkingLevel } : {}),
+      ...(permissionMode ? { permissionMode } : {}),
       status,
       ...(row.cwd ? { cwd: row.cwd } : {}),
       ...(row.custom_dir ? { customDir: row.custom_dir } : {}),
@@ -188,15 +235,16 @@ export class MultiRunnerExecutor implements Executor {
     }
   }
 
-  /** 为新提交的触发器绑定非默认执行器（`script` / `claude-code` / `codex` / `opencode`）。 */
+  /** 为新提交的触发器绑定非默认执行器（`script` / `claude-code` / `codex` / `opencode` / `agy`）。 */
   setSelection(triggerId: string, sel: TicketRunnerSelection): void {
     const runnerId = sel.runnerId.trim()
     if (!runnerId || runnerId === 'pi') return
+    const perm = normalizePermissionMode(sel.permissionMode) ?? null
     this.deps.db.prepare(`
       INSERT OR REPLACE INTO ticket_runners (
-        trigger_id, ticket_id, runner_id, script_id, script_params_json, external_session_id, model, thinking_level, status, cwd, custom_dir, updated_at
+        trigger_id, ticket_id, runner_id, script_id, script_params_json, external_session_id, model, thinking_level, permission_mode, status, cwd, custom_dir, updated_at
       )
-      VALUES (?, NULL, ?, ?, ?, ?, ?, ?, 'idle', ?, ?, ?)
+      VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, 'idle', ?, ?, ?)
     `).run(
       triggerId,
       runnerId,
@@ -205,6 +253,7 @@ export class MultiRunnerExecutor implements Executor {
       sel.resumeSessionId?.trim() || null,
       sel.model?.trim() || null,
       sel.thinkingLevel || null,
+      perm,
       sel.customDir?.trim() || null,
       sel.customDir?.trim() || null,
       this.nowIso(),
@@ -227,12 +276,14 @@ export class MultiRunnerExecutor implements Executor {
     let scriptParams: Record<string, unknown> = {}
     try { scriptParams = JSON.parse(row.script_params_json) } catch { /* ignore */ }
     const extras = this.selectionExtras.get(triggerId)
+    const dbPerm = normalizePermissionMode(row.permission_mode)
     return {
       runnerId: row.runner_id,
       ...(row.script_id ? { scriptId: row.script_id } : {}),
       ...(Object.keys(scriptParams).length > 0 ? { scriptParams } : {}),
       ...(row.model ? { model: row.model } : {}),
       ...(row.thinking_level ? { thinkingLevel: row.thinking_level as ThinkingLevel } : {}),
+      ...(dbPerm ? { permissionMode: dbPerm } : {}),
       ...(row.custom_dir ? { customDir: row.custom_dir } : {}),
       ...(row.external_session_id ? { resumeSessionId: row.external_session_id } : {}),
       ...(extras ?? {}),
@@ -280,45 +331,51 @@ export class MultiRunnerExecutor implements Executor {
     return this.running.size
   }
 
-  /** 更新已绑定外部执行器的模型或思考等级（用于追问、steer 与交接）。 */
+  /** 更新已绑定外部执行器的模型、思考等级或执行权限（用于追问、steer 与交接）。 */
   updateSelectionConfig(
     ticketId: string,
-    patch: { model?: string | null; thinkingLevel?: ThinkingLevel | null },
+    patch: { model?: string | null; thinkingLevel?: ThinkingLevel | null; permissionMode?: RunnerPermissionMode | null },
   ): void {
     const meta = this.getRunnerMeta(ticketId)
     if (!meta) return
     const nextModel = patch.model === undefined ? (meta.model ?? null) : (patch.model?.trim() || null)
     const nextThinking = patch.thinkingLevel === undefined ? (meta.thinkingLevel ?? null) : (patch.thinkingLevel || null)
+    const nextPerm = patch.permissionMode === undefined
+      ? (meta.permissionMode ?? null)
+      : (normalizePermissionMode(patch.permissionMode) ?? null)
     this.deps.db.prepare(`
       UPDATE ticket_runners
-      SET model = ?, thinking_level = ?, updated_at = ?
+      SET model = ?, thinking_level = ?, permission_mode = ?, updated_at = ?
       WHERE trigger_id = ?
-    `).run(nextModel, nextThinking, this.nowIso(), meta.triggerId)
+    `).run(nextModel, nextThinking, nextPerm, this.nowIso(), meta.triggerId)
     const active = this.running.get(ticketId)
     if (active) {
       if (patch.model !== undefined && patch.model) active.overrideModel = patch.model
       if (patch.thinkingLevel !== undefined && patch.thinkingLevel) active.overrideThinkingLevel = patch.thinkingLevel
+      if (patch.permissionMode !== undefined && patch.permissionMode) active.overridePermissionMode = patch.permissionMode
     }
     this.deps.onConfigUpdated?.(ticketId, {
       ...(patch.model ? { model: patch.model } : {}),
       ...(patch.thinkingLevel ? { thinkingLevel: patch.thinkingLevel } : {}),
+      ...(patch.permissionMode ? { permissionMode: patch.permissionMode } : {}),
     })
   }
 
-  /** 运行中实时改向（`steer`）或排队追加（`follow_up`），支持同步更新模型或思考等级。 */
+  /** 运行中实时改向（`steer`）或排队追加（`follow_up`），支持同步更新模型、思考等级或执行权限。 */
   steer(
     ticketId: string,
     text: string,
     mode: 'steer' | 'follow_up' = 'steer',
-    opts?: { model?: string; thinkingLevel?: ThinkingLevel },
+    opts?: { model?: string; thinkingLevel?: ThinkingLevel; permissionMode?: RunnerPermissionMode },
   ): { ok: boolean; mode: 'steer' | 'follow_up' } {
     const trimmed = text.trim()
     const active = this.running.get(ticketId)
     if (!trimmed || !active) return { ok: false, mode }
-    if (opts?.model || opts?.thinkingLevel) {
+    if (opts?.model || opts?.thinkingLevel || opts?.permissionMode) {
       this.updateSelectionConfig(ticketId, {
         ...(opts.model ? { model: opts.model } : {}),
         ...(opts.thinkingLevel ? { thinkingLevel: opts.thinkingLevel } : {}),
+        ...(opts.permissionMode ? { permissionMode: opts.permissionMode } : {}),
       })
     }
     const meta = this.getRunnerMeta(ticketId)
@@ -346,11 +403,11 @@ export class MultiRunnerExecutor implements Executor {
     return { ok: true, mode }
   }
 
-  /** 将工单切换至另一执行引擎（如 `pi` ↔ `claude-code` ↔ `codex`）。 */
+  /** 将工单切换至另一执行引擎（如 `pi` ↔ `claude-code` ↔ `codex` ↔ `opencode` ↔ `agy`）。 */
   handoff(
     ticketId: string,
     toRunnerId: string,
-    opts?: { model?: string; thinkingLevel?: ThinkingLevel; customDir?: string; note?: string },
+    opts?: { model?: string; thinkingLevel?: ThinkingLevel; permissionMode?: RunnerPermissionMode; customDir?: string; note?: string },
   ): { ok: true; fromRunnerId: string; toRunnerId: string } {
     const target = toRunnerId.trim()
     if (!target || (target !== 'pi' && !this.deps.runners.get(target))) {
@@ -380,19 +437,23 @@ export class MultiRunnerExecutor implements Executor {
       throw new Error(`找不到工单 ${ticketId} 对应的触发记录`)
     }
     const nextThinking = opts?.thinkingLevel ?? existing?.thinkingLevel ?? null
+    const nextPerm = target === 'script'
+      ? null
+      : (normalizePermissionMode(opts?.permissionMode) ?? existing?.permissionMode ?? null)
     const inheritedCustomDir = opts?.customDir?.trim() || existing?.customDir || this.deps.getCustomDir?.(ticketId) || null
     const nextCwd = inheritedCustomDir ?? existing?.cwd ?? null
     this.deps.db.prepare(`
       INSERT OR REPLACE INTO ticket_runners (
-        trigger_id, ticket_id, runner_id, script_id, script_params_json, external_session_id, model, thinking_level, status, cwd, custom_dir, updated_at
+        trigger_id, ticket_id, runner_id, script_id, script_params_json, external_session_id, model, thinking_level, permission_mode, status, cwd, custom_dir, updated_at
       )
-      VALUES (?, ?, ?, NULL, '{}', NULL, ?, ?, 'idle', ?, ?, ?)
+      VALUES (?, ?, ?, NULL, '{}', NULL, ?, ?, ?, 'idle', ?, ?, ?)
     `).run(
       triggerId,
       ticketId,
       target,
       opts?.model?.trim() || null,
       nextThinking,
+      nextPerm,
       nextCwd,
       inheritedCustomDir,
       this.nowIso(),
@@ -553,15 +614,15 @@ export class MultiRunnerExecutor implements Executor {
     } catch { /* best effort */ }
   }
 
-  private readAgentsPrompt(ws: string, cwd: string): string {
-    const candidates = cwd !== ws ? [join(cwd, 'AGENTS.md'), join(ws, 'AGENTS.md')] : [join(ws, 'AGENTS.md')]
-    for (const p of candidates) {
-      if (!existsSync(p)) continue
-      try {
-        const content = readFileSync(p, 'utf8').trim()
-        if (content) return content.slice(0, MAX_AGENTS_MD_CHARS)
-      } catch { /* ignore */ }
-    }
+  private readProjectAgentsPrompt(ws: string, cwd: string): string {
+    if (resolve(cwd) === resolve(ws)) return ''
+    const wsAgents = resolve(join(ws, 'AGENTS.md'))
+    const cwdAgents = resolve(join(cwd, 'AGENTS.md'))
+    if (cwdAgents === wsAgents || !existsSync(cwdAgents)) return ''
+    try {
+      const content = readFileSync(cwdAgents, 'utf8').trim()
+      if (content) return content.slice(0, MAX_AGENTS_MD_CHARS)
+    } catch { /* ignore */ }
     return ''
   }
 
@@ -748,90 +809,299 @@ export class MultiRunnerExecutor implements Executor {
       ...(metaState.model ? { model: metaState.model } : {}),
     })
 
-    const agentsMd = this.readAgentsPrompt(ws, cwd)
-    const pluginSections = this.deps.collectPromptSections?.(latestInitial) ?? []
-    const combinedSystemPrompt = [agentsMd, ...pluginSections].filter(Boolean).join('\n\n')
+    const previewEnabled = adapter.kind === 'agent'
+      && (this.deps.isPreviewEnabled
+        ? this.deps.isPreviewEnabled()
+        : Boolean(this.deps.registerStaticPreview || this.deps.registerLivePreview))
 
-    const drainedInit = this.pendingPrompts.get(ticket.id)?.splice(0) ?? []
-    let nextPrompt = drainedInit.length > 0
-      ? drainedInit.join('\n\n')
-      : undeliveredAtStart.length > 0
-        ? undeliveredAtStart.join('\n\n')
-        : (this.deps.getTrigger?.(latestInitial.origin.triggerId)?.text ?? latestInitial.title)
+    let previewPorts: number[] = []
+    let hostMcp: { configPath: string; cleanup: () => void } | undefined
+    let gatewayTokenHandle: { token: string; cleanup: () => void } | undefined
+    const announcedPreviews = new Set<string>()
+    let livePreviewTimer: ReturnType<typeof setInterval> | undefined
 
-    const rawPromptSources = drainedInit.length > 0
-      ? drainedInit
-      : undeliveredAtStart.length > 0
-        ? undeliveredAtStart
-        : [this.deps.getTrigger?.(latestInitial.origin.triggerId)?.text ?? latestInitial.title]
-    const cleanInitPrompts = rawPromptSources.map(stripTicketInstructionWrapper).filter(Boolean)
-    const hasReopenedWrapper = rawPromptSources.some(src => stripTicketInstructionWrapper(src) !== src.trim())
-    const cleanRecordText = cleanInitPrompts.join('\n\n') || nextPrompt
-
-    this.deps.activity?.recordUser(ticket.id, cleanRecordText, {
-      mode: hasReopenedWrapper ? 'reply' : 'initial',
-      runnerId: sel.runnerId,
-    })
-    this.deps.activity?.note(ticket.id, `多执行器分流：由 [${sel.runnerId}] 接管执行（目录：${cwd}）`)
-    const extras = this.selectionExtras.get(triggerId)
-    this.selectionExtras.delete(triggerId)
-
-    for (let turn = 0; turn < MAX_TURNS; turn += 1) {
-      if (active.stoppedByUser) return
-
-      const latestDbMeta = this.getRunnerMeta(ticket.id)
-      if (active.overrideModel) {
-        metaState.model = active.overrideModel
-        active.overrideModel = undefined
-      } else if (latestDbMeta?.model && turn === 0) {
-        metaState.model = latestDbMeta.model
+    try {
+      if (previewEnabled && this.deps.allocatePreviewPorts) {
+        try {
+          previewPorts = await this.deps.allocatePreviewPorts(ticket.id)
+        } catch {
+          previewPorts = []
+        }
       }
-      const effectiveThinking = active.overrideThinkingLevel ?? latestDbMeta?.thinkingLevel ?? sel.thinkingLevel
-      active.overrideThinkingLevel = undefined
-      const effectiveModel = this.deps.resolveRunnerModel
-        ? this.deps.resolveRunnerModel(sel.runnerId, metaState.model)
-        : metaState.model
+      if (sel.runnerId === 'claude-code' && this.deps.prepareHostMcpConfig) {
+        try {
+          hostMcp = this.deps.prepareHostMcpConfig(ticket.id, assignment.id)
+        } catch {
+          hostMcp = undefined
+        }
+      }
 
-      const resumeId = metaState.sessionId
-      // Codex 无独立 --append-system-prompt 参数，仅在首次非 resume 启动时精简前置说明
-      const turnPrompt = (
-        sel.runnerId === 'codex' &&
-        !resumeId &&
-        turn === 0 &&
-        combinedSystemPrompt &&
-        !extras?.reviewMode
-      )
-        ? `[工作区上下文指令]\n${combinedSystemPrompt}\n\n[当前任务]\n${nextPrompt}`
-        : nextPrompt
-
-      const recoveryId = `exec_${ticket.id}_${assignment.id}_t${turn}`
-      const proxyEnv = this.deps.proxyEnv?.()
-      const sharedEnv = adapter.kind === 'agent'
+      const baseSharedEnv = adapter.kind === 'agent'
         ? (this.deps.sharedDevEnv ? this.deps.sharedDevEnv() : buildSharedHostDevEnv({ ensureDirs: true }).env)
         : undefined
-      const result = await adapter.runOnce({
-        id: `${assignment.id}_t${turn}`,
-        cwd,
-        prompt: turnPrompt,
-        ...(sel.scriptId ? { scriptId: sel.scriptId } : {}),
-        ...(sel.scriptParams ? { scriptParams: sel.scriptParams } : {}),
-        artifactsDir: outDir,
-        ...(sharedEnv && Object.keys(sharedEnv).length > 0 ? { env: sharedEnv } : {}),
-        ...(proxyEnv && Object.keys(proxyEnv).length > 0 ? { proxyEnv } : {}),
-        signal: active.abort.signal,
-        recoveryId,
-        ...(effectiveModel ? { model: effectiveModel } : {}),
-        ...(effectiveThinking ? { thinkingLevel: effectiveThinking } : {}),
-        ...(resumeId ? { resumeSessionId: resumeId } : {}),
-        ...(turn === 0 && extras?.forkSession ? { forkSession: true } : {}),
-        ...(turn === 0 && extras?.reviewMode ? { reviewMode: true } : {}),
-        ...(extras?.permissionMode ? { permissionMode: extras.permissionMode } : {}),
-        ...(combinedSystemPrompt && sel.runnerId === 'claude-code' ? { appendSystemPrompt: combinedSystemPrompt } : {}),
-        onEvent: ev => this.bridgeStreamEvent(ticket.id, triggerId, sel.runnerId, metaState, ev, active),
-      })
+      const projectMeta = this.deps.getProjectMeta?.(ticket.id)
+      const sharedSnapshot = adapter.kind === 'agent'
+        ? inspectSharedEnv(
+            baseSharedEnv?.SA_SHARED_CACHE_DIR ?? process.env.SA_CACHE_ROOT ?? join(homedir(), 'superagent-cache'),
+            baseSharedEnv?.SA_SHARED_TOOLS_DIR ?? process.env.SA_TOOLS_ROOT ?? join(homedir(), 'superagent-tools'),
+          )
+        : undefined
+      const effectiveMode: 'copy' | 'direct' | 'worktree' = projectMeta?.mode
+        ?? (prepared?.directTree ? 'direct' : prepared?.worktreeGitDir ? 'worktree' : 'copy')
+      const hasProject = Boolean(
+        projectMeta?.withProject
+        || (prepared?.directTree && existsSync(prepared.directTree))
+        || existsSync(projectSubdir),
+      )
+      const hostEnvPrompt = adapter.kind === 'agent'
+        ? buildHostRunnerEnvPrompt({
+            runnerId: sel.runnerId,
+            cwd,
+            workspaceDir: ws,
+            outputDir: outDir,
+            withProject: hasProject,
+            mode: effectiveMode,
+            isCustomDir: Boolean(sel.customDir),
+            previewPorts,
+            hasMcpPreview: Boolean(hostMcp),
+            ...(sharedSnapshot ? { shared: sharedSnapshot } : {}),
+          })
+        : ''
+      const projectAgentsMd = this.readProjectAgentsPrompt(ws, cwd)
+      const pluginSections = this.deps.collectPromptSections?.(latestInitial) ?? []
+      const combinedSystemPrompt = [hostEnvPrompt, projectAgentsMd, ...pluginSections].filter(Boolean).join('\n\n')
 
-      // 若在 runOnce 期间已被 handoff / stop / 新回合抢占中止，严禁覆写新回合写入的模型与状态
-      if (active.stoppedByUser || this.running.get(ticket.id) !== active) {
+      const drainedInit = this.pendingPrompts.get(ticket.id)?.splice(0) ?? []
+      let nextPrompt = drainedInit.length > 0
+        ? drainedInit.join('\n\n')
+        : undeliveredAtStart.length > 0
+          ? undeliveredAtStart.join('\n\n')
+          : (this.deps.getTrigger?.(latestInitial.origin.triggerId)?.text ?? latestInitial.title)
+
+      const rawPromptSources = drainedInit.length > 0
+        ? drainedInit
+        : undeliveredAtStart.length > 0
+          ? undeliveredAtStart
+          : [this.deps.getTrigger?.(latestInitial.origin.triggerId)?.text ?? latestInitial.title]
+      const cleanInitPrompts = rawPromptSources.map(stripTicketInstructionWrapper).filter(Boolean)
+      const hasReopenedWrapper = rawPromptSources.some(src => stripTicketInstructionWrapper(src) !== src.trim())
+      const cleanRecordText = cleanInitPrompts.join('\n\n') || nextPrompt
+
+      this.deps.activity?.recordUser(ticket.id, cleanRecordText, {
+        mode: hasReopenedWrapper ? 'reply' : 'initial',
+        runnerId: sel.runnerId,
+      })
+      this.deps.activity?.note(ticket.id, `多执行器分流：由 [${sel.runnerId}] 接管执行（目录：${cwd}）`)
+      const extras = this.selectionExtras.get(triggerId)
+      this.selectionExtras.delete(triggerId)
+
+      const publishDiscoveredPreview = async (sinceMs: number): Promise<void> => {
+        if (!previewEnabled || active.stoppedByUser) return
+        try {
+          const found = await discoverWebPreview({
+            workspaceDir: ws,
+            cwd,
+            sinceMs,
+            allocatedPorts: previewPorts,
+          })
+          if (!found) return
+          if (found.kind === 'port' && this.deps.registerLivePreview) {
+            const k = `port:${found.port}`
+            if (announcedPreviews.has(k)) return
+            const res = this.deps.registerLivePreview(ticket.id, found.port, found.title)
+            if (res.ok) {
+              announcedPreviews.add(k)
+              this.deps.activity?.note(ticket.id, `🌐 检测到服务端口 ${found.port} 已监听，已自动开启在线预览${res.url ? `：${res.url}` : ''}`)
+            }
+            return
+          }
+          if (found.kind === 'static' && this.deps.registerStaticPreview) {
+            const k = `static:${found.staticDir}:${found.entryFile}`
+            if (announcedPreviews.has(k)) return
+            const res = this.deps.registerStaticPreview(ticket.id, {
+              staticDir: found.staticDir,
+              entryFile: found.entryFile,
+              title: found.title,
+            })
+            if (res.ok) {
+              announcedPreviews.add(k)
+              this.deps.activity?.note(ticket.id, `🌐 已自动开启网页预览「${found.title}」${res.url ? `：${res.url}` : ''}`)
+            }
+          }
+        } catch { /* 预览自动扫描不影响主任务执行 */ }
+      }
+
+      for (let turn = 0; turn < MAX_TURNS; turn += 1) {
+        if (active.stoppedByUser) return
+
+        const turnStartedAt = Date.now()
+        const latestDbMeta = this.getRunnerMeta(ticket.id)
+        if (active.overrideModel) {
+          metaState.model = active.overrideModel
+          active.overrideModel = undefined
+        } else if (latestDbMeta?.model && turn === 0) {
+          metaState.model = latestDbMeta.model
+        }
+        const effectiveThinking = active.overrideThinkingLevel ?? latestDbMeta?.thinkingLevel ?? sel.thinkingLevel
+        active.overrideThinkingLevel = undefined
+        const effectivePermission = active.overridePermissionMode
+          ?? latestDbMeta?.permissionMode
+          ?? extras?.permissionMode
+          ?? sel.permissionMode
+          ?? this.deps.getDefaultPermissionMode?.()
+        active.overridePermissionMode = undefined
+        const effectiveModel = this.deps.resolveRunnerModel
+          ? this.deps.resolveRunnerModel(sel.runnerId, metaState.model)
+          : metaState.model
+
+        const resumeId = metaState.sessionId
+        // Codex / OpenCode / AGY 无独立 --append-system-prompt 参数，首次非 resume 启动时统一精简前置工作区上下文
+        const needsPromptPrepend = sel.runnerId === 'codex' || sel.runnerId === 'opencode' || sel.runnerId === 'agy'
+        const turnPrompt = (
+          needsPromptPrepend &&
+          !resumeId &&
+          turn === 0 &&
+          combinedSystemPrompt &&
+          !extras?.reviewMode
+        )
+          ? `[工作区上下文指令]\n${combinedSystemPrompt}\n\n[当前任务]\n${nextPrompt}`
+          : nextPrompt
+
+        const recoveryId = `exec_${ticket.id}_${assignment.id}_t${turn}`
+        let proxyEnv = this.deps.proxyEnv?.() ? { ...this.deps.proxyEnv()! } : undefined
+        const sharedEnv = adapter.kind === 'agent'
+          ? (this.deps.sharedDevEnv ? this.deps.sharedDevEnv() : buildSharedHostDevEnv({ ensureDirs: true }).env)
+          : undefined
+        let runEnv: Record<string, string> | undefined = adapter.kind === 'agent'
+          ? {
+              ...(sharedEnv ?? {}),
+              ...(previewPorts.length > 0 ? { SA_PREVIEW_PORTS: previewPorts.join(',') } : {}),
+            }
+          : undefined
+
+        // 按模型服务商双模式策略注入或隔离代理与网关环境变量
+        const syncToolId = normalizeSyncToolId(sel.runnerId)
+        const providerRuntime = adapter.kind === 'agent' && syncToolId
+          ? this.deps.resolveToolProviderRuntime?.(syncToolId)
+          : undefined
+        if (providerRuntime?.mode === 'official') {
+          if (runEnv) runEnv = stripGatewayEnv(runEnv)
+          if (proxyEnv) proxyEnv = stripGatewayEnv(proxyEnv)
+        } else if (providerRuntime?.mode === 'third_party' && syncToolId) {
+          const strategy = providerRuntime.preferredStrategy ?? 'env_baseurl_gateway'
+          if (
+            strategy === 'local_mitm_proxy'
+            && providerRuntime.proxyEnv
+            && Object.keys(providerRuntime.proxyEnv).length > 0
+          ) {
+            proxyEnv = { ...(proxyEnv ?? {}), ...providerRuntime.proxyEnv }
+            runEnv = {
+              ...(runEnv ?? {}),
+              ...(syncToolId === 'claude-code' ? { ANTHROPIC_API_KEY: 'ghosyn-local-mitm' } : {}),
+              ...(syncToolId === 'codex' || syncToolId === 'opencode' ? { OPENAI_API_KEY: 'ghosyn-local-mitm' } : {}),
+              ...(syncToolId === 'agy' ? { GEMINI_API_KEY: 'ghosyn-local-mitm', OPENAI_API_KEY: 'ghosyn-local-mitm' } : {}),
+            }
+          } else if (providerRuntime.gatewayBaseUrl && providerRuntime.providerId) {
+            if (!gatewayTokenHandle && this.deps.prepareGatewayToken) {
+              gatewayTokenHandle = this.deps.prepareGatewayToken(ticket.id, assignment.id)
+            }
+            const token = gatewayTokenHandle?.token ?? ''
+            if (token) {
+              const gwEnv = buildBaseUrlGatewayEnv(syncToolId, providerRuntime.gatewayBaseUrl, providerRuntime.providerId, token)
+              runEnv = { ...(runEnv ?? {}), ...gwEnv }
+            }
+          }
+        }
+        const execTimeouts = this.deps.getExecutionTimeouts?.()
+
+        if (previewEnabled && previewPorts.length > 0 && this.deps.registerLivePreview) {
+          let probing = false
+          livePreviewTimer = setInterval(() => {
+            if (probing || active.stoppedByUser) return
+            probing = true
+            void discoverWebPreview({
+              workspaceDir: ws,
+              cwd,
+              sinceMs: turnStartedAt,
+              allocatedPorts: previewPorts,
+            }).then(found => {
+              if (found?.kind === 'port' && this.deps.registerLivePreview) {
+                const k = `port:${found.port}`
+                if (!announcedPreviews.has(k)) {
+                  const res = this.deps.registerLivePreview(ticket.id, found.port, found.title)
+                  if (res.ok) {
+                    announcedPreviews.add(k)
+                    this.deps.activity?.note(ticket.id, `🌐 检测到服务端口 ${found.port} 已就绪，已开启在线预览${res.url ? `：${res.url}` : ''}`)
+                  }
+                }
+              }
+            }).catch(() => undefined).finally(() => {
+              probing = false
+            })
+          }, 6_000)
+          livePreviewTimer.unref?.()
+        }
+
+        let result
+        try {
+          result = await adapter.runOnce({
+            id: `${assignment.id}_t${turn}`,
+            cwd,
+            prompt: turnPrompt,
+            ...(sel.scriptId ? { scriptId: sel.scriptId } : {}),
+            ...(sel.scriptParams ? { scriptParams: sel.scriptParams } : {}),
+            artifactsDir: outDir,
+            ...(runEnv && Object.keys(runEnv).length > 0 ? { env: runEnv } : {}),
+            ...(proxyEnv && Object.keys(proxyEnv).length > 0 ? { proxyEnv } : {}),
+            ...(execTimeouts !== undefined ? { timeoutMs: execTimeouts.timeoutMs, idleTimeoutMs: execTimeouts.idleTimeoutMs } : {}),
+            signal: active.abort.signal,
+            recoveryId,
+            ...(effectiveModel ? { model: effectiveModel } : {}),
+            ...(effectiveThinking ? { thinkingLevel: effectiveThinking } : {}),
+            ...(resumeId ? { resumeSessionId: resumeId } : {}),
+            ...(turn === 0 && extras?.forkSession ? { forkSession: true } : {}),
+            ...(turn === 0 && extras?.reviewMode ? { reviewMode: true } : {}),
+            ...(effectivePermission ? { permissionMode: effectivePermission } : {}),
+            ...(hostMcp ? { mcpConfigPath: hostMcp.configPath } : {}),
+            ...(combinedSystemPrompt && sel.runnerId === 'claude-code' ? { appendSystemPrompt: combinedSystemPrompt } : {}),
+            onEvent: ev => this.bridgeStreamEvent(ticket.id, triggerId, sel.runnerId, metaState, ev, active),
+          })
+        } finally {
+          if (livePreviewTimer) {
+            clearInterval(livePreviewTimer)
+            livePreviewTimer = undefined
+          }
+        }
+
+        // 若在 runOnce 期间已被 handoff / stop / 新回合抢占中止，严禁覆写新回合写入的模型与状态
+        if (active.stoppedByUser || this.running.get(ticket.id) !== active) {
+          if (result.costUsd > 0 || result.usage) {
+            try {
+              this.deps.ledger.record({
+                at: this.nowIso(),
+                ticketId: ticket.id,
+                agent: `runner:${sel.runnerId}`,
+                provider: sel.runnerId,
+                model: result.model || metaState.model || sel.scriptId || sel.runnerId,
+                status: result.ok ? 200 : 500,
+                promptHit: result.usage?.cachedTokens ?? 0,
+                promptMiss: result.usage?.inputTokens ?? 0,
+                completion: result.usage?.outputTokens ?? 0,
+                costUsd: result.costUsd,
+                latencyMs: result.durationMs,
+              })
+            } catch { /* best effort */ }
+          }
+          return
+        }
+
+        if (result.sessionId) metaState.sessionId = result.sessionId
+        if (result.model) metaState.model = result.model
+        this.updateStatus(triggerId, ticket.id, 'running', {
+          ...(metaState.sessionId ? { externalSessionId: metaState.sessionId } : {}),
+          ...(metaState.model ? { model: metaState.model } : {}),
+        })
+
         if (result.costUsd > 0 || result.usage) {
           try {
             this.deps.ledger.record({
@@ -839,7 +1109,7 @@ export class MultiRunnerExecutor implements Executor {
               ticketId: ticket.id,
               agent: `runner:${sel.runnerId}`,
               provider: sel.runnerId,
-              model: result.model || metaState.model || sel.scriptId || sel.runnerId,
+              model: metaState.model || sel.scriptId || sel.runnerId,
               status: result.ok ? 200 : 500,
               promptHit: result.usage?.cachedTokens ?? 0,
               promptMiss: result.usage?.inputTokens ?? 0,
@@ -849,114 +1119,110 @@ export class MultiRunnerExecutor implements Executor {
             })
           } catch { /* best effort */ }
         }
-        return
-      }
 
-      if (result.sessionId) metaState.sessionId = result.sessionId
-      if (result.model) metaState.model = result.model
-      this.updateStatus(triggerId, ticket.id, 'running', {
-        ...(metaState.sessionId ? { externalSessionId: metaState.sessionId } : {}),
-        ...(metaState.model ? { model: metaState.model } : {}),
-      })
+        this.deps.goals?.()?.recordEvidence(ticket.id, {
+          kind: adapter.kind === 'script' ? 'data' : 'command',
+          runId: recoveryId,
+          artifactVersion: result.artifacts[0] || `runner:${sel.runnerId}`,
+          passed: result.ok,
+          summary: `[${sel.runnerId}${sel.scriptId ? `:${sel.scriptId}` : ''}] ${(result.stdout || result.stderr || (result.ok ? '执行通过' : '执行失败')).slice(0, 320)}`,
+        })
 
-      if (result.costUsd > 0 || result.usage) {
-        try {
-          this.deps.ledger.record({
-            at: this.nowIso(),
-            ticketId: ticket.id,
-            agent: `runner:${sel.runnerId}`,
-            provider: sel.runnerId,
-            model: metaState.model || sel.scriptId || sel.runnerId,
-            status: result.ok ? 200 : 500,
-            promptHit: result.usage?.cachedTokens ?? 0,
-            promptMiss: result.usage?.inputTokens ?? 0,
-            completion: result.usage?.outputTokens ?? 0,
-            costUsd: result.costUsd,
-            latencyMs: result.durationMs,
-          })
-        } catch { /* best effort */ }
-      }
+        if (active.stoppedByUser) return
 
-      this.deps.goals?.()?.recordEvidence(ticket.id, {
-        kind: adapter.kind === 'script' ? 'data' : 'command',
-        runId: recoveryId,
-        artifactVersion: result.artifacts[0] || `runner:${sel.runnerId}`,
-        passed: result.ok,
-        summary: `[${sel.runnerId}${sel.scriptId ? `:${sel.scriptId}` : ''}] ${(result.stdout || result.stderr || (result.ok ? '执行通过' : '执行失败')).slice(0, 320)}`,
-      })
+        await publishDiscoveredPreview(turnStartedAt)
 
-      if (active.stoppedByUser) return
+        // 被 steer() 实时中断改向：重置 AbortController，立即消费队首改向指令续跑
+        if (active.steered) {
+          active.steered = false
+          active.abort = new AbortController()
+          const steeredPrompts = this.pendingPrompts.get(ticket.id)?.splice(0) ?? []
+          if (steeredPrompts.length > 0) {
+            nextPrompt = steeredPrompts.join('\n\n')
+            continue
+          }
+        }
 
-      // 被 steer() 实时中断改向：重置 AbortController，立即消费队首改向指令续跑
-      if (active.steered) {
-        active.steered = false
-        active.abort = new AbortController()
-        const steeredPrompts = this.pendingPrompts.get(ticket.id)?.splice(0) ?? []
-        if (steeredPrompts.length > 0) {
-          nextPrompt = steeredPrompts.join('\n\n')
+        if (result.cancelled) {
+          this.updateStatus(triggerId, ticket.id, 'cancelled')
+          this.reportSafely(ticket.id, { state: 'dropped', summary: `执行器 ${sel.runnerId} 已被中止取消。` })
+          return
+        }
+
+        // 若执行期间收到追问/follow_up 队列消息，先消费再交由目标门禁评估
+        const queuedFollowUps = this.pendingPrompts.get(ticket.id)?.splice(0) ?? []
+        if (queuedFollowUps.length > 0) {
+          nextPrompt = queuedFollowUps.join('\n\n')
           continue
         }
-      }
 
-      if (result.cancelled) {
-        this.updateStatus(triggerId, ticket.id, 'cancelled')
-        this.reportSafely(ticket.id, { state: 'dropped', summary: `执行器 ${sel.runnerId} 已被中止取消。` })
-        return
-      }
+        const durLabel = result.durationMs >= 60_000 ? formatDurationZh(result.durationMs) : `${result.durationMs}ms`
+        const statusText = result.ok
+          ? '执行完成'
+          : result.timedOut
+            ? (result.timeoutReason === 'idle' ? '静默超时中止' : '总时长超时中止')
+            : '执行失败'
+        const summaryText = [
+          `[${sel.runnerId}${sel.scriptId ? `:${sel.scriptId}` : ''}] ${statusText}（耗时 ${durLabel}，费用 $${result.costUsd.toFixed(4)}）`,
+          result.stdout ? result.stdout.slice(0, 1200) : '',
+          !result.ok && result.stderr ? `错误输出：${result.stderr.slice(0, 600)}` : '',
+          result.artifacts.length > 0 ? `生成产物：${result.artifacts.join('、')}` : '',
+        ].filter(Boolean).join('\n')
 
-      // 若执行期间收到追问/follow_up 队列消息，先消费再交由目标门禁评估
-      const queuedFollowUps = this.pendingPrompts.get(ticket.id)?.splice(0) ?? []
-      if (queuedFollowUps.length > 0) {
-        nextPrompt = queuedFollowUps.join('\n\n')
-        continue
-      }
-
-      const summaryText = [
-        `[${sel.runnerId}${sel.scriptId ? `:${sel.scriptId}` : ''}] ${result.ok ? '执行完成' : '执行失败'}（耗时 ${result.durationMs}ms，费用 $${result.costUsd.toFixed(4)}）`,
-        result.stdout ? result.stdout.slice(0, 1200) : '',
-        !result.ok && result.stderr ? `错误输出：${result.stderr.slice(0, 600)}` : '',
-        result.artifacts.length > 0 ? `生成产物：${result.artifacts.join('、')}` : '',
-      ].filter(Boolean).join('\n')
-
-      const report: WorkerReport = {
-        state: result.ok ? 'ready' : 'failed',
-        summary: summaryText,
-      }
-
-      const goals = this.deps.goals?.()
-      if (!goals) {
-        this.updateStatus(triggerId, ticket.id, result.ok ? 'completed' : 'failed')
-        this.reportSafely(ticket.id, report)
-        return
-      }
-
-      const decision = await goals.gate(ticket.id, report)
-      if (decision.action === 'pass') {
-        this.updateStatus(triggerId, ticket.id, 'completed')
-        this.reportSafely(ticket.id, report)
-        return
-      }
-      if (decision.action === 'replace') {
-        this.reportSafely(ticket.id, decision.report)
-        if (decision.report.state === 'progress' && decision.reply.trim()) {
-          nextPrompt = decision.reply.trim()
-          this.deps.activity?.note(ticket.id, `目标门禁未达标，自动带反馈续跑第 ${turn + 2} 轮`)
-          continue
+        const report: WorkerReport = {
+          state: result.ok ? 'ready' : 'failed',
+          summary: summaryText,
         }
-        this.updateStatus(triggerId, ticket.id, decision.report.state === 'ready' ? 'completed' : 'failed')
-        return
+
+        const goals = this.deps.goals?.()
+        if (!goals) {
+          this.updateStatus(triggerId, ticket.id, result.ok ? 'completed' : 'failed')
+          this.reportSafely(ticket.id, report)
+          return
+        }
+
+        const decision = await goals.gate(ticket.id, report)
+        if (decision.action === 'pass') {
+          this.updateStatus(triggerId, ticket.id, 'completed')
+          this.reportSafely(ticket.id, report)
+          return
+        }
+        if (decision.action === 'replace') {
+          this.reportSafely(ticket.id, decision.report)
+          if (decision.report.state === 'progress' && decision.reply.trim()) {
+            nextPrompt = decision.reply.trim()
+            this.deps.activity?.note(ticket.id, `目标门禁未达标，自动带反馈续跑第 ${turn + 2} 轮`)
+            continue
+          }
+          this.updateStatus(triggerId, ticket.id, decision.report.state === 'ready' ? 'completed' : 'failed')
+          return
+        }
+        // decision.action === 'reply'：按门禁反馈自动续跑下一轮
+        nextPrompt = decision.reply.trim() || '请按目标门禁反馈继续完善并验证。'
+        this.deps.activity?.note(ticket.id, `目标门禁要求补充修复，自动开启第 ${turn + 2} 轮`)
       }
-      // decision.action === 'reply'：按门禁反馈自动续跑下一轮
-      nextPrompt = decision.reply.trim() || '请按目标门禁反馈继续完善并验证。'
-      this.deps.activity?.note(ticket.id, `目标门禁要求补充修复，自动开启第 ${turn + 2} 轮`)
+
+      this.updateStatus(triggerId, ticket.id, 'failed')
+      this.reportSafely(ticket.id, {
+        state: 'blocked',
+        summary: `执行器 ${sel.runnerId} 已连续运行 ${MAX_TURNS} 轮仍未收敛，请人工确认后续指令。`,
+        question: '是否继续执行或调整约束条件？',
+      })
+    } finally {
+      if (livePreviewTimer) {
+        clearInterval(livePreviewTimer)
+        livePreviewTimer = undefined
+      }
+      if (previewPorts.length > 0) {
+        try { this.deps.releasePreviewPorts?.(ticket.id) } catch { /* ignore */ }
+      }
+      if (hostMcp) {
+        try { hostMcp.cleanup() } catch { /* ignore */ }
+      }
+      if (gatewayTokenHandle) {
+        try { gatewayTokenHandle.cleanup() } catch { /* ignore */ }
+      }
     }
-
-    this.updateStatus(triggerId, ticket.id, 'failed')
-    this.reportSafely(ticket.id, {
-      state: 'blocked',
-      summary: `执行器 ${sel.runnerId} 已连续运行 ${MAX_TURNS} 轮仍未收敛，请人工确认后续指令。`,
-      question: '是否继续执行或调整约束条件？',
-    })
   }
 
   private reportSafely(ticketId: string, report: WorkerReport): void {

@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { del, post, put } from './api'
 import { ago, usePoll } from './hooks'
+import { ToolProviderPolicyPanel } from './tools'
 import { toast, useAction, Empty, QrSvg, confirmAction, safeDecode, useMediaQuery } from './ui'
+import './styles/tools-sync.css'
 
 /* ---------- 基础表单件 ---------- */
 type Ref = { provider: string; model: string } | null
@@ -122,15 +124,55 @@ function PolicyForm({ f, set }: FormProps) {
   </>
 }
 
+const EXECUTOR_PERMISSION_OPTS: [string, string][] = [
+  ['bypassPermissions', '完全权限（最高权限：跳过全部审批与沙箱，允许完全执行所有操作）'],
+  ['auto', '智能全自动（自动放行常规代码修改、命令与测试）'],
+  ['acceptEdits', '自动编辑（推荐默认：自动读写文件，高风险动作受工具策略约束）'],
+  ['dontAsk', '非交互免确认（不阻塞询问，仅执行已授权工具）'],
+  ['manual', '谨慎受限（工作区受限沙箱模式）'],
+  ['plan', '仅规划只读（只分析与出方案，禁止直接修改文件或执行写命令）'],
+]
+
 function ExecutorForm({ f, set }: FormProps) {
-  return <Group title="执行环境" hint="每张任务在独立容器里运行。改同时运行数立即生效，不打断正在跑的任务。">
-    <div className="cols">
-      <Num label="同时运行的任务数" hint="1–8；4 核主机建议不超过 3" min={1} max={8} step={1} v={f.maxWorkers} set={v => set({ maxWorkers: v })} />
-      <Text label="每个任务的 CPU" hint="如 1、1.5" v={f.cpus} set={v => set({ cpus: v })} />
-      <Text label="每个任务的内存" hint="如 4g、512m" v={f.memory} set={v => set({ memory: v })} />
-    </div>
-    <Text label="容器镜像" mono v={f.image} set={v => set({ image: v })} />
-  </Group>
+  return <>
+    <Group title="执行环境" hint="管理并发容器与各宿主机 AI CLI 引擎的通用资源与执行策略；改并发、超时与默认权限立即生效，不打断正在跑的任务。">
+      <div className="cols">
+        <Num label="同时运行的任务数" hint="1–8；4 核主机建议不超过 3" min={1} max={8} step={1} v={f.maxWorkers} set={v => set({ maxWorkers: v })} />
+        <Text label="每个任务的 CPU" hint="如 1、1.5" v={f.cpus} set={v => set({ cpus: v })} />
+        <Text label="每个任务的内存" hint="如 4g、512m" v={f.memory} set={v => set({ memory: v })} />
+      </div>
+      <Text label="容器镜像" mono v={f.image} set={v => set({ image: v })} />
+    </Group>
+    <Group title="长耗时防强停与默认执行权限" hint="解决 300 秒默认墙钟超时误杀长任务问题：默认放开总时长上限，仅在真正无任何输出的静默期超限时触发看门狗。">
+      <Select
+        label="默认 AI 工具执行权限"
+        hint="当工作台或新任务未单独指定执行权限时生效；不同引擎会自动映射为各自最高兼容参数（最高为完全权限）"
+        v={f.defaultPermissionMode ?? 'acceptEdits'}
+        options={EXECUTOR_PERMISSION_OPTS}
+        set={v => set({ defaultPermissionMode: v })}
+      />
+      <div className="cols">
+        <Num
+          label="单回合墙钟总超时上限（秒，0=不限）"
+          hint="0–86400 秒，默认 0（不设墙钟强停，支持几十上百分钟长任务）"
+          min={0}
+          max={86400}
+          step={60}
+          v={f.runnerTimeoutSec ?? 0}
+          set={v => set({ runnerTimeoutSec: v })}
+        />
+        <Num
+          label="执行器无输出静默看门狗（分钟，0=关闭）"
+          hint="0–1440 分钟，默认 120 分钟（持续有日志/流式输出会自动续期，仅彻底僵死才中止）"
+          min={0}
+          max={1440}
+          step={10}
+          v={f.idleTimeoutMin ?? 120}
+          set={v => set({ idleTimeoutMin: v })}
+        />
+      </div>
+    </Group>
+  </>
 }
 
 const DEFAULT_PRICE = { input: 0, cacheRead: 0, output: 0 }
@@ -209,6 +251,9 @@ function ModelsForm({ f, set }: FormProps) {
   const healthItems = healthPoll.d?.items ?? []
   const circuitLabel = (c: string) => c === 'open' ? '已熔断' : c === 'half_open' ? '探活中' : '正常'
   return <>
+    <div style={{ marginBottom: 14 }}>
+      <ToolProviderPolicyPanel providers={providers} />
+    </div>
     <Group title="默认用哪个模型">
       <RefSelect label="默认执行模型" hint="任务没指定模型时用它" v={r.worker} options={opts} set={v => v && setR({ worker: v })} />
       <Check label="让它自己挑模型" hint="开启后会按任务难度在“允许自动挑选”的模型里选" v={r.autoSelect} set={v => setR({ autoSelect: v })} />
@@ -638,10 +683,10 @@ function GoalForm({ f, set }: FormProps) {
   return <>
     <Group title="目标" hint="发任务时可以设一个目标：执行者说做完了，宿主先跑验收命令、再让判定模型核对，没达成就让它接着干。下面是目标没写上限时用的默认值。">
       <div className="cols">
-        <Num label="最多几轮检查" hint="1–50" step={1} min={1} max={50} v={f.maxRounds} set={v => set({ maxRounds: v })} />
+        <Num label="最多几轮检查" hint="1–200" step={1} min={1} max={200} v={f.maxRounds} set={v => set({ maxRounds: v })} />
         <Num label="一个目标最多花多少（美元）" hint="0.01–100" step={0.5} min={0.01} max={100} v={f.maxUsd} set={v => set({ maxUsd: v })} />
         <Num label="最长多少小时" hint="0.1–72" step={0.5} min={0.1} max={72} v={f.maxHours} set={v => set({ maxHours: v })} />
-        <Num label="每条验收命令最多跑几秒" hint="10–1800" step={10} min={10} max={1800} v={f.commandTimeoutSec} set={v => set({ commandTimeoutSec: v })} />
+        <Num label="每条验收命令最多跑几秒" hint="10–14400（最高 4 小时，适配长时间构建/训练/全量测试）" step={30} min={10} max={14400} v={f.commandTimeoutSec} set={v => set({ commandTimeoutSec: v })} />
       </div>
       <RefSelect label="判定模型" hint="核对目标是否达成；想更严可以换成更强的模型" nullLabel="跟随任务自己的模型" v={f.judge ?? undefined} options={opts} set={v => set({ judge: v })} />
     </Group>
@@ -706,7 +751,7 @@ function DirectorForm({ f, set }: FormProps) {
       <Check label="启用故障/卡死主动发现并自愈" hint="发现任务失败、阻塞或长时间无进展时，先由SA助手诊断现场并自主修复重试；超出轮次上限或需你拍板时再发卡片通知" v={f.autoHeal ?? true} set={v => set({ autoHeal: v })} />
       <div className="cols">
         <Num label="单任务最多自动自愈轮次" hint="0–5 轮，默认 2（防死循环与失控扣费，超限后转人工卡片决策）" step={1} min={0} max={5} v={f.maxAutoHealRounds ?? 2} set={v => set({ maxAutoHealRounds: v })} />
-        <Num label="任务静默卡死判定（分钟）" hint="2–120 分钟，默认 8（运行中工单超过此时长无新步骤活动则唤醒SA助手排查）" step={1} min={2} max={120} v={f.stallMinutes ?? 8} set={v => set({ stallMinutes: v })} />
+        <Num label="任务静默卡死判定（分钟）" hint="0–720 分钟，默认 8（0 表示关闭静默卡死唤醒；运行中持续有流式/终端输出会自动续期）" step={1} min={0} max={720} v={f.stallMinutes ?? 8} set={v => set({ stallMinutes: v })} />
         <Num label="长耗时里程碑播报（分钟）" hint="0–120 分钟，默认 5（0 表示关闭；运行超此时长自动汇报阶段进度，每单最多 2 次）" step={1} min={0} max={120} v={f.milestoneMinutes ?? 5} set={v => set({ milestoneMinutes: v })} />
       </div>
     </Group>
@@ -780,6 +825,10 @@ function McpForm({ f, set, dirty }: FormProps) {
   return <>
     <Group title="外部 MCP 工具生态" hint="接入任意兼容 Model Context Protocol 的外部工具服务（Streamable HTTP / SSE / stdio），供SA助手动态发现并调用。">
       <Check label="启用外部 MCP" hint="开启后SA助手可通过 mcp_list_tools / mcp_call_tool 调用已启用的外部 MCP 服务" v={f.enabled} set={v => set({ enabled: v })} />
+      <p className="hint" style={{ marginTop: 6 }}>
+        如需将下列外部 MCP 服务按工具勾选同步到 <code className="mono">pi / claude-code / codex / opencode / agy</code> 原生配置，请前往{' '}
+        <a href="#/tools"><b>AI 工具 → 跨工具同步矩阵 →</b></a>
+      </p>
     </Group>
     <Group title="MCP 服务清单" hint="Header / 环境变量为只写字段：修改后保存立即加密落盘，留空保留已保存的值。">
       <ListEdit

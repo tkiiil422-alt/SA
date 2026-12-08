@@ -13,6 +13,7 @@ import { dirname } from 'node:path'
 import { z } from 'zod'
 import { defaultCouncilRoles } from '../council/roles.ts'
 import { defaultCollabRoles } from '../executor/collab.ts'
+import type { SyncToolId } from '../shared/api-types.ts'
 
 export const PriceSchema = z.object({
   input: z.number().min(0),
@@ -321,10 +322,10 @@ export const CollabSchema = z.object({
 
 /** Defaults for ticket goals (see `src/goal/service.ts`); a goal given without limits takes these. */
 export const GoalSchema = z.object({
-  maxRounds: z.number().int('必须是整数').min(1, '至少 1 轮').max(50, '最多 50 轮'),
+  maxRounds: z.number().int('必须是整数').min(1, '至少 1 轮').max(200, '最多 200 轮'),
   maxUsd: z.number().min(0.01, '至少 $0.01').max(100, '最多 $100'),
   maxHours: z.number().min(0.1, '至少 0.1 小时').max(72, '最多 72 小时'),
-  commandTimeoutSec: z.number().int('必须是整数').min(10, '至少 10 秒').max(1800, '最多 1800 秒'),
+  commandTimeoutSec: z.number().int('必须是整数').min(10, '至少 10 秒').max(14_400, '最多 14400 秒（4 小时）'),
   judge: RefSchema.nullable(),
 }).strict()
 
@@ -396,8 +397,8 @@ export const DirectorSchema = z.object({
   autoHeal: z.boolean().default(true),
   /** Max autonomous self-heal attempts per ticket/incident to prevent infinite loops. */
   maxAutoHealRounds: z.number().int('必须是整数').min(0, '不能小于 0').max(5, '最多 5 轮').default(2),
-  /** Minutes of inactivity before Watchdog treats a running ticket as potentially stalled. */
-  stallMinutes: z.number().int('必须是整数').min(2, '最少 2 分钟').max(120, '最多 120 分钟').default(8),
+  /** Minutes of inactivity before Watchdog treats a running ticket as potentially stalled (0 disables). */
+  stallMinutes: z.number().int('必须是整数').min(0, '不能小于 0（0 表示关闭）').max(720, '最多 720 分钟').default(8),
   /** Proactive milestone update interval for long-running tasks (minutes; 0 disables). */
   milestoneMinutes: z.number().int('必须是整数').min(0, '不能小于 0').max(120, '最多 120 分钟').default(5),
   /** Send interactive Feishu button cards for high-risk confirmations, DAG approvals, vault requests, and escalations. */
@@ -433,6 +434,13 @@ export const ProxySchema = z.object({
   applyToWebSearch: z.boolean().default(true),
 }).strict()
 
+/** 跨工具同步目标标识校验 Schema（兼容 `pi-cli` 别名并统一归一化为 `pi`）。 */
+export const SyncToolIdSchema = z.enum(['pi', 'pi-cli', 'claude-code', 'codex', 'opencode', 'agy'])
+  .transform((val): SyncToolId => (val === 'pi-cli' ? 'pi' : val))
+
+const SyncToolListSchema = z.array(SyncToolIdSchema).max(10).default([])
+  .transform((list): SyncToolId[] => [...new Set(list)])
+
 export const ExternalMcpServerSchema = z.object({
   id: z.string().trim().min(1).max(64).regex(/^[A-Za-z0-9_-]+$/, 'MCP 服务编号仅支持字母、数字、下划线和连字符'),
   name: z.string().trim().min(1, '请填写 MCP 服务名称').max(80),
@@ -445,6 +453,7 @@ export const ExternalMcpServerSchema = z.object({
   enabled: z.boolean().default(true),
   exposeToDirector: z.boolean().default(true),
   exposeToWorkers: z.boolean().default(false),
+  tools: SyncToolListSchema,
   timeoutMs: z.number().int().min(2_000).max(120_000).default(20_000),
 }).strict()
 
@@ -490,6 +499,12 @@ export const OptionsSchema = z.object({
     cpus: z.string().regex(/^\d+(\.\d+)?$/),
     memory: z.string().regex(/^\d+[mMgG]$/),
     image: z.string().trim().min(1).max(200),
+    /** 单回合总时长超时上限（秒）：0 表示不限总时长（适配几十至上百分钟长任务，最大 86400 秒）。 */
+    runnerTimeoutSec: z.number().int('必须是整数').min(0, '不能小于 0').max(86_400, '最多 86400 秒（24 小时）').default(0),
+    /** 执行器静默看门狗时长（分钟）：仅在连续无任何输出/事件时触发，有输出自动续期；0 表示关闭，默认 120 分钟。 */
+    idleTimeoutMin: z.number().int('必须是整数').min(0, '不能小于 0').max(1_440, '最多 1440 分钟（24 小时）').default(120),
+    /** 全部 AI 工具默认执行权限档位（最高 `bypassPermissions` 完全执行所有权限）。 */
+    defaultPermissionMode: z.enum(['plan', 'manual', 'acceptEdits', 'auto', 'bypassPermissions', 'dontAsk']).default('acceptEdits'),
   }).strict(),
   models: ModelsSchema,
   budget: z.object({
@@ -598,7 +613,7 @@ export type WebOptions = z.infer<typeof WebSchema>
 export type DirectorOptions = z.infer<typeof DirectorSchema>
 export type ProxyOptions = z.infer<typeof ProxySchema>
 export type PublicProxy = Omit<ProxyOptions, 'controllerSecret'> & { controllerSecretSet: boolean }
-export type ExternalMcpServer = z.infer<typeof ExternalMcpServerSchema>
+export type ExternalMcpServer = Omit<z.infer<typeof ExternalMcpServerSchema>, 'tools'> & { tools?: SyncToolId[] }
 export type McpOptions = z.infer<typeof McpSchema>
 export type PublicExternalMcpServer = Omit<ExternalMcpServer, 'headers' | 'env'> & {
   headerKeys: string[]
@@ -1169,6 +1184,9 @@ export class OptionsStore {
       const prior = typeof copy.id === 'string' ? priorById.get(copy.id) : undefined
       copy.headers = mergeRecord(copy.headers, prior?.headers)
       copy.env = mergeRecord(copy.env, prior?.env)
+      if (copy.tools === undefined && prior?.tools !== undefined) {
+        copy.tools = [...prior.tools]
+      }
       delete copy.headerKeys
       delete copy.envKeys
       return copy
@@ -1247,6 +1265,9 @@ export function defaultOptions(env: NodeJS.ProcessEnv): Options {
       cpus: '2',
       memory: '6g',
       image: 'localhost/superagent-pi:1.5.0',
+      runnerTimeoutSec: 0,
+      idleTimeoutMin: 120,
+      defaultPermissionMode: 'acceptEdits',
     },
     models: {
       providers: [{

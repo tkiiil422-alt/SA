@@ -135,12 +135,14 @@ describe('R1 + R3 工作台参数全链路与安全边界', () => {
     const piArgs = launchArgs(['--provider', 'old', '--thinking', 'low'], { provider: 'openai', model: 'gpt-5.4' }, true, 'high')
     expect(piArgs).toEqual(['--provider', 'sa-openai', '--model', 'gpt-5.4', '--thinking', 'high', '--continue'])
 
-    // 2. ClaudeCode：off 省略 --effort；minimal/low -> low；xhigh/max -> max
+    // 2. ClaudeCode：off 省略 --effort；minimal/low -> low；xhigh -> xhigh；max -> max（实测 claude 2.1.337 原生支持 xhigh）
     const claudeOff = buildClaudeCliArgs({ id: 'c_off', cwd: dir, model: 'sonnet', thinkingLevel: 'off' }, 'hi')
     expect(claudeOff).not.toContain('--effort')
     const claudeLow = buildClaudeCliArgs({ id: 'c_low', cwd: dir, thinkingLevel: 'minimal' }, 'hi')
     expect(claudeLow.slice(claudeLow.indexOf('--effort'), claudeLow.indexOf('--effort') + 2)).toEqual(['--effort', 'low'])
-    const claudeMax = buildClaudeCliArgs({ id: 'c_max', cwd: dir, thinkingLevel: 'xhigh' }, 'hi')
+    const claudeXhigh = buildClaudeCliArgs({ id: 'c_xhigh', cwd: dir, thinkingLevel: 'xhigh' }, 'hi')
+    expect(claudeXhigh.slice(claudeXhigh.indexOf('--effort'), claudeXhigh.indexOf('--effort') + 2)).toEqual(['--effort', 'xhigh'])
+    const claudeMax = buildClaudeCliArgs({ id: 'c_max', cwd: dir, thinkingLevel: 'max' }, 'hi')
     expect(claudeMax.slice(claudeMax.indexOf('--effort'), claudeMax.indexOf('--effort') + 2)).toEqual(['--effort', 'max'])
 
     // 3. Codex：-c model_reasoning_effort=... 必须追加在 ['exec', ...sub, '--json', ...] 之后（保持前序切片兼容）
@@ -188,7 +190,7 @@ describe('R1 + R3 工作台参数全链路与安全边界', () => {
     expect(calls[0]).toContain('-c')
     expect(calls[1]).not.toContain('-c')
     expect(codexRunner.capabilities().supportsThinking).toBe(true)
-    expect(new ClaudeCodeRunner().capabilities().thinkingLevels).toEqual(['off', 'low', 'medium', 'high', 'max'])
+    expect(new ClaudeCodeRunner().capabilities().thinkingLevels).toEqual(['off', 'low', 'medium', 'high', 'xhigh', 'max'])
     expect(new OpenCodeRunner().capabilities().supportsCustomDir).toBe(true)
   })
 

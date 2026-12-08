@@ -12,9 +12,9 @@
  */
 import { execFileSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { chmodSync, closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs'
+import { chmodSync, closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, dirname, join, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import { applyPendingRestoreIfAny, createBackup, listBackups } from './admin/backup.ts'
 import { ApiKeyStore } from './admin/api-keys.ts'
 import { WebhookService } from './admin/webhooks.ts'
@@ -32,7 +32,7 @@ import { Vault, VaultError } from './admin/vault.ts'
 import { GithubClient } from './admin/github.ts'
 import { buildProxyEnv, createProxyFetch, parseLocalProxyPort } from './net/proxy-fetch.ts'
 import { TicketLinks } from './admin/links.ts'
-import { PreviewStore, createPreviewProxy } from './admin/preview.ts'
+import { PreviewStore, createPreviewProxy, discoverWebPreview, type PreviewRegistration } from './admin/preview.ts'
 import { ProjectService, type ProjectMode } from './projects/service.ts'
 import { CouncilService } from './council/service.ts'
 import { readProjectProfile } from './council/profile.ts'
@@ -55,11 +55,14 @@ import { SqliteRepositories } from './store/sqlite.ts'
 import { Effects } from './effects/effects.ts'
 import { PiExecutor } from './executor/pi-executor.ts'
 import { copyLatestSessionForFork } from './executor/pi-sessions.ts'
-import { MultiRunnerExecutor, type TicketRunnerSelection } from './executor/runner-executor.ts'
+import { MultiRunnerExecutor, type TicketRunnerSelection, type ToolProviderRuntimeConfig } from './executor/runner-executor.ts'
+import { ALL_SYNC_TOOLS, ToolSyncService, normalizeSyncToolId } from './tools/sync-service.ts'
+import { DOMAIN_DEFAULT_TOOL, LocalProviderProxy } from './tools/local-proxy.ts'
+import { ProxyProbeService } from './tools/proxy-probe.ts'
 import { ActivityLog } from './executor/activity.ts'
 import { PiVersionService } from './executor/pi-versions.ts'
 import { AiToolVersionService } from './executor/ai-tool-versions.ts'
-import { DevEnvService } from './executor/dev-env.ts'
+import { DevEnvService, detectSharedBrowser } from './executor/dev-env.ts'
 import { CollabChoices, collabFile, collabSystemPrompt, splitAgentToken } from './executor/collab.ts'
 import { GoalService, resolveGoal, type GoalSpec, type JudgeInput, type JudgeResult } from './goal/service.ts'
 import { WebSearchService, formatHits } from './web/search.ts'
@@ -93,7 +96,7 @@ import { costOf } from './gateway/pricing.ts'
 import { buildPiModels, launchArgs, resolvePiThinkingLevel, InvalidModelError } from './executor/pi-models.ts'
 import { TicketLaunchPrefsStore } from './executor/launch-prefs.ts'
 import { validateCustomDir } from './shared/path-guard.ts'
-import type { ThinkingLevel } from './shared/api-types.ts'
+import type { RunnerPermissionMode, SyncToolId, ThinkingLevel } from './shared/api-types.ts'
 import { Outbox } from './outbox/outbox.ts'
 import { createControlServer, type AskResult, type ControlServer, type Overview, type TicketSummary, type TicketView } from './control/server.ts'
 import { loadSettings, saveSettings, type Config } from './config.ts'
@@ -102,6 +105,7 @@ interface TokenEntry {
   ticketId: string
   assignmentId: string
   role: string
+  toolId?: SyncToolId
 }
 
 /** Pi extension behind multi-model collaboration; copied into each ticket's Pi config directory at launch. */
@@ -705,6 +709,154 @@ export async function createRuntime(config: Config): Promise<Runtime> {
       options: () => optionsStore.get().preview,
       isRunning: ticketId => (executor?.isRunning(ticketId) ?? false) || (multiRunner?.isRunning(ticketId) ?? false),
     })
+
+    const isInsideSafeRoot = (root: string, target: string): boolean => {
+      const b = process.platform === 'win32' ? root.toLowerCase() : root
+      const p = process.platform === 'win32' ? target.toLowerCase() : target
+      return p === b || p.startsWith(b.endsWith(sep) ? b : `${b}${sep}`)
+    }
+
+    const resolveTicketAllowedRoots = (ticketId: string): {
+      ws: string
+      roots: string[]
+      defaultCwd: string
+    } => {
+      const ws = join(workspaceRoot, ticketId)
+      const roots: string[] = []
+      try { roots.push(realpathSync(ws)) } catch { roots.push(resolve(ws)) }
+
+      const ticketRow = repo.tickets.get(ticketId)
+      const eff = launchPrefs.getEffective(ticketId, ticketRow?.origin.triggerId)
+      let validCustomDir: string | undefined
+      if (eff.customDir) {
+        const checked = validateCustomDir(eff.customDir, { stateDir, workspaceRoot })
+        if (checked.ok) {
+          validCustomDir = checked.realPath
+          roots.push(checked.realPath)
+        }
+      }
+
+      const proj = projects.ticketProject(ticketId, ticketRow?.origin.triggerId)
+      let directTreeDir: string | undefined
+      if (proj?.mode === 'direct') {
+        const treeDir = join(projectsRoot, proj.id, 'tree')
+        try { directTreeDir = realpathSync(treeDir) } catch { /* ignore */ }
+        if (directTreeDir) roots.push(directTreeDir)
+      }
+
+      const metaCwd = multiRunner?.getRunnerMeta(ticketId)?.cwd
+      let defaultCwd = ws
+      if (metaCwd && existsSync(metaCwd)) {
+        defaultCwd = metaCwd
+      } else if (validCustomDir && existsSync(validCustomDir)) {
+        defaultCwd = validCustomDir
+      } else if (directTreeDir && existsSync(directTreeDir)) {
+        defaultCwd = directTreeDir
+      } else {
+        const wsProj = join(ws, 'project')
+        if (existsSync(wsProj)) defaultCwd = wsProj
+      }
+      return { ws, roots, defaultCwd }
+    }
+
+    const resolveSafePreviewStaticDir = (ticketId: string, candidateDir: string): string | undefined => {
+      const trimmed = candidateDir.trim()
+      if (!trimmed || trimmed.includes('\0')) return undefined
+      const { ws, roots, defaultCwd } = resolveTicketAllowedRoots(ticketId)
+      const proj = projects.ticketProject(ticketId)
+      const candidates: string[] = []
+
+      if (trimmed === '/workspace') {
+        candidates.push(ws)
+      } else if (trimmed.startsWith('/workspace/')) {
+        const sub = trimmed.slice('/workspace/'.length)
+        if ((sub === 'project' || sub.startsWith('project/')) && proj?.mode === 'direct') {
+          const inner = sub === 'project' ? '' : sub.slice('project/'.length)
+          candidates.push(join(projectsRoot, proj.id, 'tree', inner))
+        }
+        candidates.push(join(ws, sub))
+      } else if (isAbsolute(trimmed)) {
+        candidates.push(trimmed)
+      } else {
+        const cleanRel = trimmed.replace(/^\.\//, '')
+        if (cleanRel === 'output' || cleanRel.startsWith('output/')) {
+          candidates.push(join(ws, cleanRel))
+        }
+        candidates.push(resolve(defaultCwd, trimmed))
+        candidates.push(resolve(ws, trimmed))
+      }
+
+      for (const rawTarget of candidates) {
+        try {
+          if (!existsSync(rawTarget)) continue
+          const st = statSync(rawTarget)
+          if (!st.isDirectory()) continue
+          const real = realpathSync(rawTarget)
+          if (roots.some(root => isInsideSafeRoot(root, real))) {
+            return real
+          }
+        } catch { /* try next candidate */ }
+      }
+      return undefined
+    }
+
+    const notifyPreviewRegistered = (ticketId: string, regKey: string, portForEvent: number, title: string, url: string): void => {
+      try {
+        events.add({
+          kind: 'preview.registered',
+          level: 'info',
+          ticketId,
+          text: `发布预览「${title}」`,
+          data: { ticketId, port: portForEvent },
+        })
+      } catch { /* the registration exists; the log line is best effort */ }
+      const ticketRow = repo.tickets.get(ticketId)
+      if (!ticketRow) return
+      const origin = repo.triggers.get(ticketRow.origin.triggerId)
+      const channel = origin?.channel ?? ticketRow.channels[0]
+      if (channel) {
+        try {
+          outbox.send({
+            id: key('preview', ticketId, regKey),
+            channel,
+            text: `预览链接：${url}`,
+            kind: 'notice',
+            ticketId,
+          })
+        } catch { /* best effort */ }
+      }
+    }
+
+    const publishLivePreview = (ticketId: string, port: number, customTitle?: string) => {
+      const ticketRow = repo.tickets.get(ticketId)
+      if (!ticketRow) return { ok: false as const, message: '找不到这张任务票。' }
+      const title = customTitle ?? ticketRow.title
+      const result = previews.register(ticketId, port, title)
+      if (!result.ok) return result
+      notifyPreviewRegistered(ticketId, String(port), port, title, result.url)
+      return { ok: true as const, url: result.url, path: result.path }
+    }
+
+    const publishStaticPreview = (
+      ticketId: string,
+      opts: { staticDir: string; entryFile?: string; title?: string },
+    ) => {
+      const ticketRow = repo.tickets.get(ticketId)
+      if (!ticketRow) return { ok: false as const, message: '找不到这张任务票。' }
+      const safeDir = resolveSafePreviewStaticDir(ticketId, opts.staticDir)
+      if (!safeDir) {
+        return { ok: false as const, message: '静态预览目录不存在或超出允许的任务工作目录范围。' }
+      }
+      const title = opts.title ?? ticketRow.title
+      const result = previews.registerStatic(ticketId, {
+        staticDir: safeDir,
+        ...(opts.entryFile ? { entryFile: opts.entryFile } : {}),
+        title,
+      })
+      if (!result.ok) return result
+      notifyPreviewRegistered(ticketId, 'static', 0, title, result.url)
+      return { ok: true as const, url: result.url, path: result.path }
+    }
     // The Engine needs an Executor at construction; the real PiExecutor is built after the gateway and MCP ports exist.
     // Nothing calls these methods before `effects.start()`, which is the last startup step.
     // Non-Pi runner selections go to MultiRunnerExecutor; others go to Pi.
@@ -751,7 +903,7 @@ export async function createRuntime(config: Config): Promise<Runtime> {
       }
     }
 
-    const CLI_NATIVE_MODEL_RE = /^[A-Za-z0-9._:/-]{1,120}$/
+    const CLI_NATIVE_MODEL_RE = /^[A-Za-z0-9._:/() -]{1,120}$/
     /** 按目标执行器校验模型参数：`pi` 要求已启用网关模型；外置 CLI 允许网关模型 ref 或合法原生模型标识。 */
     const validateAndNormalizeModel = (
       runnerId: string,
@@ -767,30 +919,42 @@ export async function createRuntime(config: Config): Promise<Runtime> {
         }
         return { personRef: parsedRef, storedModel: formatRef(parsedRef) }
       }
-      if (runnerId === 'claude-code' || runnerId === 'codex' || runnerId === 'opencode') {
+      if (runnerId === 'claude-code' || runnerId === 'codex' || runnerId === 'opencode' || runnerId === 'agy') {
         const parsedRef = parseRef(raw)
         if (parsedRef && findModel(optionsStore.get().models, parsedRef, { enabledOnly: true })) {
           return { personRef: parsedRef, storedModel: formatRef(parsedRef) }
         }
-        if (CLI_NATIVE_MODEL_RE.test(raw)) {
+        if (CLI_NATIVE_MODEL_RE.test(raw) && !raw.includes('..') && !/[\r\n]/.test(raw)) {
           return { storedModel: raw }
         }
-        throw new InvalidModelError('外部 CLI 模型标识不合法（仅允许字母、数字及 . _ : / -，长度不超过 120）。')
+        throw new InvalidModelError('外部 CLI 模型标识不合法（仅允许字母、数字、空格及 . _ : / ( ) -，长度不超过 120）。')
       }
       return {}
     }
 
-    /** 将网关 model ref 映射为外部 CLI 可直接识别的参数（claude-code / codex 剥离已配置服务商前缀）。 */
+    /** 将网关 model ref 映射为外部 CLI 可直接识别的参数（claude-code / codex / agy 剥离已配置服务商前缀，并应用三方策略 modelOverride）。 */
     const resolveRunnerModelForCli = (runnerId: string, modelText: string | undefined): string | undefined => {
       const raw = modelText?.trim()
-      if (!raw) return undefined
-      if (runnerId === 'claude-code' || runnerId === 'codex') {
+      const syncId = normalizeSyncToolId(runnerId)
+      const binding = syncId ? toolSync.resolveToolProviderBinding(syncId) : undefined
+      if (!raw) {
+        if (binding?.mode === 'third_party' && binding.model) {
+          return binding.modelOverride?.[binding.model] ?? binding.modelOverride?.['*'] ?? binding.model
+        }
+        return undefined
+      }
+      let candidate = raw
+      if (runnerId === 'claude-code' || runnerId === 'codex' || runnerId === 'agy') {
         const parsed = parseRef(raw)
         if (parsed && findModel(optionsStore.get().models, parsed, { enabledOnly: true })) {
-          return parsed.model
+          candidate = parsed.model
         }
       }
-      return raw
+      if (binding?.mode === 'third_party' && binding.modelOverride) {
+        const mapped = binding.modelOverride[candidate] ?? binding.modelOverride['*']
+        if (mapped && mapped.trim()) return mapped.trim()
+      }
+      return candidate
     }
 
     /** The model a ticket runs on: the person's or auto choice while it is still valid, else the default worker model. */
@@ -1053,6 +1217,12 @@ export async function createRuntime(config: Config): Promise<Runtime> {
         }
       },
     })
+    // 跨工具统一 MCP/SKILL 同步与模型服务商双模式策略引擎
+    const toolSync = new ToolSyncService({
+      stateDir,
+      optionsStore,
+      skillsStore: skills,
+    })
     const policy = () => settingsPolicy(settings, composite)
     // Track budget-blocked notifications per ticket; reset on ticket end, budget settings change, or new day.
     const budgetNotified = new Set<string>()
@@ -1148,7 +1318,7 @@ export async function createRuntime(config: Config): Promise<Runtime> {
       }
     }
     engine = new Engine({ repo, scope: composite, policy, assessor, executor: executorPort, outbox, emit })
-    // 监听工人报告中的阻塞、失败与人工提问，统一回流给SA助手形成闭环汇报
+    // 监听工人报告中的阻塞、失败与人工提问，统一回流给SA助手形成闭环汇报；并在 Pi 任务完成时兜底检查静态网页产出
     const origEngineReport = engine.report.bind(engine)
     engine.report = (ticketId, report) => {
       const updated = origEngineReport(ticketId, report)
@@ -1162,6 +1332,25 @@ export async function createRuntime(config: Config): Promise<Runtime> {
           state: report.state === 'failed' ? 'failed' : report.state === 'blocked' ? 'blocked' : 'waiting',
           summary: report.summary,
           ...(typeof report.question === 'string' && report.question.trim() ? { question: report.question.trim() } : {}),
+        }).catch(() => undefined)
+      }
+      if (report.state === 'ready' && optionsStore.get().preview.enabled && previews.list(ticketId).length === 0) {
+        const ws = join(workspaceRoot, ticketId)
+        const latestAssign = latestAssignment(updated)
+        const sinceMs = latestAssign?.startedAt ? Date.parse(latestAssign.startedAt) : undefined
+        const { defaultCwd } = resolveTicketAllowedRoots(ticketId)
+        void discoverWebPreview({
+          workspaceDir: ws,
+          cwd: defaultCwd,
+          ...(sinceMs && Number.isFinite(sinceMs) ? { sinceMs } : {}),
+        }).then(found => {
+          if (found?.kind === 'static' && previews.list(ticketId).length === 0) {
+            publishStaticPreview(ticketId, {
+              staticDir: found.staticDir,
+              entryFile: found.entryFile,
+              title: found.title,
+            })
+          }
         }).catch(() => undefined)
       }
       return updated
@@ -1279,6 +1468,51 @@ export async function createRuntime(config: Config): Promise<Runtime> {
       price: (providerId, model) => priceOf(providerId, model),
       // Some relays fail any request carrying Pi's "coding agent harness" line (see src/gateway/rewrite.ts).
       rewriteBody: (_providerId, _model, body) => rewriteHarnessPhrase(body),
+      resolveModelOverride: (providerId, requestedModel, auth) => {
+        const provider = optionsStore.get().models.providers.find(p => p.id === providerId && p.enabled)
+        const inAllowlist = provider?.models.some(m => m.id === requestedModel) ?? false
+        const pickOverride = (override: Record<string, string> | undefined): string | undefined => {
+          if (!override) return undefined
+          const exact = override[requestedModel]?.trim()
+          if (exact) return exact
+          if (!inAllowlist) {
+            const wildcard = override['*']?.trim()
+            if (wildcard) return wildcard
+          }
+          return undefined
+        }
+
+        const authToolId = auth.toolId ? normalizeSyncToolId(auth.toolId) : undefined
+        if (authToolId) {
+          const binding = toolSync.resolveToolProviderBinding(authToolId)
+          if (binding?.mode === 'third_party' && binding.provider?.id === providerId) {
+            return pickOverride(binding.modelOverride)
+          }
+          return undefined
+        }
+
+        const ticketToolRaw = multiRunner?.getRunnerMeta(auth.ticketId)?.runnerId
+          ?? launchPrefs.getByTicketId(auth.ticketId, repo.tickets.get(auth.ticketId)?.origin.triggerId)?.runnerId
+        const ticketToolId = ticketToolRaw ? normalizeSyncToolId(ticketToolRaw) : undefined
+        if (ticketToolId) {
+          const binding = toolSync.resolveToolProviderBinding(ticketToolId)
+          if (binding?.mode === 'third_party' && binding.provider?.id === providerId) {
+            return pickOverride(binding.modelOverride)
+          }
+        }
+
+        const { policy } = toolSync.getProviderPolicy()
+        for (const tid of ALL_SYNC_TOOLS) {
+          const b = policy.tools[tid]
+          const effectiveMode = b?.mode ?? policy.defaultMode
+          const effectivePid = b?.providerId ?? policy.defaultProviderId
+          if (effectiveMode === 'third_party' && effectivePid === providerId) {
+            const hit = pickOverride(b?.modelOverride)
+            if (hit) return hit
+          }
+        }
+        return undefined
+      },
       authorize: token => {
         // A sub-agent's token is the ticket token plus `.<role>` (tokens are base64url, so never contain a dot): same
         // ticket, same budget, booked under that role. The worker MCP endpoint never accepts the suffixed form.
@@ -1286,7 +1520,12 @@ export async function createRuntime(config: Config): Promise<Runtime> {
         const entry = split ? tokens.get(split.token) : undefined
         if (!split || !entry) return { denied: 'unknown' }
         if (!checkBudget(entry.ticketId)) return { denied: 'budget' }
-        return { ticketId: entry.ticketId, role: entry.role, ...(split.agent ? { agent: split.agent } : {}) }
+        return {
+          ticketId: entry.ticketId,
+          role: entry.role,
+          ...(split.agent ? { agent: split.agent } : {}),
+          ...(entry.toolId ? { toolId: entry.toolId } : {}),
+        }
       },
       record: entry => {
         const usage = entry.usage
@@ -1318,6 +1557,93 @@ export async function createRuntime(config: Config): Promise<Runtime> {
     const gatewayUrl = `http://127.0.0.1:${gatewayPort}`
     gatewayUrlRef = gatewayUrl
 
+    // 按需本地受控 TLS MITM 代理（仅在存在 third_party + local_mitm_proxy 策略需求时启动监听，否则保持零端口占用）
+    const localProxy = new LocalProviderProxy({
+      stateDir,
+      resolveTarget: ({ host, toolHint }) => {
+        const candidateTool = toolHint ?? DOMAIN_DEFAULT_TOOL[host.toLowerCase()]
+        if (!candidateTool) return undefined
+        const binding = toolSync.resolveToolProviderBinding(candidateTool)
+        if (!binding || binding.mode !== 'third_party' || !binding.provider) return undefined
+        return {
+          toolId: binding.toolId,
+          provider: binding.provider,
+          ...(binding.model ? { defaultModel: binding.model } : {}),
+          ...(binding.modelOverride ? { modelOverride: binding.modelOverride } : {}),
+        }
+      },
+      getUpstreamProxy: () => {
+        const p = optionsStore.get().proxy
+        return p.enabled ? p : undefined
+      },
+      onError: err => {
+        if (!process.env.VITEST) {
+          console.warn(`superagentd: local provider proxy error: ${err instanceof Error ? err.message : String(err)}`)
+        }
+      },
+    })
+    let proxySyncChain: Promise<void> = Promise.resolve()
+    const hasLocalMitmNeed = (): boolean => {
+      for (const tid of ALL_SYNC_TOOLS) {
+        const binding = toolSync.resolveToolProviderBinding(tid)
+        if (
+          binding?.mode === 'third_party'
+          && binding.provider
+          && binding.capability?.preferredStrategy === 'local_mitm_proxy'
+        ) {
+          return true
+        }
+      }
+      return false
+    }
+    const syncLocalProxyState = (): Promise<void> => {
+      proxySyncChain = proxySyncChain.then(async () => {
+        const need = hasLocalMitmNeed()
+        if (need && localProxy.port === 0) {
+          await localProxy.listen(0)
+        } else if (!need && localProxy.port > 0) {
+          await localProxy.close()
+        }
+      }).catch(err => {
+        if (!process.env.VITEST) {
+          console.warn(`superagentd: sync local proxy state failed: ${err instanceof Error ? err.message : String(err)}`)
+        }
+      })
+      return proxySyncChain
+    }
+    cleanup.push(async () => {
+      await proxySyncChain.catch(() => undefined)
+      if (localProxy.port > 0) await localProxy.close()
+    })
+    await syncLocalProxyState()
+    const offProxyPolicyEvents = events.onAdd(ev => {
+      if (ev.kind === 'tools.provider_policy_updated' || ev.kind === 'tools.proxy_probed') {
+        void syncLocalProxyState()
+      }
+    })
+    cleanup.push(() => offProxyPolicyEvents())
+    const offProxyModelOptions = optionsStore.onChange(section => {
+      if (section === 'models') void syncLocalProxyState()
+    })
+    cleanup.push(offProxyModelOptions)
+
+    const proxyProbe = new ProxyProbeService({
+      stateDir,
+      optionsStore,
+      toolSync,
+      gatewayUrl: () => gatewayUrl,
+      prepareProbeToken: () => {
+        const probeToken = randomBytes(32).toString('base64url')
+        tokens.set(probeToken, { ticketId: '__proxy_probe__', assignmentId: '__probe__', role: 'host-runner' })
+        return {
+          token: probeToken,
+          cleanup: () => {
+            tokens.delete(probeToken)
+          },
+        }
+      },
+    })
+
     // Ticket goals: a goal must be reached before the ticket ends (see src/goal/service.ts). Acceptance commands run in the
     // worker's own container when workers run in containers, else in the ticket's workspace on this machine.
     const goalsInContainers = basename(config.launcher.command) === 'pi-container.sh'
@@ -1339,7 +1665,7 @@ export async function createRuntime(config: Config): Promise<Runtime> {
       }
       const result = await callModel(target, {
         model: model.id, system: JUDGE_SYSTEM, user: judgeUser(input), maxTokens: Math.min(12_000, model.maxTokens),
-      }, { timeoutMs: 180_000, stream: true, sessionId: `${input.ticketId}-goal` })
+      }, { timeoutMs: 600_000, stream: true, sessionId: `${input.ticketId}-goal` })
       try {
         const price = priceOf(provider.id, model.id)
         ledger.record({
@@ -1492,30 +1818,17 @@ export async function createRuntime(config: Config): Promise<Runtime> {
         }
       },
       preview: (ticketId, input) => {
-        const ticket = repo.tickets.get(ticketId)
-        if (!ticket) return { ok: false, message: '找不到这张任务票。' }
-        const title = input.title ?? ticket.title
-        const result = previews.register(ticketId, input.port, title)
-        if (!result.ok) return result
-        try {
-          events.add({
-            kind: 'preview.registered', level: 'info', ticketId, text: `发布预览「${title}」`,
-            data: { ticketId, port: input.port },
+        if (input.dir !== undefined) {
+          return publishStaticPreview(ticketId, {
+            staticDir: input.dir,
+            ...(input.entry ? { entryFile: input.entry } : {}),
+            ...(input.title ? { title: input.title } : {}),
           })
-        } catch { /* the registration exists; the log line is best effort */ }
-        // Tell the ticket's conversation where the preview is. The id is stable per ticket and port, so a repeated
-        // registration does not send the same link twice.
-        const origin = repo.triggers.get(ticket.origin.triggerId)
-        const channel = origin?.channel ?? ticket.channels[0]
-        if (channel) {
-          try {
-            outbox.send({
-              id: key('preview', ticketId, String(input.port)), channel,
-              text: `预览链接：${result.url}`, kind: 'notice', ticketId,
-            })
-          } catch { /* the link is in the tool result; a channel failure must not undo the registration */ }
         }
-        return { ok: true, url: result.url, path: result.path }
+        if (input.port !== undefined) {
+          return publishLivePreview(ticketId, input.port, input.title)
+        }
+        return { ok: false, message: '请至少提供 port 或 dir 之一。' }
       },
       githubPr: (ticketId, input) => createTicketPr(ticketId, input),
       emailSend: async (ticketId, input) => {
@@ -1587,10 +1900,33 @@ export async function createRuntime(config: Config): Promise<Runtime> {
           $schema: 'https://pi.dev/schemas/models.schema.json',
           providers: buildPiModels(optionsStore.get().models.providers, gatewayUrl),
         }
+        const goalCmdTimeoutSec = optionsStore.get().goal.commandTimeoutSec ?? 180
+        const mcpTimeoutSec = Math.max(3600, goalCmdTimeoutSec * 2)
+        const extraPiMcps: Record<string, unknown> = {}
+        const mcpOpts = optionsStore.get().mcp
+        if (mcpOpts.enabled) {
+          for (const srv of mcpOpts.servers) {
+            if (!srv.enabled || srv.id === 'superagent' || !(srv.tools ?? []).includes('pi')) continue
+            if (srv.transport === 'stdio') {
+              extraPiMcps[srv.id] = {
+                command: srv.command,
+                args: [...srv.args],
+                ...(Object.keys(srv.env ?? {}).length > 0 ? { env: { ...srv.env } } : {}),
+              }
+            } else {
+              extraPiMcps[srv.id] = {
+                type: srv.transport,
+                url: srv.url,
+                ...(Object.keys(srv.headers ?? {}).length > 0 ? { headers: { ...srv.headers } } : {}),
+              }
+            }
+          }
+        }
         const mcpConfig = {
           mcpServers: {
-            // A goal check runs inside `sa_report` and can take many minutes; Pi's default MCP timeout is 60 s.
-            superagent: { url: mcpUrl, headers: { Authorization: 'Bearer ${SA_TICKET_TOKEN}' }, exposure: 'direct', timeout: 3600 },
+            ...extraPiMcps,
+            // `sa_report` 内部可能执行长耗时目标验收命令，默认保留 3600 秒并随 goal.commandTimeoutSec 动态放大
+            superagent: { url: mcpUrl, headers: { Authorization: 'Bearer ${SA_TICKET_TOKEN}' }, exposure: 'direct', timeout: mcpTimeoutSec },
           },
         }
         writeFileSync(join(directory, 'models.json'), `${JSON.stringify(models, null, 2)}\n`)
@@ -1728,6 +2064,7 @@ export async function createRuntime(config: Config): Promise<Runtime> {
         const ticketLaunchPrefs = launchPrefs.getByTicketId(ticket.id, ticket.origin.triggerId)
         const pickedModelEntry = findModel(optionsStore.get().models, picked.ref, { enabledOnly: true })?.model
         const piThinking = resolvePiThinkingLevel(ticketLaunchPrefs?.thinkingLevel, pickedModelEntry?.thinkingLevelMap)
+        const piPermissionMode = ticketLaunchPrefs?.permissionMode ?? optionsStore.get().executor.defaultPermissionMode
         let customWorkdir: string | undefined
         let customDirPromptArgs: string[] = []
         if (ticketLaunchPrefs?.customDir && !preparedProject.directTree) {
@@ -1746,7 +2083,7 @@ export async function createRuntime(config: Config): Promise<Runtime> {
           command: config.launcher.command,
           ...(!goalsInContainers && customWorkdir ? { cwd: customWorkdir } : {}),
           args: [
-            ...launchArgs(config.launcher.args, picked.ref, context.resume, piThinking),
+            ...launchArgs(config.launcher.args, picked.ref, context.resume, piThinking, piPermissionMode),
             ...forkArgs,
             ...goalArgs(ticket.id),
             ...collabPromptArgs,
@@ -1762,6 +2099,7 @@ export async function createRuntime(config: Config): Promise<Runtime> {
             SA_TICKET_TOKEN: token,
             SA_MCP_URL: mcpUrl,
             SA_GATEWAY_URL: gatewayUrl,
+            SA_COLLAB_IDLE_TIMEOUT_MS: String(Math.max(0, optionsStore.get().executor.idleTimeoutMin ?? 120) * 60_000),
             PI_CODING_AGENT_DIR: directory,
             ...(previewOptions.enabled ? { SA_PREVIEW_PORTS: previewPorts.join(',') } : {}),
             ...(proxyPort !== undefined ? { SA_PROXY_PORT: String(proxyPort), SA_PROXY_URL: containerProxyUrl, SA_NO_PROXY: proxyCfg.noProxy } : {}),
@@ -1772,6 +2110,7 @@ export async function createRuntime(config: Config): Promise<Runtime> {
         }
       },
       maxSlots: optionsStore.get().executor.maxWorkers,
+      turnTimeoutMs: (optionsStore.get().executor.idleTimeoutMin ?? 120) * 60_000,
       graceMs: 500,
       atomic: work => repo.atomic(work),
       afterCommit: fn => repo.afterCommit(fn),
@@ -1810,6 +2149,92 @@ export async function createRuntime(config: Config): Promise<Runtime> {
         return p.enabled && p.applyToHostExec ? buildProxyEnv(p) : {}
       },
       resolveRunnerModel: resolveRunnerModelForCli,
+      getExecutionTimeouts: () => {
+        const ex = optionsStore.get().executor
+        return {
+          timeoutMs: Math.max(0, ex.runnerTimeoutSec ?? 0) * 1000,
+          idleTimeoutMs: Math.max(0, ex.idleTimeoutMin ?? 120) * 60_000,
+        }
+      },
+      getDefaultPermissionMode: () => optionsStore.get().executor.defaultPermissionMode,
+      isPreviewEnabled: () => optionsStore.get().preview.enabled,
+      allocatePreviewPorts: ticketId => previews.allocate(ticketId),
+      releasePreviewPorts: ticketId => previews.release(ticketId),
+      registerLivePreview: (ticketId, port, title) => publishLivePreview(ticketId, port, title),
+      registerStaticPreview: (ticketId, opts) => publishStaticPreview(ticketId, opts),
+      prepareHostMcpConfig: (ticketId, assignmentId) => {
+        const runnerMcpDir = join(stateDir, 'runner-mcp')
+        mkdirSync(runnerMcpDir, { recursive: true, mode: 0o700 })
+        const hostToken = randomBytes(32).toString('base64url')
+        tokens.set(hostToken, { ticketId, assignmentId, role: 'host-runner' })
+        const configPath = join(runnerMcpDir, `${ticketId}.json`)
+        const cfg = {
+          mcpServers: {
+            superagent: {
+              type: 'http',
+              url: mcpUrl,
+              headers: {
+                Authorization: `Bearer ${hostToken}`,
+              },
+            },
+          },
+        }
+        writeFileSync(configPath, `${JSON.stringify(cfg, null, 2)}\n`, { mode: 0o600 })
+        return {
+          configPath,
+          cleanup: () => {
+            tokens.delete(hostToken)
+            try { rmSync(configPath, { force: true }) } catch { /* ignore */ }
+          },
+        }
+      },
+      prepareGatewayToken: (ticketId, assignmentId) => {
+        const rawRunner = multiRunner?.getRunnerMeta(ticketId)?.runnerId
+          ?? launchPrefs.getByTicketId(ticketId, repo.tickets.get(ticketId)?.origin.triggerId)?.runnerId
+        const toolId = rawRunner ? normalizeSyncToolId(rawRunner) : undefined
+        const gwToken = randomBytes(32).toString('base64url')
+        tokens.set(gwToken, {
+          ticketId,
+          assignmentId,
+          role: 'host-runner',
+          ...(toolId ? { toolId } : {}),
+        })
+        return {
+          token: gwToken,
+          cleanup: () => {
+            tokens.delete(gwToken)
+          },
+        }
+      },
+      resolveToolProviderRuntime: (toolId: SyncToolId): ToolProviderRuntimeConfig | undefined => {
+        const binding = toolSync.resolveToolProviderBinding(toolId)
+        if (!binding) return undefined
+        if (binding.mode === 'official' || !binding.provider) {
+          return { mode: 'official' }
+        }
+        const preferred = binding.capability?.preferredStrategy ?? 'env_baseurl_gateway'
+        const canUseMitm = preferred === 'local_mitm_proxy' && localProxy.port > 0
+        if (preferred === 'local_mitm_proxy' && localProxy.port === 0) {
+          void syncLocalProxyState()
+        }
+        const mappedModel = binding.model
+          ? (binding.modelOverride?.[binding.model] ?? binding.modelOverride?.['*'] ?? binding.model)
+          : undefined
+        return {
+          mode: 'third_party',
+          providerId: binding.provider.id,
+          ...(mappedModel ? { model: mappedModel } : {}),
+          preferredStrategy: canUseMitm
+            ? 'local_mitm_proxy'
+            : (preferred === 'native_config_override' ? 'native_config_override' : 'env_baseurl_gateway'),
+          ...(canUseMitm ? { proxyEnv: localProxy.buildChildEnv(toolId) } : {}),
+          gatewayBaseUrl: gatewayUrl,
+        }
+      },
+      getProjectMeta: ticketId => {
+        const proj = projects.ticketProject(ticketId)
+        return proj ? { withProject: true, mode: proj.mode ?? 'copy', name: proj.name } : undefined
+      },
       getCustomDir: ticketId => {
         const ticketRow = repo.tickets.get(ticketId)
         return launchPrefs.getByTicketId(ticketId, ticketRow?.origin.triggerId)?.customDir
@@ -1833,6 +2258,7 @@ export async function createRuntime(config: Config): Promise<Runtime> {
             runnerId: 'pi',
             model: nextPiModel,
             ...(opts?.thinkingLevel ? { thinkingLevel: opts.thinkingLevel } : {}),
+            ...(opts?.permissionMode ? { permissionMode: opts.permissionMode } : {}),
             ...(opts?.customDir ? { customDir: opts.customDir } : {}),
           }, triggerId)
           return
@@ -1845,6 +2271,11 @@ export async function createRuntime(config: Config): Promise<Runtime> {
           runnerId: toRunnerId,
           model: opts?.model?.trim() || null,
           ...(opts?.thinkingLevel ? { thinkingLevel: opts.thinkingLevel } : {}),
+          ...(toRunnerId === 'script'
+            ? { permissionMode: null }
+            : opts?.permissionMode
+              ? { permissionMode: opts.permissionMode }
+              : {}),
           ...(opts?.customDir ? { customDir: opts.customDir } : {}),
         }, triggerId)
       },
@@ -1877,6 +2308,22 @@ export async function createRuntime(config: Config): Promise<Runtime> {
       extensions: [COLLAB_EXTENSION, WEB_EXTENSION],
       note: (level, text, data) => { try { events.add({ kind: 'system.devenv', level, text, ...(data ? { data } : {}) }) } catch { /* best effort */ } },
     })
+    // 若容器镜像已启用浏览器测试特性但宿主机共享缓存尚空，启动后在后台自动免下载同步 Chromium 与 Playwright CLI
+    {
+      const bootCacheDir = process.env.SA_CACHE_ROOT ?? join(homedir(), 'superagent-cache')
+      const bootToolsDir = process.env.SA_TOOLS_ROOT ?? join(homedir(), 'superagent-tools')
+      const bootBrowser = detectSharedBrowser(bootCacheDir, bootToolsDir)
+      if (!bootBrowser.available || !bootBrowser.playwrightCliPath) {
+        void devEnv.status()
+          .then(st => {
+            if (st.shared?.browser?.containerHasBrowser) {
+              return devEnv.syncHostBrowser()
+            }
+            return undefined
+          })
+          .catch(() => undefined)
+      }
+    }
     // Pi version page: detect the version in the worker image, build a new one inheriting the active dev base, switch new tickets over.
     const piVersions = new PiVersionService({
       getImage: () => optionsStore.get().executor.image,
@@ -1898,7 +2345,10 @@ export async function createRuntime(config: Config): Promise<Runtime> {
     })
     // The worker limit follows the console at once; budget changes clear blocked notifications immediately.
     const offOptions = optionsStore.onChange((section, next) => {
-      if (section === 'executor') executor.setMaxSlots(next.executor.maxWorkers)
+      if (section === 'executor') {
+        executor.setMaxSlots(next.executor.maxWorkers)
+        executor.setTurnTimeoutMs((next.executor.idleTimeoutMin ?? 120) * 60_000)
+      }
       if (section === 'budget') budgetNotified.clear()
     })
     cleanup.push(offOptions)
@@ -1994,7 +2444,7 @@ export async function createRuntime(config: Config): Promise<Runtime> {
     cleanup.push(() => qq.stop())
 
     const sleep = (ms: number): Promise<void> => new Promise(resolveSleep => setTimeout(resolveSleep, ms))
-    const ask = async (text: string, opts: { model?: string; secrets?: string[]; projectId?: string; projectMode?: ProjectMode; collab?: boolean; goal?: GoalSpec; runner?: TicketRunnerSelection; forkFrom?: string; thinkingLevel?: ThinkingLevel; customDir?: string } = {}): Promise<AskResult> => {
+    const ask = async (text: string, opts: { model?: string; secrets?: string[]; projectId?: string; projectMode?: ProjectMode; collab?: boolean; goal?: GoalSpec; runner?: TicketRunnerSelection; forkFrom?: string; thinkingLevel?: ThinkingLevel; permissionMode?: RunnerPermissionMode; customDir?: string } = {}): Promise<AskResult> => {
       // 单机多执行器路由：优先采用工单显式选择的 runnerId；未指定时如命中带 preferredRunnerId 的启用技能则自动分流。
       let resolvedRunner = opts.runner
       let matchedSkillForRunner: ReturnType<typeof skills.match>[number] | undefined
@@ -2007,6 +2457,9 @@ export async function createRuntime(config: Config): Promise<Runtime> {
       }
       const effectiveRunnerId = resolvedRunner?.runnerId?.trim() || 'pi'
       const effectiveThinkingLevel = opts.thinkingLevel ?? resolvedRunner?.thinkingLevel
+      const effectivePermissionMode = effectiveRunnerId === 'script'
+        ? undefined
+        : (opts.permissionMode ?? resolvedRunner?.permissionMode)
       const rawCustomDir = opts.customDir ?? resolvedRunner?.customDir
       if (rawCustomDir !== undefined && opts.projectId !== undefined) {
         throw new AdminError('invalid', '自定义宿主机目录与项目库模式不能同时使用。', 400, {
@@ -2035,6 +2488,7 @@ export async function createRuntime(config: Config): Promise<Runtime> {
         runnerId: effectiveRunnerId,
         model: validatedModel.storedModel ?? null,
         thinkingLevel: effectiveThinkingLevel ?? null,
+        permissionMode: effectivePermissionMode ?? null,
         customDir: validatedCustomDir ?? null,
       })
       // Secrets chosen at creation must be in place before the first launch, which can run before `ask` returns.
@@ -2053,6 +2507,7 @@ export async function createRuntime(config: Config): Promise<Runtime> {
           runnerId: effectiveRunnerId,
           ...(validatedModel.storedModel ? { model: validatedModel.storedModel } : {}),
           ...(effectiveThinkingLevel ? { thinkingLevel: effectiveThinkingLevel } : {}),
+          ...(effectivePermissionMode ? { permissionMode: effectivePermissionMode } : {}),
           ...(validatedCustomDir ? { customDir: validatedCustomDir } : {}),
         })
       }
@@ -2314,10 +2769,12 @@ export async function createRuntime(config: Config): Promise<Runtime> {
             ...(runner.scriptParams ? { scriptParams: runner.scriptParams } : {}),
             ...(runner.model ? { model: runner.model } : {}),
             ...(runner.thinkingLevel ? { thinkingLevel: runner.thinkingLevel } : {}),
+            ...(runner.permissionMode ? { permissionMode: runner.permissionMode } : {}),
             ...(runner.customDir ? { customDir: runner.customDir } : {}),
           },
         }),
         ...(runner?.thinkingLevel ? { thinkingLevel: runner.thinkingLevel } : {}),
+        ...(runner?.permissionMode ? { permissionMode: runner.permissionMode } : {}),
         ...(runner?.customDir ? { customDir: runner.customDir } : {}),
         ...(forkFrom === undefined ? {} : { forkFrom }),
       }),
@@ -2347,6 +2804,7 @@ export async function createRuntime(config: Config): Promise<Runtime> {
         const meta = multiRunner?.getRunnerMeta(ticket.id)
         const runnerId = meta?.runnerId ?? eff.runnerId
         const thinkingLevel = meta?.thinkingLevel ?? eff.thinkingLevel
+        const permissionMode = meta?.permissionMode ?? eff.permissionMode
         const customDir = meta?.customDir ?? eff.customDir
         const cwd = meta?.cwd ?? customDir
         const model = meta?.model ?? eff.model
@@ -2354,6 +2812,7 @@ export async function createRuntime(config: Config): Promise<Runtime> {
           runnerId,
           ...(model ? { model } : {}),
           ...(thinkingLevel ? { thinkingLevel } : {}),
+          ...(permissionMode ? { permissionMode } : {}),
           ...(customDir ? { customDir } : {}),
           ...(cwd ? { cwd } : {}),
           ...(meta?.externalSessionId ? { externalSessionId: meta.externalSessionId } : {}),
@@ -2384,11 +2843,67 @@ export async function createRuntime(config: Config): Promise<Runtime> {
           multiRunner.updateSelectionConfig(ticket.id, { thinkingLevel: level })
         }
       },
+      choosePermissionMode: (ticket, mode) => {
+        const meta = multiRunner?.getRunnerMeta(ticket.id)
+        const eff = launchPrefs.getEffective(ticket.id, ticket.origin.triggerId)
+        const activeRunnerId = meta?.runnerId ?? eff.runnerId
+        launchPrefs.updateByTicketId(ticket.id, { runnerId: activeRunnerId, permissionMode: mode }, ticket.origin.triggerId)
+        if (activeRunnerId !== 'pi') {
+          multiRunner.updateSelectionConfig(ticket.id, { permissionMode: mode })
+        }
+      },
       onTicketDeleted: (ticketId, triggerId) => {
         launchPrefs.deleteByTicketId(ticketId, triggerId)
         try {
           repo.db.prepare('DELETE FROM ticket_runners WHERE ticket_id = ? OR trigger_id = ?').run(ticketId, triggerId)
         } catch { /* best effort */ }
+      },
+      scanTicketPreview: async (ticketId, opts) => {
+        const ticketRow = repo.tickets.get(ticketId)
+        if (!ticketRow) throw new AdminError('not_found', '找不到这张任务票。', 404)
+        let registered = false
+        if (opts?.port !== undefined) {
+          let ports = previews.allocated(ticketId)
+          if (!ports.includes(opts.port)) {
+            ports = await previews.allocate(ticketId)
+          }
+          if (ports.includes(opts.port)) {
+            const res = publishLivePreview(ticketId, opts.port, opts.title ?? 'Web 应用预览')
+            registered = res.ok
+          }
+        } else if (opts?.dir !== undefined) {
+          const safeDir = resolveSafePreviewStaticDir(ticketId, opts.dir)
+          if (!safeDir) {
+            throw new AdminError('invalid', '指定的静态预览目录不存在或超出允许的任务工作目录。', 400)
+          }
+          const found = await discoverWebPreview({ workspaceDir: join(workspaceRoot, ticketId), cwd: safeDir })
+          const res = publishStaticPreview(ticketId, {
+            staticDir: found?.kind === 'static' ? found.staticDir : safeDir,
+            ...(found?.kind === 'static' ? { entryFile: found.entryFile } : {}),
+            title: opts.title ?? (found?.kind === 'static' ? found.title : '网页预览'),
+          })
+          registered = res.ok
+        } else {
+          const { ws, defaultCwd } = resolveTicketAllowedRoots(ticketId)
+          const ports = previews.allocated(ticketId)
+          const found = await discoverWebPreview({
+            workspaceDir: ws,
+            cwd: defaultCwd,
+            allocatedPorts: ports,
+          })
+          if (found?.kind === 'port') {
+            const res = publishLivePreview(ticketId, found.port, opts?.title ?? found.title)
+            registered = res.ok
+          } else if (found?.kind === 'static') {
+            const res = publishStaticPreview(ticketId, {
+              staticDir: found.staticDir,
+              entryFile: found.entryFile,
+              title: opts?.title ?? found.title,
+            })
+            registered = res.ok
+          }
+        }
+        return { ok: true as const, registered, previews: previews.list(ticketId) }
       },
     })
     adminHostRef = adminHost
@@ -2583,6 +3098,8 @@ export async function createRuntime(config: Config): Promise<Runtime> {
       modelHealth,
       externalMcp,
       webhooks,
+      toolSync,
+      proxyProbe,
       redact: text => vault.redactSecrets(text),
       defaultTerminalCwd: process.cwd(),
     })
@@ -2591,6 +3108,15 @@ export async function createRuntime(config: Config): Promise<Runtime> {
       previews,
       optionsStore,
       workspaceRoot,
+      resolvePreviewStaticRoot: (ticketId: string, reg?: PreviewRegistration) => {
+        if (reg?.staticDir) {
+          const safeDir = resolveSafePreviewStaticDir(ticketId, reg.staticDir)
+          if (safeDir) {
+            return { dir: safeDir, ...(reg.entryFile ? { entryFile: reg.entryFile } : {}) }
+          }
+        }
+        return join(workspaceRoot, ticketId, 'output')
+      },
       feishu,
       wechat,
       qq,

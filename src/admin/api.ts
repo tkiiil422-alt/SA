@@ -54,6 +54,7 @@ import type { ExternalMcpManager } from '../mcp/external.ts'
 import type { AdminRouteDeps, AdminRouteHandler } from './routes/types.ts'
 import { handleProjectsRoutes } from './routes/projects.ts'
 import { handleCouncilsAndRuntimeRoutes } from './routes/councils-runtime.ts'
+import { handleToolsSyncRoutes } from './routes/tools-sync.ts'
 import { handleTicketsAndAuditRoutes } from './routes/tickets.ts'
 import { handleDirectorRoutes } from './routes/director.ts'
 import { handleSettingsAndSystemRoutes } from './routes/settings.ts'
@@ -65,6 +66,8 @@ import type { MultiRunnerExecutor } from '../executor/runner-executor.ts'
 import type { CustomPluginManager } from '../plugins/custom-loader.ts'
 import type { AgentPresetStore } from '../plugins/presets.ts'
 import type { SkillStore } from '../skills/store.ts'
+import type { ToolSyncService } from '../tools/sync-service.ts'
+import type { ProxyProbeService } from '../tools/proxy-probe.ts'
 
 export interface CreateAdminApiOptions {
   host: AdminHost
@@ -101,6 +104,10 @@ export interface CreateAdminApiOptions {
   externalMcp?: ExternalMcpManager
   /** 入站/出站 Webhook 联动服务。 */
   webhooks?: WebhookService
+  /** 跨工具统一 MCP/SKILL 同步与服务商策略服务。 */
+  toolSync?: ToolSyncService
+  /** 本地代理与 BaseURL 网关可行性探测服务。 */
+  proxyProbe?: ProxyProbeService
   /** 脱敏函数（用于受控诊断终端输出脱敏）。 */
   redact?: (text: string) => string
   /** 受控诊断终端默认宿主机工作目录。 */
@@ -162,8 +169,8 @@ const SECTION_NAMES: Record<SettingsSection, string> = {
 function noteFor(section: SettingsSection, changed: string[], paused?: boolean): string {
   switch (section) {
     case 'executor':
-      return changed.includes('executor.maxWorkers')
-        ? '并发上限已经生效：正在运行的任务不受影响，新任务会按新上限排队。'
+      return changed.some(k => k === 'executor.maxWorkers' || k === 'executor.idleTimeoutMin' || k === 'executor.runnerTimeoutSec' || k === 'executor.defaultPermissionMode')
+        ? '执行配置已保存并立即生效：正在运行的任务不会被打断，新回合按最新并发上限、超时与权限策略执行。'
         : '执行配置已保存；新的参数会在下一次启动任务时生效。'
     case 'models': return '模型设置已保存，新的调用立即使用新设置。'
     case 'budget': return '预算设置已保存并立即生效。'
@@ -235,6 +242,7 @@ function buildAlerts(facts: ReturnType<AdminHost['overview']>, budget: Options['
 
 const ROUTE_MODULES: readonly AdminRouteHandler[] = [
   handleProjectsRoutes,
+  handleToolsSyncRoutes,
   handleCouncilsAndRuntimeRoutes,
   handleTicketsAndAuditRoutes,
   handleWorkbenchRoutes,
@@ -356,6 +364,8 @@ export function createAdminApi(options: CreateAdminApiOptions): AdminApi {
     ...(options.modelHealth ? { modelHealth: options.modelHealth } : {}),
     ...(options.externalMcp ? { externalMcp: options.externalMcp } : {}),
     ...(options.webhooks ? { webhooks: options.webhooks } : {}),
+    ...(options.toolSync ? { toolSync: options.toolSync } : {}),
+    ...(options.proxyProbe ? { proxyProbe: options.proxyProbe } : {}),
     ...(options.redact ? { redact: options.redact } : {}),
     ...(options.defaultTerminalCwd ? { defaultTerminalCwd: options.defaultTerminalCwd } : {}),
     recordSettings,

@@ -1249,7 +1249,7 @@ export class ProjectService {
               'fetch', '--prune', '--depth', '1', 'origin',
               ...(requestedBranch ? [`+${requestedBranch}:refs/remotes/origin/${requestedBranch}`] : []),
             ]
-            const fetched = await this.gitRunner(fetchArgs, { cwd: tree, env: gitEnv, timeoutMs: 300_000 })
+            const fetched = await this.gitRunner(fetchArgs, { cwd: tree, env: gitEnv, timeoutMs: 1_200_000 })
             if (fetched.code !== 0) {
               throw new AdminError('bad_gateway', translateGitError(fetched.stderr || fetched.stdout), 502)
             }
@@ -1287,7 +1287,7 @@ export class ProjectService {
             ...(requestedBranch ? ['--branch', requestedBranch] : []),
             '--', parsedRepo.cloneUrl, stagingDir,
           ]
-          const cloned = await this.gitRunner(cloneArgs, { cwd: importsRoot, env: gitEnv, timeoutMs: 300_000 })
+          const cloned = await this.gitRunner(cloneArgs, { cwd: importsRoot, env: gitEnv, timeoutMs: 1_200_000 })
           if (cloned.code !== 0) {
             throw new AdminError('bad_gateway', translateGitError(cloned.stderr || cloned.stdout), 502)
           }
@@ -1351,7 +1351,7 @@ export class ProjectService {
         ...(requestedBranch ? ['--branch', requestedBranch] : []),
         '--', parsedRepo.cloneUrl, stagingDir,
       ]
-      const cloned = await this.gitRunner(cloneArgs, { cwd: importsRoot, env: gitEnv, timeoutMs: 300_000 })
+      const cloned = await this.gitRunner(cloneArgs, { cwd: importsRoot, env: gitEnv, timeoutMs: 1_200_000 })
       if (cloned.code !== 0) {
         throw new AdminError('bad_gateway', translateGitError(cloned.stderr || cloned.stdout), 502)
       }

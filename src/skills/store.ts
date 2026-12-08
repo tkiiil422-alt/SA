@@ -8,10 +8,28 @@ import { randomBytes } from 'node:crypto'
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
-import type { SkillRecord, SkillScope, SkillVersionRecord } from '../shared/api-types.ts'
+import type { SkillRecord, SkillScope, SkillVersionRecord, SyncToolId } from '../shared/api-types.ts'
 import { extractSearchTerms } from '../memory/store.ts'
 
 export type { SkillRecord, SkillScope, SkillVersionRecord }
+
+const VALID_SYNC_TOOLS = new Set<SyncToolId>(['pi', 'claude-code', 'codex', 'opencode', 'agy'])
+
+/** 将工具 ID 列表归一化为受支持的 `SyncToolId[]`（兼容 `pi-cli` -> `pi` 并去重）。 */
+export function normalizeSyncTools(items?: readonly string[]): SyncToolId[] {
+  if (!items) return []
+  const seen = new Set<SyncToolId>()
+  const out: SyncToolId[] = []
+  for (const raw of items) {
+    const trimmed = typeof raw === 'string' ? raw.trim() : ''
+    if (!trimmed) continue
+    const normalized = (trimmed === 'pi-cli' ? 'pi' : trimmed) as SyncToolId
+    if (!VALID_SYNC_TOOLS.has(normalized) || seen.has(normalized)) continue
+    seen.add(normalized)
+    out.push(normalized)
+  }
+  return out
+}
 
 export interface SkillCreateInput {
   slug?: string
@@ -22,6 +40,7 @@ export interface SkillCreateInput {
   tags?: string[]
   content: string
   enabled?: boolean
+  enabledTools?: readonly string[]
   preferredRunnerId?: string | null
 }
 
@@ -34,6 +53,7 @@ export interface SkillUpdateInput {
   tags?: string[]
   content?: string
   enabled?: boolean
+  enabledTools?: readonly string[]
   preferredRunnerId?: string | null
 }
 
@@ -47,6 +67,7 @@ interface SkillRow {
   tags_json: string
   content: string
   enabled: number
+  enabled_tools?: string
   preferred_runner_id: string | null
   active_version: number
   previous_version: number | null
@@ -117,6 +138,7 @@ function rowToSkill(row: SkillRow): SkillRecord {
     tags: parseJsonStrings(row.tags_json),
     content: row.content,
     enabled: row.enabled === 1,
+    enabledTools: normalizeSyncTools(parseJsonStrings(row.enabled_tools ?? '[]')),
     preferredRunnerId: row.preferred_runner_id ?? null,
     activeVersion: row.active_version ?? 1,
     previousVersion: row.previous_version ?? null,
@@ -155,6 +177,7 @@ function formatSkillMarkdown(skill: SkillRecord): string {
     `description: ${quote(skill.description)}`,
     `scope: ${quote(skill.scope)}`,
     `enabled: ${skill.enabled}`,
+    `enabledTools: ${JSON.stringify(skill.enabledTools ?? [])}`,
     ...(skill.preferredRunnerId ? [`preferredRunnerId: ${quote(skill.preferredRunnerId)}`] : []),
     `triggers: ${JSON.stringify(skill.triggers)}`,
     `tags: ${JSON.stringify(skill.tags)}`,
@@ -182,6 +205,7 @@ export class SkillStore {
         tags_json TEXT NOT NULL DEFAULT '[]',
         content TEXT NOT NULL,
         enabled INTEGER NOT NULL DEFAULT 1,
+        enabled_tools TEXT NOT NULL DEFAULT '[]',
         preferred_runner_id TEXT,
         active_version INTEGER NOT NULL DEFAULT 1,
         previous_version INTEGER,
@@ -228,6 +252,7 @@ export class SkillStore {
     if (!cols.has('active_version')) this.db.exec('ALTER TABLE skills ADD COLUMN active_version INTEGER NOT NULL DEFAULT 1')
     if (!cols.has('previous_version')) this.db.exec('ALTER TABLE skills ADD COLUMN previous_version INTEGER')
     if (!cols.has('preferred_runner_id')) this.db.exec('ALTER TABLE skills ADD COLUMN preferred_runner_id TEXT')
+    if (!cols.has('enabled_tools')) this.db.exec("ALTER TABLE skills ADD COLUMN enabled_tools TEXT NOT NULL DEFAULT '[]'")
   }
 
   private syncFile(skill: SkillRecord, previousSlug?: string): void {
@@ -262,6 +287,7 @@ export class SkillStore {
     const triggers = cleanList(input.triggers)
     const tags = cleanList(input.tags)
     const enabled = input.enabled === false ? 0 : 1
+    const enabledTools = normalizeSyncTools(input.enabledTools)
     const preferredRunnerId = input.preferredRunnerId?.trim() || null
     const iso = now.toISOString()
 
@@ -276,9 +302,9 @@ export class SkillStore {
       this.db.prepare(`
         UPDATE skills
         SET name = ?, description = ?, scope = ?, triggers_json = ?, tags_json = ?,
-            content = ?, enabled = ?, preferred_runner_id = ?, active_version = ?, previous_version = ?, updated_at = ?
+            content = ?, enabled = ?, enabled_tools = ?, preferred_runner_id = ?, active_version = ?, previous_version = ?, updated_at = ?
         WHERE id = ?
-      `).run(name, description, scope, JSON.stringify(triggers), JSON.stringify(tags), content, enabled, preferredRunnerId, nextVer, existing.activeVersion, iso, existing.id)
+      `).run(name, description, scope, JSON.stringify(triggers), JSON.stringify(tags), content, enabled, JSON.stringify(enabledTools), preferredRunnerId, nextVer, existing.activeVersion, iso, existing.id)
       const updated = this.get(existing.id)!
       this.syncFile(updated)
       return updated
@@ -288,9 +314,9 @@ export class SkillStore {
     this.db.prepare(`
       INSERT INTO skills (
         id, slug, name, description, scope, triggers_json, tags_json,
-        content, enabled, preferred_runner_id, active_version, previous_version, use_count, last_used_at, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, NULL, 0, NULL, ?, ?)
-    `).run(id, slug, name, description, scope, JSON.stringify(triggers), JSON.stringify(tags), content, enabled, preferredRunnerId, iso, iso)
+        content, enabled, enabled_tools, preferred_runner_id, active_version, previous_version, use_count, last_used_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, NULL, 0, NULL, ?, ?)
+    `).run(id, slug, name, description, scope, JSON.stringify(triggers), JSON.stringify(tags), content, enabled, JSON.stringify(enabledTools), preferredRunnerId, iso, iso)
     this.db.prepare(`
       INSERT OR REPLACE INTO skill_versions (skill_id, version, status, content, triggers_json, source, reason, eval_report_json, created_at)
       VALUES (?, 1, 'active', ?, ?, 'manual', '初始版本', NULL, ?)
@@ -323,6 +349,9 @@ export class SkillStore {
     const triggers = patch.triggers !== undefined ? cleanList(patch.triggers) : cur.triggers
     const tags = patch.tags !== undefined ? cleanList(patch.tags) : cur.tags
     const enabled = patch.enabled !== undefined ? (patch.enabled ? 1 : 0) : (cur.enabled ? 1 : 0)
+    const enabledTools = patch.enabledTools !== undefined
+      ? normalizeSyncTools(patch.enabledTools)
+      : (cur.enabledTools ?? [])
     const preferredRunnerId = patch.preferredRunnerId !== undefined
       ? (patch.preferredRunnerId?.trim() || null)
       : (cur.preferredRunnerId ?? null)
@@ -331,9 +360,9 @@ export class SkillStore {
     this.db.prepare(`
       UPDATE skills
       SET slug = ?, name = ?, description = ?, scope = ?, triggers_json = ?, tags_json = ?,
-          content = ?, enabled = ?, preferred_runner_id = ?, updated_at = ?
+          content = ?, enabled = ?, enabled_tools = ?, preferred_runner_id = ?, updated_at = ?
       WHERE id = ?
-    `).run(slug, name, description, scope, JSON.stringify(triggers), JSON.stringify(tags), content, enabled, preferredRunnerId, iso, id)
+    `).run(slug, name, description, scope, JSON.stringify(triggers), JSON.stringify(tags), content, enabled, JSON.stringify(enabledTools), preferredRunnerId, iso, id)
     const updated = this.get(id)!
     this.syncFile(updated, cur.slug)
     return updated

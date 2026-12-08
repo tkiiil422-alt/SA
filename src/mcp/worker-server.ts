@@ -40,9 +40,11 @@ export interface WorkerSecretRequestInput {
 export type WorkerSecretStoreResult = { ok: true; name: string } | { ok: false; message: string }
 export type WorkerSecretRequestResult = { ok: true } | { ok: false; message: string }
 
-/** One preview registration for a port the runtime allocated to this ticket. */
+/** One preview registration for a port the runtime allocated to this ticket, or a static directory. */
 export interface WorkerPreviewInput {
-  port: number
+  port?: number
+  dir?: string
+  entry?: string
   title?: string
 }
 
@@ -180,6 +182,7 @@ const ReasonSchema = z.string().trim().min(1).max(300).describe('One sentence on
 /** Builds the tools bound to one ticket; nothing in their schemas may name a ticket. */
 function createServerFor(options: WorkerMcpServerOptions, ticket: { ticketId: string; assignmentId?: string; role?: string }): McpServer {
   const { ticketId } = ticket
+  const isHostRunner = ticket.role === 'host-runner'
   const { engine, onError, redact } = options
   const clean = (text: string): string => redact === undefined ? text : redact(text)
   const server = new McpServer({ name: 'superagent-worker', version: '0.1.0' })
@@ -195,7 +198,8 @@ function createServerFor(options: WorkerMcpServerOptions, ticket: { ticketId: st
     }
   }
 
-  server.registerTool('sa_report', {
+  if (!isHostRunner) {
+    server.registerTool('sa_report', {
     description: 'Report this ticket\'s state: progress (work continues), waiting (waiting for a follow-up), ready (reviewed result with relevant checks passed), blocked (a person must unblock it), failed (the work cannot be completed), or dropped (nothing left to do). Use progress for internal updates; immediately after creating a PR, report progress with its PR number. One report may answer a person\'s earlier question (answer_to) and ask a new one (question) at the same time; only a ready result cannot carry a question.',
     inputSchema: z.strictObject({
       state: z.enum(['progress', 'waiting', 'ready', 'blocked', 'failed', 'dropped']).describe('The state the work is in.'),
@@ -264,6 +268,7 @@ function createServerFor(options: WorkerMcpServerOptions, ticket: { ticketId: st
     thread: args.thread,
     followed: engine.followForContext(ticketId, threadRef(args.thread)),
   })))
+  }
 
   server.registerTool('sa_secret_store', {
     description: 'Store a new secret in the operator\'s vault and grant it to this ticket for the next container start. Only a new name is accepted; an existing secret is never overwritten. The value is never echoed back.',
@@ -299,16 +304,22 @@ function createServerFor(options: WorkerMcpServerOptions, ticket: { ticketId: st
   }))
 
   server.registerTool('sa_preview', {
-    description: 'Publish a web preview of an application running in this container. Bind the application to one of the ports in SA_PREVIEW_PORTS, then register that port here; the returned URL is publicly reachable while this ticket\'s container runs. After the container stops, the same URL serves the files in /workspace/output as a static copy (index.html for the root), so put a static build of the deliverable there.',
+    description: 'Publish a web preview for a local HTTP server port in SA_PREVIEW_PORTS, or publish a static web directory (e.g. output or dist) directly. Returns the reachable preview URL.',
     inputSchema: z.strictObject({
-      port: z.number().int().min(1024).max(65535).describe('One of the ports listed in SA_PREVIEW_PORTS.'),
+      port: z.number().int().min(1024).max(65535).optional().describe('One of the ports listed in SA_PREVIEW_PORTS.'),
+      dir: z.string().trim().min(1).max(300).optional().describe('Relative or workspace path of a built static directory (e.g. "output" or "dist").'),
+      entry: z.string().trim().min(1).max(120).optional().describe('Optional entry HTML filename inside dir (defaults to "index.html").'),
       title: z.string().trim().min(1).max(60).optional().describe('A short name for the preview.'),
+    }).refine(val => val.port !== undefined || val.dir !== undefined, {
+      message: '请至少提供 port 或 dir 之一。',
     }),
   }, args => run('sa_preview', () => {
     const hook = options.preview
     if (hook === undefined) throw new ToolFailure('Previews are not available.')
     const result = hook(ticketId, {
-      port: args.port,
+      ...(args.port !== undefined ? { port: args.port } : {}),
+      ...(args.dir !== undefined ? { dir: args.dir } : {}),
+      ...(args.entry !== undefined ? { entry: args.entry } : {}),
       ...(args.title === undefined ? {} : { title: args.title }),
     })
     if (!result.ok) throw new ToolFailure(result.message)
@@ -478,6 +489,8 @@ export function createWorkerMcpServer(options: WorkerMcpServerOptions): WorkerMc
       else if (!res.writableEnded) res.destroy()
     })
   })
+  // 取消 Node 默认 300 秒请求总超时，防止长耗时 sa_report 目标验收与浏览器自检在 5 分钟被强断
+  server.requestTimeout = 0
 
   return {
     listen: () => new Promise((resolve, reject) => {

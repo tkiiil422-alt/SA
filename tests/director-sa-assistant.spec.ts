@@ -694,6 +694,359 @@ describe('R2 SA助手核心协议、流式交互与 Agent-as-Judge 验收', () =
     expect(capturedSystems.some(s => s.includes('总控'))).toBe(false)
   })
 
+  it('SA助手会话上下文 permissionMode 完整闭环：注入提示词、自动透传派单/多引擎对比、显式覆盖、script 隔离与清除', async () => {
+    const env = makeTestEnv()
+    const auth = new AdminAuth({ stateDir: env.root })
+    auth.init()
+
+    const capturedSystems: string[] = []
+    const capturedMessages: Array<ToolModelRequest['messages']> = []
+    let mode: 'dispatch_inherit' | 'dispatch_override' | 'dispatch_script' | 'compare_inherit' | 'dispatch_after_clear' = 'dispatch_inherit'
+
+    const fakeRunners = {
+      get: (id: string) => (['claude-code', 'agy', 'codex', 'script'].includes(id) ? { id } : undefined),
+      list: () => [],
+    } as any
+
+    const director = new DirectorService({
+      host: env.host,
+      options: env.options,
+      ledger: env.ledger,
+      events: env.events,
+      store: env.store,
+      plugins: env.plugins,
+      hostOps: env.hostOps,
+      runners: fakeRunners,
+      redact: s => s,
+      callTool: async (_target, req): Promise<ToolModelResult> => {
+        capturedSystems.push(req.system)
+        capturedMessages.push(req.messages)
+        // 仅当本轮工具结果刚返回（最后一条消息为 tool）时结束收口，避免被历史轮次的 tool 消息短路
+        const lastMsg = req.messages[req.messages.length - 1]
+        if (lastMsg?.role === 'tool') {
+          return { ok: true, status: 200, text: '已按要求完成派发。', toolCalls: [], latencyMs: 5 }
+        }
+        if (mode === 'dispatch_inherit') {
+          // 刻意省略 permissionMode，验证后端自动从会话偏好继承 bypassPermissions
+          return {
+            ok: true,
+            status: 200,
+            text: '',
+            toolCalls: [{ id: 'tc_inh', name: 'dispatch_ticket', arguments: { prompt: '修复登录鉴权', runnerId: 'agy' } }],
+            latencyMs: 5,
+          }
+        }
+        if (mode === 'dispatch_override') {
+          // 显式传入 plan 必须覆盖会话偏好 bypassPermissions
+          return {
+            ok: true,
+            status: 200,
+            text: '',
+            toolCalls: [{ id: 'tc_ovr', name: 'dispatch_ticket', arguments: { prompt: '只读审计代码', runnerId: 'agy', permissionMode: 'plan' } }],
+            latencyMs: 5,
+          }
+        }
+        if (mode === 'dispatch_script') {
+          // script 执行器不得透传 AI 权限模式
+          return {
+            ok: true,
+            status: 200,
+            text: '',
+            toolCalls: [{ id: 'tc_scr', name: 'dispatch_ticket', arguments: { prompt: '跑确定性脚本', runnerId: 'script', scriptId: 'check' } }],
+            latencyMs: 5,
+          }
+        }
+        if (mode === 'compare_inherit') {
+          return {
+            ok: true,
+            status: 200,
+            text: '',
+            toolCalls: [{ id: 'tc_cmp', name: 'subsystem_action', arguments: { action: 'workbench_compare', params_json: JSON.stringify({ prompt: '对比重构方案', runners: ['agy', 'script'] }) } }],
+            latencyMs: 5,
+          }
+        }
+        return {
+          ok: true,
+          status: 200,
+          text: '',
+          toolCalls: [{ id: 'tc_clr', name: 'dispatch_ticket', arguments: { prompt: '清除偏好后的普通任务', runnerId: 'agy' } }],
+          latencyMs: 5,
+        }
+      },
+    })
+    cleanups.push(() => director.close())
+
+    const api = createAdminApi({
+      host: env.host,
+      auth,
+      options: env.options,
+      ledger: env.ledger,
+      events: env.events,
+      cliToken: 'tok-dir-perm',
+      director,
+    })
+
+    async function callApi(method: string, path: string, body?: unknown) {
+      let status = 200
+      let raw = ''
+      const req = {
+        method,
+        url: path,
+        headers: { authorization: 'Bearer tok-dir-perm', ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
+        socket: { remoteAddress: '127.0.0.1' },
+        on(ev: string, fn: (chunk?: Buffer) => void) {
+          if (ev === 'data' && body !== undefined) fn(Buffer.from(JSON.stringify(body)))
+          if (ev === 'end') fn()
+        },
+        off() {},
+      } as any
+      const res = {
+        writableEnded: false,
+        destroyed: false,
+        writeHead(s: number) { status = s },
+        setHeader() {},
+        flushHeaders() {},
+        write(chunk: string | Buffer) { raw += chunk.toString() },
+        on() {},
+        off() {},
+        end(chunk?: string | Buffer) {
+          if (chunk) raw += chunk.toString()
+          this.writableEnded = true
+        },
+      } as any
+      await api(req, res)
+      return { status, raw, json: raw && !raw.startsWith('event:') && !raw.startsWith(':') ? JSON.parse(raw) : undefined }
+    }
+
+    // 1. 非法 permissionMode 应返回 400
+    const badRes = await callApi('POST', '/api/director/chat', {
+      text: '非法权限测试',
+      context: { permissionMode: 'rootAll' },
+    })
+    expect(badRes.status).toBe(400)
+
+    // 2. 携带 runnerId=agy + permissionMode=bypassPermissions 派单（LLM 省略 permissionMode 时自动透传）
+    mode = 'dispatch_inherit'
+    const r1 = await callApi('POST', '/api/director/chat', {
+      text: '用 AGY 全权限帮我修登录鉴权',
+      channel: 'web',
+      userId: 'perm_user',
+      context: { runnerId: 'agy', permissionMode: 'bypassPermissions', thinkingLevel: 'high' },
+    })
+    expect(r1.status).toBe(200)
+    const sid = r1.json.sessionId as string
+    expect(capturedSystems[0]).toContain('偏好执行权限（permissionMode）：bypassPermissions')
+    expect(capturedMessages[0]?.[0]?.content).toContain('[结构化会话上下文]')
+    expect(capturedMessages[0]?.[0]?.content).toContain('执行权限（permissionMode）：bypassPermissions')
+    expect(env.createTicket).toHaveBeenCalledTimes(1)
+    expect(env.createTicket.mock.calls[0]?.[7]).toMatchObject({ runnerId: 'agy', permissionMode: 'bypassPermissions' })
+
+    const detail1 = (await callApi('GET', `/api/director/sessions/${encodeURIComponent(sid)}`)).json
+    expect(detail1.session.preferences.permissionMode).toBe('bypassPermissions')
+    const firstUserMsg = detail1.messages.find((m: any) => m.role === 'user')
+    expect(firstUserMsg.meta.context.permissionMode).toBe('bypassPermissions')
+
+    // 3. 显式传入 plan 覆盖会话级 bypassPermissions
+    mode = 'dispatch_override'
+    const r2 = await callApi('POST', '/api/director/chat', {
+      sessionId: sid,
+      text: '这次只读审计',
+      channel: 'web',
+      userId: 'perm_user',
+    })
+    expect(r2.status).toBe(200)
+    expect(env.createTicket.mock.calls[1]?.[7]).toMatchObject({ runnerId: 'agy', permissionMode: 'plan' })
+
+    // 4. script 执行器不继承会话级 AI 权限
+    mode = 'dispatch_script'
+    const r3 = await callApi('POST', '/api/director/chat', {
+      sessionId: sid,
+      text: '跑一次脚本校验',
+      channel: 'web',
+      userId: 'perm_user',
+    })
+    expect(r3.status).toBe(200)
+    const scriptRunnerArg = env.createTicket.mock.calls[2]?.[7] as Record<string, unknown> | undefined
+    expect(scriptRunnerArg).toMatchObject({ runnerId: 'script', scriptId: 'check' })
+    expect(scriptRunnerArg?.permissionMode).toBeUndefined()
+
+    // 5. workbench_compare 自动为非 script 引擎继承 bypassPermissions，script 不透传
+    mode = 'compare_inherit'
+    const r4 = await callApi('POST', '/api/director/chat', {
+      sessionId: sid,
+      text: '发起多引擎对比',
+      channel: 'web',
+      userId: 'perm_user',
+    })
+    expect(r4.status).toBe(200)
+    const cmpCalls = env.createTicket.mock.calls.slice(3, 5).map(c => c[7] as Record<string, unknown> | undefined)
+    expect(cmpCalls).toContainEqual(expect.objectContaining({ runnerId: 'agy', permissionMode: 'bypassPermissions' }))
+    const scriptCmp = cmpCalls.find(r => r?.runnerId === 'script')
+    expect(scriptCmp?.permissionMode).toBeUndefined()
+
+    // 6. 传 context.permissionMode = null 清除会话权限覆盖，不污染 meta.context 且后续不再自动透传
+    mode = 'dispatch_after_clear'
+    const sysCountBeforeClear = capturedSystems.length
+    const r5 = await callApi('POST', '/api/director/chat', {
+      sessionId: sid,
+      text: '已恢复默认权限，开一个普通任务',
+      channel: 'web',
+      userId: 'perm_user',
+      context: { permissionMode: null, thinkingLevel: 'medium' },
+    })
+    expect(r5.status).toBe(200)
+    expect(capturedSystems[sysCountBeforeClear]).not.toContain('偏好执行权限（permissionMode）')
+    expect(env.createTicket.mock.calls[5]?.[7]).toEqual({ runnerId: 'agy' })
+
+    const detailAfterClear = (await callApi('GET', `/api/director/sessions/${encodeURIComponent(sid)}`)).json
+    expect(detailAfterClear.session.preferences.permissionMode).toBeUndefined()
+    const lastUserMsg = [...detailAfterClear.messages].reverse().find((m: any) => m.role === 'user')
+    expect(lastUserMsg.meta?.context?.permissionMode).toBeUndefined()
+
+    // 7. PATCH /api/director/sessions/:id 支持设置与清空 permissionMode，非法值返回 400
+    const patchOk = await callApi('PATCH', `/api/director/sessions/${encodeURIComponent(sid)}`, { permissionMode: 'auto' })
+    expect(patchOk.status).toBe(200)
+    expect(patchOk.json.session.preferences.permissionMode).toBe('auto')
+    const patchClear = await callApi('PATCH', `/api/director/sessions/${encodeURIComponent(sid)}`, { permissionMode: null })
+    expect(patchClear.status).toBe(200)
+    expect(patchClear.json.session.preferences.permissionMode).toBeUndefined()
+    const patchBad = await callApi('PATCH', `/api/director/sessions/${encodeURIComponent(sid)}`, { permissionMode: 'invalid_perm' })
+    expect(patchBad.status).toBe(400)
+  })
+
+  it('script 执行器全链路权限隔离：显式误传屏蔽、workbench_handoff 不继承旧权限、提示词与结构化上下文不矛盾注入', async () => {
+    const env = makeTestEnv()
+    const capturedSystems: string[] = []
+    const capturedUserMsgs: string[] = []
+    const handoffCalls: Array<{ ticketId: string; toRunnerId: string; opts?: Record<string, unknown> }> = []
+    const updateTicketPrefs = vi.fn()
+    ;(env.host as any).updateTicketPrefs = updateTicketPrefs
+    ;(env.host as any).ticketPrefs = () => ({ runnerId: 'claude-code', permissionMode: 'bypassPermissions' })
+
+    const fakeRunners = {
+      get: (id: string) => (['claude-code', 'agy', 'script'].includes(id) ? { id } : undefined),
+      list: () => [],
+    } as any
+
+    const fakeMultiRunner = {
+      getRunnerMeta: () => ({ runnerId: 'claude-code', permissionMode: 'bypassPermissions' }),
+      isRunning: () => false,
+      handoff: (ticketId: string, toRunnerId: string, opts?: Record<string, unknown>) => {
+        handoffCalls.push({ ticketId, toRunnerId, opts })
+        return { ok: true as const, fromRunnerId: 'claude-code', toRunnerId }
+      },
+    } as any
+
+    let phase: 'script_explicit' | 'handoff_script' | 'handoff_agy' = 'script_explicit'
+    const director = new DirectorService({
+      host: env.host,
+      options: env.options,
+      ledger: env.ledger,
+      events: env.events,
+      store: env.store,
+      plugins: env.plugins,
+      hostOps: env.hostOps,
+      runners: fakeRunners,
+      multiRunner: fakeMultiRunner,
+      redact: s => s,
+      callTool: async (_target, req): Promise<ToolModelResult> => {
+        capturedSystems.push(req.system)
+        const lastUser = [...req.messages].reverse().find(m => m.role === 'user')?.content ?? ''
+        capturedUserMsgs.push(lastUser)
+        if (req.messages[req.messages.length - 1]?.role === 'tool') {
+          return { ok: true, status: 200, text: '已处理完成。', toolCalls: [], latencyMs: 5 }
+        }
+        if (phase === 'script_explicit') {
+          return {
+            ok: true,
+            status: 200,
+            text: '',
+            toolCalls: [{
+              id: 'tc_scr_exp',
+              name: 'dispatch_ticket',
+              arguments: { prompt: '执行校验脚本', runnerId: 'script', scriptId: 'check', permissionMode: 'bypassPermissions' },
+            }],
+            latencyMs: 5,
+          }
+        }
+        if (phase === 'handoff_script') {
+          return {
+            ok: true,
+            status: 200,
+            text: '',
+            toolCalls: [{
+              id: 'tc_ho_scr',
+              name: 'subsystem_action',
+              arguments: {
+                action: 'workbench_handoff',
+                params_json: JSON.stringify({ ticketId: 'tk_active_1', toRunnerId: 'script', startNow: false }),
+              },
+            }],
+            latencyMs: 5,
+          }
+        }
+        return {
+          ok: true,
+          status: 200,
+          text: '',
+          toolCalls: [{
+            id: 'tc_ho_agy',
+            name: 'subsystem_action',
+            arguments: {
+              action: 'workbench_handoff',
+              params_json: JSON.stringify({ ticketId: 'tk_active_1', toRunnerId: 'agy', startNow: false }),
+            },
+          }],
+          latencyMs: 5,
+        }
+      },
+    })
+    cleanups.push(() => director.close())
+
+    // 先为会话写入 bypassPermissions 偏好
+    const sess = env.store.getOrCreateSession('web', 'script_guard_user')
+    env.store.setSessionPermissionMode(sess.id, 'bypassPermissions')
+
+    // 1. 携带 runnerId=script 时：系统提示词与 [结构化会话上下文] 均不得注入矛盾的 permissionMode；即使 LLM 显式误传也会被过滤
+    phase = 'script_explicit'
+    await director.chat({
+      channel: 'web',
+      userId: 'script_guard_user',
+      sessionId: sess.id,
+      text: '用脚本跑检查',
+      context: { runnerId: 'script', permissionMode: 'bypassPermissions' },
+    })
+    expect(capturedSystems[0]).toContain('偏好执行引擎（preferredRunner）：script')
+    expect(capturedSystems[0]).not.toContain('偏好执行权限（permissionMode）')
+    expect(capturedUserMsgs[0]).not.toContain('执行权限（permissionMode）')
+    const scriptRunner = env.createTicket.mock.calls[0]?.[7] as Record<string, unknown> | undefined
+    expect(scriptRunner).toMatchObject({ runnerId: 'script', scriptId: 'check' })
+    expect(scriptRunner?.permissionMode).toBeUndefined()
+
+    // 2. workbench_handoff 从 claude-code(bypassPermissions) 交接至 script：必须清除 permissionMode，不得继承旧权限
+    phase = 'handoff_script'
+    await director.chat({
+      channel: 'web',
+      userId: 'script_guard_user',
+      sessionId: sess.id,
+      text: '把工单切给脚本',
+    })
+    expect(handoffCalls[0]?.toRunnerId).toBe('script')
+    expect(handoffCalls[0]?.opts?.permissionMode).toBeUndefined()
+    expect(updateTicketPrefs.mock.calls[0]?.[1]?.permissionMode).toBeUndefined()
+
+    // 3. workbench_handoff 交接至 agy：正常继承既有 bypassPermissions
+    phase = 'handoff_agy'
+    await director.chat({
+      channel: 'web',
+      userId: 'script_guard_user',
+      sessionId: sess.id,
+      text: '把工单切给 AGY',
+    })
+    expect(handoffCalls[1]?.toRunnerId).toBe('agy')
+    expect(handoffCalls[1]?.opts?.permissionMode).toBe('bypassPermissions')
+  })
+
   it('全仓用户可见源码（web/src、src、web/index.html、manifest.json）不含用户可见「总控」残留', () => {
     const targets = [
       join(REPO_ROOT, 'web', 'index.html'),

@@ -64,7 +64,7 @@
   }
   .compare-box b { color: #edf0f5; display: block; margin-bottom: 3px; font-size: 11.5px; }
 
-  /* 中栏：Claude 桌面版对话时间线 + ORCA 过程轨 */
+  /* 中栏：对话时间线 + 执行过程轨 */
   .center { flex: 1; display: flex; flex-direction: column; background: #16191f; min-width: 0; position: relative; }
   .chat-head {
     height: 44px; padding: 0 12px; border-bottom: 1px solid #232935;
@@ -96,7 +96,7 @@
   }
   .user-tag { font-size: 10.5px; color: #8ab4ff; font-weight: 700; margin-right: 6px; }
 
-  /* ORCA 过程轨卡片 */
+  /* 执行过程轨卡片 */
   .trace-card {
     background: #1b2029; border: 1px solid #2b3242; border-radius: 11px; overflow: hidden;
   }
@@ -218,7 +218,7 @@
     <div class="brand">
       <div class="dots"><i style="background:#eb5757"></i><i style="background:#e6a23c"></i><i style="background:#2ac27e"></i></div>
       <span class="logo-badge"><b>SuperAgent</b> 3.0</span>
-      <span class="route-pill mono">#/workbench/tk_orca_01</span>
+      <span class="route-pill mono">#/workbench/tk_demo_01</span>
     </div>
     <div class="steps-nav">
       <span class="step-chip" id="sc1">① 多引擎对比</span>
@@ -303,7 +303,7 @@
           <div class="trace-hd">
             <div class="trace-hd-l">
               <span id="t1-icon" style="color:#e08b5b">●</span>
-              <span id="t1-title">ORCA 执行过程轨 · 实时流式输出中</span>
+              <span id="t1-title">执行过程轨 · 实时流式输出中</span>
             </div>
             <span class="badge-stat mono" id="t1-stat">读 2 · 改 2 · 命令 1</span>
           </div>
@@ -449,7 +449,7 @@ window.renderFrame = function(t) {
   $("t1-body").style.display = collapsed ? "none" : "flex";
   $("t1-icon").textContent = collapsed ? "✓" : "●";
   $("t1-icon").style.color = collapsed ? "#34c782" : "#e08b5b";
-  $("t1-title").textContent = collapsed ? "ORCA 过程轨 · 已自动折叠" : "ORCA 执行过程轨 · 实时流式输出中";
+  $("t1-title").textContent = collapsed ? "执行过程轨 · 已自动折叠" : "执行过程轨 · 实时流式输出中";
   $("t1-stat").textContent = collapsed ? "读 2 · 改 2 · 命令 1 · 1.8s ✓" : "读 2 · 改 2 · 命令 1";
 
   const typing = t >= 0.29 && t < 0.48;

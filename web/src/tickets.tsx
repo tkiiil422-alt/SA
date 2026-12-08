@@ -26,7 +26,16 @@ const THINKING_LABEL: Record<string, string> = {
   xhigh: '超高',
   max: '极限',
 }
-const STALL_SEC = 300
+const PERMISSION_LABEL: Record<string, string> = {
+  plan: '仅规划只读',
+  manual: '谨慎受限',
+  acceptEdits: '自动编辑',
+  auto: '智能全自动',
+  dontAsk: '非交互免确认',
+  bypassPermissions: '⚡ 完全权限',
+}
+/** 放宽今日面板静默提醒阈值至 30 分钟，避免几十上百分钟长耗时任务在 5 分钟时误标停滞。 */
+const STALL_SEC = 1800
 const TOOL_WORD: Record<string, string> = { bash: '命令', read: '读文件', write: '写文件', edit: '改文件', subagent: '协作', say: '说', think: '想', turn: '节点', goal: '目标', web_search: '搜索', web_fetch: '读网页' }
 const KIND_WORD: Record<string, string> = { say: '说', think: '想', turn: '节点', goal: '目标', web_search: '搜索', web_fetch: '读网页' }
 const TOOL_LABEL: Record<string, string> = { subagent: '协作' }
@@ -636,10 +645,11 @@ function CouncilPanel({ ticketId, current }: { ticketId: string; current?: { id:
   )
 }
 
-function ModelSheet({ id, onClose, current }: { id: string; onClose: () => void; current?: string }) {
+function ModelSheet({ id, onClose, current, currentPermission }: { id: string; onClose: () => void; current?: string; currentPermission?: string }) {
   const models = usePoll<any>('api/models', 60000)
   const [model, setModel] = useState(current || '')
-  const [text, setText] = useState('请换用这个模型继续。')
+  const [permissionMode, setPermissionMode] = useState(currentPermission || '')
+  const [text, setText] = useState('请按新配置继续执行。')
   const { busy, run } = useAction()
   const items: any[] = models.d?.items || []
   useEffect(() => {
@@ -648,15 +658,38 @@ function ModelSheet({ id, onClose, current }: { id: string; onClose: () => void;
     }
   }, [model, items])
   return (
-    <Sheet title="换模型" onClose={onClose}>
+    <Sheet title="切换模型与执行权限" onClose={onClose}>
       <label className="field">
         <span>模型</span>
         <select value={model} onChange={e => setModel(e.target.value)}>
           {items.map((m: any) => <option key={m.ref} value={m.ref}>{m.label}（{m.providerName}）</option>)}
         </select>
       </label>
+      <label className="field">
+        <span>AI 执行权限（最高完全权限）</span>
+        <select value={permissionMode} onChange={e => setPermissionMode(e.target.value)}>
+          <option value="">保持当前权限</option>
+          <option value="bypassPermissions">⚡ 完全权限（最高权限：跳过全部审批与沙箱）</option>
+          <option value="auto">智能全自动</option>
+          <option value="acceptEdits">自动编辑</option>
+          <option value="dontAsk">非交互免确认</option>
+          <option value="manual">谨慎受限</option>
+          <option value="plan">仅规划只读</option>
+        </select>
+      </label>
       <label className="field"><span>附一句话</span><input value={text} onChange={e => setText(e.target.value)} /></label>
-      <button type="button" className="primary wide" disabled={busy || !model || !text.trim()} onClick={() => run(() => post(`api/tickets/${encodeURIComponent(id)}/reply`, { text, model }), '已换模型', onClose)}>确定</button>
+      <button
+        type="button"
+        className="primary wide"
+        disabled={busy || (!model && !permissionMode) || !text.trim()}
+        onClick={() => run(() => post(`api/tickets/${encodeURIComponent(id)}/reply`, {
+          text,
+          ...(model ? { model } : {}),
+          ...(permissionMode ? { permissionMode } : {}),
+        }), '已更新配置并发送', onClose)}
+      >
+        确定
+      </button>
     </Sheet>
   )
 }
@@ -714,6 +747,11 @@ export function TicketDetail({ id }: { id: string }) {
           {d.runnerId && <span className="mono" title="绑定执行引擎"><Icon name="workbench" size={15} />{d.runnerId}</span>}
           {d.model?.label && <span><Icon name="model" size={15} />{d.model.label}</span>}
           {d.thinkingLevel && <span title="思考等级">思考：{THINKING_LABEL[d.thinkingLevel] || d.thinkingLevel}</span>}
+          {d.permissionMode && (
+            <span className={d.permissionMode === 'bypassPermissions' ? 'wb-chip is-bypass' : undefined} title="AI 执行权限">
+              权限：{PERMISSION_LABEL[d.permissionMode] || d.permissionMode}
+            </span>
+          )}
           {d.project?.name && (
             <span title={d.project.mode === 'direct' ? '直接修改项目库原件' : '在项目副本上修改'}>
               📁 {d.project.name}{d.project.mode === 'direct' ? '（直接改原件）' : ''}{d.project.preparing ? ' · 正在准备文件' : ''}
@@ -780,6 +818,7 @@ export function TicketDetail({ id }: { id: string }) {
             <dt>执行器</dt><dd className="mono">{d.runnerId || 'pi'}</dd>
             <dt>模型</dt><dd>{d.model?.label}（{d.model?.providerName}）</dd>
             {d.thinkingLevel && <><dt>思考等级</dt><dd>{THINKING_LABEL[d.thinkingLevel] || d.thinkingLevel}</dd></>}
+            {d.permissionMode && <><dt>执行权限</dt><dd>{PERMISSION_LABEL[d.permissionMode] || d.permissionMode}</dd></>}
             {d.cwd && <><dt>自定义目录</dt><dd className="mono">{d.cwd}</dd></>}
             {d.externalSessionId && <><dt>外部会话</dt><dd className="mono">{d.externalSessionId}</dd></>}
             <dt>花费</dt><dd>{money(d.usage?.totalUsd)} · {d.usage?.calls ?? 0} 次调用 · 命中 {Math.round((d.usage?.hitRate || 0) * 100)}%</dd>
@@ -816,14 +855,14 @@ export function TicketDetail({ id }: { id: string }) {
           {d?.canRetry && !ended && <button type="button" className="row" disabled={busy} onClick={() => run(() => post(`${base}/retry`, {}), '已重新排队', () => { setSheet(''); reload() })}>重试</button>}
           {!ended && <button type="button" className="row" disabled={busy} onClick={async () => { const n = await promptAction('给它留一条备注（不打断当前这一轮）', { title: '留备注', placeholder: '输入备注内容…' }); if (n?.trim()) run(() => post(`${base}/note`, { text: n }), '已送到', () => setSheet('')) }}>留备注（不打断）</button>}
           {!ended && !(d?.goal && (d.goal.status === 'active' || d.goal.status === 'paused')) && <button type="button" className="row" onClick={() => setSheet('goal')}>设定目标（没达成就不停）</button>}
-          <button type="button" className="row" onClick={() => setSheet('model')}>换模型</button>
+          <button type="button" className="row" onClick={() => setSheet('model')}>切换模型 / 执行权限</button>
           <button type="button" className="row" onClick={() => setSheet('secrets')}>管理可用密钥</button>
           {!ended && <button type="button" className="row danger" disabled={busy} onClick={async () => { const r = await promptAction('停止这张任务？可以写一句原因（可留空）', { title: '停止任务', placeholder: '原因（可选）', okLabel: '停止' }); if (r !== null) run(() => post(`${base}/stop`, r ? { reason: r } : {}), '已停止', () => { setSheet(''); reload() }) }}>停止任务</button>}
           <button type="button" className="row danger" disabled={busy} onClick={deleteTicket}>删除任务</button>
         </Sheet>
       )}
       {sheet === 'goal' && <GoalSheet id={id} onClose={() => { setSheet(''); reload() }} />}
-      {sheet === 'model' && <ModelSheet id={id} current={d?.model?.ref} onClose={() => { setSheet(''); reload() }} />}
+      {sheet === 'model' && <ModelSheet id={id} current={d?.model?.ref} currentPermission={d?.permissionMode} onClose={() => { setSheet(''); reload() }} />}
       {sheet === 'secrets' && <SecretsSheet id={id} granted={d?.secrets || []} onClose={() => { setSheet(''); reload() }} />}
     </div>
   )
