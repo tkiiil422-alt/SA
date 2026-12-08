@@ -5,7 +5,7 @@
  * - React 控制台静态托管（兼容 `/legacy`、`/next` 旧书签跳转）
  * - Preview 预览代理
  * - 飞书 / 微信入站 Webhook 回调分发
- * - 内置核心子系统（小说、番茄、安全工作台）在 `PluginRegistry` 中的只读描述符注册
+ * - 内置核心子系统（如安全与渗透工作台）在 `PluginRegistry` 中的描述符注册与路由启停联动
  */
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { dirname, join } from 'node:path'

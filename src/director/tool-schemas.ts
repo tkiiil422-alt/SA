@@ -148,7 +148,7 @@ export function buildDirectorToolDefinitions(
     },
     {
       name: 'subsystem_action',
-      description: '调用控制台各子系统与扩展插件的常规执行动作：构建 Pi 版本镜像、构建或极速复用开发环境镜像、会商发起/取消/提交开票、小说开书/续写/改章/撤回、番茄检查与同步、防御与渗透工作台、记忆与技能沉淀、定时任务与主动巡检管理、通道重连、发邮件或微信通知、立即备份平台状态。',
+      description: '调用控制台各子系统与扩展插件的常规执行动作：多引擎工作台对比/改向/热交接、AI 工具版本检测、构建 Pi 版本镜像、构建或极速复用开发环境镜像、会商发起/取消/提交开票、防御与渗透工作台、记忆与技能沉淀、定时任务与主动巡检管理、通道重连、发邮件或微信通知、立即备份平台状态。',
       parameters: {
         type: 'object',
         properties: {
@@ -192,7 +192,7 @@ export function buildDirectorToolDefinitions(
     },
     {
       name: 'high_risk_action',
-      description: '控制台管理、配置热更新与高权限维护操作：审批密钥申请、增改删密钥、修改工单密钥授权、删除/批量删除工单、清理旧工作区或孤儿目录、全局暂停/恢复接单、修改全局预算、修改任意控制台设置分区（settings_update，含 proxy 代理设置）、管理 SSH 连接（ssh_manage）、切换或删除 Pi/开发镜像、删除/回滚/删快照项目、删除小说、删除安全/防御项目及插件高危操作。根据当前自主权限设置自动直行或触发确认。',
+      description: '控制台管理、配置热更新与高权限维护操作：审批密钥申请、增改删密钥、修改工单密钥授权、删除/批量删除工单、清理旧工作区或孤儿目录、全局暂停/恢复接单、修改全局预算、修改任意控制台设置分区（settings_update，含 proxy 代理设置）、管理 SSH 连接（ssh_manage）、安装或升级 AI 工具 CLI、切换或删除 Pi/开发镜像、删除/回滚/删快照项目、删除安全/防御项目及插件高危操作。根据当前自主权限设置自动直行或触发确认。',
       parameters: {
         type: 'object',
         properties: {

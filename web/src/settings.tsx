@@ -505,7 +505,7 @@ function WechatForm({ f, set, reload, dirty }: FormProps) {
         if (v === 'wecom' && (!f.apiBase || f.apiBase === 'https://api.weixin.qq.com')) patch.apiBase = 'https://qyapi.weixin.qq.com'
         set(patch)
       }} options={WECHAT_MODE_OPTS} />
-      <Select label="消息处理方式" hint="开启「总控 AI 助手」后可在微信里自由聊天、查进度/花费/项目/小说并智能派单；发 /直通 可临时直建工单。" v={f.routingMode || 'director'} set={v => set({ routingMode: v })} options={WECHAT_ROUTE_OPTS} />
+      <Select label="消息处理方式" hint="开启「总控 AI 助手」后可在微信里自由聊天、查进度/花费/项目/工单并智能派单；发 /直通 可临时直建工单。" v={f.routingMode || 'director'} set={v => set({ routingMode: v })} options={WECHAT_ROUTE_OPTS} />
       <Check label="任务完成/结束时自动推送结果到微信" hint="直通模式下启用；总控模式下由「设置 → 总控助手」的主动汇报策略接管" v={f.notifyOnComplete ?? true} set={v => set({ notifyOnComplete: v })} />
       {mode !== 'ilink' && <div className="field">
         <span>消息回调地址（配置到企业微信/公众号或桥接网关）</span>

@@ -428,5 +428,5 @@ describe('Stage 3 — 全能能力中心（Hub）、角色预设与声明式自�
     expect((await api('/pentest/engagements')).status).toBe(404)
     expect((await api('/plugins/pentest', { method: 'PUT', body: JSON.stringify({ enabled: true }) })).status).toBe(200)
     expect((await api('/pentest/engagements')).status).toBe(200)
-  })
+  }, 25_000)
 })

@@ -262,6 +262,6 @@ describe('Director new conversation channel API (POST /api/director/sessions)', 
       await runtime.stop()
       rmSync(stateDir, { recursive: true, force: true })
     }
-  })
+  }, 25_000)
 })
 

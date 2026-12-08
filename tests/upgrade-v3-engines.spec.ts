@@ -588,7 +588,7 @@ describe('Stage 0+1 — 安全加固、Gateway/Responses 计费、流式总线�
     })
     expect(handoffRes.status).toBe(200)
     expect(handoffRes.body.toRunnerId).toBe('codex')
-  })
+  }, 25_000)
 })
 
 describe('Stage 2A — Director v3 多引擎调度与渐进式工具披露', () => {

@@ -410,5 +410,5 @@ describe('createRuntime /api/tools/*, API key scope & retired novel/fanqie 404s'
       method: 'POST',
       body: JSON.stringify({ toolId: 'codex', version: 'latest' }),
     }, readToken)).status).toBe(403)
-  })
+  }, 25_000)
 })

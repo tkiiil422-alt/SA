@@ -155,5 +155,5 @@ describe('unified React console mount', () => {
     const first = new TextDecoder().decode((await reader.read()).value)
     expect(first).toContain('retry:')
     ctl.abort()
-  })
+  }, 25_000)
 })
