@@ -297,7 +297,7 @@ superagent/
 │   │   ├── web-next/         # React 18 + PWA 控制台生产构建产物（immutable 哈希静态资源）
 │   │   ├── api-keys.ts       # 五域最小权限 Scoped API Key（sak_）
 │   │   ├── backup.ts         # SQLite VACUUM INTO 热备与完整性校验恢复
-│   │   └── preview-proxy.ts  # 双态 Opaque Origin CSP 实时预览代理
+│   │   └── preview.ts        # 双态 Opaque Origin CSP 实时预览代理
 │   ├── assessor/             # 复杂任务评估与多协议模型调用封装
 │   ├── cli/                  # 命令行工具 `sa`
 │   ├── contracts/            # 统一任务契约与三档纠偏（once / project / preference）
