@@ -72,7 +72,7 @@ function RegisterNodeSheet({ onClose, onSaved }: { onClose: () => void; onSaved:
         </label>
         <label className="field">
           <span>关联 SSH 连接名（可选）</span>
-          <input value={sshConnection} onChange={e => setSshConnection(e.target.value)} placeholder="对应「设置 → SSH」中的连接名" />
+          <input value={sshConnection} onChange={e => setSshConnection(e.target.value)} placeholder="对应「连接中心 → SSH」中的连接名" />
         </label>
         <label className="field">
           <span>能力标签（逗号分隔）</span>
@@ -82,7 +82,7 @@ function RegisterNodeSheet({ onClose, onSaved }: { onClose: () => void; onSaved:
           <span>最大并发作业数</span>
           <input type="number" min={1} max={32} value={maxJobs} onChange={e => setMaxJobs(Number(e.target.value))} />
         </label>
-        <div className="row end" style={{ gap: 8 }}>
+        <div className="fx fx-end" style={{ gap: 8 }}>
           <button className="btn" type="button" onClick={onClose}>取消</button>
           <button className="btn btn--primary" type="button" disabled={busy} onClick={submit}>{busy ? '注册中…' : '注册节点'}</button>
         </div>
@@ -137,7 +137,7 @@ function EnqueueJobSheet({ onClose, onSaved }: { onClose: () => void; onSaved: (
           <span>作业载荷 JSON</span>
           <textarea className="mono" rows={5} value={payloadText} onChange={e => setPayloadText(e.target.value)} />
         </label>
-        <div className="row end" style={{ gap: 8 }}>
+        <div className="fx fx-end" style={{ gap: 8 }}>
           <button className="btn" type="button" onClick={onClose}>取消</button>
           <button className="btn btn--primary" type="button" disabled={busy} onClick={submit}>{busy ? '入队中…' : '提交作业'}</button>
         </div>
@@ -161,6 +161,7 @@ export function RemoteNodesPage() {
 
   const togglePlugin = (next: boolean) => run(async () => {
     await put('api/plugins/remote-nodes', { enabled: next })
+    window.dispatchEvent(new Event('sa-plugins-changed'))
     toast(next ? '已启用远程执行节点子系统' : '已停用远程执行节点子系统')
     await pluginsPoll.reload()
   })
@@ -184,7 +185,7 @@ export function RemoteNodesPage() {
           <h1><Icon name="remote" size={20} /> 远程执行节点</h1>
           <p className="muted">将多台 GPU / 编译机接入 SuperAgent，通过租约领取、心跳保活、产物回传协同执行任务</p>
         </div>
-        <div className="row" style={{ gap: 8 }}>
+        <div className="fx fx-wrap" style={{ gap: 8 }}>
           {enabled && (
             <>
               <button className="btn" type="button" onClick={() => setShowJob(true)}>+ 下发作业</button>
@@ -214,7 +215,7 @@ export function RemoteNodesPage() {
       ) : (
         <div className="stack" style={{ gap: 16 }}>
           <section className="card" style={{ padding: 16 }}>
-            <div className="row between" style={{ marginBottom: 12 }}>
+            <div className="fx fx-between" style={{ marginBottom: 12 }}>
               <h2 style={{ margin: 0 }}>已注册节点（{nodes.length}）</h2>
               <button className="btn btn--sm" type="button" onClick={() => { nodesPoll.reload(); jobsPoll.reload() }}>刷新</button>
             </div>
@@ -225,21 +226,21 @@ export function RemoteNodesPage() {
               <div className="cards-grid">
                 {nodes.map(n => (
                   <div key={n.id} className="card card--sub" style={{ padding: 14 }}>
-                    <div className="row between" style={{ gap: 8 }}>
+                    <div className="fx fx-between" style={{ gap: 8 }}>
                       <strong>{n.name}</strong>
                       <span className={`pill ${n.status === 'online' ? 'pill--ok' : n.status === 'draining' ? 'pill--warn' : ''}`}>
                         {n.status === 'online' ? '在线' : n.status === 'draining' ? '排空中' : '离线'}
                       </span>
                     </div>
                     <div className="mono muted" style={{ fontSize: 12, marginTop: 4 }}>{n.id}</div>
-                    <div className="row" style={{ gap: 6, flexWrap: 'wrap', marginTop: 8 }}>
+                    <div className="fx fx-wrap" style={{ gap: 6, marginTop: 8 }}>
                       {(n.capabilities ?? []).map(c => <span key={c} className="tag">{c}</span>)}
                     </div>
-                    <div className="row between muted" style={{ fontSize: 12, marginTop: 10 }}>
+                    <div className="fx fx-between muted" style={{ fontSize: 12, marginTop: 10 }}>
                       <span>并发上限：{n.activeJobs ?? 0}/{n.maxJobs}</span>
                       <span>心跳：{n.lastHeartbeatAt ? ago(n.lastHeartbeatAt) : '尚未上报'}</span>
                     </div>
-                    <div className="row end" style={{ marginTop: 10 }}>
+                    <div className="fx fx-end" style={{ marginTop: 10 }}>
                       <button className="btn btn--sm btn--ghost" type="button" onClick={() => setSnippetNode(n)}>接入命令</button>
                     </div>
                   </div>
@@ -296,7 +297,7 @@ export function RemoteNodesPage() {
       {showJob && <EnqueueJobSheet onClose={() => setShowJob(false)} onSaved={() => jobsPoll.reload()} />}
       {snippetNode && (
         <Sheet title={`远程节点接入命令 · ${snippetNode.name}`} onClose={() => setSnippetNode(null)}>
-          <p className="muted">请先在「设置 → 账号安全 → API Key」创建一个具备管理员或工单权限的 Key，然后在目标主机使用以下命令领取作业并保持心跳：</p>
+          <p className="muted">请先在「设置 → 账号与 API Key」创建一个具备管理员或工单权限的 Key，然后在目标主机使用以下命令领取作业并保持心跳：</p>
           <pre className="code-box">{`# 1) 领取待执行作业
 curl -s -X POST "${origin}/api/remote/nodes/${snippetNode.id}/claim" \\
   -H "Authorization: Bearer <YOUR_API_KEY>" \\
@@ -307,7 +308,7 @@ curl -s -X POST "${origin}/api/remote/nodes/${snippetNode.id}/heartbeat" \\
   -H "Authorization: Bearer <YOUR_API_KEY>" \\
   -H "Content-Type: application/json" \\
   -d '{"activeExecutionIds":[]}'`}</pre>
-          <div className="row end" style={{ marginTop: 12 }}>
+          <div className="fx fx-end" style={{ marginTop: 12 }}>
             <button className="btn btn--primary" type="button" onClick={() => setSnippetNode(null)}>知道了</button>
           </div>
         </Sheet>

@@ -59,7 +59,6 @@ export type QqInteractionAction =
   | { kind: 'vault_request'; requestId: string; decision: 'approve' | 'reject' }
   | { kind: 'ticket_op'; ticketId: string; op: 'retry' | 'stop' }
   | { kind: 'council_commit'; councilId: string }
-  | { kind: 'novel_undo'; bookId: string; n: number }
   | { kind: 'choice'; text: string }
   | { kind: 'command'; text: string }
 
@@ -88,8 +87,6 @@ export function encodeQqAction(action: QqInteractionAction): string {
       return `to:${action.ticketId}:${action.op === 'retry' ? 'r' : 's'}`
     case 'council_commit':
       return `cc:${action.councilId}`
-    case 'novel_undo':
-      return `nu:${action.bookId}:${action.n}`
     case 'command': {
       const encoded = `cm:${action.text.trim()}`
       if (Buffer.byteLength(encoded, 'utf8') <= 96) return encoded
@@ -138,12 +135,6 @@ export function decodeQqAction(raw: string | undefined): QqInteractionAction | u
   if (s.startsWith('cc:')) {
     const councilId = s.slice(3).trim()
     return councilId ? { kind: 'council_commit', councilId } : undefined
-  }
-  if (s.startsWith('nu:')) {
-    const [, bookId, nStr] = s.split(':')
-    const n = Number(nStr)
-    if (!bookId || !Number.isInteger(n) || n <= 0) return undefined
-    return { kind: 'novel_undo', bookId, n }
   }
   if (s.startsWith('cm:')) {
     const text = s.slice(3).trim()
@@ -607,42 +598,7 @@ export function buildQqCouncilCompletedPayload(input: {
   return { text: lines.join('\n'), ...(keyboard ? { keyboard } : {}) }
 }
 
-/** 6. 小说改稿结束通知消息（含一键撤销按钮）。 */
-export function buildQqNovelEditPayload(input: {
-  bookId: string
-  bookTitle: string
-  n: number
-  chapterTitle?: string
-  status: 'done' | 'failed'
-  note: string
-  charsBefore?: number
-  charsAfter?: number
-  costUsd?: number
-  error?: string
-}): QqRichMessagePayload {
-  const head = input.status === 'done'
-    ? `✅ 《${input.bookTitle}》第 ${input.n} 章${input.chapterTitle ? `「${input.chapterTitle}」` : ''}改稿完成`
-    : `❌ 《${input.bookTitle}》第 ${input.n} 章改稿未通过（原稿未改动）`
-  const lines = [
-    head,
-    `• 修改意见：${input.note.slice(0, 120)}`,
-    ...(input.status === 'done' && input.charsBefore !== undefined && input.charsAfter !== undefined
-      ? [`• 篇幅变化：${input.charsBefore} 字 → ${input.charsAfter} 字`]
-      : []),
-    ...(input.costUsd !== undefined && input.costUsd > 0 ? [`• 本次花费：$${input.costUsd.toFixed(4)}`] : []),
-    ...(input.error ? [`• 原因：${input.error}`] : []),
-  ]
-  const keyboard = input.status === 'done'
-    ? toKeyboard([[
-        makeButton(`nu_${input.n}`, `↩️ 撤销第 ${input.n} 章本次修改`, {
-          kind: 'novel_undo', bookId: input.bookId, n: input.n,
-        }, { style: 0, visitedLabel: '已撤销' }),
-      ]])
-    : undefined
-  return { text: lines.join('\n'), ...(keyboard ? { keyboard } : {}) }
-}
-
-/** 7. 将总控回复中自动提取的多选项打包成 QQ 可点击选择按钮消息。 */
+/** 6. 将总控回复中自动提取的多选项打包成 QQ 可点击选择按钮消息。 */
 export function buildQqChoicePayload(text: string, choices: readonly { label: string; text: string }[]): QqRichMessagePayload {
   const formatted = formatTextForQq(text)
   const buttons = choices.slice(0, 4).map((c, idx) =>

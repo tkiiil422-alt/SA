@@ -206,13 +206,13 @@ function CreateMissionSheet({ onClose, onCreated }: { onClose: () => void; onCre
         <input type="checkbox" checked={autoStart} onChange={e => setAutoStart(e.target.checked)} />
         <span>创建后立即自动启动首个就绪节点</span>
       </label>
-      <div className="row between" style={{ marginTop: 6 }}>
+      <div className="fx fx-between" style={{ marginTop: 6 }}>
         <strong>执行节点（{nodes.length}）</strong>
         <button className="btn btn--sm" type="button" onClick={addNode}>+ 添加节点</button>
       </div>
       {nodes.map((n, idx) => (
         <div key={idx} className="card" style={{ padding: 12 }}>
-          <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+          <div className="fx fx-wrap" style={{ gap: 8 }}>
             <input style={{ width: 110 }} value={n.key} onChange={e => updateNode(idx, { key: e.target.value })} placeholder="节点 key" />
             <input style={{ flex: 1, minWidth: 160 }} value={n.title} onChange={e => updateNode(idx, { title: e.target.value })} placeholder="节点标题" />
             <select value={n.kind} onChange={e => updateNode(idx, { kind: e.target.value as DraftNode['kind'] })}>
@@ -225,7 +225,7 @@ function CreateMissionSheet({ onClose, onCreated }: { onClose: () => void; onCre
           </div>
           <textarea rows={2} style={{ marginTop: 8, width: '100%' }} value={n.prompt} onChange={e => updateNode(idx, { prompt: e.target.value })} placeholder="节点执行提示词 / 审批说明" />
           {nodes.length > 1 && (
-            <div className="row" style={{ gap: 8, flexWrap: 'wrap', marginTop: 6, fontSize: 12 }}>
+            <div className="fx fx-wrap" style={{ gap: 8, marginTop: 6, fontSize: 12 }}>
               <span className="muted">前置依赖：</span>
               {nodes.filter((_, i) => i !== idx && _.key.trim()).map(other => (
                 <label key={other.key} className="check" style={{ fontSize: 12 }}>
@@ -237,7 +237,7 @@ function CreateMissionSheet({ onClose, onCreated }: { onClose: () => void; onCre
           )}
         </div>
       ))}
-      <div className="row end" style={{ gap: 8 }}>
+      <div className="fx fx-end" style={{ gap: 8 }}>
         <button className="btn" type="button" onClick={onClose}>取消</button>
         <button className="btn btn--primary" type="button" disabled={busy} onClick={submit}>{busy ? '创建中…' : '创建计划'}</button>
       </div>
@@ -328,7 +328,7 @@ export function MissionsPage() {
           <h1><Icon name="missions" size={20} /> DAG 任务计划</h1>
           <p className="muted">可视化编排多步骤并行工单、会商与人工审批闸门，自动传递上游产物与提交 SHA</p>
         </div>
-        <div className="row" style={{ gap: 8 }}>
+        <div className="fx" style={{ gap: 8 }}>
           <button className="btn" type="button" onClick={() => reload()}>刷新</button>
           <button className="btn btn--primary" type="button" onClick={() => setCreating(true)}>+ 新建计划</button>
         </div>
@@ -360,7 +360,7 @@ export function MissionsPage() {
                   className={`dag-list__item${active ? ' is-active' : ''}`}
                   onClick={() => { setSelectedId(m.id); setSelectedNodeKey('') }}
                 >
-                  <div className="row between" style={{ gap: 6 }}>
+                  <div className="fx fx-between" style={{ gap: 6 }}>
                     <strong className="ellipsis">{m.title}</strong>
                     <span className={st.cls}>{st.label}</span>
                   </div>
@@ -375,9 +375,9 @@ export function MissionsPage() {
           {mission && (
             <section className="dag-main">
               <div className="card" style={{ padding: 16 }}>
-                <div className="row between" style={{ flexWrap: 'wrap', gap: 10 }}>
+                <div className="fx fx-between fx-wrap" style={{ gap: 10 }}>
                   <div>
-                    <div className="row" style={{ gap: 8, alignItems: 'center' }}>
+                    <div className="fx" style={{ gap: 8 }}>
                       <h2 style={{ margin: 0 }}>{mission.title}</h2>
                       <span className={(MISSION_STATUS[mission.status] ?? { cls: 'pill' }).cls}>
                         {(MISSION_STATUS[mission.status] ?? { label: mission.status }).label}
@@ -385,7 +385,7 @@ export function MissionsPage() {
                     </div>
                     <p className="muted" style={{ margin: '6px 0 0' }}>{mission.goal}</p>
                   </div>
-                  <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
+                  <div className="fx fx-wrap" style={{ gap: 6 }}>
                     {mission.status === 'draft' && <button className="btn btn--primary btn--sm" disabled={busy} onClick={() => doMissionOp('start')}>启动计划</button>}
                     {mission.status === 'running' && <button className="btn btn--sm" disabled={busy} onClick={() => doMissionOp('pause')}>暂停</button>}
                     {mission.status === 'paused' && <button className="btn btn--primary btn--sm" disabled={busy} onClick={() => doMissionOp('resume')}>恢复执行</button>}
@@ -417,7 +417,7 @@ export function MissionsPage() {
                           style={{ left: p.x, top: p.y, width: graph.nodeW, height: graph.nodeH, borderColor: isSel ? 'var(--accent)' : st.color }}
                           onClick={() => setSelectedNodeKey(n.key)}
                         >
-                          <div className="row between" style={{ fontSize: 11 }}>
+                          <div className="fx fx-between" style={{ fontSize: 11 }}>
                             <span className="mono muted">{n.key}</span>
                             <span style={{ color: st.color, background: st.bg, padding: '1px 6px', borderRadius: 99, fontWeight: 500 }}>{st.label}</span>
                           </div>
@@ -432,12 +432,12 @@ export function MissionsPage() {
 
               {selectedNode && (
                 <div className="card" style={{ padding: 16, marginTop: 12 }}>
-                  <div className="row between" style={{ flexWrap: 'wrap', gap: 8 }}>
+                  <div className="fx fx-between fx-wrap" style={{ gap: 8 }}>
                     <div>
                       <strong style={{ fontSize: 15 }}>{selectedNode.title}</strong>
                       <span className="mono muted" style={{ marginLeft: 8, fontSize: 12 }}>({selectedNode.key} · {KIND_LABEL[selectedNode.kind] ?? selectedNode.kind})</span>
                     </div>
-                    <div className="row" style={{ gap: 6 }}>
+                    <div className="fx fx-wrap" style={{ gap: 6 }}>
                       {selectedNode.ticketId && (
                         <a className="btn btn--sm" href={`#/tickets/${encodeURIComponent(selectedNode.ticketId)}`}>打开关联工单</a>
                       )}

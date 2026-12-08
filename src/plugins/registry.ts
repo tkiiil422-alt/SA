@@ -103,6 +103,19 @@ export class PluginRegistry {
     return this.list().find(p => p.id === id)
   }
 
+  /** 热卸载插件（用于用户自定义插件更新或删除，停用其后台生命周期钩子）。 */
+  async unregister(id: string): Promise<boolean> {
+    const plugin = this.byId.get(id)
+    if (!plugin) return false
+    if (this.started && plugin.stop) {
+      try { await plugin.stop() } catch (error) { this.onError(id, 'stop', error) }
+    }
+    this.byId.delete(id)
+    const idx = this.plugins.indexOf(plugin)
+    if (idx !== -1) this.plugins.splice(idx, 1)
+    return true
+  }
+
   /** 返回所有已注册插件的运行态摘要清单（供 `/api/plugins` 与 Director 自省使用）。 */
   list(): PluginDescriptor[] {
     return this.plugins.map(plugin => ({
@@ -111,6 +124,8 @@ export class PluginRegistry {
       description: plugin.description,
       version: plugin.version,
       enabled: this.isEnabled(plugin),
+      ...(plugin.category ? { category: plugin.category } : {}),
+      ...(plugin.source ? { source: plugin.source } : {}),
       ...(plugin.routesPrefix ? { routesPrefix: plugin.routesPrefix } : {}),
       directorActions: [
         ...Object.keys(plugin.directorQueries ?? {}),

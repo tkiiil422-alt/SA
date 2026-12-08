@@ -38,10 +38,9 @@ import type { EventLog } from '../ledger/events.ts'
 import type { Ledger } from '../ledger/ledger.ts'
 import type { ProjectService } from '../projects/service.ts'
 import type { CouncilService } from '../council/service.ts'
-import type { NovelService } from '../novel/service.ts'
 import type { ActivityLog } from '../executor/activity.ts'
-import type { FanqieService } from '../fanqie/service.ts'
 import type { PiVersionService } from '../executor/pi-versions.ts'
+import type { AiToolVersionService } from '../executor/ai-tool-versions.ts'
 import type { DevEnvService } from '../executor/dev-env.ts'
 import type { GoalService } from '../goal/service.ts'
 import type { ContractStore } from '../contracts/store.ts'
@@ -54,12 +53,18 @@ import type { ModelHealthTracker } from '../gateway/health.ts'
 import type { ExternalMcpManager } from '../mcp/external.ts'
 import type { AdminRouteDeps, AdminRouteHandler } from './routes/types.ts'
 import { handleProjectsRoutes } from './routes/projects.ts'
-import { handleNovelsRoutes } from './routes/novels.ts'
 import { handleCouncilsAndRuntimeRoutes } from './routes/councils-runtime.ts'
 import { handleTicketsAndAuditRoutes } from './routes/tickets.ts'
 import { handleDirectorRoutes } from './routes/director.ts'
 import { handleSettingsAndSystemRoutes } from './routes/settings.ts'
 import { handlePentestRoutes } from './routes/pentest.ts'
+import { handleWorkbenchRoutes } from './routes/workbench.ts'
+import { handleHubRoutes } from './routes/hub.ts'
+import type { RunnerRegistry } from '../executor/runner.ts'
+import type { MultiRunnerExecutor } from '../executor/runner-executor.ts'
+import type { CustomPluginManager } from '../plugins/custom-loader.ts'
+import type { AgentPresetStore } from '../plugins/presets.ts'
+import type { SkillStore } from '../skills/store.ts'
 
 export interface CreateAdminApiOptions {
   host: AdminHost
@@ -71,10 +76,11 @@ export interface CreateAdminApiOptions {
   onPolicyOrSettingsChange?: (change: AdminSettingsChange) => void
   projects?: ProjectService
   councils?: CouncilService
-  activity?: Pick<ActivityLog, 'list'>
-  novels?: NovelService
-  fanqie?: FanqieService
+  activity?: Pick<ActivityLog, 'list'> & Partial<Pick<ActivityLog, 'subscribe' | 'getTerminal' | 'note'>>
+  runners?: RunnerRegistry
+  multiRunner?: MultiRunnerExecutor
   piVersions?: PiVersionService
+  aiTools?: AiToolVersionService
   devEnv?: DevEnvService
   goals?: Pick<GoalService, 'view' | 'set' | 'cancel' | 'brief' | 'buildReceipt' | 'recordEvidence' | 'listEvidences'>
   contracts?: ContractStore
@@ -84,6 +90,9 @@ export interface CreateAdminApiOptions {
   director?: DirectorService
   /** 子系统插件注册中心（记忆、技能、定时调度及未来扩展插件）。 */
   plugins?: PluginRegistry
+  customPlugins?: CustomPluginManager
+  presets?: AgentPresetStore
+  skills?: SkillStore
   /** 分权 API Key 存储（支持多 Key + Scope 精细鉴权）。 */
   apiKeys?: ApiKeyStore
   /** 模型健康追踪与熔断器。 */
@@ -140,7 +149,6 @@ const SECTION_NAMES: Record<SettingsSection, string> = {
   email: '邮箱设置',
   wechat: '微信设置',
   council: '会商设置',
-  novel: '小说设置',
   collab: '协作设置',
   goal: '目标设置',
   web: '搜索设置',
@@ -168,7 +176,6 @@ function noteFor(section: SettingsSection, changed: string[], paused?: boolean):
     case 'wechat': return '微信设置已保存，新收到的消息和推送立即按新设置生效。'
     case 'director': return '总控助手设置已保存并立即生效。'
     case 'council': return '会商设置已保存；之后召集的会商按新角色、轮数和字数执行，正在进行的会商不受影响。'
-    case 'novel': return '小说设置已保存；正在写的书从下一次模型调用起按新设置执行。'
     case 'collab': return '协作设置已保存；任务下一次启动执行者时按新角色和上限执行，正在进行的这一轮不受影响。'
     case 'goal': return '目标设置已保存；之后设定的目标按新的默认上限，判定模型和命令超时从下一次检查起生效。'
     case 'ssh': return 'SSH 连接已保存；任务下一次启动执行者时生效。'
@@ -219,7 +226,7 @@ function buildAlerts(facts: ReturnType<AdminHost['overview']>, budget: Options['
     alerts.push({ level: 'warn', code: 'policy.paused', text: '接单已暂停，新任务不会被受理。', link: '#/settings/policy' })
   }
   if (generatedPassword) {
-    alerts.push({ level: 'warn', code: 'auth.generated', text: '你还在使用自动生成的管理口令，请尽快修改成只有你知道的口令。', link: '#/settings/policy' })
+    alerts.push({ level: 'warn', code: 'auth.generated', text: '你还在使用自动生成的管理口令，请尽快修改成只有你知道的口令。', link: '#/settings/account' })
   }
   const rank = { error: 0, warn: 1, info: 2 }
   alerts.sort((a, b) => rank[a.level] - rank[b.level])
@@ -228,22 +235,23 @@ function buildAlerts(facts: ReturnType<AdminHost['overview']>, budget: Options['
 
 const ROUTE_MODULES: readonly AdminRouteHandler[] = [
   handleProjectsRoutes,
-  handleNovelsRoutes,
   handleCouncilsAndRuntimeRoutes,
   handleTicketsAndAuditRoutes,
+  handleWorkbenchRoutes,
+  handleHubRoutes,
   handleDirectorRoutes,
   handleSettingsAndSystemRoutes,
   handlePentestRoutes,
 ]
 
 export function createAdminApi(options: CreateAdminApiOptions): AdminApi {
-  const { host, auth, options: store, ledger, events, cliToken, onPolicyOrSettingsChange, goals, plugins, novels } = options
+  const { host, auth, options: store, ledger, events, cliToken, onPolicyOrSettingsChange, goals, plugins } = options
 
   /** 短 TTL 共享看板快照，防止多个并发 SSE 标签页重复查库。 */
   let cachedBoard: { at: number; body: string } | undefined
   const boardSnapshotJson = (): string => {
     const nowMs = Date.now()
-    if (cachedBoard && nowMs - cachedBoard.at < 800) return cachedBoard.body
+    if (cachedBoard && nowMs - cachedBoard.at < 150) return cachedBoard.body
     const facts = host.overview()
     const totals = ledger.dayTotals()
     const budget = store.getPublic().budget
@@ -252,10 +260,6 @@ export function createAdminApi(options: CreateAdminApiOptions): AdminApi {
       return goal ? { ...item, goal } : item
     })
     const ended = host.listTickets({ status: 'ended', limit: 8, offset: 0 }).items.map(labelSummary)
-    let novelEdits: unknown[] | undefined
-    if (novels && store.get().novel.enabled) {
-      try { novelEdits = novels.listRecentEdits(10) } catch { /* ignore */ }
-    }
     const body = JSON.stringify({
       paused: facts.paused,
       slots: facts.slots,
@@ -263,7 +267,6 @@ export function createAdminApi(options: CreateAdminApiOptions): AdminApi {
       usage: { todayUsd: totals.usd, todayCalls: totals.calls, dailyBudgetUsd: budget.dailyUsd },
       upstream: facts.upstream,
       runningSteps: facts.runningSteps ?? [],
-      ...(novelEdits && novelEdits.length > 0 ? { novelEdits } : {}),
       open,
       ended,
       alerts: buildAlerts(facts, budget, totals.usd, !devAutoAuthEnabled() && auth.usingGeneratedPassword),
@@ -334,9 +337,10 @@ export function createAdminApi(options: CreateAdminApiOptions): AdminApi {
     ...(options.projects ? { projects: options.projects } : {}),
     ...(options.councils ? { councils: options.councils } : {}),
     ...(options.activity ? { activity: options.activity } : {}),
-    ...(options.novels ? { novels: options.novels } : {}),
-    ...(options.fanqie ? { fanqie: options.fanqie } : {}),
+    ...(options.runners ? { runners: options.runners } : {}),
+    ...(options.multiRunner ? { multiRunner: options.multiRunner } : {}),
     ...(options.piVersions ? { piVersions: options.piVersions } : {}),
+    ...(options.aiTools ? { aiTools: options.aiTools } : {}),
     ...(options.devEnv ? { devEnv: options.devEnv } : {}),
     ...(options.goals ? { goals: options.goals } : {}),
     ...(options.contracts ? { contracts: options.contracts } : {}),
@@ -345,6 +349,9 @@ export function createAdminApi(options: CreateAdminApiOptions): AdminApi {
     ...(options.pentest ? { pentest: options.pentest } : {}),
     ...(options.director ? { director: options.director } : {}),
     ...(plugins ? { plugins } : {}),
+    ...(options.customPlugins ? { customPlugins: options.customPlugins } : {}),
+    ...(options.presets ? { presets: options.presets } : {}),
+    ...(options.skills ? { skills: options.skills } : {}),
     ...(options.apiKeys ? { apiKeys: options.apiKeys } : {}),
     ...(options.modelHealth ? { modelHealth: options.modelHealth } : {}),
     ...(options.externalMcp ? { externalMcp: options.externalMcp } : {}),
@@ -450,7 +457,8 @@ export function createAdminApi(options: CreateAdminApiOptions): AdminApi {
       let previous = ''
       let beat = 0
       let seq = 0
-      const push = (): void => {
+      let coalesceTimer: ReturnType<typeof setTimeout> | undefined
+      const push = (canPing = false): void => {
         if (res.writableEnded || res.destroyed) return
         const body = boardSnapshotJson()
         if (body !== previous) {
@@ -459,15 +467,48 @@ export function createAdminApi(options: CreateAdminApiOptions): AdminApi {
           const withNow = `{"now":${JSON.stringify(new Date().toISOString())},${body.slice(1)}`
           res.write(`id: ${seq}\nevent: board\ndata: ${withNow}\n\n`)
           beat = 0
-        } else if (++beat % 15 === 0) {
+        } else if (canPing && ++beat % 5 === 0) {
           res.write(': ping\n\n')
         }
       }
+      const schedulePush = (): void => {
+        cachedBoard = undefined
+        if (coalesceTimer || res.writableEnded || res.destroyed) return
+        coalesceTimer = setTimeout(() => {
+          coalesceTimer = undefined
+          try { push(false) } catch { /* keep stream */ }
+        }, 150)
+        coalesceTimer.unref()
+      }
+      const unsubscribe = options.activity?.subscribe?.('*', () => schedulePush())
       res.write('retry: 3000\n\n')
-      try { push() } catch { /* next tick */ }
-      const timer = setInterval(() => { try { push() } catch { /* keep stream */ } }, 1000)
+      try { push(false) } catch { /* next tick */ }
+      const fallbackMs = unsubscribe ? 3000 : 1000
+      const timer = setInterval(() => {
+        try {
+          if (unsubscribe) {
+            push(true)
+          } else {
+            if (res.writableEnded || res.destroyed) return
+            const body = boardSnapshotJson()
+            if (body !== previous) {
+              previous = body
+              seq += 1
+              const withNow = `{"now":${JSON.stringify(new Date().toISOString())},${body.slice(1)}`
+              res.write(`id: ${seq}\nevent: board\ndata: ${withNow}\n\n`)
+              beat = 0
+            } else if (++beat % 15 === 0) {
+              res.write(': ping\n\n')
+            }
+          }
+        } catch { /* keep stream */ }
+      }, fallbackMs)
       timer.unref()
-      const stopStream = (): void => clearInterval(timer)
+      const stopStream = (): void => {
+        clearInterval(timer)
+        if (coalesceTimer) { clearTimeout(coalesceTimer); coalesceTimer = undefined }
+        unsubscribe?.()
+      }
       res.on('close', stopStream)
       res.on('error', stopStream)
       return

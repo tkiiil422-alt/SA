@@ -3,11 +3,23 @@
  */
 import { z } from 'zod'
 import { AdminError } from '../host.ts'
-import { clampInt, decodeSegment, invalidWithHint, parseJsonBody, SecretNameSchema, sendJson } from '../http.ts'
+import { clampInt, decodeSegment, invalid, invalidWithHint, issuesOf, parseJsonBody, SecretNameSchema, sendJson } from '../http.ts'
 import { MAX_COUNCIL_BRIEF_CHARS, type CouncilService } from '../../council/service.ts'
 import { PiVersionError } from '../../executor/pi-versions.ts'
+import { AiToolVersionError } from '../../executor/ai-tool-versions.ts'
 import { DevEnvError } from '../../executor/dev-env.ts'
 import type { AdminRouteDeps, AdminRouteRequest } from './types.ts'
+
+const AiToolIdEnum = z.enum(['claude-code', 'codex', 'pi-cli', 'opencode'])
+const ToolsCheckSchema = z.object({
+  toolId: AiToolIdEnum.optional(),
+  includePiContainer: z.boolean().optional(),
+}).strict()
+const ToolsInstallSchema = z.object({
+  toolId: AiToolIdEnum,
+  version: z.string().trim().min(1, '版本号不能为空').max(80, '版本号过长').optional(),
+  mirrors: z.boolean().optional(),
+}).strict()
 
 const CouncilCreateSchema = z.object({
   mode: z.enum(['brief', 'decision'], { message: '会商模式只能是 brief 或 decision' }),
@@ -32,7 +44,61 @@ function requireCouncils(deps: AdminRouteDeps): CouncilService {
 }
 
 export async function handleCouncilsAndRuntimeRoutes(deps: AdminRouteDeps, { req, res, url, method, route }: AdminRouteRequest): Promise<boolean> {
-  const { host, piVersions, devEnv } = deps
+  const { host, piVersions, aiTools, devEnv } = deps
+
+  if (route.startsWith('/tools/')) {
+    if (aiTools === undefined) throw new AdminError('not_found', '多 AI 工具版本管理未开启。', 404)
+    const runTools = async <T>(work: () => Promise<T>): Promise<void> => {
+      try { sendJson(res, 200, await work()) } catch (e) {
+        if (e instanceof AiToolVersionError) throw new AdminError('tools', e.message, e.status)
+        if (e instanceof PiVersionError) throw new AdminError('pi', e.message, e.status)
+        throw e
+      }
+    }
+    if (route === '/tools/status' && method === 'GET') {
+      const force = url.searchParams.get('force') === '1' || url.searchParams.get('force') === 'true'
+      await runTools(async () => {
+        const [cli, piContainer] = await Promise.all([
+          aiTools.status(force),
+          piVersions ? piVersions.status(force).catch(() => undefined) : Promise.resolve(undefined),
+        ])
+        return { ...cli, ...(piContainer !== undefined ? { piContainer } : {}) }
+      })
+      return true
+    }
+    if (route === '/tools/check' && method === 'POST') {
+      const raw = await parseJsonBody(req)
+      const parsed = ToolsCheckSchema.safeParse(raw ?? {})
+      if (!parsed.success) { invalid(res, issuesOf(parsed.error)); return true }
+      await runTools(async () => {
+        const [cli, piContainer] = await Promise.all([
+          aiTools.check(parsed.data.toolId),
+          parsed.data.includePiContainer && piVersions
+            ? piVersions.check().catch(() => undefined)
+            : piVersions
+              ? piVersions.status().catch(() => undefined)
+              : Promise.resolve(undefined),
+        ])
+        return { ...cli, ...(piContainer !== undefined ? { piContainer } : {}) }
+      })
+      return true
+    }
+    if (route === '/tools/install' && method === 'POST') {
+      const parsed = ToolsInstallSchema.safeParse(await parseJsonBody(req))
+      if (!parsed.success) { invalid(res, issuesOf(parsed.error)); return true }
+      await runTools(() => aiTools.startInstall(parsed.data.toolId, {
+        ...(parsed.data.version !== undefined ? { version: parsed.data.version } : {}),
+        ...(parsed.data.mirrors !== undefined ? { mirrors: parsed.data.mirrors } : {}),
+      }))
+      return true
+    }
+    if (route === '/tools/jobs' && method === 'GET') {
+      sendJson(res, 200, { jobs: aiTools.jobs() })
+      return true
+    }
+    sendJson(res, 404, { error: 'not_found', message: '没有这个接口。' })
+    return true
+  }
 
   if (route.startsWith('/pi/')) {
     if (piVersions === undefined) throw new AdminError('not_found', 'Pi 版本管理没有开启。', 404)

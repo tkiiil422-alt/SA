@@ -7,6 +7,7 @@
  */
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { API, del, get, post, put } from './api'
+import { usePluginState } from './components/AppShell'
 import { usePoll, ago, money } from './hooks'
 import { useLive } from './useLive'
 import { Icon } from './icons'
@@ -626,7 +627,7 @@ const DirectorComposer = memo(function DirectorComposer({
             <div className="dir-atts">
               {attachments.map(att => (
                 <div key={att.id} className="dir-att">
-                  {att.dataUrl ? <img src={att.dataUrl} alt={att.name} className="dir-att__thumb" /> : <Icon name="paperclip" size={14} />}
+                  <Icon name={att.dataUrl ? 'image' : 'paperclip'} size={14} />
                   <span className="dir-att__name" title={att.name}>{att.name}</span>
                   <span className="meta">{bytes(att.size)}</span>
                   <button
@@ -731,8 +732,10 @@ const DirectorComposer = memo(function DirectorComposer({
 })
 
 export function Director() {
+  const { disabled: disabledPlugins, ready: pluginsReady } = usePluginState()
+  const missionsEnabled = pluginsReady && !disabledPlugins.has('missions')
   const sessionsPoll = usePoll<{ status: any; items: SessionItem[]; pendingActions: PendingAct[] }>('api/director/sessions', 6000)
-  const missionsPoll = usePoll<MissionListResponse>('api/missions?limit=12', 6000)
+  const missionsPoll = usePoll<MissionListResponse>(missionsEnabled ? 'api/missions?limit=12' : null, 6000)
   const projectsPoll = usePoll<{ items: { id: string; name: string; status: string }[] }>('api/projects', 30000)
   const { board } = useLive()
 
@@ -843,7 +846,7 @@ export function Director() {
   const qqSessions = useMemo(() => items.filter(s => s.channel === 'qq'), [items])
   const st = sessionsPoll.d?.status
   const globalPending = sessionsPoll.d?.pendingActions ?? []
-  const missions = missionsPoll.d?.items ?? []
+  const missions = missionsEnabled ? (missionsPoll.d?.items ?? []) : []
   const readyProjects = useMemo(
     () => (projectsPoll.d?.items ?? []).filter(p => p.status === 'ready').map(p => ({ id: p.id, name: p.name })),
     [projectsPoll.d],
@@ -858,9 +861,18 @@ export function Director() {
   const waitingApprovals = missions.reduce((sum, m) => sum + m.nodes.filter(n => n.status === 'waiting_approval').length, 0)
   const progressAlertCount = needCount + waitingApprovals
 
-  // 同步外部「新开对话」事件（来自左轨 + 按钮）
+  // 同步外部「新开对话」事件（来自左轨 / 抽屉 / ⌘K，兼容冷启动懒加载 sessionStorage 兜底）
   useEffect(() => {
-    const onNew = () => openNewChatModal()
+    try {
+      if (sessionStorage.getItem('sa-director-new-chat') === '1') {
+        sessionStorage.removeItem('sa-director-new-chat')
+        openNewChatModal()
+      }
+    } catch { /* ignore */ }
+    const onNew = () => {
+      try { sessionStorage.removeItem('sa-director-new-chat') } catch { /* ignore */ }
+      openNewChatModal()
+    }
     window.addEventListener('sa-director-new-chat', onNew)
     return () => window.removeEventListener('sa-director-new-chat', onNew)
   }, [feishuSessions.length])
@@ -1688,6 +1700,20 @@ export function Director() {
               <span>同步{CHANNEL_LABEL[activeSession.channel]}</span>
             </label>
           )}
+          {activeSession && (modelsPoll.d?.items?.length ?? 0) > 0 && (
+            <select
+              className="dir-modelsel only-mobile mono"
+              aria-label="当前会话模型"
+              disabled={busy || sending}
+              value={sessionModelOverride}
+              onChange={e => changeSessionModel(e.target.value)}
+            >
+              <option value="">模型：全局默认 ({st?.model || 'auto'})</option>
+              {(modelsPoll.d?.items ?? []).map(m => (
+                <option key={m.ref} value={m.ref}>{m.ref}</option>
+              ))}
+            </select>
+          )}
           <button type="button" className="ghost small" onClick={() => { setChatMenuOpen(false); setSessionsOpen(true) }}>
             历史会话 ({items.length})
           </button>
@@ -1956,18 +1982,18 @@ export function Director() {
         <div className="stack" style={{ gap: 10 }}>
           <div className="card" style={{ padding: 12 }}>
             <b style={{ display: 'block', marginBottom: 8 }}>新建自定义模板</b>
-            <input value={newTplTitle} onChange={e => setNewTplTitle(e.target.value)} placeholder="模板标题（例如：发版前检查清单）" style={{ width: '100%', marginBottom: 6 }} />
+            <input value={newTplTitle} onChange={e => setNewTplTitle(e.target.value)} placeholder="模板标题（例如：发版前检查清单）" style={{ width: '100%', marginBottom: 8 }} />
             <textarea rows={2} value={newTplPrompt} onChange={e => setNewTplPrompt(e.target.value)} placeholder="模板正文，点击即可填入输入框" style={{ width: '100%', marginBottom: 8 }} />
             <button type="button" className="primary small" onClick={addCustomTemplate}>保存到本地模板库</button>
           </div>
           {[...customTemplates, ...BUILTIN_TEMPLATES].map(tpl => (
             <div key={tpl.id} className="card" style={{ padding: 12 }}>
-              <div className="row between" style={{ gap: 8 }}>
-                <div>
+              <div className="fx fx-between" style={{ gap: 8 }}>
+                <div className="fx fx-wrap" style={{ gap: '2px 8px' }}>
                   <b>{tpl.title}</b>
-                  <span className="meta" style={{ marginLeft: 8 }}>{tpl.category}</span>
+                  <span className="muted">{tpl.category}</span>
                 </div>
-                <div className="row" style={{ gap: 6 }}>
+                <div className="fx" style={{ gap: 6 }}>
                   <button
                     type="button"
                     className="primary small"

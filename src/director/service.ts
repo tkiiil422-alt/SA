@@ -1380,7 +1380,12 @@ export class DirectorService {
       ...(routingAdvice ? { routingAdvice } : {}),
       ...(pluginSections && pluginSections.length > 0 ? { pluginSections } : {}),
     })
-    const toolDefsJson = JSON.stringify(this.tools.definitions())
+    const initialToolsUsed: DirectorToolAudit[] = []
+    const toolDefsJson = JSON.stringify(this.tools.definitions({
+      userMessage: text,
+      focusDomains: this.collectFocusDomains(freshSession, text, initialToolsUsed),
+      compact: true,
+    }))
     const systemTokens = estimateTextTokens(systemPrompt) + estimateTextTokens(toolDefsJson)
     const historyTokenBudget = Math.max(2_048, ctxBudget.effectiveContextTokens - systemTokens)
     const fixedPromptBytes = utf8Bytes(systemPrompt) + utf8Bytes(toolDefsJson) + 4_096
@@ -1466,7 +1471,7 @@ export class DirectorService {
         } else if (allowTools && maxSteps >= 4 && step === maxSteps - 2) {
           const budgetHint: AgentMessage = {
             role: 'user',
-            content: `[系统步数预警] 本轮工具调用额度仅剩最后 2 步（即将到达单轮上限 ${maxSteps} 步）。请停止继续泛化检索，优先完成尚未执行的关键写动作（如 schedule_create / novel_canon_patch / novel_edit_chapter / followup_set 等）后直接收敛回复。`,
+            content: `[系统步数预警] 本轮工具调用额度仅剩最后 2 步（即将到达单轮上限 ${maxSteps} 步）。请停止继续泛化检索，优先完成尚未执行的关键写动作（如 schedule_create / dispatch_ticket / followup_set 等）后直接收敛回复。`,
           }
           const trimmedBase = runtimeByteBudget
             ? trimConversationToBudget(conversation, Math.max(4_096, runtimeByteBudget - agentMessageBytes(budgetHint)))
@@ -1487,11 +1492,18 @@ export class DirectorService {
           step: step + 1,
           message: step === 0 ? '正在结合实时态势、项目背景与长期偏好理解需求…' : `第 ${step + 1} 轮综合工具结果继续研判…`,
         })
+        const currentToolDefs = allowTools
+          ? this.tools.definitions({
+              userMessage: text,
+              focusDomains: this.collectFocusDomains(freshSession, text, toolsUsed),
+              compact: true,
+            })
+          : []
         let result = await this.doCallTool(activeModel.target, {
           model: activeModel.model,
           system: systemPrompt,
           messages: callMessages,
-          tools: allowTools ? this.tools.definitions() : [],
+          tools: currentToolDefs,
           maxTokens: ctxBudget.effectiveOutputTokens,
         }, {
           timeoutMs: Math.min(stepTimeoutMs, remainingMs),
@@ -1552,7 +1564,7 @@ export class DirectorService {
             model: activeModel.model,
             system: systemPrompt,
             messages: altMessages,
-            tools: allowTools ? this.tools.definitions() : [],
+            tools: currentToolDefs,
             maxTokens: ctxBudget.effectiveOutputTokens,
           }, {
             timeoutMs: Math.min(stepTimeoutMs, Math.max(30_000, deadline - Date.now())),
@@ -2475,9 +2487,7 @@ export class DirectorService {
           ? `qq:sec:${action.requestId}`
           : action.kind === 'council_commit'
             ? `qq:cn:${action.councilId}`
-            : action.kind === 'novel_undo'
-              ? `qq:nu:${action.bookId}:${action.n}`
-              : `qq:tk:${action.ticketId}:${action.op}`
+            : `qq:tk:${action.ticketId}:${action.op}`
     if (this.cardActionLocks.has(lockKey)) {
       return { code: 0, replyText: '⏳ 该操作正在处理中，请稍候不要重复点击。' }
     }
@@ -2592,17 +2602,6 @@ export class DirectorService {
         return {
           code: 0,
           replyText: created.ticketId ? `🚀 已按会商结论创建并启动工单 ${created.ticketId}` : '🚀 已提交会商开工请求',
-        }
-      }
-
-      if (action.kind === 'novel_undo') {
-        if (!this.deps.novels) return { code: 1, replyText: '未启用小说模块。' }
-        try {
-          this.deps.novels.undoEdit(action.bookId, action.n)
-          return { code: 0, replyText: `↩️ 已撤销第 ${action.n} 章本次修改，正文已恢复到改稿前版本。` }
-        } catch (err) {
-          const msg = this.deps.redact(err instanceof Error ? err.message : String(err))
-          return { code: 1, replyText: `撤销第 ${action.n} 章修改失败：${msg}` }
         }
       }
 
@@ -2903,10 +2902,14 @@ export class DirectorService {
       ...(pluginSections && pluginSections.length > 0 ? { pluginSections } : {}),
     })
     // 400 tokens 预留给动态 liveSnapshot 态势快照开销
-    const systemTokens = estimateTextTokens(baseSystem) + estimateTextTokens(JSON.stringify(this.tools.definitions())) + 400
+    const compactDefsJson = JSON.stringify(this.tools.definitions({
+      focusDomains: this.collectFocusDomains(session, '', []),
+      compact: true,
+    }))
+    const systemTokens = estimateTextTokens(baseSystem) + estimateTextTokens(compactDefsJson) + 400
     const active = this.store.activeMessages(session.id, ctxBudget.maxHistoryMessages + 24)
     const historyTokenBudget = Math.max(2_048, ctxBudget.effectiveContextTokens - systemTokens)
-    const fixedPromptBytes = utf8Bytes(baseSystem) + utf8Bytes(JSON.stringify(this.tools.definitions())) + 4_096
+    const fixedPromptBytes = utf8Bytes(baseSystem) + utf8Bytes(compactDefsJson) + 4_096
     const runtimeByteBudget = ctxBudget.maxPromptBytes > 0
       ? Math.max(8_192, ctxBudget.maxPromptBytes - fixedPromptBytes)
       : undefined
@@ -3191,6 +3194,21 @@ export class DirectorService {
     ].join('\n')
   }
 
+  /** 收集当前会话激活过的专项领域（仅作渐进式工具披露提示，不隐藏默认核心能力）。 */
+  private collectFocusDomains(
+    session: DirectorSession,
+    text: string,
+    toolsUsed: readonly DirectorToolAudit[],
+  ): string[] {
+    const hints: string[] = [text]
+    for (const t of toolsUsed) hints.push(t.name)
+    try {
+      const recent = this.store.activeMessages(session.id, 4)
+      for (const m of recent) hints.push(m.content.slice(0, 200))
+    } catch { /* ignore */ }
+    return hints
+  }
+
   /** 低开销并发采集实时平台态势快照注入系统提示词，避免首轮盲查显著提速。 */
   private async buildLiveSnapshot(): Promise<string> {
     const lines: string[] = []
@@ -3202,7 +3220,9 @@ export class DirectorService {
 
     try {
       const ov = this.deps.host.overview()
+      const engines = this.deps.runners?.list().map(r => `${r.id}(${r.available ? '可用' : '不可用'})`).join(' / ')
       lines.push(`- 槽位：${ov.slots.used}/${ov.slots.max}｜接单：${ov.paused ? '已暂停' : '正常'}｜开放工单 ${ov.tickets.open}（运行中 ${ov.tickets.running}，等你回答 ${ov.tickets.needsPerson}）`)
+      if (engines) lines.push(`- 执行引擎：${engines}`)
       if (ov.attentionTickets.length > 0) {
         lines.push(`- 待处理工单：${ov.attentionTickets.slice(0, 5).map(t => `${t.id}(${t.kind}: ${t.title.slice(0, 28)})`).join('；')}`)
       }
@@ -3215,7 +3235,8 @@ export class DirectorService {
           const st = typeof t.stage === 'string'
             ? t.stage
             : (t.stage && 'action' in t.stage && t.stage.action ? `${t.stage.stage}:${t.stage.action}` : t.stage?.stage) || 'running'
-          return `${t.id}「${t.title.slice(0, 28)}」[${st}]`
+          const runnerId = this.deps.multiRunner?.getRunnerMeta(t.id)?.runnerId ?? 'pi'
+          return `${t.id}[${runnerId}]「${t.title.slice(0, 26)}」[${st}]`
         }).join('；')}`)
       }
     } catch { /* mock host */ }

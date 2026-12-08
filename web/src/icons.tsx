@@ -1,21 +1,23 @@
 import type { ReactNode } from 'react'
 
-/* One hand-drawn 24px stroke set, so every icon in the console has the same weight and corner. */
+/* 统一 24px 精工线性图标集，所有导航与交互按钮保持一致的线宽、端点与视觉重量。 */
 const dot = (cx: number, cy: number, r = 2) => <circle cx={cx} cy={cy} r={r} fill="currentColor" stroke="none" />
+
 const P: Record<string, ReactNode> = {
   today: <><path d="M4 7h16M4 12h16M4 17h16" opacity=".4" />{dot(14.5, 7)}{dot(8.5, 12)}{dot(16.5, 17)}</>,
   director: <><rect x="4" y="4.5" width="16" height="12.5" rx="3" /><path d="M9 20.5h6M12 17v3.5" />{dot(9.2, 10.5, 1.3)}{dot(14.8, 10.5, 1.3)}</>,
+  workbench: <><rect x="3.5" y="4" width="17" height="16" rx="2.2" /><path d="M9 4v16M15.5 4v16" /></>,
+  hub: <><path d="M12 3.5 19.5 7.8v8.4L12 20.5l-7.5-4.3V7.8z" /><path d="M12 12 19.5 7.8M12 12v8.5M12 12 4.5 7.8" /></>,
   tickets: <><path d="M4 7.5A1.5 1.5 0 0 1 5.5 6h13A1.5 1.5 0 0 1 20 7.5V10a2 2 0 0 0 0 4v2.5a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 16.5V14a2 2 0 0 0 0-4z" /><path d="M14.5 6.5v11" strokeDasharray="1.6 2.2" /></>,
   new: <path d="M12 5v14M5 12h14" />,
   projects: <path d="M3.5 7.5a2 2 0 0 1 2-2h3.8l2 2.2h7.2a2 2 0 0 1 2 2v6.8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z" />,
   councils: <><path d="M4 5h10a1.5 1.5 0 0 1 1.5 1.5v5.5a1.5 1.5 0 0 1-1.5 1.5H8.5L5.5 16v-2.5H4A1.5 1.5 0 0 1 2.5 12V6.5A1.5 1.5 0 0 1 4 5z" /><path d="M18.5 8.5h1A1.5 1.5 0 0 1 21 10v5.5a1.5 1.5 0 0 1-1.5 1.5H19v2.5L16 17h-3.5" /></>,
-  novels: <><path d="M12 6.5c-1.6-1.2-3.8-1.8-7.5-1.5v12.5c3.7-.3 5.9.3 7.5 1.5 1.6-1.2 3.8-1.8 7.5-1.5V5c-3.7-.3-5.9.3-7.5 1.5z" /><path d="M12 6.5V19" /></>,
-  fanqie: <path d="M20.5 3.5 10 14M20.5 3.5l-6.5 17-4-6.5-6.5-4z" />,
   usage: <path d="M4 20h16M6.5 20v-6M11.5 20V8M16.5 20v-9" />,
   secrets: <><circle cx="8" cy="15.5" r="3.8" /><path d="m10.8 12.8 8.2-8.3M15.5 8l2.2 2.2M13.3 10.2l1.7 1.7" /></>,
   connections: <path d="m9.5 14.5 5-5M10.6 6.6l1.6-1.6a4 4 0 0 1 5.7 5.7l-1.6 1.6M13.4 17.4l-1.6 1.6a4 4 0 0 1-5.7-5.7l1.6-1.6" />,
   settings: <><path d="M4 7.5h8.5M16.5 7.5H20M4 16.5h3.5M11.5 16.5H20" /><circle cx="14.5" cy="7.5" r="2" /><circle cx="9.5" cy="16.5" r="2" /></>,
   pi: <><rect x="4" y="5" width="16" height="14" rx="2.5" /><path d="m8 10 2.5 2L8 14M12.5 14.5H16" /></>,
+  tools: <><path d="M14.7 6.3a4 4 0 0 0-5.4 5.4L4 17l3 3 5.3-5.3a4 4 0 0 0 5.4-5.4l-2.3 2.3-2.1-.4-.4-2.1z" /></>,
   devenv: <><path d="m7 8-3.5 4L7 16M17 8l3.5 4L17 16M14 5.5 10 18.5" /></>,
   pentest: <><path d="M12 3.5 5 6.5v5.5c0 4.5 3 7.6 7 8.8 4-1.2 7-4.3 7-8.8V6.5z" /><circle cx="12" cy="11.5" r="2.2" /><path d="M12 7.5v1.5M12 14v1.5M8 11.5h1.5M14.5 11.5H16" /></>,
   defense: <><path d="M12 3.5 5 6.5v5.5c0 4.5 3 7.6 7 8.8 4-1.2 7-4.3 7-8.8V6.5z" /><path d="m9 12.2 2.1 2.1 4.1-4.3" /></>,
@@ -25,6 +27,8 @@ const P: Record<string, ReactNode> = {
   moon: <path d="M19.5 14.5A7.5 7.5 0 0 1 9.5 4.5a7.5 7.5 0 1 0 10 10z" />,
   search: <><circle cx="11" cy="11" r="6.5" /><path d="m16 16 4 4" /></>,
   sidebar: <><rect x="3.5" y="4.5" width="17" height="15" rx="2" /><path d="M9 4.5v15" /></>,
+  collapse: <><path d="m11 7-5 5 5 5M17.5 7l-5 5 5 5" /></>,
+  expand: <><path d="m13 7 5 5-5 5M6.5 7l5 5-5 5" /></>,
   copy: <><rect x="9" y="9" width="10.5" height="10.5" rx="2" /><path d="M5.5 15H5a1.5 1.5 0 0 1-1.5-1.5V5A1.5 1.5 0 0 1 5 3.5h8.5A1.5 1.5 0 0 1 15 5v.5" /></>,
   download: <><path d="M12 4.5v10.5m0 0-3.5-3.5M12 15l3.5-3.5M5 19h14" /></>,
   play: <path d="M7.5 5.5 18.5 12l-11 6.5z" />,
@@ -60,26 +64,46 @@ const P: Record<string, ReactNode> = {
   terminal: <><rect x="3.5" y="4.5" width="17" height="15" rx="2.2" /><path d="m7.5 9.5 3 2.5-3 2.5M12.5 14.5h4" /></>,
   bell: <><path d="M18 15.5V11a6 6 0 1 0-12 0v4.5l-1.5 2h15z" /><path d="M10 19.5a2 2 0 0 0 4 0" /></>,
   paperclip: <path d="m17.5 11.5-6.6 6.6a4 4 0 1 1-5.6-5.7l7.3-7.3a2.6 2.6 0 0 1 3.7 3.7l-7.2 7.2a1.3 1.3 0 0 1-1.9-1.9l6.3-6.3" />,
+  image: <><rect x="3.5" y="5" width="17" height="14" rx="2.2" /><circle cx="8.8" cy="9.8" r="1.4" /><path d="m20 15.5-4.5-4.5-6.5 6.5M13.5 14l-2-2-4.5 4.5" /></>,
   plug: <path d="M9 4v4M15 4v4M6.5 8h11v3a5.5 5.5 0 0 1-11 0zm5.5 8.5V20" />,
   webhook: <><circle cx="6.5" cy="17" r="2.2" /><circle cx="17.5" cy="17" r="2.2" /><circle cx="12" cy="7" r="2.2" /><path d="M10.9 8.9 7.6 15M13.1 8.9l3.3 6.1M8.7 17h6.6" /></>,
   trash: <path d="M4.5 7h15M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2M6.5 7l1 12.5A1.5 1.5 0 0 0 9 21h6a1.5 1.5 0 0 0 1.5-1.5L17.5 7" />,
+  eye: <><path d="M2.5 12s3.5-6 9.5-6 9.5 6 9.5 6-3.5 6-9.5 6-9.5-6-9.5-6z" /><circle cx="12" cy="12" r="2.6" /></>,
+  eyeOff: <><path d="M3 3l18 18M10.6 10.6a2.5 2.5 0 0 0 3.3 3.3M9.5 5.3A9.8 9.8 0 0 1 12 5c6 0 9.5 7 9.5 7a16.4 16.4 0 0 1-3.2 4.1M6.3 6.5A16.5 16.5 0 0 0 2.5 12s3.5 7 9.5 7a9.7 9.7 0 0 0 4.2-.9" /></>,
 }
 
-export function Icon({ name, size = 18, stroke = 1.7 }: { name: string; size?: number; stroke?: number }) {
-  return <svg className="ic" width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={stroke}
-    strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">{P[name] ?? null}</svg>
+export function Icon({ name, size = 18, stroke = 1.75 }: { name: string; size?: number; stroke?: number }) {
+  return (
+    <svg
+      className="ic"
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={stroke}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      focusable="false"
+    >
+      {P[name] ?? null}
+    </svg>
+  )
 }
 
 /**
- * The mark: three rails with a bead on each, set at different points: three workers at different stages of their work.
- * Colours come from CSS (.logo__bg / .logo__ink), so the sidebar and dark mode can recolour it.
+ * SuperAgent 精密轨道品牌标识：三条并发工位轨道与活跃调度节点。
+ * 配色由 CSS Token（.logo__bg / .logo__rail / .logo__ink / .logo__acc）驱动，自动适配明暗三主题。
  */
 export function Logo({ size = 28 }: { size?: number }) {
-  return <svg className="logo" width={size} height={size} viewBox="0 0 32 32" aria-hidden="true" focusable="false">
-    <rect className="logo__bg" width="32" height="32" rx="9" />
-    <path className="logo__rail" d="M8.5 10.5h15M8.5 16h15M8.5 21.5h15" strokeWidth="2" strokeLinecap="round" />
-    <circle className="logo__ink" cx="19.5" cy="10.5" r="3.1" />
-    <circle className="logo__ink" cx="12.5" cy="16" r="3.1" />
-    <circle className="logo__ink" cx="17" cy="21.5" r="3.1" />
-  </svg>
+  return (
+    <svg className="logo" width={size} height={size} viewBox="0 0 32 32" aria-hidden="true" focusable="false">
+      <rect className="logo__bg" width="32" height="32" rx="9" />
+      <path className="logo__rail" d="M8 10.5h16M8 16h16M8 21.5h16" strokeWidth="2" strokeLinecap="round" />
+      <circle className="logo__acc" cx="20" cy="10.5" r="3" />
+      <circle className="logo__ink" cx="12" cy="16" r="3" />
+      <circle className="logo__acc" cx="17.5" cy="21.5" r="3" />
+    </svg>
+  )
 }

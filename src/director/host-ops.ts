@@ -20,6 +20,7 @@ import {
   type ProxyProbeResult,
   type ProxySettings,
 } from '../net/proxy-fetch.ts'
+import { buildSharedHostDevEnv } from '../executor/dev-env.ts'
 
 export interface HostCmdResult {
   code: number
@@ -324,15 +325,21 @@ export class HostOpsService {
     return { ok: r.code === 0, out: r.out.trim() || (r.code === 0 ? `${action} ${clean} 已执行` : `systemctl 退出码 ${r.code}`) }
   }
 
-  /** 构建宿主机命令执行环境：注入工具目录 PATH 与按需代理变量。 */
+  /** 构建宿主机命令执行环境：注入共享工具链/缓存、PATH 与按需代理变量。 */
   private buildCommandEnv(opts?: { useProxy?: boolean }): Record<string, string> {
-    const extra: Record<string, string> = {}
+    const shared = buildSharedHostDevEnv({
+      homeDir: this.homeDir,
+      includeGlobalInstallPrefixes: false,
+      ensureDirs: false,
+    })
+    const extra: Record<string, string> = { ...shared.env }
     if (process.platform !== 'win32') {
-      const localBin = join(this.homeDir, '.local', 'bin')
-      const toolsBin = join(this.homeDir, 'superagent-tools', 'bin')
       const curPath = process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin'
-      const prefixes = [localBin, toolsBin].filter(p => !curPath.split(':').includes(p))
-      if (prefixes.length > 0) extra.PATH = `${prefixes.join(':')}:${curPath}`
+      const merged: string[] = []
+      for (const dir of [...shared.pathDirs, ...curPath.split(':')]) {
+        if (dir && !merged.includes(dir)) merged.push(dir)
+      }
+      extra.PATH = merged.join(':')
     }
     const proxy = this.opts.getProxy?.()
     if (opts?.useProxy !== false && proxy?.enabled && proxy.applyToHostExec) {

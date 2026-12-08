@@ -206,8 +206,14 @@ export function apiKeyAllowsRoute(scopes: readonly ApiKeyScope[], route: string,
   if (route === '/me' || route === '/health' || route === '/overview' || route === '/plugins' || route === '/models' || route === '/models/health' || route === '/search') {
     return isRead
   }
+  if (route === '/hub/summary') {
+    return isRead && (scopes.includes('read') || scopes.includes('tickets'))
+  }
+  if (route === '/plugins/custom') {
+    return isRead && scopes.includes('read')
+  }
 
-  if (route.startsWith('/tickets') || route.startsWith('/councils') || route.startsWith('/missions')) {
+  if (route.startsWith('/tickets') || route.startsWith('/councils') || route.startsWith('/missions') || route.startsWith('/workbench') || route === '/hub/launch') {
     if (scopes.includes('tickets')) return true
     return isRead && scopes.includes('read')
   }
@@ -231,6 +237,9 @@ export function apiKeyAllowsRoute(scopes: readonly ApiKeyScope[], route: string,
       || route.startsWith('/live/')
       || route === '/system'
       || route === '/runners'
+      || route === '/tools/status'
+      || route === '/tools/jobs'
+      || route === '/pi/status'
       || route.startsWith('/remote/')
     ) {
       return true

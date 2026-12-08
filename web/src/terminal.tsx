@@ -50,7 +50,7 @@ export function TerminalPage() {
   }, [target, container, containers])
 
   useEffect(() => {
-    endRef.current?.scrollIntoView({ behavior: 'smooth' })
+    endRef.current?.scrollIntoView?.({ behavior: 'smooth' })
   }, [entries.length])
 
   const execCmd = async (overrideCmd?: string) => {
@@ -119,38 +119,38 @@ export function TerminalPage() {
           <h1><Icon name="terminal" size={20} /> 受控调试终端</h1>
           <p className="muted">在线执行宿主机或运行中 Podman 容器的诊断命令；输出自动脱敏，所有命令全程写入审计日志</p>
         </div>
-        <div className="row" style={{ gap: 8 }}>
+        <div className="fx" style={{ gap: 8 }}>
           <button className="btn btn--sm" type="button" onClick={() => setEntries([])} disabled={entries.length === 0}>清屏</button>
           <button className="btn btn--sm" type="button" onClick={() => sys.reload()}>刷新容器列表</button>
         </div>
       </header>
 
       <div className="card" style={{ padding: 14, marginBottom: 12 }}>
-        <div className="row" style={{ gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
-          <label className="row" style={{ gap: 6, fontSize: 13 }}>
-            <span className="muted">执行目标</span>
+        <div className="fx fx-wrap" style={{ gap: 10 }}>
+          <label className="fx" style={{ gap: 6, fontSize: 13 }}>
+            <span className="muted" style={{ whiteSpace: 'nowrap', flexShrink: 0 }}>执行目标</span>
             <select value={target} onChange={e => setTarget(e.target.value as 'host' | 'container')}>
               <option value="host">宿主机 Shell</option>
               <option value="container">运行中容器（Podman）</option>
             </select>
           </label>
           {target === 'container' ? (
-            <label className="row" style={{ gap: 6, fontSize: 13 }}>
-              <span className="muted">容器</span>
-              <select value={container} onChange={e => setContainer(e.target.value)}>
+            <label className="fx" style={{ gap: 6, fontSize: 13, flex: '1 1 200px' }}>
+              <span className="muted" style={{ whiteSpace: 'nowrap', flexShrink: 0 }}>容器</span>
+              <select style={{ flex: 1, minWidth: 0 }} value={container} onChange={e => setContainer(e.target.value)}>
                 {containers.length === 0
                   ? <option value="">当前无运行中容器</option>
                   : containers.map(c => <option key={c.name} value={c.name}>{c.name}{c.ticketId ? ` (${c.ticketId})` : ''}</option>)}
               </select>
             </label>
           ) : (
-            <label className="row" style={{ gap: 6, fontSize: 13, flex: 1, minWidth: 200 }}>
-              <span className="muted">工作目录</span>
-              <input value={cwd} onChange={e => setCwd(e.target.value)} placeholder="留空使用服务默认目录" style={{ flex: 1 }} />
+            <label className="fx" style={{ gap: 6, fontSize: 13, flex: '1 1 220px' }}>
+              <span className="muted" style={{ whiteSpace: 'nowrap', flexShrink: 0 }}>工作目录</span>
+              <input value={cwd} onChange={e => setCwd(e.target.value)} placeholder="留空使用服务默认目录" style={{ flex: 1, minWidth: 0 }} />
             </label>
           )}
-          <label className="row" style={{ gap: 6, fontSize: 13 }}>
-            <span className="muted">超时</span>
+          <label className="fx" style={{ gap: 6, fontSize: 13 }}>
+            <span className="muted" style={{ whiteSpace: 'nowrap', flexShrink: 0 }}>超时</span>
             <select value={timeoutMs} onChange={e => setTimeoutMs(Number(e.target.value))}>
               <option value={15000}>15 秒</option>
               <option value={30000}>30 秒</option>
@@ -159,7 +159,7 @@ export function TerminalPage() {
           </label>
         </div>
 
-        <div className="row" style={{ gap: 6, flexWrap: 'wrap', marginTop: 10 }}>
+        <div className="fx fx-wrap" style={{ gap: 6, marginTop: 10 }}>
           <span className="muted" style={{ fontSize: 12 }}>快捷诊断：</span>
           {PRESETS.map(p => (
             <button key={p.label} type="button" className="btn btn--sm btn--ghost" disabled={running} onClick={() => execCmd(p.cmd)}>

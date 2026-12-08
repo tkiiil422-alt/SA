@@ -162,6 +162,7 @@ export function createStaticHandler(rootDir: string): StaticHandler {
 
     const extension = extname(real).slice(1).toLowerCase()
     const isHtml = HTML_EXT.has(extension)
+    const isHashedAsset = segments[0] === 'assets' && CACHEABLE.has(extension)
     const stamp = `${info.size.toString(16)}-${Math.trunc(info.mtimeMs).toString(16)}`
     const etag = `"${stamp}"`
     const headers: Record<string, string> = {
@@ -173,10 +174,15 @@ export function createStaticHandler(rootDir: string): StaticHandler {
             pragma: 'no-cache',
             expires: '0',
           }
-        : {
-            'cache-control': CACHEABLE.has(extension) ? 'no-cache' : 'public, max-age=3600',
-            etag,
-          }),
+        : isHashedAsset
+          ? {
+              'cache-control': 'public, max-age=31536000, immutable',
+              etag,
+            }
+          : {
+              'cache-control': CACHEABLE.has(extension) ? 'no-cache' : 'public, max-age=3600',
+              etag,
+            }),
       vary: 'accept-encoding',
     }
     // HTML 入口禁止协商缓存（跳过 304/ETag），避免发版后旧标签页复用过期 index.html 去请求已被清理的旧分片造成 404

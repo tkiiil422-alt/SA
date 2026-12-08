@@ -8,11 +8,12 @@
  */
 import { memo, useState } from 'react'
 import { post } from './api'
+import { useDisabledPlugins } from './components/AppShell'
 import { ago, money } from './hooks'
 import { useLive, useTick, clock, secondsSince, type RunningStep } from './useLive'
 import { Icon } from './icons'
 import { useAction } from './ui'
-import type { LiveNovelEdit, MissionNodeRecord, MissionRecord } from '../../src/shared/api-types.ts'
+import type { MissionNodeRecord, MissionRecord } from '../../src/shared/api-types.ts'
 
 const STATUS_WORD: Record<string, string> = {
   completed: '已完成',
@@ -22,9 +23,13 @@ const STATUS_WORD: Record<string, string> = {
 }
 const TOOL_WORD: Record<string, string> = {
   bash: '命令',
+  Bash: '命令',
   read: '读文件',
+  Read: '读文件',
   write: '写文件',
+  Write: '写文件',
   edit: '改文件',
+  Edit: '改文件',
   subagent: '子代理',
   say: '回复',
   think: '思考',
@@ -32,6 +37,13 @@ const TOOL_WORD: Record<string, string> = {
   goal: '目标',
   web_search: '搜索',
   web_fetch: '读网页',
+}
+const ENGINE_SHORT: Record<string, { label: string; color: string }> = {
+  'claude-code': { label: 'Claude', color: '#E08B5B' },
+  codex: { label: 'Codex', color: '#34C782' },
+  pi: { label: 'Pi', color: '#6B9EFF' },
+  opencode: { label: 'OpenCode', color: '#A78BFA' },
+  script: { label: '脚本', color: '#9B968D' },
 }
 const MISSION_STATUS: Record<MissionRecord['status'], string> = {
   draft: '草稿',
@@ -116,6 +128,7 @@ function LiveProgressPanelInner({
   compact = false,
 }: LiveProgressPanelProps) {
   const { board: b, skew, live } = useLive()
+  const disabledPlugins = useDisabledPlugins()
   useTick()
 
   const steps = new Map<string, RunningStep>((b?.runningSteps ?? []).map(s => [s.id, s]))
@@ -123,9 +136,6 @@ function LiveProgressPanelInner({
   const need = open.filter(t => t.needsPerson)
   const running = open.filter(t => !t.needsPerson && steps.has(t.id))
   const queued = open.filter(t => !t.needsPerson && !steps.has(t.id))
-  const novelEdits: LiveNovelEdit[] = b?.novelEdits ?? []
-  const runningEdits = novelEdits.filter(e => e.status === 'running')
-  const recentEdits = novelEdits.filter(e => e.status !== 'running').slice(0, 4)
   const ended = b?.ended ?? []
   const slotsMax = b?.slots.max ?? 0
   const todayUsd = b?.usage.todayUsd ?? 0
@@ -203,10 +213,12 @@ function LiveProgressPanelInner({
               const toolLabel = starting ? '启动中' : (TOOL_WORD[step.tool || step.kind] || step.tool || step.kind)
               const stepText = starting ? '正在初始化执行环境…' : (step.summary || '执行中…')
               const goalPct = t.goal && t.goal.roundCap > 0 ? Math.min(100, Math.max(12, Math.round((t.goal.rounds / t.goal.roundCap) * 100))) : null
+              const eng = ENGINE_SHORT[step?.runnerId || 'pi'] ?? { label: step?.runnerId || 'Pi', color: '#6B9EFF' }
               return <div key={t.id} className={stalled ? 'lp__lane is-stall' : 'lp__lane'}>
                 <div className="lp__lanetop">
-                  <a className="lp__lanetitle" href={`#/tickets/${encodeURIComponent(t.id)}`}>
+                  <a className="lp__lanetitle" href={`#/workbench/${encodeURIComponent(t.id)}`} title="在多引擎工作台查看实时执行">
                     <span className="lp__slotno mono">{idx + 1}</span>
+                    <span className="wb-engbadge is-xs" style={{ ['--eng' as any]: eng.color }}>{eng.label}</span>
                     <b>{t.title}</b>
                   </a>
                   <span className="lp__lanetime mono">
@@ -229,15 +241,18 @@ function LiveProgressPanelInner({
                     {stalled ? `${Math.floor(idleSec / 60)} 分钟无新步骤` : (t.stageLabel || '正常推进')}
                     {t.goal ? ` · 第 ${t.goal.rounds}/${t.goal.roundCap} 轮` : ''}
                   </span>
-                  {onIntervene && (
-                    <button
-                      type="button"
-                      className="lp__linkbtn"
-                      onClick={() => onIntervene(`请帮我查看并跟进正在执行的工单 ${t.id}「${t.title}」（当前步骤：${stepText}），如有阻塞请直接给出处理建议。`)}
-                    >
-                      让总控介入
-                    </button>
-                  )}
+                  <div className="lp__laneacts">
+                    <a className="lp__linkbtn" href={`#/workbench/${encodeURIComponent(t.id)}`}>直播</a>
+                    {onIntervene && (
+                      <button
+                        type="button"
+                        className="lp__linkbtn"
+                        onClick={() => onIntervene(`请帮我查看并跟进正在执行的工单 ${t.id}「${t.title}」（当前步骤：${stepText}），如有阻塞请直接给出处理建议。`)}
+                      >
+                        让总控介入
+                      </button>
+                    )}
+                  </div>
                 </div>
               </div>
             })}
@@ -252,72 +267,6 @@ function LiveProgressPanelInner({
           </div>
         )}
       </section>
-
-      {/* 2.5 小说章节改稿进度 */}
-      {novelEdits.length > 0 && (
-        <section className="lp__card" aria-label="小说改稿进度">
-          <div className="lp__cardhead">
-            <span className="lp__seclabel">
-              <i className={runningEdits.length > 0 ? 'lp__dot is-run' : 'lp__dot'} />
-              小说改稿进度 {runningEdits.length > 0 ? `(${runningEdits.length} 进行中)` : `(${recentEdits.length})`}
-            </span>
-            <a className="lp__more" href="#/novels">书库</a>
-          </div>
-          {runningEdits.length > 0 && (
-            <div className="lp__lanes">
-              {runningEdits.map(ed => {
-                const pct = Math.max(8, Math.min(100, ed.progressPct ?? 25))
-                return (
-                  <div key={ed.id} className="lp__lane">
-                    <div className="lp__lanetop">
-                      <a className="lp__lanetitle" href={`#/novels/${encodeURIComponent(ed.bookId)}/${ed.n}`}>
-                        <b>《{ed.bookTitle}》第 {ed.n} 章{ed.chapterTitle ? ` · ${ed.chapterTitle}` : ''}</b>
-                      </a>
-                      <span className="lp__lanetime mono">
-                        {clock(ed.createdAt, skew)} · {pct}%
-                      </span>
-                    </div>
-                    <div className="lp__lanestep">
-                      <span className="lp__tool">改稿</span>
-                      <span className="lp__cmd">{ed.stageLabel || '正在按意见修改章节…'}</span>
-                    </div>
-                    <div className="lp__track" aria-hidden="true">
-                      <span className="lp__bar" style={{ width: `${pct}%` }} />
-                    </div>
-                    <div className="lp__lanefoot">
-                      <span className="meta">
-                        意见：{ed.note.slice(0, 48)}{ed.note.length > 48 ? '…' : ''}
-                        {ed.attempt && ed.maxAttempts ? ` · 第 ${ed.attempt}/${ed.maxAttempts} 轮` : ''}
-                      </span>
-                      {ed.model && <span className="meta mono">{ed.model}</span>}
-                    </div>
-                  </div>
-                )
-              })}
-            </div>
-          )}
-          {recentEdits.length > 0 && (
-            <ul className="lp__ended" style={runningEdits.length > 0 ? { marginTop: 8 } : undefined}>
-              {recentEdits.map(ed => (
-                <li key={ed.id}>
-                  <a href={`#/novels/${encodeURIComponent(ed.bookId)}/${ed.n}`}>
-                    <span className="lp__endedtitle">
-                      《{ed.bookTitle}》第 {ed.n} 章 · {ed.note.slice(0, 26)}
-                    </span>
-                    <span className="lp__endedmeta">
-                      <span data-tone={ed.status === 'failed' ? 'bad' : 'done'}>
-                        {ed.status === 'done' ? '改稿完成' : ed.status === 'failed' ? '未通过' : '已撤销'}
-                      </span>
-                      <span>·</span>
-                      <span>{ago(ed.updatedAt)}</span>
-                    </span>
-                  </a>
-                </li>
-              ))}
-            </ul>
-          )}
-        </section>
-      )}
 
       {/* 3. DAG 任务计划（有计划时展示） */}
       {shownMissions.length > 0 && (
@@ -398,8 +347,12 @@ function LiveProgressPanelInner({
 
       {/* 5. 低频快捷跳转（记忆/共享环境/花费） */}
       <div className="lp__footlinks">
-        <a href="#/memory">主人记忆与进化</a>
-        <span aria-hidden="true">·</span>
+        {!disabledPlugins.has('memory-skills') && (
+          <>
+            <a href="#/memory">主人记忆与进化</a>
+            <span aria-hidden="true">·</span>
+          </>
+        )}
         <a href="#/devenv">共享缓存环境</a>
         <span aria-hidden="true">·</span>
         <a href="#/usage">花费统计</a>

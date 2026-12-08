@@ -7,6 +7,7 @@
  * - `tools/call` 工具调用与超时/脱敏保护
  */
 import { spawn } from 'node:child_process'
+import { buildSafeCliEnv } from '../executor/adapters.ts'
 import type { ExternalMcpServer } from '../admin/options.ts'
 
 export interface ExternalMcpTool {
@@ -144,7 +145,7 @@ async function runStdioSession<T>(
   if (!server.command) throw new Error('未配置 stdio 启动命令（command）')
   const child = spawn(server.command, server.args ?? [], {
     stdio: ['pipe', 'pipe', 'pipe'],
-    env: { ...process.env, ...(server.env ?? {}) },
+    env: buildSafeCliEnv(server.env),
     windowsHide: true,
   })
   let nextId = 1

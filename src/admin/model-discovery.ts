@@ -7,7 +7,7 @@
 import type { DiscoveredModel, DiscoverResult } from './host.ts'
 
 export interface DiscoverTarget {
-  api: 'openai-completions' | 'anthropic-messages'
+  api: 'openai-completions' | 'anthropic-messages' | 'openai-responses'
   baseUrl: string
   apiKey: string
   sessionHeader?: string
@@ -34,7 +34,7 @@ type Fetched =
 
 export async function discoverModels(target: DiscoverTarget, opts: DiscoverOptions): Promise<DiscoverResult> {
   try {
-    return target.api === 'openai-completions' ? await fromOpenAi(target, opts) : await fromAnthropic(target, opts)
+    return target.api === 'anthropic-messages' ? await fromAnthropic(target, opts) : await fromOpenAi(target, opts)
   } catch {
     return { ok: false, message: '获取模型列表失败，可以手动添加模型。', models: [] }
   }

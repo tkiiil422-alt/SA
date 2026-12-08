@@ -237,7 +237,7 @@ function ScheduleEditor({ initial, onClose, onSaved }: { initial: Partial<Schedu
     <label className="field"><span>计划名称</span><input value={name} onChange={e => setName(e.target.value)} placeholder="例如：每日 08:30 主机与账单巡检" /></label>
     <label className="field"><span>备注说明（可选）</span><input value={description} onChange={e => setDescription(e.target.value)} placeholder="简述该定时任务的用途" /></label>
 
-    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+    <div className="grid2">
       <label className="field"><span>触发方式</span>
         <select value={triggerKind} onChange={e => setTriggerKind(e.target.value as ScheduleTriggerKind)}>
           <option value="cron">Cron 表达式</option>
@@ -283,7 +283,7 @@ function ScheduleEditor({ initial, onClose, onSaved }: { initial: Partial<Schedu
 
     {actionKind === 'http_watch' && <>
       <label className="field"><span>监控目标 URL</span><input value={url} onChange={e => setUrl(e.target.value)} placeholder="https://example.com/health" /></label>
-      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+      <div className="grid2">
         <label className="field"><span>期望状态码</span><input type="number" value={expectStatus} onChange={e => setExpectStatus(e.target.value)} /></label>
         <label className="field"><span>必须包含关键词（可选）</span><input value={mustContain} onChange={e => setMustContain(e.target.value)} placeholder="ok" /></label>
       </div>
@@ -292,11 +292,11 @@ function ScheduleEditor({ initial, onClose, onSaved }: { initial: Partial<Schedu
       </label>
     </>}
 
-    <div style={{ display: 'flex', gap: 16, margin: '8px 0 14px' }}>
-      <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+    <div className="fx fx-wrap" style={{ gap: '4px 18px', margin: '8px 0 14px' }}>
+      <label className="check">
         <input type="checkbox" checked={enabled} onChange={e => setEnabled(e.target.checked)} /><span>启用</span>
       </label>
-      <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+      <label className="check">
         <input type="checkbox" checked={respectPause} onChange={e => setRespectPause(e.target.checked)} /><span>全局暂停接单时自动跳过</span>
       </label>
     </div>

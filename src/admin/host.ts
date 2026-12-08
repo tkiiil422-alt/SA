@@ -69,6 +69,10 @@ export interface RunningStep {
   since?: string
   /** Model that made the latest step (the main worker), when Pi reported it. */
   model?: string
+  runnerId?: string
+  sessionId?: string
+  phase?: string
+  costUsd?: number
   /** When the latest step is a delegation: its sub-agents, each with model and state. */
   agents?: { role: string; name?: string; model?: string; state: string }[]
 }
@@ -453,7 +457,7 @@ export interface DiscoverResult {
 /** What the console sends to discover models; `apiKey` empty or missing falls back to the saved provider's key. */
 export interface DiscoverInput {
   provider?: string
-  api: 'openai-completions' | 'anthropic-messages'
+  api: 'openai-completions' | 'anthropic-messages' | 'openai-responses'
   baseUrl: string
   apiKey?: string
   sessionHeader?: string
@@ -567,7 +571,7 @@ export interface RestoreBackupResult {
   requiresRestart: boolean
 }
 
-export type SettingsSection = 'policy' | 'executor' | 'models' | 'budget' | 'pause' | 'feishu' | 'qq' | 'preview' | 'projects' | 'github' | 'email' | 'wechat' | 'council' | 'novel' | 'collab' | 'goal' | 'web' | 'ssh' | 'director' | 'proxy' | 'mcp' | 'webhooks'
+export type SettingsSection = 'policy' | 'executor' | 'models' | 'budget' | 'pause' | 'feishu' | 'qq' | 'preview' | 'projects' | 'github' | 'email' | 'wechat' | 'council' | 'collab' | 'goal' | 'web' | 'ssh' | 'director' | 'proxy' | 'mcp' | 'webhooks'
 
 /** Extra notification after a settings write succeeded and was persisted. */
 export interface AdminSettingsChange {

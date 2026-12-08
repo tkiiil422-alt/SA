@@ -56,4 +56,34 @@ describe('ActivityLog persistence', () => {
     b.forget('t1')
     expect(new ActivityLog(undefined, db).list('t1').items).toEqual([])
   })
+
+  it('records user turns with 5s deduplication, terminal echo, diff steps, and preserves 4k+ AI replies', () => {
+    let ms = 1_000
+    const db = new DatabaseSync(':memory:')
+    const a = new ActivityLog(() => new Date(Date.UTC(2026, 11, 8, 3, 0, 0, ms)), db)
+
+    const u1 = a.recordUser('t_u', '请修复登录页面 404 问题并跑通单测', { mode: 'initial', runnerId: 'claude-code' })
+    expect(u1).toMatchObject({ kind: 'user', phase: 'user', tool: 'initial', runnerId: 'claude-code', status: 'done' })
+    expect(a.getTerminal('t_u').text).toContain('> [你] 请修复登录页面 404 问题并跑通单测')
+
+    // 5 秒内重复同文案直接复用防重
+    ms += 1_500
+    const dup = a.recordUser('t_u', '  请修复登录页面 404 问题并跑通单测  ', { mode: 'steer', runnerId: 'claude-code' })
+    expect(dup?.id).toBe(u1?.id)
+
+    // 超过 5 秒后的同文案再次发言可正常落盘为新消息
+    ms += 6_000
+    const u2 = a.recordUser('t_u', '请修复登录页面 404 问题并跑通单测', { mode: 'follow_up', runnerId: 'claude-code' })
+    expect(u2?.id).not.toBe(u1?.id)
+
+    a.recordDiff('t_u', ['web/src/workbench.tsx', 'web/src/style.css'], '修改工作台界面', { runnerId: 'claude-code' })
+    const longReply = '正文段落。'.repeat(700) // ~3500 chars > 旧 1600 限制
+    a.recordSay('t_u', longReply, { runnerId: 'claude-code', model: 'claude-sonnet-4-6' })
+
+    // 验证重启持久化后长正文未在 1600 字被截断且用户对话与 diff 完整保留
+    const reloaded = new ActivityLog(undefined, db).list('t_u').items
+    expect(reloaded.filter(i => i.kind === 'user')).toHaveLength(2)
+    expect(reloaded.find(i => i.tool === 'file_change')?.detail).toContain('web/src/workbench.tsx')
+    expect(reloaded.find(i => i.kind === 'say')?.detail?.length).toBeGreaterThan(3_000)
+  })
 })

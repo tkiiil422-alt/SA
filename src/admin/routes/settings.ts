@@ -16,7 +16,6 @@ const ExecutorSchema = OptionsSchema.shape.executor
 const PreviewSettingsSchema = OptionsSchema.shape.preview
 const ProjectsSettingsSchema = OptionsSchema.shape.projects
 const CouncilSettingsSchema = OptionsSchema.shape.council
-const NovelSettingsSchema = OptionsSchema.shape.novel
 const CollabSettingsSchema = OptionsSchema.shape.collab
 const GoalSettingsSchema = OptionsSchema.shape.goal
 const WebSettingsSchema = OptionsSchema.shape.web
@@ -30,7 +29,7 @@ const ModelTestSchema = z.object({
 }).strict()
 const ModelDiscoverSchema = z.object({
   provider: z.string().min(1, '请选择服务商').optional(),
-  api: z.enum(['openai-completions', 'anthropic-messages'], { message: '请选择接口类型' }),
+  api: z.enum(['openai-completions', 'anthropic-messages', 'openai-responses'], { message: '请选择接口类型' }),
   baseUrl: z.string().url('请填写完整的地址').refine(url => /^https?:\/\//.test(url), '地址必须以 http:// 或 https:// 开头'),
   apiKey: z.string().optional(),
   sessionHeader: z.string().regex(/^[A-Za-z0-9-]*$/, '只能包含字母、数字和短横线').optional(),
@@ -445,10 +444,9 @@ export async function handleSettingsAndSystemRoutes(deps: AdminRouteDeps, { req,
     return true
   }
 
-  // 简洁标准设置段分发：projects / novel / council / preview / executor / budget
+  // 简洁标准设置段分发：projects / council / preview / executor / budget
   const simpleSections = {
     '/settings/projects': ['projects', ProjectsSettingsSchema],
-    '/settings/novel': ['novel', NovelSettingsSchema],
     '/settings/council': ['council', CouncilSettingsSchema],
     '/settings/preview': ['preview', PreviewSettingsSchema],
     '/settings/executor': ['executor', ExecutorSchema],

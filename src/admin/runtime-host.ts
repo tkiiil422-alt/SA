@@ -93,7 +93,23 @@ import type { Reason } from '../core/reasons.ts'
 /** What the runtime hands the host. Every dependency is injected so the host can be tested without a daemon. */
 export interface RuntimeAdminDeps {
   /** Step log; when present the overview reports each running ticket's latest step. */
-  activity?: { list(ticketId: string, after?: number, limit?: number): { items: Array<{ summary: string; kind: string; at: string; tool?: string; status?: string; model?: string; agents?: { role: string; name?: string; model?: string; state: string }[] }> } }
+  activity?: {
+    list(ticketId: string, after?: number, limit?: number): {
+      items: Array<{
+        summary: string
+        kind: string
+        at: string
+        tool?: string
+        status?: string
+        model?: string
+        runnerId?: string
+        sessionId?: string
+        phase?: string
+        usage?: { costUsd?: number }
+        agents?: { role: string; name?: string; model?: string; state: string }[]
+      }>
+    }
+  }
   repo: SqliteRepositories
   engine: Engine
   outbox: Outbox
@@ -150,8 +166,6 @@ export interface RuntimeAdminDeps {
   verifyWechatQr?: (code: string) => WechatQrView
   /** Disconnect personal WeChat plugin (iLink) and erase token. */
   logoutWechatIlink?: () => Promise<void>
-  /** Optional novel library directory included in manual state backups. */
-  novelsDir?: string
   slots(): { used: number; max: number }
   startedAt: Date
   version: string
@@ -581,16 +595,27 @@ export function createRuntimeAdminHost(deps: RuntimeAdminDeps): AdminHost {
       const run = runningAssignment(ticket)
       if (run === undefined) continue
       const since = run.startedAt ?? run.createdAt
+      const costUsd = deps.ledger.ticketTotals(ticket.id).usd
       try {
         const last = deps.activity?.list(ticket.id, 0, 1).items.at(-1)
         if (last) {
           items.push({
-            id: ticket.id, summary: last.summary, kind: last.kind, at: last.at,
-            ...(last.tool ? { tool: last.tool } : {}), status: last.status, since,
-            ...(last.model ? { model: last.model } : {}), ...(last.agents ? { agents: last.agents } : {}),
+            id: ticket.id,
+            summary: last.summary,
+            kind: last.kind,
+            at: last.at,
+            ...(last.tool ? { tool: last.tool } : {}),
+            status: last.status,
+            since,
+            ...(last.model ? { model: last.model } : {}),
+            ...(last.runnerId ? { runnerId: last.runnerId } : {}),
+            ...(last.sessionId ? { sessionId: last.sessionId } : {}),
+            ...(last.phase ? { phase: last.phase } : {}),
+            costUsd: costUsd || last.usage?.costUsd || 0,
+            ...(last.agents ? { agents: last.agents } : {}),
           })
         } else {
-          items.push({ id: ticket.id, summary: '', kind: 'none', at: since, since })
+          items.push({ id: ticket.id, summary: '', kind: 'none', at: since, since, costUsd })
         }
       } catch { /* best effort */ }
     }
@@ -1402,7 +1427,6 @@ export function createRuntimeAdminHost(deps: RuntimeAdminDeps): AdminHost {
         stateDir: deps.stateDir,
         backupDir: deps.backupDir,
         db: deps.repo.db,
-        ...(deps.novelsDir ? { novelsDir: deps.novelsDir } : {}),
         now,
       })
       try {
@@ -1434,7 +1458,6 @@ export function createRuntimeAdminHost(deps: RuntimeAdminDeps): AdminHost {
         backupDir: deps.backupDir,
         name,
         db: deps.repo.db,
-        ...(deps.novelsDir ? { novelsDir: deps.novelsDir } : {}),
         now,
       })
       try {

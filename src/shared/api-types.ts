@@ -5,6 +5,8 @@
  * 与前端 `web/src/*` 共同引用，逐步消除跨端 `any` 漂移。
  */
 
+export type PluginCategory = 'office' | 'coding' | 'planning' | 'design' | 'core' | 'integration' | 'custom'
+
 /** 已加载子系统插件的运行态摘要。 */
 export interface PluginDescriptor {
   id: string
@@ -12,6 +14,8 @@ export interface PluginDescriptor {
   description: string
   version: string
   enabled: boolean
+  category?: PluginCategory
+  source?: 'builtin' | 'custom'
   routesPrefix?: string
   directorActions: string[]
   workerTools: string[]
@@ -206,7 +210,93 @@ export interface LiveRunningStep {
   status?: string
   since?: string
   model?: string
+  runnerId?: string
+  sessionId?: string
+  phase?: string
+  costUsd?: number
+  diffFiles?: number
+  diffAdded?: number
+  diffRemoved?: number
   agents?: { role: string; name?: string; model?: string; state: string }[]
+}
+
+export interface ActivityDeltaEvent {
+  ticketId: string
+  seq: number
+  at: string
+  kind: 'thought' | 'message' | 'tool_output' | 'usage' | 'status'
+  runnerId?: string
+  sessionId?: string
+  model?: string
+  tool?: string
+  callId?: string
+  text?: string
+  usage?: { inputTokens?: number; cachedTokens?: number; outputTokens?: number; costUsd?: number }
+}
+
+export interface WorkbenchFleetItem {
+  ticketId: string
+  title: string
+  status: 'open' | 'ended'
+  stage: string
+  stageLabel: string
+  needsPerson: boolean
+  question?: string
+  outcome?: string
+  runnerId: string
+  externalSessionId?: string
+  model?: string
+  projectId?: string
+  projectName?: string
+  projectMode?: ProjectWorkspaceMode
+  createdAt: string
+  updatedAt: string
+  startedAt?: string
+  costUsd: number
+  currentStep?: {
+    summary: string
+    kind: string
+    tool?: string
+    status?: string
+    at: string
+    detail?: string
+    agents?: { role: string; name?: string; model?: string; state: string }[]
+  }
+  diffStats?: {
+    files: number
+    added: number
+    removed: number
+  }
+}
+
+export interface WorkbenchFleetResponse {
+  now: string
+  slots: { used: number; max: number; reservedForPerson: number }
+  runners: RunnerDescriptor[]
+  items: WorkbenchFleetItem[]
+}
+
+export interface AgentPresetRecord {
+  id: string
+  name: string
+  description: string
+  rolePrompt: string
+  defaultRunnerId: string
+  defaultModel?: string
+  pluginIds: string[]
+  skillSlugs: string[]
+  builtin?: boolean
+  createdAt?: string
+}
+
+export interface HubSummaryResponse {
+  presets: AgentPresetRecord[]
+  plugins: PluginDescriptor[]
+  customPlugins: unknown[]
+  templates: Array<{ id: string; title: string; description: string; manifest: unknown }>
+  runners: RunnerDescriptor[]
+  skillsCount: number
+  externalMcpCount: number
 }
 
 export interface LiveBoardTicket {
@@ -223,28 +313,6 @@ export interface LiveBoardTicket {
   [key: string]: any
 }
 
-export interface LiveNovelEdit {
-  id: string
-  bookId?: string
-  bookTitle?: string
-  n: number
-  chapterTitle?: string
-  status: 'running' | 'done' | 'failed' | 'undone'
-  stage?: string
-  stageLabel?: string
-  attempt?: number
-  maxAttempts?: number
-  progressPct?: number
-  model?: string
-  charsBefore?: number
-  charsAfter?: number
-  note: string
-  error?: string
-  costUsd: number
-  createdAt: string
-  updatedAt: string
-}
-
 export interface LiveBoardSnapshot {
   now: string
   paused: boolean
@@ -253,7 +321,6 @@ export interface LiveBoardSnapshot {
   usage: { todayUsd: number; todayCalls?: number; dailyBudgetUsd?: number }
   upstream?: { ok: boolean; model?: string; provider?: string }
   runningSteps: LiveRunningStep[]
-  novelEdits?: LiveNovelEdit[]
   open: LiveBoardTicket[]
   ended: LiveBoardTicket[]
   alerts: { level: string; text: string; link?: string }[]
@@ -528,6 +595,61 @@ export interface DeliveryReceipt {
   needsDecision: boolean
   decisionPrompt?: string
   generatedAt: string
+}
+
+/** 宿主机多 AI 命令行工具受控标识。 */
+export type AiToolId = 'claude-code' | 'codex' | 'pi-cli' | 'opencode'
+
+/** npm Registry 单个可安装版本条目。 */
+export interface AiToolReleaseView {
+  version: string
+  publishedAt?: string
+}
+
+/** 单个 AI CLI 工具的后台安装 / 升级 / 切版本任务状态。 */
+export interface AiToolJobView {
+  toolId: AiToolId
+  pkg: string
+  targetVersion: string
+  mirrors: boolean
+  state: 'running' | 'done' | 'failed'
+  startedAt: string
+  endedAt?: string
+  installedVersion?: string
+  log: string[]
+  error?: string
+}
+
+/** 单个 AI CLI 工具的本机检测、登录配置状态与可用版本视图。 */
+export interface AiToolStatusView {
+  id: AiToolId
+  name: string
+  runnerId: string
+  description: string
+  color: string
+  bin: string
+  binPath?: string
+  pkg: string
+  installed: boolean
+  version?: string
+  versionError?: string
+  configured: boolean
+  configHint: string
+  latest?: string
+  latestPublishedAt?: string
+  upgrade?: string
+  releases: AiToolReleaseView[]
+  registryError?: string
+  checkedAt?: string
+  job?: AiToolJobView
+}
+
+/** `GET /api/tools/status` 统一响应（含宿主机 AI CLI 工具与 Podman Pi 容器镜像状态）。 */
+export interface AiToolsStatusResponse {
+  npmPrefix?: string
+  checkedAt: string
+  tools: AiToolStatusView[]
+  piContainer?: unknown
 }
 
 

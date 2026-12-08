@@ -68,7 +68,7 @@ function ListEdit<T>({ items, onChange, make, render, addLabel, title, empty }: 
   const move = (i: number, d: number) => { const n = [...items]; const [x] = n.splice(i, 1); n.splice(i + d, 0, x!); onChange(n) }
   return <div className="list">
     {!items.length && empty && <Empty>{empty}</Empty>}
-    {items.map((item, i) => <details className="item" key={i} open={!title(item, i)}>
+    {items.map((item, i) => <details className="item" key={i} open={!title(item, i) || Boolean((item as any)?._new)}>
       <summary className="item__head"><b>{title(item, i) || '（未命名）'}</b>
         <span className="item__tools" onClick={e => e.preventDefault()}>
           {i > 0 && <button type="button" className="ghost small" aria-label="上移" onClick={() => move(i, -1)}>↑</button>}
@@ -183,7 +183,7 @@ function ProviderEdit({ p, upd }: { p: any; upd: (patch: any) => void }) {
       <Text label="ID" hint={p._new ? '小写字母、数字、-；保存后不能改' : '保存后不能改'} mono v={p.id} set={v => { if (p._new) upd({ id: v }) }} />
     </div>
     <Check label="启用这个服务商" v={p.enabled} set={v => upd({ enabled: v })} />
-    <Select label="接口类型" v={p.api} set={v => upd({ api: v })} options={[['openai-completions', 'OpenAI 兼容'], ['anthropic-messages', 'Anthropic Messages']]} />
+    <Select label="接口类型" v={p.api} set={v => upd({ api: v })} options={[['openai-completions', 'OpenAI Completions 兼容'], ['openai-responses', 'OpenAI Responses API'], ['anthropic-messages', 'Anthropic Messages']]} />
     <Text label="接口地址" mono placeholder="https://api.example.com" v={p.baseUrl} set={v => upd({ baseUrl: v })} />
     <Secret label="API Key" isSet={p.apiKeySet} tail={p.apiKeyTail} v={p.apiKey} set={v => upd({ apiKey: v })} />
     <div className="cols">
@@ -230,9 +230,9 @@ function ModelsForm({ f, set }: FormProps) {
       {healthItems.length === 0 ? (
         <p className="meta">近 24 小时暂无调用采样记录，发起一次对话或测试模型后会自动生成健康指标。</p>
       ) : (
-        <div className="stack" style={{ gap: 6 }}>
+        <div className="stack" style={{ gap: 8 }}>
           {healthItems.map((h: any) => (
-            <div key={h.ref} className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+            <div key={h.ref} className="row row--split">
               <div>
                 <b className="mono">{h.ref}</b>
                 <span className={`pill ${h.circuitState === 'open' ? 'pill--bad' : h.circuitState === 'half_open' ? 'pill--warn' : 'pill--ok'}`} style={{ marginLeft: 8 }}>
@@ -678,36 +678,6 @@ function WebForm({ f, set }: FormProps) {
     <p className="hint">搜索结果和网页内容只当资料，AI 不会照着里面的话去做。每次搜索都记在这张任务的花费里（Exa 免费记 $0）。</p>
   </>
 }
-const NOVEL_ROLES: [string, string, string][] = [['planner', '规划', '大纲、分弧、章纲'], ['writer', '写作', '写正文'], ['reviewer', '审稿', '打分、挑问题'], ['extractor', '提取', '从正文提取人物、设定']]
-function NovelForm({ f, set }: FormProps) {
-  const opts = useModelOptions()
-  const cc: [number, number] = f.chapterChars || [2500, 3500]
-  return <>
-    <Group title="小说引擎">
-      <Check label="启用小说" v={f.enabled} set={v => set({ enabled: v })} />
-      <div className="cols">
-        <Num label="每章最少字数" step={100} min={500} v={cc[0]} set={v => set({ chapterChars: [v, cc[1]] })} />
-        <Num label="每章最多字数" step={100} max={20000} v={cc[1]} set={v => set({ chapterChars: [cc[0], v] })} />
-        <Num label="最多修改次数" step={1} min={0} max={5} v={f.maxRevisions} set={v => set({ maxRevisions: v })} />
-        <Num label="审稿及格分" hint="1–10" step={1} min={1} max={10} v={f.minScore} set={v => set({ minScore: v })} />
-        <Num label="同时写几本" step={1} min={1} max={4} v={f.maxActiveBooks} set={v => set({ maxActiveBooks: v })} />
-      </div>
-    </Group>
-    <Group title="各环节用的模型">
-      <div className="cols">{NOVEL_ROLES.map(([k, n, h]) => <RefSelect key={k} label={n} hint={h} nullLabel="跟随默认执行模型" v={f.models?.[k]} options={opts}
-        set={v => set({ models: { ...f.models, [k]: v } })} />)}</div>
-    </Group>
-    <Group title="小说的费用上限" hint="0 表示不限；全局每日上限仍然生效。">
-      <div className="cols">
-        <Num label="每天（美元）" min={0} v={f.dailyUsd} set={v => set({ dailyUsd: v })} />
-        <Num label="每弧（美元）" min={0} v={f.arcUsd} set={v => set({ arcUsd: v })} />
-        <Num label="每本（美元）" min={0} v={f.bookUsd} set={v => set({ bookUsd: v })} />
-      </div>
-    </Group>
-    <Group title="额外禁用词"><Lines label="禁用词" hint="一行一个，正文里出现会被要求改写" v={f.extraBanned || []} set={v => set({ extraBanned: v })} /></Group>
-  </>
-}
-
 const DIRECTOR_AUTONOMY_OPTS: [string, string][] = [
   ['full', '完全自主：授予系统级全能力，直接执行宿主机/代理/SSH/配置/运维操作（推荐已信任主人会话）'],
   ['confirm_destructive', '分级自主：运维排障、写改文件、代理与配置改动直接执行；仅不可逆删除/密钥管理确认'],
@@ -947,9 +917,9 @@ function WebhooksForm({ f, set, dirty }: FormProps) {
         render={(r: any, upd) => {
           const hookUrl = r.kind === 'github' ? `${origin}/github/events` : `${origin}/webhooks/${encodeURIComponent(r.id || '')}`
           return <>
-            <div className="row" style={{ gap: 8, marginBottom: 8, fontSize: 12 }}>
-              <span className="meta">回调地址：</span>
-              <code className="mono">{hookUrl}</code>
+            <div className="fx fx-wrap" style={{ gap: 8, marginBottom: 8, fontSize: 12, padding: '8px 10px', borderRadius: 9, background: 'var(--surface)', border: '1px solid var(--line)' }}>
+              <span className="muted">回调地址：</span>
+              <code className="mono" style={{ flex: 1, minWidth: 160, wordBreak: 'break-all' }}>{hookUrl}</code>
               <button type="button" className="small" onClick={() => copyUrl(hookUrl)}>复制</button>
             </div>
             <div className="cols">
@@ -1007,7 +977,7 @@ function WebhooksForm({ f, set, dirty }: FormProps) {
             <Secret label="签名密钥（可选，通用/钉钉/飞书加签）" isSet={t.secretSet} v={t.secret} set={v => upd({ secret: v })} />
             <div className="field">
               <span>订阅事件</span>
-              <div className="row" style={{ gap: 10, flexWrap: 'wrap', marginTop: 4 }}>
+              <div className="fx fx-wrap" style={{ gap: '4px 14px', marginTop: 4 }}>
                 {WEBHOOK_EVENTS.map(([k, label]) => (
                   <label key={k} className="check" style={{ fontSize: 13 }}>
                     <input type="checkbox" checked={evs.includes(k)} onChange={() => toggleEv(k)} />
@@ -1048,29 +1018,34 @@ function clean(v: any): any {
   return out
 }
 
-/* ---------- 分区目录 ---------- */
-const SECTIONS: { key: string; label: string; desc: string; form?: (p: FormProps) => JSX.Element; test?: boolean }[] = [
-  { key: 'director', label: '总控助手', desc: '微信总控 AI、专用模型、主动汇报与高危确认', form: DirectorForm },
-  { key: 'models', label: '模型与健康', desc: 'AI 服务商、默认模型、健康度与熔断保护', form: ModelsForm },
-  { key: 'mcp', label: '外部 MCP', desc: '接入外部 HTTP / SSE / stdio MCP 工具服务', form: McpForm },
-  { key: 'webhooks', label: 'Webhook 联动', desc: 'GitHub/监控告警入站触发与钉钉/飞书/企微/Slack 出站推送', form: WebhooksForm },
-  { key: 'proxy', label: '网络代理', desc: 'FlClash / Mihomo 宿主机代理、节点控制器与分流策略', form: ProxyForm, test: true },
-  { key: 'budget', label: '费用上限', desc: '一张任务、一天最多花多少', form: BudgetForm },
-  { key: 'policy', label: '受理规则', desc: '哪些消息会被接、谁能下指令', form: PolicyForm },
-  { key: 'executor', label: '执行环境', desc: '同时跑几个、每个多少 CPU 和内存', form: ExecutorForm },
-  { key: 'email', label: '邮箱', desc: '支持 Gmail / QQ / 163 / Outlook / 自定义邮箱', form: EmailForm, test: true },
-  { key: 'wechat', label: '微信', desc: '个人微信扫码直连、企业微信、公众号与群机器人', form: WechatForm, test: true },
-  { key: 'feishu', label: '飞书', desc: '在飞书里下指令、收结果', form: FeishuForm, test: true },
-  { key: 'qq', label: 'QQ 机器人', desc: 'QQ 官方机器人对话、按钮直接确认与智能排版推送', form: QqForm, test: true },
-  { key: 'github', label: 'GitHub', desc: '拉代码、推分支、开 PR', form: GithubForm, test: true },
-  { key: 'preview', label: '网页预览', desc: '把容器里的网页发布成链接', form: PreviewForm },
-  { key: 'projects', label: '项目', desc: '上传压缩包的大小限制', form: ProjectsForm },
-  { key: 'council', label: '会商', desc: '角色、轮数、主持人', form: CouncilForm },
-  { key: 'collab', label: '协作', desc: '任务里叫别的模型帮忙', form: CollabForm },
-  { key: 'goal', label: '目标', desc: '没达成目标就不停：上限、判定模型', form: GoalForm },
-  { key: 'web', label: '搜索', desc: '让 AI 联网搜索、读网页：后端、额度', form: WebForm },
-  { key: 'novel', label: '小说', desc: '开关、字数、模型、预算', form: NovelForm },
-  { key: 'account', label: '账号与 API Key', desc: '修改后台口令与创建分权 API Key' },
+/* ---------- 分区目录（商业级 4 组逻辑归类） ---------- */
+type SectionGroup = '核心智能' | '通道与集成' | '运行与环境' | '治理与安全'
+const SECTION_GROUPS: readonly SectionGroup[] = ['核心智能', '通道与集成', '运行与环境', '治理与安全']
+
+const SECTIONS: { key: string; group: SectionGroup; label: string; desc: string; form?: (p: FormProps) => JSX.Element; test?: boolean }[] = [
+  { key: 'director', group: '核心智能', label: '总控助手', desc: '总控 AI、专用模型、主动汇报与高危确认', form: DirectorForm },
+  { key: 'models', group: '核心智能', label: '模型与健康', desc: 'AI 服务商、默认模型、可用率与熔断保护', form: ModelsForm },
+  { key: 'collab', group: '核心智能', label: '多模型协作', desc: '任务中调用子代理侦察、规划与审查', form: CollabForm },
+  { key: 'council', group: '核心智能', label: '多角色会商', desc: '角色设定、讨论轮数与主持人配置', form: CouncilForm },
+  { key: 'goal', group: '核心智能', label: '目标验收', desc: '持续推进直到验收通过：默认上限与判定模型', form: GoalForm },
+  { key: 'web', group: '核心智能', label: '联网搜索', desc: '搜索后端、网页读取与每日额度', form: WebForm },
+
+  { key: 'wechat', group: '通道与集成', label: '微信', desc: '个人微信扫码直连、企业微信与群机器人', form: WechatForm, test: true },
+  { key: 'feishu', group: '通道与集成', label: '飞书', desc: '飞书长连接/回调指令与交互卡片推送', form: FeishuForm, test: true },
+  { key: 'qq', group: '通道与集成', label: 'QQ 机器人', desc: 'QQ 官方机器人对话与交互按钮推送', form: QqForm, test: true },
+  { key: 'email', group: '通道与集成', label: '邮箱', desc: 'Gmail / QQ / 163 / Outlook / 自定义邮箱收发', form: EmailForm, test: true },
+  { key: 'github', group: '通道与集成', label: 'GitHub', desc: '拉取代码仓、推分支与自动建 PR', form: GithubForm, test: true },
+  { key: 'mcp', group: '通道与集成', label: '外部 MCP', desc: '接入外部 HTTP / SSE / stdio MCP 工具服务', form: McpForm },
+  { key: 'webhooks', group: '通道与集成', label: 'Webhook 联动', desc: '入站告警触发与钉钉/飞书/企微/Slack 出站推送', form: WebhooksForm },
+
+  { key: 'executor', group: '运行与环境', label: '执行环境', desc: '并发工位数、单容器 CPU 与内存配额', form: ExecutorForm },
+  { key: 'proxy', group: '运行与环境', label: '网络代理', desc: '宿主机代理节点、控制器与分流策略', form: ProxyForm, test: true },
+  { key: 'preview', group: '运行与环境', label: '网页预览', desc: '容器内 Web 服务端口池与公网访问基址', form: PreviewForm },
+  { key: 'projects', group: '运行与环境', label: '项目库', desc: '压缩包上传与解压体积上限', form: ProjectsForm },
+
+  { key: 'budget', group: '治理与安全', label: '费用上限', desc: '单工单与每日美元花费预警与拦截', form: BudgetForm },
+  { key: 'policy', group: '治理与安全', label: '受理规则', desc: '消息受理开关、自动判断规则与操作员白名单', form: PolicyForm },
+  { key: 'account', group: '治理与安全', label: '账号与 API Key', desc: '修改管理口令与分权作用域 API Key 管理' },
 ]
 
 function SectionForm({ sec }: { sec: (typeof SECTIONS)[number] }) {
@@ -1090,7 +1065,10 @@ function SectionForm({ sec }: { sec: (typeof SECTIONS)[number] }) {
   const save = async () => {
     setSaveErr('')
     const ok = await run(() => put(`api/settings/${sec.key}`, clean(f)).catch((e: any) => { setSaveErr(e?.message || String(e)); throw e }), '已保存')
-    if (ok) { setDirty(false); reload() }
+    if (ok) {
+      setDirty(false)
+      reload()
+    }
   }
   const Form = sec.form!
   return <>
@@ -1168,7 +1146,7 @@ function Account() {
       {createdToken && (
         <div className="card" style={{ padding: 12, marginBottom: 12, borderColor: 'var(--accent)' }}>
           <b>新创建的密钥「{createdToken.name}」（仅此一次展示明文，请妥善保存）：</b>
-          <div className="row" style={{ gap: 8, marginTop: 8 }}>
+          <div className="fx fx-wrap" style={{ gap: 8, marginTop: 8 }}>
             <code className="mono" style={{ wordBreak: 'break-all', flex: 1 }}>{createdToken.token}</code>
             <button type="button" className="small primary" onClick={() => copyToken(createdToken.token)}>复制</button>
             <button type="button" className="small" onClick={() => setCreatedToken(null)}>隐藏</button>
@@ -1181,7 +1159,7 @@ function Account() {
       </div>
       <div className="field">
         <span>允许作用域</span>
-        <div className="row" style={{ gap: 10, flexWrap: 'wrap', marginTop: 4 }}>
+        <div className="fx fx-wrap" style={{ gap: '4px 14px', marginTop: 4 }}>
           {API_KEY_SCOPES.map(([sc, desc]) => (
             <label key={sc} className="check" style={{ fontSize: 13 }}>
               <input type="checkbox" checked={keyScopes.includes(sc)} onChange={() => toggleScope(sc)} />
@@ -1198,7 +1176,7 @@ function Account() {
         {(keysPoll.d?.items ?? []).length === 0 ? (
           <Empty>尚未创建任何分权 API Key。</Empty>
         ) : (keysPoll.d?.items ?? []).map((k: any) => (
-          <div key={k.id} className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+          <div key={k.id} className="row row--split">
             <div>
               <b>{k.name}</b> <code className="mono meta">{k.prefix}</code>
               {k.expired && <span className="pill pill--bad" style={{ marginLeft: 6 }}>已过期</span>}
@@ -1218,16 +1196,34 @@ function Account() {
 
 export function Settings() {
   const key = segs()[0] || ''
-  const wide = useMediaQuery('(min-width: 900px)')
-  const cur = SECTIONS.find(s => s.key === (key || (wide ? 'budget' : '')))
-  return <div className={cur ? 'settings has-sec' : 'settings'}>
-    <div className="set-nav">
-      <h1>设置</h1>
-      {SECTIONS.map(s => <a key={s.key} className="row" aria-current={cur?.key === s.key} href={`#/settings/${s.key}`}><b>{s.label}</b><span className="meta">{s.desc}</span></a>)}
+  const wide = useMediaQuery('(min-width: 960px)')
+  const cur = SECTIONS.find(s => s.key === key) || (wide ? SECTIONS[0] : undefined)
+  return (
+    <div className={cur ? 'settings has-sec' : 'settings'}>
+      <div className="set-nav">
+        <h1>设置</h1>
+        {SECTION_GROUPS.map(group => (
+          <div key={group} className="set-group">
+            <span className="set-group__label">{group}</span>
+            {SECTIONS.filter(s => s.group === group).map(s => (
+              <a key={s.key} className="row" aria-current={cur?.key === s.key} href={`#/settings/${s.key}`}>
+                <b>{s.label}</b>
+                <span className="meta">{s.desc}</span>
+              </a>
+            ))}
+          </div>
+        ))}
+      </div>
+      <div className="set-body">
+        {cur && (
+          <>
+            <a className="back only-mobile" href="#/settings">← 全部设置</a>
+            <h1 className="set-title">{cur.label}</h1>
+            <p className="meta">{cur.desc}</p>
+            {cur.key === 'account' ? <Account /> : <SectionForm key={cur.key} sec={cur} />}
+          </>
+        )}
+      </div>
     </div>
-    <div className="set-body">
-      {cur && <><a className="back only-mobile" href="#/settings">← 设置</a><h1 className="set-title">{cur.label}</h1><p className="meta">{cur.desc}</p>
-        {cur.key === 'account' ? <Account /> : <SectionForm key={cur.key} sec={cur} />}</>}
-    </div>
-  </div>
+  )
 }

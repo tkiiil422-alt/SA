@@ -161,23 +161,7 @@ export function createConsoleServer(opts: CreateConsoleServerOptions): AdminServ
 }
 
 /** 将内置核心垂直子系统登记到 `PluginRegistry`，使 `/api/plugins` 与 Director 可统一自省。 */
-export function registerBuiltinDescriptors(plugins: PluginRegistry, optionsStore: OptionsStore): void {
-  plugins.register({
-    id: 'novel',
-    name: '长篇小说引擎',
-    description: '多角色设定集维护、分卷大纲、连载写作、连贯性校验与章节修订',
-    version: '1.0.0',
-    routesPrefix: '/novels',
-    enabled: () => optionsStore.get().novel.enabled,
-  })
-  plugins.register({
-    id: 'fanqie',
-    name: '番茄小说同步',
-    description: '番茄作家平台章节绑定、草稿/定时/发布同步与状态检查',
-    version: '1.0.0',
-    routesPrefix: '/fanqie',
-    enabled: () => optionsStore.get().novel.enabled,
-  })
+export function registerBuiltinDescriptors(plugins: PluginRegistry, _optionsStore?: OptionsStore): void {
   plugins.register({
     id: 'pentest',
     name: '防御与安全工作台',

@@ -26,7 +26,7 @@ export type Authorization = Authorized | { denied: 'unknown' | 'budget' }
 /** A configured upstream provider. The gateway reads it on every request, so a change takes effect without a restart. */
 export interface UpstreamTarget {
   /** Wire protocol; decides which header carries the real key. */
-  api: 'openai-completions' | 'anthropic-messages'
+  api: 'openai-completions' | 'anthropic-messages' | 'openai-responses'
   /** Base URL; the request path after `/p/<id>` and its query are appended to it. */
   baseUrl: string
   /** The real API key; it never leaves this process. */
@@ -202,7 +202,10 @@ function targetUrl(base: URL, requestUrl: string | undefined): URL {
   const url = new URL(base.toString())
   const incoming = new URL(requestUrl ?? '/', 'http://gateway.invalid')
   const prefix = base.pathname.replace(/\/+$/, '')
-  const suffix = incoming.pathname.startsWith('/') ? incoming.pathname : `/${incoming.pathname}`
+  let suffix = incoming.pathname.startsWith('/') ? incoming.pathname : `/${incoming.pathname}`
+  if (/\/v1$/i.test(prefix) && /^\/v1(?:\/|$)/i.test(suffix)) {
+    suffix = suffix.slice('/v1'.length) || '/'
+  }
   url.pathname = `${prefix}${suffix}`
   // Keep the base's query parameters, which may be part of the upstream contract, and let the incoming ones win by name.
   const incomingParams = [...incoming.searchParams]
@@ -583,7 +586,10 @@ export function createGateway(options: GatewayOptions): Gateway {
       return
     }
 
-    if (!target.models.includes(modelOf(read.body))) {
+    const requestedModel = modelOf(read.body)
+    const incomingPath = new URL(route.path, 'http://gateway.invalid').pathname
+    const requiresModel = req.method === 'POST' && /\/(?:chat\/completions|completions|messages|responses)$/i.test(incomingPath)
+    if ((requestedModel !== '' || requiresModel) && !target.models.includes(requestedModel)) {
       // A rejected model never reaches upstream, so it is not recorded as a call.
       sendJson(res, 400, { error: { type: 'model_not_allowed', message: 'The requested model is not allowed' } })
       return
@@ -591,7 +597,7 @@ export function createGateway(options: GatewayOptions): Gateway {
 
     let outgoing = read.body
     try {
-      outgoing = options.rewriteBody?.(route.providerId, modelOf(read.body), read.body) ?? read.body
+      outgoing = options.rewriteBody?.(route.providerId, requestedModel, read.body) ?? read.body
     } catch {
       outgoing = read.body
     }

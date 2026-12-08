@@ -6,10 +6,19 @@
  * enough to follow progress, never the full transcript, and nothing survives a restart.
  */
 import type { DatabaseSync } from 'node:sqlite'
+import type { ActivityDeltaEvent } from '../shared/api-types.ts'
 import type { PiEvent } from './pi-rpc.ts'
 
-export type ActivityKind = 'tool' | 'say' | 'think' | 'turn' | 'goal'
+export type ActivityKind = 'user' | 'tool' | 'say' | 'think' | 'turn' | 'goal'
 export type ActivityStatus = 'running' | 'done' | 'error'
+export type ActivityPhase = 'user' | 'thinking' | 'tool' | 'message' | 'approval' | 'diff' | 'usage' | 'turn'
+
+export interface ActivityBusEvent {
+  ticketId: string
+  type: 'step' | 'delta'
+  entry?: ActivityEntry
+  delta?: ActivityDeltaEvent
+}
 
 export interface ActivityEntry {
   /** Stable for the life of the entry; `seq` moves forward when a running tool finishes. */
@@ -25,8 +34,14 @@ export interface ActivityEntry {
   detail?: string
   status: ActivityStatus
   ms?: number
-  /** Model that produced this step, as Pi reported it on the assistant message (the ticket's main worker). */
+  /** Model that produced this step, as Pi/Claude/Codex reported it. */
   model?: string
+  /** Engine identifier (`pi` / `claude-code` / `codex` / `script`). */
+  runnerId?: string
+  /** Underlying external engine session/thread ID. */
+  sessionId?: string
+  phase?: ActivityPhase
+  usage?: { inputTokens?: number; cachedTokens?: number; outputTokens?: number; costUsd?: number }
   /** For a delegation (`subagent`): the sub-agents it runs, each with its model and where it is. */
   agents?: ActivityAgent[]
 }
@@ -53,7 +68,9 @@ export interface ActivityView {
 const MAX_ENTRIES = 300
 const KEEP_ROWS = 2_000
 const SUMMARY_CHARS = 240
-const DETAIL_CHARS = 1_600
+const DETAIL_CHARS = 4_000
+const THINK_DETAIL_CHARS = 6_000
+const MESSAGE_DETAIL_CHARS = 12_000
 
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value)
 
@@ -172,11 +189,19 @@ interface TicketLog {
   open: Map<string, { entry: ActivityEntry; startedAt: number }>
   /** Model of the latest assistant message, so the tool steps it started carry it too. */
   model?: string
+  runnerId?: string
+  sessionId?: string
 }
+
+const MAX_TERMINAL_CHARS = 96_000
 
 export class ActivityLog {
   private readonly logs = new Map<string, TicketLog>()
+  private readonly listeners = new Map<string, Set<(ev: ActivityBusEvent) => void>>()
+  private readonly terminalBuffers = new Map<string, { text: string; updatedAt?: string }>()
   private seq = 0
+  private deltaSeq = 0
+  private saveCounter = 0
   private readonly db: DatabaseSync | undefined
 
   /** With a database the steps survive a restart; without one the log is memory only (tests, tools). */
@@ -187,24 +212,89 @@ export class ActivityLog {
         id INTEGER PRIMARY KEY, ticket_id TEXT NOT NULL, seq INTEGER NOT NULL, at TEXT NOT NULL, kind TEXT NOT NULL,
         tool TEXT, summary TEXT NOT NULL, detail TEXT, status TEXT NOT NULL, ms INTEGER)`)
       db.exec('CREATE INDEX IF NOT EXISTS activity_steps_ticket ON activity_steps (ticket_id, seq)')
-      // Columns added later: who made a step (model) and, for a delegation, its sub-agents (JSON).
-      const columns = db.prepare('PRAGMA table_info(activity_steps)').all()
-      if (!columns.some(column => column.name === 'model')) db.exec('ALTER TABLE activity_steps ADD COLUMN model TEXT')
-      if (!columns.some(column => column.name === 'agents')) db.exec('ALTER TABLE activity_steps ADD COLUMN agents TEXT')
+      // Columns added later: who made a step (model), delegation sub-agents (agents), plus v3 runner metadata.
+      const columns = db.prepare('PRAGMA table_info(activity_steps)').all() as Array<{ name: string }>
+      const colSet = new Set(columns.map(c => c.name))
+      if (!colSet.has('model')) db.exec('ALTER TABLE activity_steps ADD COLUMN model TEXT')
+      if (!colSet.has('agents')) db.exec('ALTER TABLE activity_steps ADD COLUMN agents TEXT')
+      if (!colSet.has('runner_id')) db.exec('ALTER TABLE activity_steps ADD COLUMN runner_id TEXT')
+      if (!colSet.has('session_id')) db.exec('ALTER TABLE activity_steps ADD COLUMN session_id TEXT')
+      if (!colSet.has('phase')) db.exec('ALTER TABLE activity_steps ADD COLUMN phase TEXT')
+      if (!colSet.has('usage_json')) db.exec('ALTER TABLE activity_steps ADD COLUMN usage_json TEXT')
       const row = db.prepare('SELECT MAX(id) AS a, MAX(seq) AS b FROM activity_steps').get() as { a: number | null; b: number | null }
       this.seq = Math.max(row.a ?? 0, row.b ?? 0)
     }
   }
 
+  private emitBus(ev: ActivityBusEvent): void {
+    const specific = this.listeners.get(ev.ticketId)
+    if (specific) {
+      for (const fn of specific) {
+        try { fn(ev) } catch { /* listener error isolated */ }
+      }
+    }
+    const wildcard = this.listeners.get('*')
+    if (wildcard) {
+      for (const fn of wildcard) {
+        try { fn(ev) } catch { /* listener error isolated */ }
+      }
+    }
+  }
+
+  /** 订阅指定工单（或 `'*'` 订阅全局看板变化）的实时事件流。 */
+  subscribe(ticketId: string, fn: (ev: ActivityBusEvent) => void): () => void {
+    let set = this.listeners.get(ticketId)
+    if (!set) {
+      set = new Set()
+      this.listeners.set(ticketId, set)
+    }
+    set.add(fn)
+    return () => {
+      set?.delete(fn)
+      if (set && set.size === 0) this.listeners.delete(ticketId)
+    }
+  }
+
+  emitDelta(ticketId: string, delta: Omit<ActivityDeltaEvent, 'ticketId' | 'seq' | 'at'>): void {
+    this.deltaSeq += 1
+    const full: ActivityDeltaEvent = {
+      ticketId,
+      seq: this.deltaSeq,
+      at: this.now().toISOString(),
+      ...delta,
+    }
+    this.emitBus({ ticketId, type: 'delta', delta: full })
+  }
+
+  appendTerminal(ticketId: string, chunk: string, stream: 'stdout' | 'stderr' | 'system' = 'stdout'): void {
+    if (!chunk) return
+    const text = stream === 'stderr' && !chunk.endsWith('\n') ? `[stderr] ${chunk}\n` : chunk
+    const cur = this.terminalBuffers.get(ticketId) ?? { text: '' }
+    const combined = cur.text + text
+    const trimmed = combined.length > MAX_TERMINAL_CHARS ? combined.slice(-MAX_TERMINAL_CHARS) : combined
+    this.terminalBuffers.set(ticketId, { text: trimmed, updatedAt: this.now().toISOString() })
+  }
+
+  getTerminal(ticketId: string): { text: string; updatedAt?: string } {
+    const cur = this.terminalBuffers.get(ticketId)
+    return cur ? { ...cur } : { text: '' }
+  }
+
   private save(ticketId: string, e: ActivityEntry): void {
     if (!this.db) return
     try {
-      this.db.prepare('INSERT OR REPLACE INTO activity_steps (id, ticket_id, seq, at, kind, tool, summary, detail, status, ms, model, agents) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)')
-        .run(e.id, ticketId, e.seq, e.at, e.kind, e.tool ?? null, e.summary, e.detail ?? null, e.status, e.ms ?? null,
-          e.model ?? null, e.agents ? JSON.stringify(e.agents) : null)
-      // Keep the newest ACTIVITY_KEEP rows per ticket.
-      this.db.prepare('DELETE FROM activity_steps WHERE ticket_id = ? AND seq <= (SELECT seq FROM activity_steps WHERE ticket_id = ? ORDER BY seq DESC LIMIT 1 OFFSET ?)')
-        .run(ticketId, ticketId, KEEP_ROWS)
+      this.db.prepare('INSERT OR REPLACE INTO activity_steps (id, ticket_id, seq, at, kind, tool, summary, detail, status, ms, model, agents, runner_id, session_id, phase, usage_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
+        .run(
+          e.id, ticketId, e.seq, e.at, e.kind, e.tool ?? null, e.summary, e.detail ?? null, e.status, e.ms ?? null,
+          e.model ?? null, e.agents ? JSON.stringify(e.agents) : null,
+          e.runnerId ?? null, e.sessionId ?? null, e.phase ?? null, e.usage ? JSON.stringify(e.usage) : null,
+        )
+      // Keep the newest KEEP_ROWS rows per ticket, pruning periodically to minimize write amplification.
+      this.saveCounter += 1
+      if (this.saveCounter % 50 === 0) {
+        this.db.prepare('DELETE FROM activity_steps WHERE ticket_id = ? AND seq <= (SELECT seq FROM activity_steps WHERE ticket_id = ? ORDER BY seq DESC LIMIT 1 OFFSET ?)')
+          .run(ticketId, ticketId, KEEP_ROWS)
+      }
     } catch { /* history is best effort; the live log still works */ }
   }
 
@@ -212,16 +302,26 @@ export class ActivityLog {
     if (!this.db) return []
     try {
       const rows = this.db.prepare('SELECT * FROM activity_steps WHERE ticket_id = ? ORDER BY seq DESC LIMIT ?').all(ticketId, MAX_ENTRIES) as Array<Record<string, unknown>>
-      return rows.reverse().map(r => ({
-        id: Number(r.id), seq: Number(r.seq), at: String(r.at), kind: r.kind as ActivityKind,
-        ...(r.tool ? { tool: String(r.tool) } : {}), summary: String(r.summary),
-        ...(r.detail ? { detail: String(r.detail) } : {}),
-        // A step that was still running when the daemon stopped will never finish.
-        status: r.status === 'running' ? 'error' : (r.status as ActivityStatus),
-        ...(r.ms != null ? { ms: Number(r.ms) } : {}),
-        ...(r.model ? { model: String(r.model) } : {}),
-        ...(r.agents ? storedAgents(String(r.agents), r.status === 'running') : {}),
-      }))
+      return rows.reverse().map(r => {
+        let usage: ActivityEntry['usage'] | undefined
+        if (typeof r.usage_json === 'string' && r.usage_json) {
+          try { usage = JSON.parse(r.usage_json) as ActivityEntry['usage'] } catch { /* ignore */ }
+        }
+        return {
+          id: Number(r.id), seq: Number(r.seq), at: String(r.at), kind: r.kind as ActivityKind,
+          ...(r.tool ? { tool: String(r.tool) } : {}), summary: String(r.summary),
+          ...(r.detail ? { detail: String(r.detail) } : {}),
+          // A step that was still running when the daemon stopped will never finish.
+          status: r.status === 'running' ? 'error' : (r.status as ActivityStatus),
+          ...(r.ms != null ? { ms: Number(r.ms) } : {}),
+          ...(r.model ? { model: String(r.model) } : {}),
+          ...(r.runner_id ? { runnerId: String(r.runner_id) } : {}),
+          ...(r.session_id ? { sessionId: String(r.session_id) } : {}),
+          ...(r.phase ? { phase: String(r.phase) as ActivityPhase } : {}),
+          ...(usage ? { usage } : {}),
+          ...(r.agents ? storedAgents(String(r.agents), r.status === 'running') : {}),
+        }
+      })
     } catch { return [] }
   }
 
@@ -236,23 +336,42 @@ export class ActivityLog {
 
   private push(log: TicketLog, entry: Omit<ActivityEntry, 'id' | 'seq' | 'at'>): ActivityEntry {
     this.seq += 1
-    const full: ActivityEntry = { id: this.seq, seq: this.seq, at: this.now().toISOString(), ...entry }
+    const full: ActivityEntry = {
+      id: this.seq,
+      seq: this.seq,
+      at: this.now().toISOString(),
+      ...(log.runnerId ? { runnerId: log.runnerId } : {}),
+      ...(log.sessionId ? { sessionId: log.sessionId } : {}),
+      ...entry,
+    }
     log.entries.push(full)
     this.save(log.ticketId, full)
     if (log.entries.length > MAX_ENTRIES) log.entries.splice(0, log.entries.length - MAX_ENTRIES)
+    this.emitBus({ ticketId: log.ticketId, type: 'step', entry: { ...full } })
     return full
   }
 
-  /** Feed one Pi stdout record. Streaming deltas are ignored; only finished steps are kept. */
+  /** Feed one Pi stdout record. Streams deltas over the bus while persisting finalized steps. */
   record(ticketId: string, event: PiEvent): void {
     const log = this.log(ticketId)
+    if (!log.runnerId) log.runnerId = 'pi'
     switch (event.type) {
+      case 'message_update': {
+        const ae = isObject(event.assistantMessageEvent) ? event.assistantMessageEvent : undefined
+        if (!ae) return
+        if (ae.type === 'thinking_delta' && typeof ae.delta === 'string' && ae.delta) {
+          this.emitDelta(ticketId, { kind: 'thought', runnerId: log.runnerId, ...(log.model ? { model: log.model } : {}), text: ae.delta })
+        } else if (ae.type === 'text_delta' && typeof ae.delta === 'string' && ae.delta) {
+          this.emitDelta(ticketId, { kind: 'message', runnerId: log.runnerId, ...(log.model ? { model: log.model } : {}), text: ae.delta })
+        }
+        return
+      }
       case 'tool_execution_start': {
         const id = typeof event.toolCallId === 'string' ? event.toolCallId : ''
         const tool = typeof event.toolName === 'string' ? event.toolName : 'tool'
         const summary = tool === 'subagent' ? delegationSummary(event.args) : argsSummary(event.args)
         const agents = tool === 'subagent' ? agentsFromArgs(event.args) : undefined
-        const entry = this.push(log, { kind: 'tool', tool, summary, status: 'running', ...(log.model ? { model: log.model } : {}), ...(agents ? { agents } : {}) })
+        const entry = this.push(log, { kind: 'tool', phase: 'tool', tool, summary, status: 'running', ...(log.model ? { model: log.model } : {}), ...(agents ? { agents } : {}) })
         if (id) log.open.set(id, { entry, startedAt: this.now().getTime() })
         return
       }
@@ -261,6 +380,7 @@ export class ActivityLog {
         const open = id ? log.open.get(id) : undefined
         const output = tail(resultText(event.result))
         const failed = event.isError === true
+        if (output) this.appendTerminal(ticketId, output + '\n', failed ? 'stderr' : 'stdout')
         if (open) {
           log.open.delete(id)
           open.entry.status = failed ? 'error' : 'done'
@@ -276,18 +396,29 @@ export class ActivityLog {
           log.entries.splice(log.entries.indexOf(open.entry), 1)
           log.entries.push(open.entry)
           this.save(log.ticketId, open.entry)
+          this.emitBus({ ticketId: log.ticketId, type: 'step', entry: { ...open.entry } })
         } else {
           const tool = typeof event.toolName === 'string' ? event.toolName : 'tool'
-          this.push(log, { kind: 'tool', tool, summary: '', ...(output ? { detail: output } : {}), status: failed ? 'error' : 'done' })
+          this.push(log, { kind: 'tool', phase: 'tool', tool, summary: '', ...(output ? { detail: output } : {}), status: failed ? 'error' : 'done' })
         }
         return
       }
       case 'tool_execution_update': {
-        // Only a delegation reports progress worth keeping: which sub-agent is on which step, refreshed every ~20 s.
-        if (event.toolName !== 'subagent') return
         const id = typeof event.toolCallId === 'string' ? event.toolCallId : ''
+        const tool = typeof event.toolName === 'string' ? event.toolName : undefined
         const open = id ? log.open.get(id) : undefined
         const note = isObject(event.partialResult) ? tail(resultText(event.partialResult).trim()) : ''
+        if (note) {
+          this.appendTerminal(ticketId, note.endsWith('\n') ? note : `${note}\n`, 'stdout')
+          this.emitDelta(ticketId, {
+            kind: 'tool_output',
+            ...(log.runnerId ? { runnerId: log.runnerId } : {}),
+            ...(tool ? { tool } : {}),
+            ...(id ? { callId: id } : {}),
+            text: note,
+          })
+        }
+        if (event.toolName !== 'subagent') return
         const agents = isObject(event.partialResult) ? parseAgents(event.partialResult.details) : undefined
         if (!open) return
         const newNote = note !== '' && open.entry.detail !== note
@@ -300,6 +431,7 @@ export class ActivityLog {
         log.entries.splice(log.entries.indexOf(open.entry), 1)
         log.entries.push(open.entry)
         this.save(log.ticketId, open.entry)
+        this.emitBus({ ticketId: log.ticketId, type: 'step', entry: { ...open.entry } })
         return
       }
       case 'message_end': {
@@ -311,23 +443,188 @@ export class ActivityLog {
         for (const part of content) {
           if (!isObject(part)) continue
           if (part.type === 'thinking' && typeof part.thinking === 'string' && part.thinking.trim()) {
-            this.push(log, { kind: 'think', summary: oneLine(part.thinking), detail: head(part.thinking), status: 'done', ...by })
+            this.push(log, { kind: 'think', phase: 'thinking', summary: oneLine(part.thinking), detail: head(part.thinking, THINK_DETAIL_CHARS), status: 'done', ...by })
           } else if (part.type === 'text' && typeof part.text === 'string' && part.text.trim()) {
-            this.push(log, { kind: 'say', summary: oneLine(part.text), detail: head(part.text), status: 'done', ...by })
+            this.push(log, { kind: 'say', phase: 'message', summary: oneLine(part.text), detail: head(part.text, MESSAGE_DETAIL_CHARS), status: 'done', ...by })
           }
         }
         return
       }
       case 'agent_settled': {
         // Anything still open will never get its end record; do not leave it spinning.
-        for (const { entry } of log.open.values()) { entry.status = 'error'; entry.agents = stopAgents(entry.agents); this.save(log.ticketId, entry) }
+        for (const { entry } of log.open.values()) {
+          entry.status = 'error'
+          entry.agents = stopAgents(entry.agents)
+          this.save(log.ticketId, entry)
+          this.emitBus({ ticketId: log.ticketId, type: 'step', entry: { ...entry } })
+        }
         log.open.clear()
-        this.push(log, { kind: 'turn', summary: '这一轮结束', status: 'done' })
+        this.push(log, { kind: 'turn', phase: 'turn', summary: '这一轮结束', status: 'done' })
         return
       }
       default:
         return
     }
+  }
+
+  /** 为工单绑定当前引擎与外部会话元数据。 */
+  setRunnerMeta(ticketId: string, meta: { runnerId?: string; sessionId?: string; model?: string }): void {
+    const log = this.log(ticketId)
+    if (meta.runnerId) log.runnerId = meta.runnerId
+    if (meta.sessionId) log.sessionId = meta.sessionId
+    if (meta.model) log.model = meta.model
+  }
+
+  recordToolStart(ticketId: string, input: { callId?: string; tool: string; summary: string; runnerId?: string; model?: string }): void {
+    const log = this.log(ticketId)
+    if (input.runnerId) log.runnerId = input.runnerId
+    if (input.model) log.model = input.model
+    this.appendTerminal(ticketId, `\n$ [${input.tool}] ${input.summary}\n`, 'system')
+    const entry = this.push(log, {
+      kind: 'tool',
+      phase: 'tool',
+      tool: input.tool,
+      summary: oneLine(input.summary),
+      status: 'running',
+      ...(log.model ? { model: log.model } : {}),
+    })
+    if (input.callId) log.open.set(input.callId, { entry, startedAt: this.now().getTime() })
+  }
+
+  recordToolUpdate(ticketId: string, input: { callId?: string; tool?: string; output: string; runnerId?: string }): void {
+    const log = this.log(ticketId)
+    if (input.runnerId) log.runnerId = input.runnerId
+    const chunk = input.output
+    if (!chunk) return
+    this.appendTerminal(ticketId, chunk, 'stdout')
+    this.emitDelta(ticketId, {
+      kind: 'tool_output',
+      ...(log.runnerId ? { runnerId: log.runnerId } : {}),
+      ...(input.tool ? { tool: input.tool } : {}),
+      ...(input.callId ? { callId: input.callId } : {}),
+      text: tail(chunk, 800),
+    })
+    const open = input.callId ? log.open.get(input.callId) : undefined
+    if (open) {
+      open.entry.detail = tail(`${open.entry.detail ?? ''}${chunk}`)
+      this.seq += 1
+      open.entry.seq = this.seq
+      this.emitBus({ ticketId: log.ticketId, type: 'step', entry: { ...open.entry } })
+    }
+  }
+
+  recordToolEnd(ticketId: string, input: { callId?: string; tool: string; output?: string; failed?: boolean; runnerId?: string }): void {
+    const log = this.log(ticketId)
+    if (input.runnerId) log.runnerId = input.runnerId
+    const open = input.callId ? log.open.get(input.callId) : undefined
+    const output = input.output ? tail(input.output) : ''
+    const failed = input.failed === true
+    if (output) this.appendTerminal(ticketId, output.endsWith('\n') ? output : `${output}\n`, failed ? 'stderr' : 'stdout')
+    if (open) {
+      log.open.delete(input.callId!)
+      open.entry.status = failed ? 'error' : 'done'
+      open.entry.ms = Math.max(0, this.now().getTime() - open.startedAt)
+      if (output) open.entry.detail = output
+      this.seq += 1
+      open.entry.seq = this.seq
+      log.entries.splice(log.entries.indexOf(open.entry), 1)
+      log.entries.push(open.entry)
+      this.save(log.ticketId, open.entry)
+      this.emitBus({ ticketId: log.ticketId, type: 'step', entry: { ...open.entry } })
+    } else {
+      this.push(log, {
+        kind: 'tool',
+        phase: 'tool',
+        tool: input.tool,
+        summary: oneLine(output || `${input.tool} ${failed ? '失败' : '完成'}`),
+        ...(output ? { detail: output } : {}),
+        status: failed ? 'error' : 'done',
+      })
+    }
+  }
+
+  recordUser(ticketId: string, text: string, meta?: { mode?: 'initial' | 'follow_up' | 'steer' | 'reply'; runnerId?: string }): ActivityEntry | undefined {
+    const cleaned = text.trim()
+    if (!cleaned) return undefined
+    const log = this.log(ticketId)
+    if (meta?.runnerId) log.runnerId = meta.runnerId
+    const nowMs = this.now().getTime()
+    // 5 秒内相同原文防重（覆盖调度层与多端投递并发写入）
+    const recentUser = [...log.entries].reverse().slice(0, 6).find(e => e.kind === 'user')
+    if (recentUser) {
+      const prevText = (recentUser.detail ?? recentUser.summary).trim()
+      const prevMs = Date.parse(recentUser.at)
+      if (prevText === cleaned && (!Number.isFinite(prevMs) || Math.abs(nowMs - prevMs) < 5_000)) {
+        return recentUser
+      }
+    }
+    this.appendTerminal(ticketId, `\n> [你] ${oneLine(cleaned, 200)}\n`, 'system')
+    return this.push(log, {
+      kind: 'user',
+      phase: 'user',
+      tool: meta?.mode ?? 'reply',
+      summary: oneLine(cleaned),
+      detail: head(cleaned, MESSAGE_DETAIL_CHARS),
+      status: 'done',
+    })
+  }
+
+  recordDiff(ticketId: string, files: string[], summary?: string, meta?: { runnerId?: string }): void {
+    const log = this.log(ticketId)
+    if (meta?.runnerId) log.runnerId = meta.runnerId
+    const cleanFiles = files.map(f => f.trim()).filter(Boolean).slice(0, 40)
+    const headline = summary?.trim() || (cleanFiles.length > 0 ? `变更 ${cleanFiles.length} 个文件：${cleanFiles.slice(0, 4).join('、')}` : '工作区文件已更新')
+    this.push(log, {
+      kind: 'tool',
+      phase: 'diff',
+      tool: 'file_change',
+      summary: oneLine(headline),
+      ...(cleanFiles.length > 0 ? { detail: cleanFiles.join('\n') } : {}),
+      status: 'done',
+    })
+  }
+
+  recordThought(ticketId: string, text: string, meta?: { runnerId?: string; model?: string }): void {
+    if (!text.trim()) return
+    const log = this.log(ticketId)
+    if (meta?.runnerId) log.runnerId = meta.runnerId
+    if (meta?.model) log.model = meta.model
+    this.push(log, {
+      kind: 'think',
+      phase: 'thinking',
+      summary: oneLine(text),
+      detail: head(text, THINK_DETAIL_CHARS),
+      status: 'done',
+      ...(log.model ? { model: log.model } : {}),
+    })
+  }
+
+  recordSay(ticketId: string, text: string, meta?: { runnerId?: string; model?: string }): void {
+    if (!text.trim()) return
+    const log = this.log(ticketId)
+    if (meta?.runnerId) log.runnerId = meta.runnerId
+    if (meta?.model) log.model = meta.model
+    this.appendTerminal(ticketId, `\n${text.trim()}\n`, 'stdout')
+    this.push(log, {
+      kind: 'say',
+      phase: 'message',
+      summary: oneLine(text),
+      detail: head(text, MESSAGE_DETAIL_CHARS),
+      status: 'done',
+      ...(log.model ? { model: log.model } : {}),
+    })
+  }
+
+  recordUsage(ticketId: string, usage: { inputTokens?: number; cachedTokens?: number; outputTokens?: number; costUsd?: number }, meta?: { runnerId?: string; model?: string }): void {
+    const log = this.log(ticketId)
+    if (meta?.runnerId) log.runnerId = meta.runnerId
+    if (meta?.model) log.model = meta.model
+    this.emitDelta(ticketId, {
+      kind: 'usage',
+      ...(log.runnerId ? { runnerId: log.runnerId } : {}),
+      ...(log.model ? { model: log.model } : {}),
+      usage,
+    })
   }
 
   /** Note something the host did to the worker (start, wake, stop), so the log explains gaps. */
@@ -355,6 +652,7 @@ export class ActivityLog {
 
   forget(ticketId: string): void {
     this.logs.delete(ticketId)
+    this.terminalBuffers.delete(ticketId)
     try { this.db?.prepare('DELETE FROM activity_steps WHERE ticket_id = ?').run(ticketId) } catch { /* best effort */ }
   }
 }

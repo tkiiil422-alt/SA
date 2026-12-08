@@ -9,20 +9,24 @@ import type { EventLog } from '../../ledger/events.ts'
 import type { Ledger } from '../../ledger/ledger.ts'
 import type { ProjectService } from '../../projects/service.ts'
 import type { CouncilService } from '../../council/service.ts'
-import type { NovelService } from '../../novel/service.ts'
 import type { ActivityLog } from '../../executor/activity.ts'
-import type { FanqieService } from '../../fanqie/service.ts'
 import type { PiVersionService } from '../../executor/pi-versions.ts'
+import type { AiToolVersionService } from '../../executor/ai-tool-versions.ts'
 import type { DevEnvService } from '../../executor/dev-env.ts'
 import type { GoalService } from '../../goal/service.ts'
 import type { ContractStore } from '../../contracts/store.ts'
 import type { PentestService } from '../../pentest/service.ts'
 import type { DirectorService } from '../../director/service.ts'
 import type { PluginRegistry } from '../../plugins/registry.ts'
+import type { CustomPluginManager } from '../../plugins/custom-loader.ts'
+import type { AgentPresetStore } from '../../plugins/presets.ts'
+import type { SkillStore } from '../../skills/store.ts'
 import type { ApiKeyStore } from '../api-keys.ts'
 import type { WebhookService } from '../webhooks.ts'
 import type { ModelHealthTracker } from '../../gateway/health.ts'
 import type { ExternalMcpManager } from '../../mcp/external.ts'
+import type { RunnerRegistry } from '../../executor/runner.ts'
+import type { MultiRunnerExecutor } from '../../executor/runner-executor.ts'
 
 export interface AdminRouteDeps {
   host: AdminHost
@@ -32,10 +36,11 @@ export interface AdminRouteDeps {
   events: EventLog
   projects?: ProjectService
   councils?: CouncilService
-  activity?: Pick<ActivityLog, 'list'>
-  novels?: NovelService
-  fanqie?: FanqieService
+  activity?: Pick<ActivityLog, 'list'> & Partial<Pick<ActivityLog, 'subscribe' | 'getTerminal' | 'note'>>
+  runners?: RunnerRegistry
+  multiRunner?: MultiRunnerExecutor
   piVersions?: PiVersionService
+  aiTools?: AiToolVersionService
   devEnv?: DevEnvService
   goals?: Pick<GoalService, 'view' | 'set' | 'cancel' | 'brief' | 'buildReceipt' | 'recordEvidence' | 'listEvidences'>
   contracts?: ContractStore
@@ -44,6 +49,9 @@ export interface AdminRouteDeps {
   pentest?: PentestService
   director?: DirectorService
   plugins?: PluginRegistry
+  customPlugins?: CustomPluginManager
+  presets?: AgentPresetStore
+  skills?: SkillStore
   apiKeys?: ApiKeyStore
   modelHealth?: ModelHealthTracker
   externalMcp?: ExternalMcpManager

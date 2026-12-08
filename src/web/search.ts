@@ -29,7 +29,7 @@ export interface WebSettings {
 
 export interface ClaudeTarget { baseUrl: string; apiKey: string; model: string; provider: string; sessionHeader?: string }
 export interface GeminiTarget {
-  api: 'anthropic-messages' | 'openai-completions'
+  api: 'anthropic-messages' | 'openai-completions' | 'openai-responses'
   baseUrl: string
   apiKey: string
   model: string

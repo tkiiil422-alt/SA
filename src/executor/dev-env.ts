@@ -259,6 +259,140 @@ export function inspectSharedEnv(cacheDir: string, toolsDir: string): SharedEnvV
   }
 }
 
+export interface SharedHostDevEnvOptions {
+  homeDir?: string
+  baseEnv?: NodeJS.ProcessEnv
+  cacheDir?: string
+  toolsDir?: string
+  includeMirrors?: boolean
+  includeGlobalInstallPrefixes?: boolean
+  ensureDirs?: boolean
+  pathExists?: (p: string) => boolean
+}
+
+export interface SharedHostDevEnvResult {
+  enabled: boolean
+  mirrorsEnabled: boolean
+  cacheDir: string
+  toolsDir: string
+  pathDirs: string[]
+  env: Record<string, string>
+}
+
+const SHARED_CACHE_ENV_KEYS: ReadonlyArray<[string, string]> = [
+  ['PIP_CACHE_DIR', 'pip'],
+  ['UV_CACHE_DIR', 'uv'],
+  ['npm_config_cache', 'npm'],
+  ['npm_config_store_dir', 'pnpm-store'],
+  ['YARN_CACHE_FOLDER', 'yarn'],
+  ['BUN_INSTALL_CACHE_DIR', 'bun'],
+  ['GOMODCACHE', 'go-mod'],
+  ['GOCACHE', 'go-build'],
+  ['HF_HOME', 'huggingface'],
+  ['PLAYWRIGHT_BROWSERS_PATH', 'playwright'],
+]
+
+/**
+ * 构造宿主机直跑 AI 引擎（Claude Code / Codex / OpenCode）与 Pi 容器共用的开发环境：
+ * 统一复用 `~/superagent-cache` 11 类缓存、`~/superagent-tools` 全局工具、宿主机已有工具链与国内镜像源。
+ */
+export function buildSharedHostDevEnv(opts?: SharedHostDevEnvOptions): SharedHostDevEnvResult {
+  const baseEnv = opts?.baseEnv ?? process.env
+  const exists = opts?.pathExists ?? existsSync
+  const homeDir = opts?.homeDir ?? baseEnv.HOME ?? baseEnv.USERPROFILE ?? homedir()
+  const enabled = (baseEnv.SA_DEV_SHARED ?? '1') !== '0'
+  const mirrorsEnabled = opts?.includeMirrors ?? ((baseEnv.SA_DEV_MIRRORS ?? '1') !== '0')
+  const cacheDir = opts?.cacheDir ?? baseEnv.SA_CACHE_ROOT ?? join(homeDir, 'superagent-cache')
+  const toolsDir = opts?.toolsDir ?? baseEnv.SA_TOOLS_ROOT ?? join(homeDir, 'superagent-tools')
+
+  const rawPathDirs: string[] = [join(homeDir, '.local', 'bin')]
+  if (enabled) {
+    rawPathDirs.push(
+      join(toolsDir, 'bin'),
+      join(toolsDir, 'npm', 'bin'),
+      join(toolsDir, 'pnpm'),
+      join(toolsDir, 'go', 'bin'),
+      join(cacheDir, 'cargo', 'bin'),
+    )
+  }
+
+  const hostToolchainDirs = [
+    join(homeDir, '.npm-global', 'bin'),
+    join(homeDir, '.cargo', 'bin'),
+    join(homeDir, 'go', 'bin'),
+    join(homeDir, '.bun', 'bin'),
+    join(homeDir, '.deno', 'bin'),
+    join(homeDir, 'bin'),
+    ...(process.platform !== 'win32' ? ['/usr/local/go/bin'] : []),
+  ]
+  for (const dir of hostToolchainDirs) {
+    try {
+      if (exists(dir)) rawPathDirs.push(dir)
+    } catch { /* ignore unreadable path */ }
+  }
+
+  const pathDirs: string[] = []
+  for (const dir of rawPathDirs) {
+    if (dir && !pathDirs.includes(dir)) pathDirs.push(dir)
+  }
+
+  const env: Record<string, string> = {}
+  if (enabled) {
+    for (const [key, bucket] of SHARED_CACHE_ENV_KEYS) {
+      env[key] = join(cacheDir, bucket)
+    }
+    let hasHostCargo = false
+    try {
+      hasHostCargo = exists(join(homeDir, '.cargo', 'bin'))
+    } catch { /* ignore */ }
+    env.CARGO_HOME = hasHostCargo ? join(homeDir, '.cargo') : join(cacheDir, 'cargo')
+    env.SA_SHARED_CACHE_DIR = cacheDir
+    env.SA_SHARED_TOOLS_DIR = toolsDir
+
+    if (opts?.includeGlobalInstallPrefixes !== false) {
+      env.UV_PYTHON_INSTALL_DIR = join(toolsDir, 'python')
+      env.UV_TOOL_DIR = join(toolsDir, 'uv-tools')
+      env.UV_TOOL_BIN_DIR = join(toolsDir, 'bin')
+      env.npm_config_prefix = join(toolsDir, 'npm')
+      env.PNPM_HOME = join(toolsDir, 'pnpm')
+      env.GOPATH = join(toolsDir, 'go')
+    }
+  }
+
+  if (mirrorsEnabled) {
+    env.PIP_INDEX_URL = 'https://mirrors.aliyun.com/pypi/simple/'
+    env.UV_DEFAULT_INDEX = 'https://mirrors.aliyun.com/pypi/simple/'
+    env.npm_config_registry = 'https://registry.npmmirror.com'
+    env.GOPROXY = 'https://goproxy.cn,direct'
+  }
+
+  if (opts?.ensureDirs === true && enabled) {
+    const dirsToEnsure = [
+      ...SHARED_CACHE_BUCKETS.map(b => join(cacheDir, b.id)),
+      join(toolsDir, 'bin'),
+      join(toolsDir, 'npm', 'bin'),
+      join(toolsDir, 'pnpm'),
+      join(toolsDir, 'go', 'bin'),
+      join(toolsDir, 'python'),
+      join(toolsDir, 'uv-tools'),
+    ]
+    for (const dir of dirsToEnsure) {
+      try {
+        mkdirSync(dir, { recursive: true })
+      } catch { /* best effort */ }
+    }
+  }
+
+  return {
+    enabled,
+    mirrorsEnabled,
+    cacheDir,
+    toolsDir,
+    pathDirs,
+    env,
+  }
+}
+
 /** Safely cleans one allowlisted shared cache bucket (or 'all' cache buckets). Never touches shared global tools. */
 export function cleanSharedCache(cacheDir: string, bucket: string): { cleaned: string[]; freedBytes: number } {
   const targets: string[] = bucket === 'all'

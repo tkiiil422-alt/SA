@@ -1,8 +1,7 @@
 import { useEffect, useState } from 'react'
 import { post } from './api'
 import { usePoll, ago } from './hooks'
-import { toast, useAction, Empty, confirmAction, bytes } from './ui'
-import { Loading } from './pages'
+import { toast, useAction, Empty, confirmAction, bytes, Loading } from './ui'
 
 const FEATURE_WORD: Record<string, [string, string]> = {
   browser: ['浏览器测试', 'Playwright + Chromium，约 600 MB'],
@@ -106,7 +105,7 @@ export function DevEnv() {
   }
 
   const apply = async (image: string) => {
-    if (!await confirmAction(`让新任务改用 ${image}？正在跑的任务不受影响，要回退时在“Pi 版本”页切回原来的镜像即可。`, { title: '切换开发环境', okLabel: '确认切换' })) return
+    if (!await confirmAction(`让新任务改用 ${image}？正在跑的任务不受影响，要回退时在「AI 工具版本」页（Pi 容器镜像页签）切回原来的镜像即可。`, { title: '切换开发环境', okLabel: '确认切换' })) return
     run(async () => { await post('api/devenv/apply', { image }); toast('新任务改用新开发环境') }, undefined, s.reload)
   }
 
@@ -125,7 +124,7 @@ export function DevEnv() {
     <header className="phead">
       <div>
         <h1>开发环境与共享缓存</h1>
-        <p className="phead__sub">只读容器预装工具链、跨工单共享下载缓存（Node / Python / Go / Rust / Playwright）与全局复用工具</p>
+        <p className="phead__sub">只读容器与宿主机 AI 引擎共用的工具链、跨工单共享下载缓存（Node / Python / Go / Rust / Playwright）与全局复用工具</p>
       </div>
     </header>
 
@@ -161,7 +160,7 @@ export function DevEnv() {
           <div>
             <h2>跨任务共享缓存与全局工具链</h2>
             <p className="meta">
-              任一工单下载的依赖包与全局 CLI 工具自动持久化到宿主机，后续所有工单秒级复用，大幅降低重复下载耗时。
+              任一工单或 AI 引擎（Pi 容器 / Claude Code / Codex / OpenCode）下载的依赖包与全局 CLI 工具自动持久化到宿主机，后续所有引擎秒级复用，大幅降低重复下载耗时。
             </p>
           </div>
           <div className="actions">
@@ -194,7 +193,7 @@ export function DevEnv() {
           <div className="kpi-cell">
             <span>已安装共享 CLI</span>
             <b>{shared.tools.length} 个</b>
-            <small>自动注入容器 PATH</small>
+            <small>自动注入容器与宿主机 AI 引擎 PATH</small>
           </div>
         </div>
 
@@ -222,7 +221,7 @@ export function DevEnv() {
 
         {shared.tools.length > 0 && (
           <div className="env-tools">
-            <h4>已共享全局 CLI（<span className="mono">/opt/sa/bin</span>）</h4>
+            <h4>已共享全局 CLI（容器 <span className="mono">/opt/sa</span> 与宿主机 <span className="mono">~/superagent-tools</span>）</h4>
             <div className="env-toollist">
               {shared.tools.map(t => <code key={t} className="env-tool">{t}</code>)}
             </div>

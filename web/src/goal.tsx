@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { put, del } from './api'
 import { usePoll, ago, money } from './hooks'
-import { useAction, Sheet } from './ui'
+import { useAction, Sheet, confirmAction } from './ui'
 
 /* ---------- 目标：没达成就不停 ---------- */
 
@@ -81,8 +81,8 @@ export function GoalCard({ id, goal, ended, onChange }: { id: string; goal: any;
   const [word, tone] = STATE[goal.status] ?? [goal.status, 'stop']
   const last = goal.last
   const missing: string[] = last && !last.met ? (last.verdict?.missing || []) : []
-  const cancel = () => {
-    if (!confirm('取消这个目标？之后任务按普通任务结束，执行者说做完就结束。')) return
+  const cancel = async () => {
+    if (!await confirmAction('取消这个目标？之后任务按普通任务结束，执行者说做完就结束。', { title: '取消目标', danger: true, okLabel: '确认取消' })) return
     run(() => del(`api/tickets/${encodeURIComponent(id)}/goal`), '已取消目标', onChange)
   }
   return <section className="goalcard" data-tone={tone} aria-label="目标">

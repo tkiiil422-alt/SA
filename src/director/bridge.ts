@@ -23,7 +23,6 @@ import {
   buildQqChoicePayload,
   buildQqCouncilCompletedPayload,
   buildQqMissionApprovalPayload,
-  buildQqNovelEditPayload,
   buildQqTicketDecisionPayload,
   buildQqVaultRequestPayload,
   extractQqChoiceButtons,
@@ -116,21 +115,6 @@ export type PlatformNoticeEvent =
     conclusion?: string
     ticketId?: string
   }
-  | {
-    kind: 'novel.edit_settled'
-    editId: string
-    bookId: string
-    bookTitle: string
-    chapter: number
-    chapterTitle?: string
-    status: 'done' | 'failed'
-    source?: 'person' | 'director'
-    note: string
-    charsBefore?: number
-    charsAfter?: number
-    costUsd: number
-    error?: string
-  }
 
 export interface DirectorBridgeDeps {
   director: DirectorService
@@ -194,10 +178,9 @@ export class DirectorBridge {
     if (!opts.director.enabled) return
     const channels = this.activeChannels()
 
-    // 手动停止的工单与总控巡检触发的常规修稿成功不刷屏打扰（失败仍汇报）
+    // 手动停止的工单不刷屏打扰（失败仍汇报）
     if (event.kind === 'ticket.ended' && event.outcome === 'stopped') return
     if (event.kind === 'ticket.ended' && event.fromDirectWechat) return
-    if (event.kind === 'novel.edit_settled' && event.source === 'director' && event.status === 'done') return
 
     const dedupeKey = this.keyOf(event)
     const nowMs = this.doNow().getTime()
@@ -487,27 +470,6 @@ export class DirectorBridge {
         markdown: event.lastStep ? `**当前步骤**\n${event.lastStep}` : '任务持续推进中，完成后自动发送交付战报。',
       })
     }
-    if (event.kind === 'novel.edit_settled') {
-      const ok = event.status === 'done'
-      const title = ok
-        ? `《${event.bookTitle}》第 ${event.chapter} 章改稿完成`
-        : `《${event.bookTitle}》第 ${event.chapter} 章改稿未通过`
-      const lenLine = ok && event.charsBefore !== undefined && event.charsAfter !== undefined
-        ? `\n**篇幅变化**：${event.charsBefore} 字 → ${event.charsAfter} 字`
-        : ''
-      const errLine = event.error ? `\n**失败原因**：${event.error}` : ''
-      return buildNoticeCard({
-        title,
-        subtitle: event.chapterTitle || `第 ${event.chapter} 章`,
-        template: ok ? 'green' : 'red',
-        meta: [
-          { label: '状态', value: ok ? '已完成（原稿已更新）' : '未通过（原稿未改动）' },
-          ...(event.costUsd > 0 ? [{ label: '花费', value: `$${event.costUsd.toFixed(4)}` }] : []),
-        ],
-        markdown: `**修改意见**：${event.note.slice(0, 200)}${lenLine}${errLine}`,
-        footnote: ok ? '如需撤销本次修改，可在小说阅读页点击「撤销上次修改」。' : '请调整修改意见后重新提交。',
-      })
-    }
     return undefined
   }
 
@@ -560,20 +522,6 @@ export class DirectorBridge {
         status: event.status,
         brief: event.conclusion || fallbackBody,
         canCommit: event.status === 'done' && !event.ticketId,
-      })
-    }
-    if (event.kind === 'novel.edit_settled') {
-      return buildQqNovelEditPayload({
-        bookId: event.bookId,
-        bookTitle: event.bookTitle,
-        n: event.chapter,
-        ...(event.chapterTitle ? { chapterTitle: event.chapterTitle } : {}),
-        status: event.status,
-        note: event.note,
-        ...(event.charsBefore !== undefined ? { charsBefore: event.charsBefore } : {}),
-        ...(event.charsAfter !== undefined ? { charsAfter: event.charsAfter } : {}),
-        costUsd: event.costUsd,
-        ...(event.error ? { error: event.error } : {}),
       })
     }
     const choices = extractQqChoiceButtons(fallbackBody)
@@ -868,22 +816,7 @@ export class DirectorBridge {
         ...(event.ticketId ? ['', `已关联/派发工单：${event.ticketId}`] : ['', '如需按会商结论正式派单，直接回复我「按结论开工」。']),
       ].join('\n')
     }
-
-    // novel.edit_settled
-    const ok = event.status === 'done'
-    const lines = [
-      ok
-        ? `✅ 《${event.bookTitle}》第 ${event.chapter} 章${event.chapterTitle ? `「${event.chapterTitle}」` : ''}改稿完成`
-        : `❌ 《${event.bookTitle}》第 ${event.chapter} 章改稿未通过（原稿未改动）`,
-      `修改意见：${event.note.slice(0, 160)}`,
-      ...(ok && event.charsBefore !== undefined && event.charsAfter !== undefined
-        ? [`篇幅变化：${event.charsBefore} 字 → ${event.charsAfter} 字`]
-        : []),
-      ...(event.costUsd > 0 ? [`本次花费：$${event.costUsd.toFixed(4)}`] : []),
-      ...(event.error ? [`失败原因：${event.error}`] : []),
-    ]
-    if (ok) lines.push('', '可在小说阅读页点击「撤销上次修改」恢复原稿。')
-    return lines.join('\n')
+    return ''
   }
 
   private keyOf(event: PlatformNoticeEvent): string {
@@ -898,7 +831,6 @@ export class DirectorBridge {
       case 'budget.blocked': return `budget:${event.ticketId}:${event.reason.slice(0, 60)}`
       case 'vault.request': return `vault:${event.ticketId}:${event.name}:${event.requestId ?? ''}`
       case 'council.ended': return `council:${event.councilId}:${event.status}`
-      case 'novel.edit_settled': return `novel_edit:${event.editId}:${event.status}`
     }
   }
 

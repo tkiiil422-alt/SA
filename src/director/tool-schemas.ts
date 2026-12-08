@@ -9,11 +9,11 @@ import type { PluginRegistry } from '../plugins/registry.ts'
 
 const BASE_QUERY_ACTIONS = [
   'platform_overview', 'system_status', 'orphans_list', 'plugins_list',
-  'pi_status', 'devenv_status',
+  'workbench_fleet',
+  'ai_tools_status', 'pi_status', 'devenv_status',
   'tickets_list', 'ticket_detail', 'ticket_receipt', 'ticket_diagnose', 'ticket_activity', 'ticket_session_history', 'task_route', 'ticket_files', 'ticket_read_file',
   'usage_summary', 'usage_calls', 'events_list', 'decisions_list',
   'projects_list', 'project_detail', 'project_files', 'project_read_file', 'project_snapshots', 'project_snapshot_diff',
-  'novels_list', 'novel_detail', 'novel_chapter', 'novel_canon_get', 'fanqie_status',
   'councils_list', 'council_detail',
   'pentest_list', 'pentest_detail', 'security_task_status',
   'models_list', 'model_test', 'model_discover', 'channel_test', 'wechat_qr_status', 'secrets_overview', 'ssh_list', 'policy_get', 'settings_get',
@@ -23,12 +23,11 @@ const BASE_QUERY_ACTIONS = [
 ] as const
 
 const BASE_SUBSYSTEM_ACTIONS = [
-  'pi_build', 'devenv_build', 'devenv_repack',
+  'ai_tools_check', 'pi_build', 'devenv_build', 'devenv_repack',
+  'workbench_compare', 'workbench_steer', 'workbench_handoff',
   'project_github_sync',
   'mcp_call_tool',
   'council_start', 'council_cancel', 'council_commit',
-  'novel_open', 'novel_start_arc', 'novel_edit_chapter', 'novel_canon_patch', 'novel_chapter_undo', 'novel_mark_read',
-  'fanqie_check', 'fanqie_bind', 'fanqie_sync',
   'pentest_scan', 'pentest_launch_playbook',
   'security_create_engagement', 'security_update_engagement', 'security_start_task', 'security_task_cancel',
   'security_add_finding', 'security_update_finding', 'security_send_report',
@@ -41,9 +40,9 @@ const BASE_HIGH_RISK_ACTIONS = [
   'secret_request_decide', 'secret_manage', 'ticket_secrets_set',
   'ticket_delete', 'tickets_batch_delete', 'cleanup_workspaces', 'cleanup_orphans',
   'platform_set_paused', 'budget_update', 'settings_update', 'ssh_manage', 'wechat_qr_logout',
-  'pi_apply', 'pi_remove', 'devenv_apply', 'devenv_remove',
+  'ai_tool_install', 'pi_apply', 'pi_remove', 'devenv_apply', 'devenv_remove',
   'project_delete', 'project_restore', 'project_snapshot_delete',
-  'novel_delete', 'security_delete_engagement',
+  'security_delete_engagement',
 ] as const
 
 function unique(base: readonly string[], extra: readonly string[]): string[] {
@@ -52,7 +51,16 @@ function unique(base: readonly string[], extra: readonly string[]): string[] {
   return [...seen]
 }
 
-export function buildDirectorToolDefinitions(plugins?: PluginRegistry): readonly ToolDefinition[] {
+export interface BuildDirectorToolOptions {
+  userMessage?: string
+  focusDomains?: readonly string[]
+  compact?: boolean
+}
+
+export function buildDirectorToolDefinitions(
+  plugins?: PluginRegistry,
+  opts?: BuildDirectorToolOptions,
+): readonly ToolDefinition[] {
   const extraQueries: string[] = []
   const extraActions: string[] = []
   const extraHighRisk: string[] = []
@@ -68,16 +76,23 @@ export function buildDirectorToolDefinitions(plugins?: PluginRegistry): readonly
     }
   }
 
+  const domainText = `${opts?.userMessage ?? ''} ${(opts?.focusDomains ?? []).join(' ')}`
+  const showSecurity = !opts?.compact || /(?:pentest|defense|security|漏洞|渗透|扫描|红队|防御|加固|owasp|appsec)/i.test(domainText)
+  const allowAction = (name: string): boolean => {
+    if (!showSecurity && /^(?:pentest_|security_)/.test(name)) return false
+    return true
+  }
+
   return [
     {
       name: 'platform_query',
-      description: '只读查询整个 SuperAgent 控制台与已加载插件的任意数据（总览/系统/插件/孤儿目录/Pi版本/开发环境/工单与交付物/费用/日志/决策/项目源码与快照Diff/小说与设定集/番茄/会商/防御与渗透工作台/长期记忆与技能库/定时调度与巡检/全部系统设置/模型与通道连通性测试/密钥元数据/SSH/联网搜索）。',
+      description: '只读查询整个 SuperAgent 控制台与已加载插件的任意数据（总览/多引擎舰队/系统/插件/孤儿目录/多AI工具与Pi版本/开发环境/工单与交付物/费用/日志/决策/项目源码与快照Diff/记忆与技能/定时调度/全部系统设置/模型与通道连通性测试/密钥元数据/SSH/联网搜索）。',
       parameters: {
         type: 'object',
         properties: {
           action: {
             type: 'string',
-            enum: unique(BASE_QUERY_ACTIONS, extraQueries),
+            enum: unique(BASE_QUERY_ACTIONS, extraQueries).filter(allowAction),
             description: '要执行的查询动作名',
           },
           params_json: {
@@ -97,7 +112,7 @@ export function buildDirectorToolDefinitions(plugins?: PluginRegistry): readonly
           prompt: { type: 'string', description: '整理后的清晰任务说明书与验收要求' },
           projectId: { type: 'string', description: '可选：项目库 ID（先经 projects_list 或实时态势快照确认存在且就绪）' },
           projectMode: { type: 'string', enum: ['copy', 'direct', 'worktree'], description: '可选：copy（默认）副本模式；worktree 推荐用于同一 Git 仓库并发开发（秒级隔离分支，改完可审 Diff 并一键合并）；direct 直接改项目原件（同一项目同时只能有一个 direct 任务）' },
-          runnerId: { type: 'string', enum: ['pi', 'script', 'claude-code', 'opencode'], description: '可选：本机执行器 ID，默认 pi；确定性零 Token 核对任务用 script' },
+          runnerId: { type: 'string', enum: ['pi', 'claude-code', 'codex', 'opencode', 'script'], description: '可选：执行引擎（默认 pi；复杂架构与多文件改造可用 claude-code；快速定点修复/单测/审查可用 codex；零 Token 确定性核对用 script）' },
           scriptId: { type: 'string', description: '可选：当 runnerId="script" 时必填的已登记脚本 ID（如 sales-report-check、workspace-manifest）' },
           scriptParams_json: { type: 'string', description: '可选：当 runnerId="script" 时的结构化参数 JSON 对象字符串' },
           model: { type: 'string', description: '可选：指定执行模型 ref（如 provider/model）' },
@@ -139,7 +154,7 @@ export function buildDirectorToolDefinitions(plugins?: PluginRegistry): readonly
         properties: {
           action: {
             type: 'string',
-            enum: unique(BASE_SUBSYSTEM_ACTIONS, extraActions),
+            enum: unique(BASE_SUBSYSTEM_ACTIONS, extraActions).filter(allowAction),
             description: '子系统动作名',
           },
           params_json: {
@@ -183,7 +198,7 @@ export function buildDirectorToolDefinitions(plugins?: PluginRegistry): readonly
         properties: {
           action: {
             type: 'string',
-            enum: unique(BASE_HIGH_RISK_ACTIONS, extraHighRisk),
+            enum: unique(BASE_HIGH_RISK_ACTIONS, extraHighRisk).filter(allowAction),
             description: '高危操作名',
           },
           params_json: {

@@ -2,22 +2,21 @@ import { useEffect, useState } from 'react'
 import { API, get, post, put, del, uploadProject } from './api'
 import { usePoll, ago, money } from './hooks'
 import { useLive } from './useLive'
-import { toast, useAction, Empty, Tabs, bytes, Sheet, Markdown, QrSvg, confirmAction, safeDecode } from './ui'
+import { toast, useAction, Empty, Tabs, bytes, Sheet, Markdown, QrSvg, confirmAction, safeDecode, Loading } from './ui'
 import { Icon } from './icons'
 import { GoalFields, emptyGoal, goalPayload } from './goal'
+import { NAV_GROUPS_ORDER, NAV_ITEMS, isNavVisible } from './nav'
+import { useDisabledPlugins } from './components/AppShell'
 
-export function Loading({ d, err }: { d: unknown; err: string }) {
-  if (err && !d) return <p className="warn">读取失败：{err}</p>
-  if (!d) return <p className="meta">加载中…</p>
-  return null
-}
-/** Path segments after the page key, e.g. #/novels/b_1/3 → ['b_1','3']. */
+/** Path segments after the page key, e.g. #/councils/c_1 → ['c_1']. */
 const segs = () => location.hash.replace(/^#\//, '').split('?')[0]!.split('/').slice(1).map(safeDecode)
 const query = () => new URLSearchParams(location.hash.split('?')[1] || '')
 
 /* ---------- 发任务 ---------- */
 export function NewTask() {
-  const [text, setText] = useState(() => localStorage.getItem('sa-next-draft') || '')
+  const [text, setText] = useState(() => {
+    try { return localStorage.getItem('sa-next-draft') || '' } catch { return '' }
+  })
   const [model, setModel] = useState('')
   const [projectId, setProjectId] = useState(() => query().get('project') || '')
   const [projectMode, setProjectMode] = useState<'worktree' | 'copy' | 'direct'>(() => {
@@ -39,7 +38,9 @@ export function NewTask() {
   const cset = usePoll<any>('api/settings/council', 600000)
   const collabSet = usePoll<any>('api/settings/collab', 600000)
   const { busy, run } = useAction()
-  useEffect(() => { localStorage.setItem('sa-next-draft', text) }, [text])
+  useEffect(() => {
+    try { localStorage.setItem('sa-next-draft', text) } catch { /* ignore */ }
+  }, [text])
   useEffect(() => { if (cset.d?.defaultOn) setCouncil(true) }, [cset.d])
   useEffect(() => {
     if (runnerId === 'script' && !scriptId && runners.d?.scripts?.length) {
@@ -49,7 +50,7 @@ export function NewTask() {
   const send = () => run(async () => {
     if (council) {
       const r = await post('api/councils', { mode: 'brief', text, autoStart: true, ...(projectId ? { projectId } : {}) })
-      localStorage.removeItem('sa-next-draft')
+      try { localStorage.removeItem('sa-next-draft') } catch { /* ignore */ }
       location.hash = r?.id ? `#/councils/${encodeURIComponent(r.id)}` : '#/councils'
       return
     }
@@ -78,7 +79,7 @@ export function NewTask() {
       ...(collabSet.d?.enabled && !helpers ? { collab: false } : {}),
       ...(goalBody ? { goal: goalBody } : {}),
     })
-    localStorage.removeItem('sa-next-draft')
+    try { localStorage.removeItem('sa-next-draft') } catch { /* ignore */ }
     const id = r?.ticketId ?? r?.id
     location.hash = id ? `#/tickets/${encodeURIComponent(id)}` : '#/tickets'
   }, council ? '会商已开始' : '已发出')
@@ -470,7 +471,6 @@ const SOURCE_LABEL: Record<string, string> = {
   director: '总控助手',
   subagent: '协作子角色',
   council: '智囊团会商',
-  novel: '小说创作',
   assessor: '模型评估',
   goal: '目标推进',
   web: '联网搜索',
@@ -545,27 +545,39 @@ export function System() {
       <p>上游 {o.upstream?.provider}/{o.upstream?.model} · {o.upstream?.ok ? '正常' : <span className="warn">最近失败</span>}</p>
     </div>}
     <p className="actions">
-      <button disabled={busy} onClick={() => { if (confirm(o?.paused ? '恢复接单？' : '暂停接单？新任务将不会被受理。')) run(() => post('api/pause', { paused: !o?.paused }), '已更新', ov.reload) }}>{o?.paused ? '恢复接单' : '暂停接单'}</button>
-      <button disabled={busy} onClick={() => run(() => post('api/system/backups', {}), '已创建备份', backups.reload)}>立即备份</button>
+      <button type="button" disabled={busy} onClick={async () => {
+        if (await confirmAction(o?.paused ? '恢复接单？新任务将恢复自动受理。' : '暂停接单？新任务将不会被受理，进行中任务不受影响。', { title: o?.paused ? '恢复接单' : '暂停接单' })) {
+          run(() => post('api/pause', { paused: !o?.paused }), '已更新', ov.reload)
+        }
+      }}>{o?.paused ? '恢复接单' : '暂停接单'}</button>
+      <button type="button" disabled={busy} onClick={() => run(() => post('api/system/backups', {}), '已创建备份', backups.reload)}>立即备份</button>
     </p>
     <div className="card"><h2>清理旧工作区</h2>
       <label className="field">结束超过多少天<input type="number" min={0} max={3650} value={days} onChange={e => setDays(Number(e.target.value))} /></label>
-      <p className="actions"><button disabled={busy} onClick={() => run(async () => setPlan(await post('api/system/cleanup', { olderThanDays: days, dryRun: true })))}>先预览</button>
-        {plan && !plan.deleted?.length && plan.entries?.length > 0 && <button className="danger" disabled={busy} onClick={() => { if (confirm(`删除 ${plan.entries.length} 个工作区？`)) run(async () => setPlan(await post('api/system/cleanup', { olderThanDays: days, dryRun: false })), '已清理', ov.reload) }}>确认清理</button>}</p>
+      <p className="actions"><button type="button" disabled={busy} onClick={() => run(async () => setPlan(await post('api/system/cleanup', { olderThanDays: days, dryRun: true })))}>先预览</button>
+        {plan && !plan.deleted?.length && plan.entries?.length > 0 && <button type="button" className="danger" disabled={busy} onClick={async () => {
+          if (await confirmAction(`确认永久删除 ${plan.entries.length} 个历史工作区目录？`, { title: '清理旧工作区', danger: true, okLabel: '确认清理' })) {
+            run(async () => setPlan(await post('api/system/cleanup', { olderThanDays: days, dryRun: false })), '已清理', ov.reload)
+          }
+        }}>确认清理</button>}</p>
       {plan && <p className="meta">{plan.dryRun ? `将清理 ${plan.entries?.length || 0} 个，约 ${bytes(plan.entries?.reduce((s: number, e: any) => s + (e.bytes || 0), 0))}` : `已清理 ${plan.deleted?.length || 0} 个，释放 ${bytes(plan.freedBytes)}`}</p>}
       {plan?.dryRun && (plan.entries || []).slice(0, 20).map((e: any) => <p key={e.ticketId} className="meta">{e.title} · {e.ageDays} 天 · {bytes(e.bytes)}</p>)}
     </div>
     <div className="card"><h2>孤儿目录 <small>{orphans.d?.items?.length ?? 0} 个 · {bytes(orphans.d?.totalBytes)}</small></h2>
       <p className="meta">任务已删除但目录还在。</p>
-      {!!orphans.d?.items?.length && <button className="danger" disabled={busy} onClick={() => { if (confirm(`清理 ${orphans.d.items.length} 个孤儿目录？`)) run(async () => { const r = await post('api/system/orphans/cleanup', { ids: [...new Set(orphans.d.items.map((x: any) => x.id))] }); toast(`已释放 ${bytes(r?.freedBytes)}`) }, undefined, orphans.reload) }}>全部清理</button>}
+      {!!orphans.d?.items?.length && <button type="button" className="danger" disabled={busy} onClick={async () => {
+        if (await confirmAction(`确认清理 ${orphans.d.items.length} 个孤儿目录？`, { title: '清理孤儿目录', danger: true, okLabel: '全部清理' })) {
+          run(async () => { const r = await post('api/system/orphans/cleanup', { ids: [...new Set(orphans.d.items.map((x: any) => x.id))] }); toast(`已释放 ${bytes(r?.freedBytes)}`) }, undefined, orphans.reload)
+        }
+      }}>全部清理</button>}
     </div>
     <div className="card"><h2>备份与恢复</h2><p className="meta mono">{backups.d?.dir}</p>
       {!(backups.d?.items || []).length && <p className="meta">暂无备份文件，点击上方「立即备份」生成首个快照。</p>}
       {(backups.d?.items || []).slice(0, 20).map((b: any) => (
-        <div key={b.name} className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+        <div key={b.name} className="row row--split">
           <div>
             <b className="mono">{b.name}</b>
-            <span className="meta" style={{ marginLeft: 8 }}>{bytes(b.bytes)} · {ago(b.at)}</span>
+            <span className="meta">{bytes(b.bytes)} · {ago(b.at)}</span>
           </div>
           <span className="actions" style={{ margin: 0 }}>
             <a className="btn small" href={API(`api/system/backups/${encodeURIComponent(b.name)}/download`)} download={b.name}>下载</a>
@@ -661,6 +673,7 @@ function WechatQrModal({ onClose, onDone }: { onClose: () => void; onDone: () =>
 
 export function Connections() {
   const feishu = usePoll<any>('api/settings/feishu/status', 20000)
+  const qq = usePoll<any>('api/settings/qq/status', 20000)
   const email = usePoll<any>('api/settings/email/status', 20000)
   const wechat = usePoll<any>('api/settings/wechat/status', 20000)
   const gh = usePoll<any>('api/settings/github', 60000)
@@ -710,6 +723,12 @@ export function Connections() {
       {feishu.d?.lastError && <span className="warn">{feishu.d.lastError}</span>}
       <span className="actions"><button disabled={busy} onClick={() => test('feishu')}>测试</button><button disabled={busy} onClick={() => run(() => post('api/settings/feishu/reconnect', {}), '已重连', feishu.reload)}>重连</button><a className="btn" href="#/settings/feishu">设置</a></span>
     </div>
+    <div className="row" data-lv={qq.d?.state === 'error' ? 'error' : ''}>
+      <b>QQ 机器人</b>
+      <span className="meta">{line(qq)}{qq.d?.mode ? ` · ${qq.d.mode === 'webhook' ? 'HTTP Webhook' : 'WebSocket 长连接'}` : ''}{typeof qq.d?.received === 'number' ? ` · 收 ${qq.d.received} / 发 ${qq.d.sent}` : ''}</span>
+      {qq.d?.lastError && <span className="warn">{qq.d.lastError}</span>}
+      <span className="actions"><button disabled={busy} onClick={() => test('qq')}>测试</button><button disabled={busy} onClick={() => run(() => post('api/settings/qq/reconnect', {}), '已重连', qq.reload)}>重连</button><a className="btn" href="#/settings/qq">设置</a></span>
+    </div>
     <div className="row"><b>GitHub</b><span className="meta">{gh.d ? (gh.d.enabled ? `已启用 · ${gh.d.repos?.length || 0} 个仓库 · ${gh.d.tokenSet ? '已配令牌' : '未配令牌'}` : '未启用') : '加载中…'}</span>
       <span className="actions"><button disabled={busy} onClick={() => test('github')}>测试</button><a className="btn" href="#/settings/github">设置</a></span></div>
     <div className="row"><b>网页预览</b><span className="meta">{pv.d ? (pv.d.enabled ? `端口 ${pv.d.portStart}–${pv.d.portEnd} · ${pv.d.publicBase || '无公网地址'}` : '未启用') : '加载中…'}</span>
@@ -736,7 +755,11 @@ function SshConnections() {
   const save = () => edit && run(async () => {
     await post('api/ssh/connections', { name: edit.name.trim(), host: edit.host.trim(), port: Number(edit.port) || 22, user: edit.user.trim(), privateKey: edit.privateKey })
   }, '已保存，主机指纹已记下', () => { setEdit(null); s.reload() })
-  const remove = (name: string) => { if (confirm(`删除 SSH 连接 ${name}？它的私钥也会从密钥库删掉。`)) run(() => del(`api/ssh/connections/${encodeURIComponent(name)}`), '已删除', s.reload) }
+  const remove = async (name: string) => {
+    if (await confirmAction(`删除 SSH 连接「${name}」？它的私钥也会从密钥库删掉。`, { title: '删除 SSH 连接', danger: true, okLabel: '确认删除' })) {
+      run(() => del(`api/ssh/connections/${encodeURIComponent(name)}`), '已删除', s.reload)
+    }
+  }
   const setAll = (v: boolean) => run(() => post('api/ssh/settings', { allTickets: v }), '已保存', s.reload)
   const d = s.d
   return <>
@@ -783,7 +806,11 @@ export function Secrets() {
     <Loading d={d} err={err} />
     {(d?.items || []).map((x: any) => <div className="row" key={x.name}><b className="mono">{x.name}</b><span className="meta">{x.description || '（无描述）'} · {x.origin === 'ai' ? 'AI 存的' : '手动'}{x.lastUsedAt ? ` · 最近使用 ${ago(x.lastUsedAt)}` : ''}</span>
       <span className="actions"><button onClick={() => setEdit({ name: x.name, value: '', description: x.description || '', isNew: false })}>修改</button>
-        <button className="ghost danger" disabled={busy} onClick={() => { if (confirm(`删除密钥 ${x.name}？`)) run(() => del(`api/secrets/${encodeURIComponent(x.name)}`), '已删除', reload) }}>删除</button></span></div>)}
+        <button type="button" className="ghost danger" disabled={busy} onClick={async () => {
+          if (await confirmAction(`确定删除密钥「${x.name}」吗？授权该密钥的任务将无法读取它。`, { title: '删除密钥', danger: true, okLabel: '删除' })) {
+            run(() => del(`api/secrets/${encodeURIComponent(x.name)}`), '已删除', reload)
+          }
+        }}>删除</button></span></div>)}
     {d && !(d.items || []).length && <Empty>还没有密钥。值加密保存，只有被授权的任务能拿到。</Empty>}
     {edit && <Sheet title={edit.isNew ? '新增密钥' : `修改 ${edit.name}`} onClose={() => setEdit(null)}>
       {edit.isNew && <label className="field">名称（大写字母、数字、下划线）<input className="mono" value={edit.name} onChange={e => setEdit({ ...edit, name: e.target.value.toUpperCase() })} placeholder="API_TOKEN" /></label>}
@@ -791,130 +818,6 @@ export function Secrets() {
       <label className="field">描述<input value={edit.description} onChange={e => setEdit({ ...edit, description: e.target.value })} /></label>
       <button className="primary wide" disabled={busy || (edit.isNew && (!edit.name || !edit.value))} onClick={save}>保存</button>
     </Sheet>}</>
-}
-
-/* ---------- 书库 ---------- */
-export function Novels() {
-  const [id, n] = segs()
-  if (id && n) return <Chapter bookId={id} n={Number(n)} />
-  if (id) return <Book id={id} />
-  return <NovelList />
-}
-function NovelList() {
-  const { d, err, status, reload } = usePoll<any>('api/novels', 20000)
-  const [open, setOpen] = useState(false)
-  const [f, setF] = useState({ idea: '', genre: 'xianxia', title: '' })
-  const { busy, run } = useAction()
-  if (status === 404) return <><h1>书库</h1><Empty>小说功能没有启用，可以在「设置 → 小说」里打开。</Empty></>
-  return <><div className="headrow"><h1>书库</h1><button className="primary" onClick={() => setOpen(true)}>开新书</button></div>
-    <Loading d={d} err={err} />
-    {(d?.items || []).map((b: any) => <a className="row" key={b.id} href={`#/novels/${encodeURIComponent(b.id)}`}><b>{b.title || b.id}</b>
-      <span className="meta">{b.genreLabel} · {b.phase} · 写到第 {b.lastChapter} 章 · {Math.round((b.chars || 0) / 1000)} 千字 · {money(b.costUsd)}{b.flagged ? ` · ${b.flagged} 章待查` : ''}</span>
-      {b.error && <span className="warn">{b.error}</span>}</a>)}
-    {d && !(d.items || []).length && <Empty>还没有书。</Empty>}
-    {open && <Sheet title="开新书" onClose={() => setOpen(false)}>
-      <label className="field">灵感<textarea className="big" rows={4} value={f.idea} onChange={e => setF({ ...f, idea: e.target.value })} /></label>
-      <label className="field">题材<select value={f.genre} onChange={e => setF({ ...f, genre: e.target.value })}><option value="xianxia">仙侠</option><option value="xuanhuan">玄幻</option></select></label>
-      <label className="field">书名（可选）<input value={f.title} onChange={e => setF({ ...f, title: e.target.value })} /></label>
-      <button className="primary wide" disabled={busy || !f.idea.trim()} onClick={() => run(() => post('api/novels', { idea: f.idea, genre: f.genre, ...(f.title.trim() ? { title: f.title.trim() } : {}) }), '已开始构思', () => { setOpen(false); reload() })}>开始</button>
-    </Sheet>}</>
-}
-function Book({ id }: { id: string }) {
-  const { d, err, reload } = usePoll<any>(`api/novels/${encodeURIComponent(id)}`, 15000)
-  const { board } = useLive()
-  const [note, setNote] = useState('')
-  const { busy, run } = useAction()
-  const b = d?.book
-  const chapters: any[] = d?.chapters || []
-  const editingByChapter = new Map<number, any>(
-    (board?.novelEdits || []).filter(e => e.bookId === id && e.status === 'running').map(e => [e.n, e]),
-  )
-  // currentTicket falls back to the newest (possibly ended) ticket, so only the phase says whether an arc is being written.
-  const writingNow = b?.phase === 'writing' || b?.phase === 'drafting'
-  return <><a className="back" href="#/novels">← 书库</a><h1>{b?.title || '…'}</h1><Loading d={d} err={err} />
-    {b && <p className="meta">{b.genreLabel} · {b.phase} · {chapters.length} 章 · {money(b.costUsd)}{b.currentTicket ? <> · <a href={`#/tickets/${encodeURIComponent(b.currentTicket)}`}>{writingNow ? '正在写' : '最近一次任务'}</a></> : null}</p>}
-    {b?.nextArc && <div className="card"><h2>下一弧：{b.nextArc.title} <small>{b.nextArc.chapters} 章 · {b.nextArc.status}</small></h2>
-      <input className="search" value={note} onChange={e => setNote(e.target.value)} placeholder="对这一弧有什么要求？（可留空）" />
-      <button className="primary" disabled={busy || writingNow} onClick={() => run(() => post(`api/novels/${encodeURIComponent(id)}/arcs`, note.trim() ? { note: note.trim() } : {}), '已开始写下一弧', () => { setNote(''); reload() })}>写下一弧</button></div>}
-    <p className="actions"><a className="btn" href={API(`api/novels/${encodeURIComponent(id)}/export`)}>导出 TXT</a>
-      <button className="ghost danger" disabled={busy} onClick={() => { if (confirm('删除这本书？')) run(() => del(`api/novels/${encodeURIComponent(id)}`), '已删除', () => { location.hash = '#/novels' }) }}>删除</button></p>
-    <h2>章节</h2>
-    {chapters.map(c => {
-      const liveEd = editingByChapter.get(c.n)
-      return <a className="row" key={c.n} href={`#/novels/${encodeURIComponent(id)}/${c.n}`} data-lv={c.status === 'flagged' ? 'warn' : ''}>
-        <b>第 {c.n} 章 {c.title}{liveEd ? <span className="pill" data-tone="run" style={{ marginLeft: 8 }}>改稿中 · {liveEd.progressPct ?? 25}%</span> : null}</b>
-        <span className="meta">{c.chars} 字{c.score != null ? ` · ${c.score} 分` : ''}{c.status === 'flagged' ? ' · 待查' : ''}{liveEd?.stageLabel ? ` · ${liveEd.stageLabel}` : ''}</span>
-      </a>
-    })}
-    {d && !chapters.length && <Empty>还没有章节。</Empty>}</>
-}
-function Chapter({ bookId, n }: { bookId: string; n: number }) {
-  const { d, err, reload } = usePoll<any>(`api/novels/${encodeURIComponent(bookId)}/chapters/${n}`, 600000)
-  const { board } = useLive()
-  const [note, setNote] = useState('')
-  const { busy, run } = useAction()
-  const base = `api/novels/${encodeURIComponent(bookId)}/chapters/${n}`
-  useEffect(() => { post(`${base}/read`, {}).catch(() => {}) }, [base])
-
-  const liveEdit = (board?.novelEdits || []).find(e => e.bookId === bookId && e.n === n)
-  const curEdit = liveEdit && (!d?.edit || liveEdit.id === d.edit.id || liveEdit.updatedAt >= d.edit.updatedAt) ? liveEdit : d?.edit
-  const isEditing = curEdit?.status === 'running'
-
-  useEffect(() => {
-    if (!isEditing) return
-    const timer = setInterval(() => reload(), 2500)
-    return () => clearInterval(timer)
-  }, [isEditing, reload])
-
-  useEffect(() => {
-    if (d?.edit?.status === 'running' && liveEdit && liveEdit.id === d.edit.id && liveEdit.status !== 'running') {
-      reload()
-    }
-  }, [d?.edit?.id, d?.edit?.status, liveEdit?.id, liveEdit?.status, reload])
-
-  const last = d?.lastChapter || n
-  const nav = (k: number) => `#/novels/${encodeURIComponent(bookId)}/${k}`
-  const pct = curEdit?.status === 'running' ? Math.max(8, Math.min(100, curEdit.progressPct ?? 25)) : 100
-  return <div className="reader"><a className="back" href={`#/novels/${encodeURIComponent(bookId)}`}>← 目录</a>
-    <h1>第 {n} 章 {d?.row?.title || ''}</h1><Loading d={d} err={err} />
-    {curEdit && (
-      <div className="novel-edit-card" data-st={curEdit.status} role="status" aria-live="polite">
-        <div className="novel-edit-card__head">
-          <b>
-            {curEdit.status === 'running' && '⏳ 正在按你的修改意见重写本章…'}
-            {curEdit.status === 'done' && '✅ 本章改稿已完成（已更新正文）'}
-            {curEdit.status === 'failed' && '❌ 本章改稿未通过（已保留原稿）'}
-            {curEdit.status === 'undone' && '↩️ 已撤销最近一次修改'}
-          </b>
-          <span className="meta mono">
-            {curEdit.status === 'running' ? `${pct}%` : ago(curEdit.updatedAt)}
-            {curEdit.costUsd > 0 ? ` · $${curEdit.costUsd.toFixed(4)}` : ''}
-          </span>
-        </div>
-        {curEdit.status === 'running' && (
-          <div className="lp__track" aria-hidden="true">
-            <span className="lp__bar" style={{ width: `${pct}%` }} />
-          </div>
-        )}
-        <div className="meta">
-          {curEdit.stageLabel || (curEdit.status === 'done' ? '改稿已完成' : curEdit.status === 'failed' ? '改稿未通过' : '等待开始')}
-          {curEdit.attempt && curEdit.maxAttempts && curEdit.status === 'running' ? `（第 ${curEdit.attempt}/${curEdit.maxAttempts} 轮）` : ''}
-          {curEdit.model ? ` · 模型 ${curEdit.model}` : ''}
-          {curEdit.status === 'done' && curEdit.charsBefore != null && curEdit.charsAfter != null
-            ? ` · 字数 ${curEdit.charsBefore} → ${curEdit.charsAfter}`
-            : ''}
-        </div>
-        <div className="meta">修改意见：{curEdit.note}</div>
-        {curEdit.error && <p className="warn" style={{ margin: '2px 0 0' }}>原因：{curEdit.error}</p>}
-      </div>
-    )}
-    {d && <article>{String(d.text || '').split(/\n+/).filter(Boolean).map((p, i) => <p key={i}>{p}</p>)}</article>}
-    <p className="actions">{n > 1 && <a className="btn" href={nav(n - 1)}>上一章</a>}{n < last && <a className="btn" href={nav(n + 1)}>下一章</a>}</p>
-    <details className="card" open={isEditing}><summary>提修改意见</summary>
-      <textarea className="big" rows={3} value={note} onChange={e => setNote(e.target.value)} placeholder="哪里要怎么改？" disabled={isEditing} />
-      <p className="actions"><button className="primary" disabled={busy || isEditing || !note.trim()} onClick={() => run(() => post(`${base}/edit`, { note }), '已提交修改，正在后台重写本章…', () => { setNote(''); reload() })}>{isEditing ? '正在改稿中…' : '按意见改'}</button>
-        {d?.edit?.status === 'done' && <button disabled={busy || isEditing} onClick={() => run(() => post(`${base}/undo`, {}), '已撤销', reload)}>撤销上次修改</button>}</p>
-    </details></div>
 }
 
 /* ---------- 会商 ---------- */
@@ -930,7 +833,7 @@ function CouncilList() {
   const { busy, run } = useAction()
   return <><h1>会商</h1>
     <div className="card"><textarea className="big" rows={3} value={text} onChange={e => setText(e.target.value)} placeholder="想让几个 AI 角色一起讨论什么？会商结束会出一份任务书。" />
-      <button className="primary" disabled={busy || !text.trim()} onClick={() => run(async () => { const r = await post('api/councils', { mode: 'brief', text }); setText(''); if (r?.id) location.hash = `#/councils/${encodeURIComponent(r.id)}` }, '会商已开始', reload)}>开始会商</button></div>
+      <div className="actions" style={{ marginTop: 10 }}><button className="primary" disabled={busy || !text.trim()} onClick={() => run(async () => { const r = await post('api/councils', { mode: 'brief', text }); setText(''); if (r?.id) location.hash = `#/councils/${encodeURIComponent(r.id)}` }, '会商已开始', reload)}>开始会商</button></div></div>
     <Loading d={d} err={err} />
     {(d?.items || []).map((c: any) => <a className="row" key={c.id} href={`#/councils/${encodeURIComponent(c.id)}`}><b>{c.topic.slice(0, 80)}</b><span className="meta">{c.mode === 'brief' ? '出任务书' : '出主意'} · {CSTATUS[c.status] || c.status} · {money(c.costUsd)} · {ago(c.createdAt)}</span></a>)}
     {d && !(d.items || []).length && <Empty>还没有会商。</Empty>}</>
@@ -958,33 +861,40 @@ export function CouncilDetail({ id, full = false }: { id: string; full?: boolean
   </div>
 }
 
-export { Settings } from './settings'
-
-/* ---------- 更多 ---------- */
-const MORE: [string, [string, string, string][]][] = [
-  ['工作', [
-    ['director', '总控助手', '微信与控制台共用的平台总控 AI 指挥中心'],
-    ['projects', '项目库', '上传、同步代码仓并支持 worktree 并发审查'],
-    ['schedules', '定时巡检', 'Cron 定时派单、主动巡检与任务约定修订'],
-    ['memory', '记忆与进化', '三层长期记忆、技能库、基准评测与本机执行器'],
-    ['councils', '会商', '让几个 AI 角色先讨论出方案'],
-  ]],
-  ['安全', [
-    ['defense', '防御工作台', '应用安全代码审查、配置基线核查、直接加固与自动快照'],
-    ['pentest', '渗透工作台', '内部红队测试、源码快扫、OWASP 剧本与漏洞管理'],
-  ]],
-  ['写作', [['novels', '书库', '写好的小说'], ['fanqie', '番茄发布', '勾选章节同步到番茄']]],
-  ['管理', [['usage', '花费', '今天、7 天、30 天'], ['secrets', '密钥', '加密保存，按任务授权'], ['connections', '连接', '微信、邮箱、飞书、GitHub、SSH、预览'], ['pi', 'Pi 版本', '检测、构建、切换执行者版本'], ['devenv', '开发环境', '预装工具链、额外系统包'], ['settings', '设置', '规则、模型、预算、账号']]],
-  ['记录', [['system', '系统', '健康、清理、备份'], ['events', '事件', '机器做过的事'], ['decisions', '判断记录', '受理或忽略的理由']]],
-]
+/* ---------- 全部功能索引（复用 nav.ts 单一真相源，兼容 #/more 旧书签） ---------- */
 export function More({ onLogout }: { onLogout: () => void }) {
-  return <><h1>更多</h1>
-    {MORE.map(([g, items]) => <section className="menu" key={g}><h2>{g}</h2>
-      {items.map(([k, n, h]) => <a className="menu__item" key={k} href={`#/${k}`}><Icon name={k} size={20} /><span><b>{n}</b><span className="meta">{h}</span></span><Icon name="chev" size={16} /></a>)}
-    </section>)}
-    <section className="menu"><h2>其他</h2>
-      <button className="menu__item danger" onClick={onLogout}><Icon name="logout" size={20} /><span><b>退出登录</b></span></button>
-    </section></>
+  const disabledPlugins = useDisabledPlugins()
+  return (
+    <div className="page">
+      <header className="phead">
+        <div>
+          <h1>全部功能</h1>
+          <p className="phead__sub">按业务域整理的 SuperAgent 全部工作台与运维入口</p>
+        </div>
+      </header>
+      {NAV_GROUPS_ORDER.map(groupName => {
+        const items = NAV_ITEMS.filter(item => item.group === groupName && isNavVisible(item, disabledPlugins))
+        if (items.length === 0) return null
+        return (
+          <section className="menu" key={groupName}>
+            <h2>{groupName}</h2>
+            {items.map(item => (
+              <a className="menu__item" key={item.key} href={`#/${item.key}`}>
+                <Icon name={item.icon} size={19} />
+                <span><b>{item.label}</b><span className="meta">{item.desc}</span></span>
+                <Icon name="chev" size={16} />
+              </a>
+            ))}
+          </section>
+        )
+      })}
+      <section className="menu">
+        <h2>会话与安全</h2>
+        <button type="button" className="menu__item danger" onClick={onLogout}>
+          <Icon name="logout" size={19} />
+          <span><b>退出登录</b></span>
+        </button>
+      </section>
+    </div>
+  )
 }
-
-export { get }

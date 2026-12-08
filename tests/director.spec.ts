@@ -24,7 +24,6 @@ import {
 import { DirectorStore } from '../src/director/store.ts'
 import { EventLog } from '../src/ledger/events.ts'
 import { Ledger } from '../src/ledger/ledger.ts'
-import type { NovelService } from '../src/novel/service.ts'
 import { createSchedulerPlugin } from '../src/scheduler/plugin.ts'
 import { SchedulerService } from '../src/scheduler/service.ts'
 import { SchedulerStore } from '../src/scheduler/store.ts'
@@ -1011,14 +1010,6 @@ describe('director service, tools, high-risk confirmation & wechat bridge', () =
 
   it('allows Director to manage ANY platform configuration (full models CRUD, discover, channels/vault secrets, policy/roles) with recursive secret redaction', async () => {
     const env = setup()
-    const boundFanqie: Array<{ bookId: string; fqBookId: string }> = []
-    const fakeFanqie = {
-      status: () => ({ ok: true, hasCookie: true }),
-      boundTo: (id: string) => boundFanqie.find(b => b.bookId === id)?.fqBookId,
-      list: () => [],
-      remoteBooks: async () => [{ id: '7123456789012345', title: '测试书' }],
-      bind: (bookId: string, fqBookId: string) => { boundFanqie.push({ bookId, fqBookId }) },
-    } as any
 
     const service = new DirectorService({
       host: env.fake.host,
@@ -1027,7 +1018,6 @@ describe('director service, tools, high-risk confirmation & wechat bridge', () =
       events: env.events,
       store: env.store,
       redact: env.redact,
-      fanqie: fakeFanqie,
     })
 
     const sess = env.store.getOrCreateSession('web', 'owner')
@@ -1101,16 +1091,13 @@ describe('director service, tools, high-risk confirmation & wechat bridge', () =
     expect(relay3.models.map(m => m.id)).toEqual(['claude-sonnet-4'])
     expect(relay3.apiKey).toBe('')
 
-    // 4. director / goal / novel / web / collab / council 均支持 "provider/model" 简写与增量角色编辑
+    // 4. director / goal / web / collab / council 均支持 "provider/model" 简写与增量角色编辑
     expect((await runSettingsUpdate('director', { model: 'relay/claude-sonnet-4', maxRetries: 9 })).approved.ok).toBe(true)
     expect(env.options.get().director.model).toEqual({ provider: 'relay', model: 'claude-sonnet-4' })
     expect(env.options.get().director.maxRetries).toBe(9)
 
     expect((await runSettingsUpdate('goal', { judge: 'relay/claude-sonnet-4', maxRounds: 12 })).approved.ok).toBe(true)
     expect(env.options.get().goal.judge).toEqual({ provider: 'relay', model: 'claude-sonnet-4' })
-
-    expect((await runSettingsUpdate('novel', { models: { writer: 'relay/claude-sonnet-4' } })).approved.ok).toBe(true)
-    expect(env.options.get().novel.models.writer).toEqual({ provider: 'relay', model: 'claude-sonnet-4' })
 
     expect((await runSettingsUpdate('web', { exaKey: 'exa-secret-123', claudeModel: 'relay/claude-sonnet-4', geminiModel: 'default/deepseek-v4.1-flash' })).approved.ok).toBe(true)
     expect(env.options.get().web.exaKey).toBe('exa-secret-123')
@@ -1187,11 +1174,7 @@ describe('director service, tools, high-risk confirmation & wechat bridge', () =
     expect(getGh.ok).toBe(true)
     expect(getGh.output).toContain('"tokenSet": true')
 
-    // 6. 番茄绑定 + 微信扫码解绑（L3）
-    const fqBind = await service.tools.run('subsystem_action', { action: 'fanqie_bind', params_json: JSON.stringify({ bookId: 'b_demo', fqBookId: '7123456789012345' }) }, ctx)
-    expect(fqBind.ok).toBe(true)
-    expect(boundFanqie).toEqual([{ bookId: 'b_demo', fqBookId: '7123456789012345' }])
-
+    // 6. 微信扫码解绑（L3）
     const wxLogoutGated = await service.tools.run('high_risk_action', { action: 'wechat_qr_logout', params_json: '{}' }, ctx)
     expect(wxLogoutGated.ok).toBe(true)
     expect(wxLogoutGated.pendingActionId).toBeTruthy()
@@ -1202,7 +1185,6 @@ describe('director service, tools, high-risk confirmation & wechat bridge', () =
     // 7. providerDeletes：先切回 default，再删除 relay 服务商
     expect((await runSettingsUpdate('director', { model: null })).approved.ok).toBe(true)
     expect((await runSettingsUpdate('goal', { judge: null })).approved.ok).toBe(true)
-    expect((await runSettingsUpdate('novel', { models: { writer: null } })).approved.ok).toBe(true)
     expect((await runSettingsUpdate('council', { moderator: null })).approved.ok).toBe(true)
     expect((await runSettingsUpdate('models', {
       routing: { worker: 'default/deepseek-v4.1-flash' },
@@ -1540,74 +1522,6 @@ describe('director service, tools, high-risk confirmation & wechat bridge', () =
         { baseUrl: 'https://primary-gw.example/v1', model: 'p-main' },
         { baseUrl: 'https://secondary-direct.example/v1', model: 's-cross-backup' },
       ])
-      service.close()
-    })
-
-    it('supports instruction alias + allowShorten on novel_edit_chapter and exposes novel_mark_read tool', async () => {
-      const env = setup()
-      const editCalls: Array<{ bookId: string; n: number; note: string; opts?: { allowShorten?: boolean; source?: 'person' | 'director' } }> = []
-      const markReadCalls: Array<{ bookId: string; n: number }> = []
-      const fakeNovels = {
-        editChapter: (bookId: string, n: number, note: string, opts?: { allowShorten?: boolean; source?: 'person' | 'director' }) => {
-          editCalls.push({ bookId, n, note, opts })
-          return { id: 'e_1', n, status: 'running', note, costUsd: 0, createdAt: '2026-11-24T00:00:00Z', updatedAt: '2026-11-24T00:00:00Z' }
-        },
-        markRead: (bookId: string, n: number) => {
-          markReadCalls.push({ bookId, n })
-        },
-      } as unknown as NovelService
-
-      let turn = 0
-      const toolOutputs: string[] = []
-      const service = new DirectorService({
-        host: env.fake.host,
-        options: env.options,
-        ledger: env.ledger,
-        events: env.events,
-        store: env.store,
-        redact: env.redact,
-        novels: fakeNovels,
-        callTool: async (_target, req) => {
-          turn += 1
-          for (const m of req.messages) {
-            if (m.role === 'tool') toolOutputs.push(m.content)
-          }
-          if (turn === 1) {
-            return {
-              ok: true,
-              status: 200,
-              latencyMs: 5,
-              text: '',
-              toolCalls: [
-                {
-                  id: 'n_edit',
-                  name: 'subsystem_action',
-                  arguments: {
-                    action: 'novel_edit_chapter',
-                    params_json: JSON.stringify({ bookId: 'b_novel_1', chapter: 12, instruction: '删除重复段落', allowShorten: true }),
-                  },
-                },
-                {
-                  id: 'n_read',
-                  name: 'subsystem_action',
-                  arguments: {
-                    action: 'novel_mark_read',
-                    params_json: JSON.stringify({ bookId: 'b_novel_1', chapter: 12 }),
-                  },
-                },
-              ],
-            }
-          }
-          return { ok: true, status: 200, latencyMs: 5, text: '已触发精修并标记已阅。', toolCalls: [] }
-        },
-      })
-
-      const res = await service.chat({ channel: 'web', userId: 'owner', text: '精修第12章并标记已阅' })
-      expect(res.reply).toContain('已触发精修')
-      expect(editCalls).toEqual([{ bookId: 'b_novel_1', n: 12, note: '删除重复段落', opts: { allowShorten: true, source: 'director' } }])
-      expect(markReadCalls).toEqual([{ bookId: 'b_novel_1', n: 12 }])
-      expect(toolOutputs.some(t => t.includes('请勿在本轮连续轮询 novel_chapter'))).toBe(true)
-      expect(toolOutputs.some(t => t.includes('已标记为已阅'))).toBe(true)
       service.close()
     })
 
@@ -2096,7 +2010,7 @@ describe('director service, tools, high-risk confirmation & wechat bridge', () =
     })
   })
 
-  it('computes live context usage in getSessionDetail and /状态, handles QQ inbound & interaction buttons, and formats novel.edit_settled', async () => {
+  it('computes live context usage in getSessionDetail and /状态 and handles QQ inbound & interaction buttons', async () => {
     const env = setup()
     const baseModels = env.options.get().models
     const p0 = baseModels.providers[0]!
@@ -2216,53 +2130,6 @@ describe('director service, tools, high-risk confirmation & wechat bridge', () =
     const recoveredReply = qqSent[idxAfterFail]?.text ?? ''
     expect((recoveredReply.match(/离线期间补报/g) ?? []).length).toBe(1)
     nestedSessDirector.close()
-
-    // 4. 小说改稿完成事件通过 Bridge 主动推到 QQ 并附带一键撤销按钮
-    const beforePushCount = qqSent.length
-    await bridge.notify({
-      kind: 'novel.edit_settled',
-      editId: 'ed_1',
-      bookId: 'b_7',
-      bookTitle: '太初剑录',
-      chapter: 5,
-      chapterTitle: '风起青萍',
-      status: 'done',
-      note: '精简旁白节奏',
-      charsBefore: 2500,
-      charsAfter: 2300,
-      costUsd: 0.02,
-    })
-    expect(qqSent.length).toBe(beforePushCount + 1)
-    expect(qqSent[beforePushCount]?.text).toContain('第 5 章')
-    expect(qqSent[beforePushCount]?.keyboard).toBeDefined()
-
-    // 总控巡检主动触发的修稿成功事件不再推送到 QQ 刷屏，但失败仍需告警
-    await bridge.notify({
-      kind: 'novel.edit_settled',
-      editId: 'ed_dir_ok',
-      bookId: 'b_7',
-      bookTitle: '太初剑录',
-      chapter: 6,
-      status: 'done',
-      source: 'director',
-      note: '巡检清理格式',
-      costUsd: 0.01,
-    })
-    expect(qqSent.length).toBe(beforePushCount + 1)
-
-    await bridge.notify({
-      kind: 'novel.edit_settled',
-      editId: 'ed_dir_fail',
-      bookId: 'b_7',
-      bookTitle: '太初剑录',
-      chapter: 7,
-      status: 'failed',
-      source: 'director',
-      note: '巡检清理格式',
-      costUsd: 0.01,
-      error: '模型返回超时',
-    })
-    expect(qqSent.length).toBe(beforePushCount + 2)
 
     director.close()
   })

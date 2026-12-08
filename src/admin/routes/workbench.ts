@@ -1,0 +1,397 @@
+/**
+ * ORCA 级多引擎驾驶舱路由（`/workbench/*` · SuperAgent 3.0）。
+ *
+ * 提供：
+ * - `GET /workbench/fleet`：跨引擎（`pi` / `claude-code` / `codex` / `opencode` / `script`）并发工单舰队快照；
+ * - `POST /workbench/compare`：同一目标一键并行派发给多个执行引擎进行同题对比实验；
+ * - `POST /workbench/tickets/:id/steer`：运行中实时改向（`steer`）或排队追加指令（`follow_up`）；
+ * - `POST /workbench/tickets/:id/handoff`：开放或已完结工单热切换/分叉交接至另一执行引擎；
+ * - `POST /workbench/design-feedback`：预览页面元素批注定位直接回传给当前工单执行引擎。
+ */
+import { z } from 'zod'
+import { AdminError, type AdminHost } from '../host.ts'
+import { decodeSegment, invalid, issuesOf, labelSummary, parseJsonBody, sendJson } from '../http.ts'
+import type { WorkbenchFleetItem, WorkbenchFleetResponse } from '../../shared/api-types.ts'
+import type { AdminRouteDeps, AdminRouteRequest } from './types.ts'
+
+const CompareSchema = z.object({
+  prompt: z.string().trim().min(1, '请写一句需要对比执行的任务描述').max(10_000, '任务描述不能超过 10000 字'),
+  runners: z.array(z.string().trim().min(1).max(40)).min(2, '至少选择 2 个对比引擎').max(4, '一次最多对比 4 个引擎'),
+  projectId: z.string().regex(/^p_[A-Za-z0-9]{1,32}$/, '项目编号不合法').optional(),
+  projectMode: z.enum(['copy', 'worktree']).optional(),
+  model: z.string().max(200).optional(),
+}).strict()
+
+const SteerSchema = z.object({
+  text: z.string().trim().min(1, '指令内容不能为空').max(10_000, '指令内容不能超过 10000 字'),
+  mode: z.enum(['steer', 'follow_up']).default('steer'),
+  model: z.string().max(200).optional(),
+}).strict()
+
+const HandoffSchema = z.object({
+  toRunnerId: z.string().trim().min(1, '请指定目标执行引擎').max(40),
+  model: z.string().max(200).optional(),
+  note: z.string().trim().max(4000).optional(),
+  startNow: z.boolean().default(true),
+  forkIfEnded: z.boolean().default(true),
+}).strict()
+
+const DesignFeedbackSchema = z.object({
+  ticketId: z.string().trim().min(1).max(64),
+  url: z.string().trim().max(1000).optional(),
+  selector: z.string().trim().min(1, '请选定页面元素选择器').max(400),
+  tagName: z.string().trim().max(60).optional(),
+  textSnippet: z.string().trim().max(400).optional(),
+  rect: z.object({
+    x: z.number(),
+    y: z.number(),
+    width: z.number(),
+    height: z.number(),
+  }).strict().optional(),
+  feedback: z.string().trim().min(1, '请填写修改意见').max(4000),
+}).strict()
+
+const DIFF_CACHE_TTL_MS = 5_000
+interface DiffCacheEntry {
+  at: number
+  updatedAt: string
+  stats?: WorkbenchFleetItem['diffStats']
+}
+interface HostDiffCache {
+  entries: Map<string, DiffCacheEntry>
+  inflight: Map<string, Promise<WorkbenchFleetItem['diffStats'] | undefined>>
+}
+const hostDiffCaches = new WeakMap<AdminHost, HostDiffCache>()
+
+function getHostDiffCache(host: AdminHost): HostDiffCache {
+  let cache = hostDiffCaches.get(host)
+  if (!cache) {
+    cache = { entries: new Map(), inflight: new Map() }
+    hostDiffCaches.set(host, cache)
+  }
+  return cache
+}
+
+function invalidateDiffCache(host: AdminHost, ticketId: string): void {
+  const cache = hostDiffCaches.get(host)
+  if (!cache) return
+  cache.entries.delete(ticketId)
+  cache.inflight.delete(ticketId)
+}
+
+function isValidRunnerId(deps: AdminRouteDeps, runnerId: string): boolean {
+  if (runnerId === 'pi') return true
+  return Boolean(deps.runners?.get(runnerId))
+}
+
+export async function handleWorkbenchRoutes(deps: AdminRouteDeps, { req, res, url, method, route }: AdminRouteRequest): Promise<boolean> {
+  const { host, events, activity, projects, runners, multiRunner } = deps
+
+  if (route === '/workbench/fleet' && method === 'GET') {
+    const runnerFilter = (url.searchParams.get('runner') ?? '').trim()
+    const includeEnded = url.searchParams.get('includeEnded') !== '0'
+    const overview = host.overview()
+    const open = host.listTickets({ status: 'open', limit: 60, offset: 0 }).items
+    const ended = includeEnded ? host.listTickets({ status: 'ended', limit: 12, offset: 0 }).items : []
+    const combined = [...open, ...ended]
+
+    const runningMap = new Map((overview.runningSteps ?? []).map(s => [s.id, s]))
+
+    const mapped = await Promise.all(combined.map(async raw => {
+      const labeled = labelSummary(raw)
+      const meta = multiRunner?.getRunnerMeta(raw.id)
+      const runnerId = meta?.runnerId ?? 'pi'
+      if (runnerFilter && runnerId !== runnerFilter) return undefined
+
+      const proj = projects?.ticketProject(raw.id)
+      const step = activity?.list(raw.id, 0, 1).items.at(-1)
+      const runInfo = runningMap.get(raw.id)
+
+      let diffStats: WorkbenchFleetItem['diffStats'] | undefined
+      if (raw.status === 'open' && proj && projects) {
+        const cache = getHostDiffCache(host)
+        const nowMs = Date.now()
+        const cached = cache.entries.get(raw.id)
+        if (cached && cached.updatedAt === raw.updatedAt && nowMs - cached.at < DIFF_CACHE_TTL_MS) {
+          diffStats = cached.stats
+        } else {
+          let pending = cache.inflight.get(raw.id)
+          if (!pending) {
+            pending = (async () => {
+              let computed: WorkbenchFleetItem['diffStats'] | undefined
+              try {
+                const diff = await projects.ticketDiff(raw.id)
+                if (diff.available) {
+                  computed = {
+                    files: diff.files.length,
+                    added: diff.files.reduce((sum, f) => sum + f.additions, 0),
+                    removed: diff.files.reduce((sum, f) => sum + f.deletions, 0),
+                  }
+                }
+              } catch { /* best effort */ }
+              if (cache.inflight.get(raw.id) === pending) {
+                if (cache.entries.size > 120) {
+                  for (const [k, v] of cache.entries) {
+                    if (nowMs - v.at >= DIFF_CACHE_TTL_MS) cache.entries.delete(k)
+                  }
+                  if (cache.entries.size > 120) cache.entries.clear()
+                }
+                cache.entries.set(raw.id, { at: Date.now(), updatedAt: raw.updatedAt, stats: computed })
+              }
+              return computed
+            })().finally(() => {
+              if (cache.inflight.get(raw.id) === pending) cache.inflight.delete(raw.id)
+            })
+            cache.inflight.set(raw.id, pending)
+          }
+          diffStats = await pending
+        }
+      }
+
+      const item: WorkbenchFleetItem = {
+        ticketId: raw.id,
+        title: raw.title,
+        status: raw.status,
+        stage: typeof raw.stage === 'string'
+          ? raw.stage
+          : ('action' in raw.stage && raw.stage.action ? `${raw.stage.stage}:${raw.stage.action}` : raw.stage.stage),
+        stageLabel: labeled.stageLabel,
+        needsPerson: raw.needsPerson,
+        ...(raw.question ? { question: raw.question } : {}),
+        ...(raw.outcome ? { outcome: raw.outcome } : {}),
+        runnerId,
+        ...(meta?.externalSessionId ? { externalSessionId: meta.externalSessionId } : {}),
+        ...(meta?.model || runInfo?.model || step?.model ? { model: meta?.model || runInfo?.model || step?.model } : {}),
+        ...(proj ? { projectId: proj.id, projectName: proj.name, ...(proj.mode ? { projectMode: proj.mode } : {}) } : {}),
+        createdAt: raw.createdAt,
+        updatedAt: raw.updatedAt,
+        ...(runInfo?.since ? { startedAt: runInfo.since } : {}),
+        costUsd: raw.costUsd,
+        ...(step ? {
+          currentStep: {
+            summary: step.summary,
+            kind: step.kind,
+            ...(step.tool ? { tool: step.tool } : {}),
+            status: step.status,
+            at: step.at,
+            ...(step.detail ? { detail: step.detail.slice(0, 320) } : {}),
+            ...(step.agents ? { agents: step.agents } : {}),
+          },
+        } : {}),
+        ...(diffStats ? { diffStats } : {}),
+      }
+      return item
+    }))
+
+    const payload: WorkbenchFleetResponse = {
+      now: new Date().toISOString(),
+      slots: overview.slots,
+      runners: runners?.list() ?? [],
+      items: mapped.filter((x): x is WorkbenchFleetItem => x !== undefined),
+    }
+    sendJson(res, 200, payload)
+    return true
+  }
+
+  if (route === '/workbench/compare' && method === 'POST') {
+    const parsed = CompareSchema.safeParse(await parseJsonBody(req))
+    if (!parsed.success) { invalid(res, issuesOf(parsed.error)); return true }
+    const deduped = [...new Set(parsed.data.runners.map(r => r.trim()).filter(Boolean))]
+    if (deduped.length < 2) {
+      throw new AdminError('invalid', '请至少选择 2 个互不相同的执行引擎发起对比。', 400, {
+        issues: [{ path: 'runners', message: '去重后至少需要 2 个不同引擎' }],
+      })
+    }
+    const invalidRunner = deduped.find(r => !isValidRunnerId(deps, r))
+    if (invalidRunner) {
+      throw new AdminError('invalid', `未知的执行引擎：${invalidRunner}`, 400, {
+        issues: [{ path: 'runners', message: `未注册的执行器：${invalidRunner}` }],
+      })
+    }
+    // 多引擎并行必须隔离工作区，未显式指定模式时默认使用 worktree
+    const mode = parsed.data.projectId ? (parsed.data.projectMode ?? 'worktree') : undefined
+    const groupId = `cmp_${Date.now().toString(36)}`
+    const tickets = await Promise.all(deduped.map(async runnerId => {
+      const created = await host.createTicket(
+        parsed.data.prompt,
+        parsed.data.model,
+        undefined,
+        parsed.data.projectId,
+        undefined,
+        undefined,
+        mode,
+        { runnerId },
+      )
+      return {
+        runnerId,
+        ticketId: created.ticketId ?? null,
+        triggerId: created.triggerId,
+        threadId: created.threadId,
+        ...(created.decision ? { decision: created.decision } : {}),
+      }
+    }))
+    events.add({
+      kind: 'workbench.compare',
+      level: 'info',
+      text: `发起多引擎并行对比 [${groupId}]：${deduped.join(' vs ')}`,
+      data: { groupId, runners: deduped, ticketIds: tickets.map(t => t.ticketId).filter(Boolean) },
+    })
+    sendJson(res, 200, { ok: true, groupId, tickets })
+    return true
+  }
+
+  const steerMatch = /^\/workbench\/tickets\/([^/]+)\/steer$/.exec(route)
+  if (steerMatch !== null && method === 'POST') {
+    const id = decodeSegment(steerMatch[1] ?? '')
+    if (id === undefined) { sendJson(res, 400, { error: 'invalid_path', message: '任务票编号不合法。' }); return true }
+    if (host.ticket(id) === undefined) { sendJson(res, 404, { error: 'not_found', message: '找不到这张任务票。' }); return true }
+    const parsed = SteerSchema.safeParse(await parseJsonBody(req))
+    if (!parsed.success) { invalid(res, issuesOf(parsed.error)); return true }
+
+    invalidateDiffCache(host, id)
+    if (multiRunner?.isRunning(id)) {
+      const resSteer = multiRunner.steer(id, parsed.data.text, parsed.data.mode)
+      if (resSteer.ok) {
+        events.add({
+          kind: 'workbench.steer',
+          level: 'info',
+          ticketId: id,
+          text: `${resSteer.mode === 'steer' ? '实时改向' : '排队追问'}：${parsed.data.text.slice(0, 80)}`,
+        })
+        sendJson(res, 200, {
+          ok: true,
+          engine: multiRunner.getRunnerMeta(id)?.runnerId ?? 'multi',
+          mode: resSteer.mode,
+          steered: true,
+        })
+        return true
+      }
+    }
+
+    host.replyTicket(id, parsed.data.text, parsed.data.model)
+    sendJson(res, 200, {
+      ok: true,
+      engine: multiRunner?.getRunnerMeta(id)?.runnerId ?? 'pi',
+      mode: parsed.data.mode,
+      steered: false,
+    })
+    return true
+  }
+
+  const handoffMatch = /^\/workbench\/tickets\/([^/]+)\/handoff$/.exec(route)
+  if (handoffMatch !== null && method === 'POST') {
+    const id = decodeSegment(handoffMatch[1] ?? '')
+    if (id === undefined) { sendJson(res, 400, { error: 'invalid_path', message: '任务票编号不合法。' }); return true }
+    const ticket = host.ticket(id)
+    if (!ticket) { sendJson(res, 404, { error: 'not_found', message: '找不到这张任务票。' }); return true }
+
+    const parsed = HandoffSchema.safeParse(await parseJsonBody(req))
+    if (!parsed.success) { invalid(res, issuesOf(parsed.error)); return true }
+    const { toRunnerId, model, note, startNow, forkIfEnded } = parsed.data
+    if (!isValidRunnerId(deps, toRunnerId)) {
+      throw new AdminError('invalid', `未知的执行引擎：${toRunnerId}`, 400, {
+        issues: [{ path: 'toRunnerId', message: `未注册的执行器：${toRunnerId}` }],
+      })
+    }
+    if (!multiRunner) {
+      throw new AdminError('not_found', '多执行器调度模块尚未就绪。', 404)
+    }
+
+    invalidateDiffCache(host, id)
+    const fromRunnerId = multiRunner.getRunnerMeta(id)?.runnerId ?? 'pi'
+    if (ticket.status === 'ended' && forkIfEnded) {
+      const promptText = note || ticket.prompt?.text || ticket.title
+      const created = await host.createTicket(
+        promptText,
+        model,
+        ticket.secrets,
+        ticket.project?.id,
+        undefined,
+        undefined,
+        ticket.project?.mode === 'direct' ? 'worktree' : ticket.project?.mode,
+        { runnerId: toRunnerId },
+        id,
+      )
+      events.add({
+        kind: 'workbench.handoff',
+        level: 'info',
+        ticketId: created.ticketId ?? id,
+        text: `已分叉承接工单 ${id}（${fromRunnerId} -> ${toRunnerId}）`,
+        data: { sourceTicketId: id, fromRunnerId, toRunnerId, newTicketId: created.ticketId },
+      })
+      sendJson(res, 200, {
+        ok: true,
+        forked: true,
+        fromRunnerId,
+        toRunnerId,
+        ticketId: created.ticketId,
+        triggerId: created.triggerId,
+      })
+      return true
+    }
+
+    if (startNow && host.getPolicy().paused) {
+      throw new AdminError('conflict', '系统已暂停派活，请先恢复处理后再交接并启动。', 409)
+    }
+
+    // 对开放中的工单，先中止正在运行中的旧进程（特别是 Pi 容器），再切换绑定的执行器并唤醒重跑
+    if (ticket.status === 'open' && startNow && !ticket.needsPerson) {
+      host.stopTicket(id, `执行引擎交接：${fromRunnerId} -> ${toRunnerId}`)
+    }
+    const handoffRes = multiRunner.handoff(id, toRunnerId, {
+      ...(model ? { model } : {}),
+      ...(note ? { note } : {}),
+    })
+    if (startNow) {
+      const handoffMsg = note || `已将本任务从 [${fromRunnerId}] 交接给 [${toRunnerId}]，请基于当前工作区已有文件继续完成并验收。`
+      host.replyTicket(id, handoffMsg, model)
+    }
+    events.add({
+      kind: 'workbench.handoff',
+      level: 'info',
+      ticketId: id,
+      text: `执行引擎交接：${handoffRes.fromRunnerId} -> ${handoffRes.toRunnerId}`,
+      data: { fromRunnerId: handoffRes.fromRunnerId, toRunnerId: handoffRes.toRunnerId, started: startNow },
+    })
+    sendJson(res, 200, { ...handoffRes, forked: false, started: startNow })
+    return true
+  }
+
+  if (route === '/workbench/design-feedback' && method === 'POST') {
+    const parsed = DesignFeedbackSchema.safeParse(await parseJsonBody(req))
+    if (!parsed.success) { invalid(res, issuesOf(parsed.error)); return true }
+    const { ticketId, url: pageUrl, selector, tagName, textSnippet, rect, feedback } = parsed.data
+    if (host.ticket(ticketId) === undefined) {
+      sendJson(res, 404, { error: 'not_found', message: '找不到这张任务票。' })
+      return true
+    }
+
+    const lines = [
+      '【可视化设计反馈 · 请按此精准修改页面组件】',
+      `- 目标选择器：\`${selector}\`${tagName ? `（标签：<${tagName.toLowerCase()}>）` : ''}`,
+      ...(pageUrl ? [`- 所在页面地址：${pageUrl}`] : []),
+      ...(rect ? [`- 视口坐标与尺寸：x=${Math.round(rect.x)}, y=${Math.round(rect.y)}, ${Math.round(rect.width)}×${Math.round(rect.height)}px`] : []),
+      ...(textSnippet ? [`- 元素当前文本摘要：「${textSnippet}」`] : []),
+      `- 修改意见：${feedback}`,
+    ]
+    const message = lines.join('\n')
+
+    invalidateDiffCache(host, ticketId)
+    if (multiRunner?.isRunning(ticketId)) {
+      multiRunner.steer(ticketId, message, 'steer')
+    } else {
+      host.replyTicket(ticketId, message)
+    }
+    activity?.note?.(ticketId, `收到预览批注反馈（${selector}）：${feedback.slice(0, 80)}`)
+    events.add({
+      kind: 'workbench.design_feedback',
+      level: 'info',
+      ticketId,
+      text: `预览设计反馈 [${selector}]：${feedback.slice(0, 80)}`,
+    })
+    sendJson(res, 200, { ok: true, ticketId, delivered: true })
+    return true
+  }
+
+  return false
+}

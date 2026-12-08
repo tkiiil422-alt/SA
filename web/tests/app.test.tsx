@@ -20,6 +20,7 @@ const go = (h: string) => { location.hash = h; window.dispatchEvent(new HashChan
 const noError = () => expect(document.body.textContent).not.toMatch(/读取失败|连不上后台/)
 
 beforeAll(async () => {
+  window.scrollTo = () => {}
   document.body.innerHTML = '<div id="root"></div>'
   await import('../src/main.tsx')
 })
@@ -29,10 +30,11 @@ describe('new console in a browser DOM against a real daemon', () => {
     const pw = await screen.findByPlaceholderText('管理口令', {}, { timeout: 5000 })
     fireEvent.change(pw, { target: { value: 'wrong' } })
     fireEvent.click(screen.getByRole('button', { name: '登录' }))
-    await screen.findByText(/口令|错误|不对/, {}, { timeout: 5000 })
+    const alert = await screen.findByRole('alert', {}, { timeout: 5000 })
+    expect(alert.textContent).toMatch(/口令|错误|不对/)
     fireEvent.change(pw, { target: { value: info.password } })
-    fireEvent.click(screen.getByRole('button', { name: '登录' }))
-    await screen.findByRole('heading', { name: '今日' }, { timeout: 5000 })
+    fireEvent.click(await screen.findByRole('button', { name: '登录' }))
+    await screen.findByRole('heading', { name: '有什么可以帮你？' }, { timeout: 5000 })
     expect(cookie).toMatch(/^sa_session=/)
 
     go('#/new')
@@ -45,7 +47,7 @@ describe('new console in a browser DOM against a real daemon', () => {
     await screen.findByText('执行过程', { exact: false })
     await waitFor(() => expect(document.querySelectorAll('.steps li').length).toBeGreaterThan(0), { timeout: 10000 })
     expect(document.querySelectorAll('.steps li').length).toBeLessThanOrEqual(10)
-    for (const t of ['结果', '文件', '会商', '信息']) { fireEvent.click(screen.getByRole('tab', { name: t })); await new Promise(r => setTimeout(r, 300)); noError() }
+    for (const t of ['结果与回执', '文件', '会商', '信息']) { fireEvent.click(screen.getByRole('tab', { name: t })); await new Promise(r => setTimeout(r, 300)); noError() }
     fireEvent.click(screen.getByRole('tab', { name: '文件' }))
     await screen.findByText(/AGENTS\.md/, {}, { timeout: 5000 })
     noError()
@@ -55,19 +57,22 @@ describe('new console in a browser DOM against a real daemon', () => {
     fireEvent.click(screen.getByRole('button', { name: '发送' }))
     await screen.findByText(/已发送|已重新打开/, {}, { timeout: 5000 })
 
-    for (const [hash, heading] of [['#/today', '今日'], ['#/tickets', '任务'], ['#/projects', '项目'], ['#/pentest', '渗透工作台'], ['#/usage', '花费'], ['#/events', '事件'],
-      ['#/decisions', '判断记录'], ['#/system', '系统'], ['#/connections', '连接'], ['#/secrets', '密钥'], ['#/novels', '书库'], ['#/settings', '设置'], ['#/councils', '会商'], ['#/fanqie', '番茄发布'], ['#/more', '更多']]) {
+    for (const [hash, heading] of [['#/today', '今日概览'], ['#/hub', '能力与插件中心'], ['#/missions', 'DAG 任务计划'], ['#/memory', '记忆与自进化'], ['#/tickets', '任务'], ['#/projects', '项目'], ['#/pentest', '渗透工作台'], ['#/usage', '花费'], ['#/events', '事件'],
+      ['#/decisions', '判断记录'], ['#/system', '系统'], ['#/connections', '连接'], ['#/secrets', '密钥'], ['#/tools', 'AI 工具版本管理'], ['#/pi', 'AI 工具版本管理'], ['#/settings', '设置'], ['#/councils', '会商'], ['#/more', '全部功能']]) {
       go(hash!)
       await screen.findByRole('heading', { name: heading }, { timeout: 5000 })
       await waitFor(() => expect(document.body.textContent).not.toContain('加载中…'), { timeout: 5000 })
       noError()
     }
+    go('#/workbench')
+    await screen.findByRole('button', { name: '多引擎对比' }, { timeout: 5000 })
+    noError()
 
     go('#/tickets'); await screen.findByRole('heading', { name: '任务' })
     fireEvent.click(screen.getByRole('tab', { name: '全部' }))
     await waitFor(() => expect(document.querySelector('main')?.textContent || '').toMatch(/hello|写个/), { timeout: 8000 }).catch(e => { console.log('MAIN:', document.querySelector('main')?.textContent?.slice(0, 600)); throw e })
 
-    for (const sec of ['models', 'policy', 'executor', 'feishu', 'github', 'email', 'wechat', 'preview', 'projects', 'council', 'novel', 'account']) {
+    for (const sec of ['director', 'models', 'policy', 'executor', 'feishu', 'github', 'email', 'wechat', 'preview', 'projects', 'council', 'account']) {
       go(`#/settings/${sec}`)
       await waitFor(() => expect(document.querySelector('.set-title')).not.toBeNull(), { timeout: 5000 })
       await waitFor(() => expect(document.body.textContent).not.toContain('加载中…'), { timeout: 5000 })

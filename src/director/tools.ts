@@ -19,11 +19,10 @@ import type { CouncilService } from '../council/service.ts'
 import type { ActivityLog } from '../executor/activity.ts'
 import type { DevEnvService } from '../executor/dev-env.ts'
 import type { PiVersionService } from '../executor/pi-versions.ts'
-import type { FanqieService } from '../fanqie/service.ts'
+import type { AiToolVersionService } from '../executor/ai-tool-versions.ts'
 import { resolveGoal, type GoalService, type GoalSpec } from '../goal/service.ts'
 import type { EventLevel, EventLog } from '../ledger/events.ts'
 import type { Ledger, UsageRange } from '../ledger/ledger.ts'
-import type { NovelService } from '../novel/service.ts'
 import type { PentestService, PentestTaskKind } from '../pentest/service.ts'
 import type { ProjectService } from '../projects/service.ts'
 import { keySecretName, looksLikeKey, scanHostKeys } from '../ssh/connections.ts'
@@ -32,8 +31,10 @@ import { formatHits } from '../web/search.ts'
 import type { PluginRegistry } from '../plugins/registry.ts'
 import type { ExternalMcpManager } from '../mcp/external.ts'
 import type { ContractStore } from '../contracts/store.ts'
+import type { RunnerRegistry } from '../executor/runner.ts'
+import type { MultiRunnerExecutor } from '../executor/runner-executor.ts'
 import type { ToolDefinition } from './llm.ts'
-import { buildDirectorToolDefinitions, DIRECTOR_TOOL_DEFINITIONS } from './tool-schemas.ts'
+import { buildDirectorToolDefinitions, DIRECTOR_TOOL_DEFINITIONS, type BuildDirectorToolOptions } from './tool-schemas.ts'
 import {
   ALL_SETTINGS_SECTIONS,
   applySettingsPatch,
@@ -55,12 +56,11 @@ export interface DirectorToolsDeps {
   projects?: ProjectService
   githubToken?: () => string | undefined
   councils?: CouncilService
-  novels?: NovelService
-  fanqie?: FanqieService
   goals?: Pick<GoalService, 'view' | 'set' | 'cancel' | 'brief'> & Partial<Pick<GoalService, 'buildReceipt'>>
   contracts?: Pick<ContractStore, 'get'>
   pentest?: PentestService
   piVersions?: PiVersionService
+  aiTools?: AiToolVersionService
   devEnv?: DevEnvService
   hostOps?: HostOpsService
   webSearch?: WebSearchService
@@ -70,6 +70,9 @@ export interface DirectorToolsDeps {
   plugins?: PluginRegistry
   /** 外部 MCP 服务管理器（用于发现与调用外部 MCP 工具）。 */
   externalMcp?: ExternalMcpManager
+  /** 多引擎注册表与非 Pi 多执行器调度器（Stage 2A：Claude Code / Codex / Pi / Script）。 */
+  runners?: RunnerRegistry
+  multiRunner?: MultiRunnerExecutor
   /** 修改控制台设置分区后触发运行时热联动（可选额外钩子）。 */
   onSettingsChanged?: (section: string, changed?: string[]) => void | Promise<void>
   onAudit?: (event: { kind: string; level: 'info' | 'warn'; text: string; data?: Record<string, unknown> }) => void
@@ -203,8 +206,8 @@ function parseParamsJson(raw: unknown): Record<string, unknown> {
 export class DirectorToolExecutor {
   constructor(private readonly deps: DirectorToolsDeps) {}
 
-  definitions(): readonly ToolDefinition[] {
-    return buildDirectorToolDefinitions(this.deps.plugins)
+  definitions(opts?: BuildDirectorToolOptions): readonly ToolDefinition[] {
+    return buildDirectorToolDefinitions(this.deps.plugins, opts)
   }
 
   async run(rawToolName: string, rawArgs: Record<string, unknown>, ctx: ToolRunContext): Promise<ToolRunResult> {
@@ -583,66 +586,6 @@ export class DirectorToolExecutor {
           return out({ projectId, items })
         }
 
-        case 'novels_list': {
-          if (!this.deps.novels) return fail('未启用小说模块')
-          return out({ enabled: this.deps.options.get().novel.enabled, books: this.deps.novels.list() })
-        }
-
-        case 'novel_detail': {
-          if (!this.deps.novels) return fail('未启用小说模块')
-          const bookId = str(args.bookId)
-          if (!bookId) return fail('缺少 bookId')
-          const includeAllOutlines = bool(args.includeAllOutlines, false)
-          const detail = this.deps.novels.detail(bookId)
-          const compactArcs = detail.plan.arcs.slice(0, 20).map(arc => {
-            if (!includeAllOutlines && arc.status === 'done') {
-              const { outline, ...rest } = arc
-              return { ...rest, hasOutline: Boolean(outline) }
-            }
-            return arc
-          })
-          return out({
-            book: detail.book,
-            idea: detail.idea.length > 600 ? `${detail.idea.slice(0, 600)}…` : detail.idea,
-            chapterChars: detail.chapterChars,
-            volumes: detail.plan.volumes.length,
-            arcs: compactArcs,
-            chaptersCount: detail.chapters.length,
-            recentChapters: detail.chapters.slice(-15),
-            tickets: detail.tickets.slice(-10),
-          })
-        }
-
-        case 'novel_chapter': {
-          if (!this.deps.novels) return fail('未启用小说模块')
-          const bookId = str(args.bookId)
-          const chapter = int(args.chapter, 1, 1, 10_000)
-          if (!bookId) return fail('缺少 bookId')
-          const data = this.deps.novels.chapter(bookId, chapter)
-          const includeText = bool(args.includeText, true)
-          return out({
-            n: data.n,
-            lastChapter: data.lastChapter,
-            row: data.row,
-            summary: data.summary,
-            notes: data.notes,
-            edit: data.edit,
-            ...(includeText ? { text: wrapUntrusted(`novel:${bookId}/ch${chapter}`, data.text.slice(0, 8000)) } : {}),
-          })
-        }
-
-        case 'fanqie_status': {
-          if (!this.deps.fanqie) return fail('未启用番茄发布模块')
-          const bookId = optStr(args.bookId)
-          const includeRemoteBooks = bool(args.includeRemoteBooks, false)
-          const remoteBooks = includeRemoteBooks ? await this.deps.fanqie.remoteBooks() : undefined
-          return out({
-            status: this.deps.fanqie.status(),
-            ...(bookId ? { boundTo: this.deps.fanqie.boundTo(bookId), syncList: this.deps.fanqie.list(bookId) } : {}),
-            ...(remoteBooks ? { remoteBooks } : {}),
-          })
-        }
-
         case 'councils_list': {
           if (!this.deps.councils) return fail('未启用会商模块')
           const ticketId = optStr(args.ticketId)
@@ -733,6 +676,16 @@ export class DirectorToolExecutor {
           return out(this.deps.host.orphans())
         }
 
+        case 'ai_tools_status': {
+          if (!this.deps.aiTools) return fail('未启用多 AI 工具版本管理模块')
+          const force = bool(args.force, false)
+          const [cli, piContainer] = await Promise.all([
+            this.deps.aiTools.status(force),
+            this.deps.piVersions ? this.deps.piVersions.status(force).catch(() => undefined) : Promise.resolve(undefined),
+          ])
+          return out({ ...cli, ...(piContainer !== undefined ? { piContainer } : {}) })
+        }
+
         case 'pi_status': {
           if (!this.deps.piVersions) return fail('未启用 Pi 版本管理模块')
           const force = bool(args.force, false)
@@ -795,13 +748,6 @@ export class DirectorToolExecutor {
           if (to && !/^[0-9a-f]{7,40}$/.test(to)) return fail('to 快照编号不合法')
           const diff = await this.deps.projects.snapshotDiff(projectId, from, to)
           return out(wrapUntrusted(`project:${projectId}/diff`, JSON.stringify(diff, null, 2)))
-        }
-
-        case 'novel_canon_get': {
-          if (!this.deps.novels) return fail('未启用小说模块')
-          const bookId = str(args.bookId)
-          if (!bookId) return fail('缺少 bookId')
-          return out(this.deps.novels.canon(bookId))
         }
 
         case 'security_task_status': {
@@ -1514,52 +1460,6 @@ export class DirectorToolExecutor {
           })
         }
 
-        case 'novel_open': {
-          if (!this.deps.novels) return fail('未启用小说模块')
-          const idea = str(args.idea)
-          const genre = str(args.genre) === 'xuanhuan' ? 'xuanhuan' : 'xianxia'
-          const title = optStr(args.title)
-          if (!idea) return fail('缺少核心创意 idea')
-          const created = this.deps.novels.openBook({ idea, genre, ...(title ? { title } : {}) })
-          return out({ ok: true, bookId: created.id, message: '已开始筹划新书大纲与世界观' })
-        }
-
-        case 'novel_start_arc': {
-          if (!this.deps.novels) return fail('未启用小说模块')
-          const bookId = str(args.bookId)
-          if (!bookId) return fail('缺少 bookId')
-          const note = optStr(args.note)
-          const started = await this.deps.novels.startArc(bookId, note)
-          if (started.ticketId) this.deps.store.linkTicket(started.ticketId, ctx.session)
-          return out({ ok: true, ...started })
-        }
-
-        case 'novel_edit_chapter': {
-          if (!this.deps.novels) return fail('未启用小说模块')
-          const bookId = str(args.bookId)
-          const chapter = int(args.chapter, 1, 1, 10_000)
-          const note = str(args.note) || str(args.instruction) || str(args.text)
-          const allowShorten = args.allowShorten === true || args.allowShorten === 'true'
-          if (!bookId || !note) return fail('缺少 bookId 或修改意见 note')
-          const edit = this.deps.novels.editChapter(bookId, chapter, note, { allowShorten, source: 'director' })
-          return out({
-            ok: true,
-            edit,
-            hint: '章节精修已在后台异步执行，请勿在本轮连续轮询 novel_chapter 等待结果。',
-          })
-        }
-
-        case 'novel_canon_patch': {
-          if (!this.deps.novels) return fail('未启用小说模块')
-          const bookId = str(args.bookId)
-          if (!bookId) return fail('缺少 bookId')
-          const patchPayload = (typeof args.patch === 'object' && args.patch !== null && !Array.isArray(args.patch))
-            ? args.patch as Record<string, unknown>
-            : args
-          const result = this.deps.novels.patchCanon(bookId, patchPayload as Parameters<NovelService['patchCanon']>[1])
-          return out(result)
-        }
-
         case 'pentest_scan': {
           if (!this.deps.pentest) return fail('未启用渗透测试模块')
           const engagementId = str(args.engagementId)
@@ -1599,6 +1499,22 @@ export class DirectorToolExecutor {
         case 'system_backup': {
           const res = await this.deps.host.createBackup()
           return out(res)
+        }
+
+        case 'ai_tools_check': {
+          if (!this.deps.aiTools) return fail('未启用多 AI 工具版本管理模块')
+          const rawId = optStr(args.toolId)
+          if (rawId && !['claude-code', 'codex', 'pi-cli', 'opencode'].includes(rawId)) {
+            return fail(`不支持的工具标识：${rawId}`)
+          }
+          const includePiContainer = bool(args.includePiContainer, false)
+          const [cli, piContainer] = await Promise.all([
+            this.deps.aiTools.check(rawId as 'claude-code' | 'codex' | 'pi-cli' | 'opencode' | undefined),
+            includePiContainer && this.deps.piVersions
+              ? this.deps.piVersions.check().catch(() => undefined)
+              : Promise.resolve(undefined),
+          ])
+          return out({ ...cli, ...(piContainer !== undefined ? { piContainer } : {}) })
         }
 
         case 'pi_build': {
@@ -1688,41 +1604,6 @@ export class DirectorToolExecutor {
             this.deps.store.linkTicket(created.ticketId, ctx.session)
           }
           return out({ ok: true, councilId, ...created })
-        }
-
-        case 'novel_chapter_undo': {
-          if (!this.deps.novels) return fail('未启用小说模块')
-          const bookId = str(args.bookId)
-          const chapter = int(args.chapter, 1, 1, 10_000)
-          if (!bookId) return fail('缺少 bookId')
-          return out({ ok: true, edit: this.deps.novels.undoEdit(bookId, chapter) })
-        }
-        case 'novel_mark_read': {
-          if (!this.deps.novels) return fail('未启用小说模块')
-          const bookId = str(args.bookId)
-          const chapter = int(args.chapter, 1, 1, 10_000)
-          if (!bookId) return fail('缺少 bookId')
-          this.deps.novels.markRead(bookId, chapter)
-          return out({ ok: true, bookId, chapter, message: `第 ${chapter} 章已标记为已阅` })
-        }
-
-        case 'fanqie_check': {
-          if (!this.deps.fanqie) return fail('未启用番茄发布模块')
-          return out(await this.deps.fanqie.check())
-        }
-
-        case 'fanqie_sync': {
-          if (!this.deps.fanqie) return fail('未启用番茄发布模块')
-          const bookId = str(args.bookId)
-          const chapters = Array.isArray(args.chapters)
-            ? args.chapters.map(x => Math.trunc(Number(x))).filter(n => Number.isFinite(n) && n >= 1 && n <= 99999)
-            : []
-          const rawMode = str(args.mode, 'draft')
-          const mode = (rawMode === 'publish' || rawMode === 'timer' ? rawMode : 'draft') as 'draft' | 'publish' | 'timer'
-          const timerTime = args.timerTime !== undefined ? Math.trunc(Number(args.timerTime)) : undefined
-          const useAi = bool(args.useAi, true)
-          if (!bookId || chapters.length === 0) return fail('缺少 bookId 或要同步的章节号列表 chapters')
-          return out(this.deps.fanqie.start({ bookId, chapters, mode, ...(timerTime ? { timerTime } : {}), useAi }))
         }
 
         case 'security_create_engagement': {
@@ -1909,15 +1790,6 @@ export class DirectorToolExecutor {
           return out({ ok: true, to, subject })
         }
 
-        case 'fanqie_bind': {
-          if (!this.deps.fanqie) return fail('未启用番茄发布模块')
-          const bookId = str(args.bookId)
-          const fqBookId = str(args.fqBookId)
-          if (!bookId || !/^\d{6,30}$/.test(fqBookId)) return fail('缺少合法的 bookId 或番茄作品 ID fqBookId（6-30 位数字）')
-          this.deps.fanqie.bind(bookId, fqBookId)
-          return out({ ok: true, bookId, fqBookId })
-        }
-
         case 'wechat_qr_start': {
           if (!this.deps.host.startWechatQr) return fail('当前运行时不支持个人微信扫码绑定')
           const force = bool(args.force, false)
@@ -2067,18 +1939,6 @@ export class DirectorToolExecutor {
           return out({ ok: true, projectId, ...deleted })
         }
 
-        case 'novel_delete': {
-          if (!this.deps.novels) return fail('未启用小说模块')
-          const bookId = str(args.bookId)
-          if (!bookId) return fail('缺少 bookId')
-          let name = bookId
-          try { name = this.deps.novels.summary(bookId).title } catch { /* ignore */ }
-          const gated = needConfirm(`永久删除小说「${name}」(${bookId})及全部章节`, { bookId }, { destructive: true })
-          if (gated) return gated
-          this.deps.novels.deleteBook(bookId)
-          return out({ ok: true, bookId })
-        }
-
         case 'tickets_batch_delete': {
           const ids = strArray(args.ids, 50)
           if (ids.length === 0) return fail('缺少要删除的工单编号列表 ids')
@@ -2113,6 +1973,23 @@ export class DirectorToolExecutor {
           const gated = needConfirm(`永久删除 ${ids.length} 个孤儿工作区目录（${ids.slice(0, 5).join('、')}${ids.length > 5 ? '…' : ''}）`, { ids }, { destructive: true })
           if (gated) return gated
           return out(this.deps.host.cleanupOrphans(ids))
+        }
+
+        case 'ai_tool_install': {
+          if (!this.deps.aiTools) return fail('未启用多 AI 工具版本管理模块')
+          const toolId = str(args.toolId)
+          if (!toolId || !['claude-code', 'codex', 'pi-cli', 'opencode'].includes(toolId)) {
+            return fail('缺少合法的工具标识 toolId（可选：claude-code / codex / pi-cli / opencode）')
+          }
+          const version = optStr(args.version) || 'latest'
+          const mirrors = typeof args.mirrors === 'boolean' ? args.mirrors : true
+          const gated = needConfirm(
+            `在宿主机全局安装/切换 AI 工具 ${toolId} 到版本 ${version}（npm install -g）`,
+            { toolId, version, mirrors },
+          )
+          if (gated) return gated
+          const job = await this.deps.aiTools.startInstall(toolId, { version, mirrors })
+          return out({ ok: true, job, message: `已启动后台安装/升级 ${toolId}@${version}，可用 ai_tools_status 查看实时日志与结果` })
         }
 
         case 'pi_apply': {
@@ -2281,6 +2158,132 @@ export class DirectorToolExecutor {
 
         case 'plugins_list': {
           return out({ items: this.deps.plugins ? this.deps.plugins.list() : [] })
+        }
+
+        case 'workbench_fleet': {
+          const runnerFilter = optStr(args.runner)
+          const open = this.deps.host.listTickets({ status: 'open', limit: 30, offset: 0 }).items
+          const items = open.map(t => {
+            const meta = this.deps.multiRunner?.getRunnerMeta(t.id)
+            const runnerId = meta?.runnerId ?? 'pi'
+            const proj = this.deps.projects?.ticketProject(t.id)
+            const lastStep = this.deps.activity?.list(t.id, 0, 1).items.at(-1)
+            return {
+              ticketId: t.id,
+              title: t.title,
+              runnerId,
+              ...(meta?.externalSessionId ? { externalSessionId: meta.externalSessionId } : {}),
+              ...(meta?.model ? { model: meta.model } : {}),
+              status: meta?.status ?? (t.needsPerson ? 'waiting' : 'running'),
+              needsPerson: t.needsPerson,
+              ...(proj ? { projectId: proj.id, projectName: proj.name, ...(proj.mode ? { projectMode: proj.mode } : {}) } : {}),
+              ...(lastStep ? { currentStep: { kind: lastStep.kind, tool: lastStep.tool, summary: lastStep.summary, status: lastStep.status, at: lastStep.at } } : {}),
+              costUsd: t.costUsd,
+              updatedAt: t.updatedAt,
+            }
+          }).filter(item => !runnerFilter || item.runnerId === runnerFilter)
+          return out({
+            runners: this.deps.runners?.list() ?? [],
+            totalOpen: open.length,
+            items,
+          })
+        }
+
+        case 'workbench_compare': {
+          const prompt = str(args.prompt)
+          if (!prompt) return fail('请提供需要多引擎并行对比的任务描述 prompt')
+          const rawRunners = Array.isArray(args.runners)
+            ? args.runners.map(r => String(r).trim()).filter(Boolean)
+            : typeof args.runners === 'string'
+              ? args.runners.split(/[,，\s]+/).map(r => r.trim()).filter(Boolean)
+              : []
+          const deduped = [...new Set(rawRunners)].slice(0, 4)
+          if (deduped.length < 2) return fail('workbench_compare 至少需要 2 个不同的执行引擎（例如 ["claude-code","codex"]）')
+          const invalidRunner = deduped.find(r => r !== 'pi' && !this.deps.runners?.get(r))
+          if (invalidRunner) return fail(`未知的执行引擎：${invalidRunner}`)
+
+          const projectId = optStr(args.projectId)
+          const rawMode = str(args.projectMode)
+          const projectMode = projectId
+            ? (rawMode === 'copy' ? 'copy' as const : 'worktree' as const)
+            : undefined
+          const model = optStr(args.model)
+          const groupId = `cmp_${Date.now().toString(36)}`
+          const tickets = await Promise.all(deduped.map(async runnerId => {
+            const created = await this.deps.host.createTicket(
+              prompt,
+              model,
+              undefined,
+              projectId,
+              undefined,
+              undefined,
+              projectMode,
+              { runnerId },
+            )
+            if (created.ticketId) this.deps.store.linkTicket(created.ticketId, ctx.session)
+            return { runnerId, ticketId: created.ticketId ?? null, triggerId: created.triggerId, decision: created.decision }
+          }))
+          this.deps.onAudit?.({
+            kind: 'director.workbench_compare',
+            level: 'info',
+            text: `总控发起多引擎对比 [${groupId}]：${deduped.join(' vs ')}`,
+            data: { groupId, runners: deduped, ticketIds: tickets.map(t => t.ticketId).filter(Boolean) },
+          })
+          return out({
+            ok: true,
+            groupId,
+            tickets,
+            viewHash: '#/workbench',
+            message: `已并行派发至 ${deduped.join('、')}，可在「多引擎工作台」实时对比执行进展。`,
+          })
+        }
+
+        case 'workbench_steer': {
+          const ticketId = str(args.ticketId)
+          const text = str(args.text)
+          if (!ticketId || !text) return fail('workbench_steer 需要 ticketId 与 text')
+          const ticket = this.deps.host.ticket(ticketId)
+          if (!ticket) return fail(`找不到工单：${ticketId}`)
+          const mode = str(args.mode) === 'follow_up' ? 'follow_up' as const : 'steer' as const
+          const model = optStr(args.model)
+          if (this.deps.multiRunner?.isRunning(ticketId)) {
+            const res = this.deps.multiRunner.steer(ticketId, text, mode)
+            this.deps.store.linkTicket(ticketId, ctx.session)
+            return out({ ok: res.ok, ticketId, engine: this.deps.multiRunner.getRunnerMeta(ticketId)?.runnerId ?? 'multi', mode: res.mode, steered: res.ok }, { linkedTicketId: ticketId })
+          }
+          this.deps.host.replyTicket(ticketId, text, model)
+          this.deps.store.linkTicket(ticketId, ctx.session)
+          return out({ ok: true, ticketId, engine: this.deps.multiRunner?.getRunnerMeta(ticketId)?.runnerId ?? 'pi', mode, steered: false }, { linkedTicketId: ticketId })
+        }
+
+        case 'workbench_handoff': {
+          const ticketId = str(args.ticketId)
+          const toRunnerId = str(args.toRunnerId)
+          if (!ticketId || !toRunnerId) return fail('workbench_handoff 需要 ticketId 与 toRunnerId')
+          const ticket = this.deps.host.ticket(ticketId)
+          if (!ticket) return fail(`找不到工单：${ticketId}`)
+          if (toRunnerId !== 'pi' && !this.deps.runners?.get(toRunnerId)) {
+            return fail(`未知的目标执行引擎：${toRunnerId}`)
+          }
+          if (!this.deps.multiRunner) return fail('多执行器调度器未挂载')
+          const fromRunnerId = this.deps.multiRunner.getRunnerMeta(ticketId)?.runnerId ?? 'pi'
+          const startNow = bool(args.startNow, true)
+          const model = optStr(args.model)
+          const note = optStr(args.note)
+          if (ticket.status === 'open' && startNow && !ticket.needsPerson) {
+            this.deps.host.stopTicket(ticketId, `总控交接执行引擎：${fromRunnerId} -> ${toRunnerId}`)
+          }
+          const handoffRes = this.deps.multiRunner.handoff(ticketId, toRunnerId, { ...(model ? { model } : {}), ...(note ? { note } : {}) })
+          if (startNow) {
+            this.deps.host.replyTicket(ticketId, note || `已由总控交接给 [${toRunnerId}] 执行引擎，请基于当前工作区继续完成任务。`, model)
+          }
+          this.deps.store.linkTicket(ticketId, ctx.session)
+          this.deps.onAudit?.({
+            kind: 'director.workbench_handoff',
+            level: 'info',
+            text: `总控将工单 ${ticketId} 从 ${handoffRes.fromRunnerId} 交接给 ${handoffRes.toRunnerId}`,
+          })
+          return out({ ...handoffRes, ticketId, started: startNow }, { linkedTicketId: ticketId })
         }
 
         case 'mcp_list_tools': {

@@ -6,7 +6,7 @@
  * - HTTP API：`/api/runners`（列出可用执行器与已登记脚本）、`/api/runners/run`（运行注册脚本或 CLI 适配器）
  * - Director 工具：`ticket_diff`、`ticket_review`、`ticket_merge`、`browser_verify`、`runners_list`、`runner_script_run`
  */
-import { join } from 'node:path'
+import { isAbsolute, join, resolve, sep } from 'node:path'
 import { z } from 'zod'
 import type { SubsystemPlugin } from '../plugins/types.ts'
 import type { ProjectService } from '../projects/service.ts'
@@ -37,9 +37,30 @@ const BrowserStepSchema = z.object({
   ms: z.number().int().min(10).max(10_000).optional(),
 }).strict()
 
+const SAFE_TICKET_ID_RE = /^[A-Za-z0-9_-]{1,64}$/
+
+/** 校验任务 ID 与工作区路径严格处于 `workspaceRoot` 之下，杜绝路径穿越。 */
+export function resolveTicketWorkspace(workspaceRoot: string, ticketId?: string): string {
+  const base = resolve(workspaceRoot)
+  if (!ticketId) return base
+  if (!SAFE_TICKET_ID_RE.test(ticketId)) {
+    throw new Error(`任务编号不合法：${ticketId}`)
+  }
+  const target = resolve(base, ticketId)
+  const b = process.platform === 'win32' ? base.toLowerCase() : base
+  const t = process.platform === 'win32' ? target.toLowerCase() : target
+  if (t !== b && !t.startsWith(b + sep) && !isAbsolute(target)) {
+    throw new Error('任务工作区路径越界')
+  }
+  if (t !== b && !t.startsWith(b + sep)) {
+    throw new Error('任务工作区路径越界')
+  }
+  return target
+}
+
 const RunnerRunSchema = z.object({
   runnerId: z.string().trim().min(1).max(60).default('script'),
-  ticketId: z.string().trim().max(64).optional(),
+  ticketId: z.string().trim().regex(SAFE_TICKET_ID_RE, '任务编号不合法').optional(),
   scriptId: z.string().trim().max(80).optional(),
   scriptParams: z.record(z.string(), z.unknown()).optional(),
   prompt: z.string().max(20_000).optional(),
@@ -82,9 +103,13 @@ export function createEngineeringFactoryPlugin(deps: EngineeringFactoryPluginDep
           sendJson(res, 400, { error: 'unsupported', message: `执行器 ${runner.id} 仅支持常驻工单模式，不支持一次性调用` })
           return true
         }
-        const cwd = parsed.data.ticketId
-          ? join(deps.workspaceRoot, parsed.data.ticketId)
-          : deps.workspaceRoot
+        let cwd: string
+        try {
+          cwd = resolveTicketWorkspace(deps.workspaceRoot, parsed.data.ticketId)
+        } catch (err) {
+          sendJson(res, 400, { error: 'invalid', message: err instanceof Error ? err.message : String(err) })
+          return true
+        }
         const result = await runner.runOnce({
           id: `run_${Date.now().toString(36)}`,
           cwd,
@@ -190,8 +215,8 @@ export function createEngineeringFactoryPlugin(deps: EngineeringFactoryPluginDep
         if (!/^https?:\/\/\S+$/i.test(url)) throw new Error('browser_verify 需要合法的 http/https url')
         const ticketId = str(args.ticketId) || undefined
         const outputDir = ticketId
-          ? join(deps.workspaceRoot, ticketId, 'output', 'browser-verify')
-          : join(deps.workspaceRoot, '_browser-verify')
+          ? join(resolveTicketWorkspace(deps.workspaceRoot, ticketId), 'output', 'browser-verify')
+          : join(resolveTicketWorkspace(deps.workspaceRoot), '_browser-verify')
         const steps = Array.isArray(args.steps)
           ? z.array(BrowserStepSchema).parse(args.steps)
           : []
@@ -211,7 +236,7 @@ export function createEngineeringFactoryPlugin(deps: EngineeringFactoryPluginDep
         const scriptId = str(args.scriptId)
         if (!scriptId) throw new Error('runner_script_run 需要已登记的 scriptId')
         const ticketId = str(args.ticketId) || undefined
-        const cwd = ticketId ? join(deps.workspaceRoot, ticketId) : deps.workspaceRoot
+        const cwd = resolveTicketWorkspace(deps.workspaceRoot, ticketId)
         const result = await deps.scriptRunner.runOnce({
           id: `scr_${Date.now().toString(36)}`,
           cwd,
@@ -251,10 +276,11 @@ export function createEngineeringFactoryPlugin(deps: EngineeringFactoryPluginDep
           artifact_version: z.string().trim().max(80).optional(),
         }),
       }, async args => {
+        const outputDir = join(resolveTicketWorkspace(deps.workspaceRoot, ctx.ticketId), 'output', 'browser-verify')
         const res = await runBrowserVerify({
           url: args.url,
           steps: args.steps,
-          outputDir: join(deps.workspaceRoot, ctx.ticketId, 'output', 'browser-verify'),
+          outputDir,
           ticketId: ctx.ticketId,
           ...(args.criterion_id ? { criterionId: args.criterion_id } : {}),
           ...(args.artifact_version ? { artifactVersion: args.artifact_version } : {}),

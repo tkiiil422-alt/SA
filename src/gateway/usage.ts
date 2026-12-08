@@ -24,22 +24,33 @@ const isRecord = (value: unknown): value is Raw => typeof value === 'object' && 
 /** Anthropic counters carry `input_tokens` or `output_tokens`; OpenAI and DeepSeek counters carry neither. */
 const isAnthropic = (usage: Raw): boolean => 'input_tokens' in usage || 'output_tokens' in usage
 
-/** The `usage` object of a decoded JSON value, when it has one. */
+/** The `usage` object of a decoded JSON value (top-level or Responses API `response.usage`), when it has one. */
 function usageObject(value: unknown): Raw | undefined {
   if (!isRecord(value)) return undefined
-  const source = value.usage
-  return isRecord(source) ? source : undefined
+  if (isRecord(value.usage)) return value.usage
+  if (isRecord(value.response) && isRecord(value.response.usage)) return value.response.usage
+  return undefined
 }
 
 /**
  * Normalize raw usage counters. Anthropic counters map cache reads to hits, and uncached input plus cache writes to
- * misses. Anything else is read as DeepSeek/OpenAI counters.
- *
- * For those, a missing `prompt_cache_miss_tokens` is derived from `prompt_tokens` minus cache hits, and a missing
- * `prompt_tokens` from the cache counters. Cache hits come from `prompt_cache_hit_tokens`, or from OpenAI-style
- * `prompt_tokens_details.cached_tokens` when a compatible upstream reports them that way.
+ * misses. OpenAI Responses API reports `input_tokens` inclusive of `input_tokens_details.cached_tokens`, while Chat
+ * Completions / DeepSeek use `prompt_tokens`.
  */
 function normalize(usage: Raw): Usage {
+  const isResponses = isRecord(usage.input_tokens_details) || isRecord(usage.output_tokens_details)
+  if (isResponses) {
+    const details = isRecord(usage.input_tokens_details) ? usage.input_tokens_details : undefined
+    const hit = numeric(details?.cached_tokens) ?? 0
+    const prompt = numeric(usage.input_tokens) ?? 0
+    const miss = Math.max(prompt - hit, 0)
+    return {
+      prompt_tokens: prompt || hit + miss,
+      completion_tokens: numeric(usage.output_tokens) ?? 0,
+      prompt_cache_hit_tokens: hit,
+      prompt_cache_miss_tokens: miss,
+    }
+  }
   if (isAnthropic(usage)) {
     const hit = numeric(usage.cache_read_input_tokens) ?? 0
     const miss = (numeric(usage.input_tokens) ?? 0) + (numeric(usage.cache_creation_input_tokens) ?? 0)

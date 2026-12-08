@@ -20,9 +20,9 @@ const RECEIPT_LABEL: Record<DeliveryReceipt['status'], { text: string; tone: str
 }
 
 const CRIT_LABEL: Record<'passed' | 'failed' | 'pending', { text: string; color: string }> = {
-  passed: { text: '已通过', color: 'var(--ok, #16a34a)' },
-  failed: { text: '未通过', color: 'var(--bad, #dc2626)' },
-  pending: { text: '待验证', color: 'var(--muted, #64748b)' },
+  passed: { text: '已通过', color: 'var(--run)' },
+  failed: { text: '未通过', color: 'var(--bad)' },
+  pending: { text: '待验证', color: 'var(--mute)' },
 }
 
 const EV_KIND: Record<string, string> = {
@@ -107,7 +107,7 @@ export function DeliveryReceiptCard({
 
     {receipt.pendingItems.length > 0 && <div style={{ marginTop: 6 }}>
       <div className="meta" style={{ color: 'var(--bad, #dc2626)' }}><b>仍待处理事项</b></div>
-      <ul style={{ margin: '4px 0 0 18px' }}>
+      <ul style={{ margin: '4px 0 0', paddingLeft: 18 }}>
         {receipt.pendingItems.map((p, idx) => <li key={idx} className="meta">{p}</li>)}
       </ul>
     </div>}
@@ -293,7 +293,7 @@ export function TicketDiffReviewPanel({ ticketId, onChanged }: { ticketId: strin
       <div className="headrow" style={{ flexWrap: 'wrap', gap: 8 }}>
         <div>
           <b>分支 {d.branch || '—'}</b>
-          <span className="meta" style={{ marginLeft: 8 }}>
+          <span className="meta">
             模式：{d.mode || '—'} · HEAD {d.headSha?.slice(0, 8) || '—'} · 改动 {d.files.length} 个文件
           </span>
         </div>
@@ -309,7 +309,7 @@ export function TicketDiffReviewPanel({ ticketId, onChanged }: { ticketId: strin
         ⚠️ {d.staleReason || '审查后代码发生变化，请重新检视并点击「签核通过」后再合并。'}
       </p>}
 
-      {d.reviewState && !d.needsReverify && <p className="meta" style={{ marginTop: 6, color: 'var(--ok, #16a34a)' }}>
+      {d.reviewState && !d.needsReverify && <p className="meta" style={{ marginTop: 6, color: 'var(--run)' }}>
         ✅ 已签核通过版本 {d.reviewState.reviewedSha.slice(0, 8)}（{ago(d.reviewState.reviewedAt)}）
       </p>}
 

@@ -27,16 +27,7 @@ export interface CreateBackupOptions {
   now?: () => Date
   /** How many archives to keep after the new one is written. Default 7. */
   keep?: number
-  /**
-   * The book library (`<stateDir>/novels`), when the novel engine exists. Each book's `book.json`, `canon/`, `chapters/`
-   * and `summaries/` are archived under `novels/<bookId>/`; rollback snapshots and in-progress work files are not.
-   */
-  novelsDir?: string
 }
-
-/** Parts of a book folder that belong in a backup. */
-const BOOK_PARTS = ['book.json', 'canon', 'chapters', 'summaries'] as const
-const BOOK_ID = /^b_[A-Za-z0-9]{1,32}$/
 
 /** Archive names produced by {@link createBackup}; anything else in the directory is ignored. */
 const NAME = /^state-\d{8}-\d{6}\.tgz$/
@@ -87,32 +78,6 @@ export function listBackups(dir: string): BackupItem[] {
   return items.sort((a, b) => a.name < b.name ? 1 : a.name > b.name ? -1 : 0)
 }
 
-/** Copy the backed-up parts of every book; symbolic links are never followed, and a missing library is skipped. */
-function copyBooks(source: string, target: string): void {
-  let books: string[]
-  try {
-    books = readdirSync(source)
-  } catch {
-    return
-  }
-  for (const bookId of books) {
-    if (!BOOK_ID.test(bookId)) continue
-    for (const part of BOOK_PARTS) {
-      const from = join(source, bookId, part)
-      try {
-        const info = lstatSync(from)
-        if (info.isSymbolicLink()) continue
-        cpSync(from, join(target, bookId, part), {
-          recursive: true,
-          filter: path => !lstatSync(path).isSymbolicLink(),
-        })
-      } catch {
-        // A part that does not exist yet (a book still drafting) is skipped.
-      }
-    }
-  }
-}
-
 /**
  * Write one archive and prune old ones. The SQLite snapshot is made with `VACUUM INTO`; the configuration files are
  * copied only when they exist. Throws when `tar` fails or the snapshot cannot be written.
@@ -150,8 +115,6 @@ export async function createBackup(options: CreateBackupOptions): Promise<Backup
         // The file is optional.
       }
     }
-
-    if (options.novelsDir !== undefined) copyBooks(options.novelsDir, join(staging, 'novels'))
 
     const name = `state-${stamp(now)}.tgz`
     const target = join(options.backupDir, name)
@@ -247,7 +210,6 @@ export interface RestoreBackupOptions {
   name: string
   stateDir: string
   db?: DatabaseSync
-  novelsDir?: string
   now?: () => Date
 }
 
@@ -319,7 +281,6 @@ export async function restoreBackup(options: RestoreBackupOptions): Promise<Rest
         stateDir: options.stateDir,
         backupDir: options.backupDir,
         db: options.db,
-        ...(options.novelsDir ? { novelsDir: options.novelsDir } : {}),
         keep: Math.max(10, DEFAULT_KEEP + 3),
         ...(options.now ? { now: options.now } : {}),
       })
@@ -347,13 +308,6 @@ export async function restoreBackup(options: RestoreBackupOptions): Promise<Rest
           copyFileSync(src, join(options.stateDir, 'state.sqlite.restore'))
         }
         restoredFiles.push('state.sqlite')
-        continue
-      }
-
-      if (entry === 'novels' && info.isDirectory() && options.novelsDir) {
-        mkdirSync(options.novelsDir, { recursive: true })
-        copyBooks(src, options.novelsDir)
-        restoredFiles.push('novels/')
         continue
       }
 

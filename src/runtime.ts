@@ -34,11 +34,6 @@ import { TicketLinks } from './admin/links.ts'
 import { PreviewStore, createPreviewProxy } from './admin/preview.ts'
 import { ProjectService, type ProjectMode } from './projects/service.ts'
 import { CouncilService } from './council/service.ts'
-import { NovelStore } from './novel/store.ts'
-import { NovelExecutor } from './novel/executor.ts'
-import { NovelService } from './novel/service.ts'
-import { BookFiles } from './novel/files.ts'
-import type { Role as NovelRole } from './novel/pipeline.ts'
 import { readProjectProfile } from './council/profile.ts'
 import { createAdminApi } from './admin/api.ts'
 import { createRuntimeAdminHost } from './admin/runtime-host.ts'
@@ -61,8 +56,8 @@ import { PiExecutor } from './executor/pi-executor.ts'
 import { copyLatestSessionForFork } from './executor/pi-sessions.ts'
 import { MultiRunnerExecutor, type TicketRunnerSelection } from './executor/runner-executor.ts'
 import { ActivityLog } from './executor/activity.ts'
-import { FanqieService } from './fanqie/service.ts'
 import { PiVersionService } from './executor/pi-versions.ts'
+import { AiToolVersionService } from './executor/ai-tool-versions.ts'
 import { DevEnvService } from './executor/dev-env.ts'
 import { CollabChoices, collabFile, collabSystemPrompt, splitAgentToken } from './executor/collab.ts'
 import { GoalService, resolveGoal, type GoalSpec, type JudgeInput, type JudgeResult } from './goal/service.ts'
@@ -319,12 +314,6 @@ export async function createRuntime(config: Config): Promise<Runtime> {
       },
     })
     cleanup.push(() => projects.close())
-    // Books live under the state directory, never in a ticket workspace, so deleting a ticket never deletes a book.
-    const novelRoot = join(stateDir, 'novels')
-    const novelStore = new NovelStore(repo.db)
-    /** Whether a ticket writes a book (bound at `ask`, before the engine receives the trigger). */
-    const novelTicket = (ticket: { id: string; origin: { triggerId: string } }): boolean =>
-      novelStore.byTicket(ticket.id) !== undefined || novelStore.byTrigger(ticket.origin.triggerId) !== undefined
     const auth = new AdminAuth({ stateDir })
     const cliToken = createCliToken(stateDir)
     const cliTokenFile = join(stateDir, 'cli-token')
@@ -348,7 +337,7 @@ export async function createRuntime(config: Config): Promise<Runtime> {
     const backupDir = process.env.SA_BACKUP_DIR ?? join(homedir(), 'superagent-backups')
     const runBackup = async (why: string): Promise<void> => {
       try {
-        const item = await createBackup({ stateDir, backupDir, db: repo.db, novelsDir: novelRoot })
+        const item = await createBackup({ stateDir, backupDir, db: repo.db })
         try {
           events.add({
             kind: 'system.backup', level: 'info', text: `已备份状态：${item.name}`,
@@ -394,8 +383,6 @@ export async function createRuntime(config: Config): Promise<Runtime> {
      */
     const continueFeishu = (trigger: Trigger): { ticketId: string; title: string } | undefined => {
       if (trigger.source !== FEISHU_SOURCE || trigger.meta.chatType !== 'p2p') return undefined
-      // Only a message that starts with 小说： continues a book's ticket, and such a message continues nothing else.
-      const forNovel = /^小说[:：\s]/.test(trigger.text)
       const intent = continuationIntent(trigger.text)
       trigger.text = intent.text
       if (intent.kind === 'new' || !allowedSender(settings, trigger.actor)) return undefined
@@ -405,7 +392,6 @@ export async function createRuntime(config: Config): Promise<Runtime> {
       const candidates: ContinuationCandidate[] = []
       const titles = new Map<string, string>()
       for (const ticket of repo.tickets.list()) {
-        if (novelTicket(ticket) !== forNovel) continue
         const threads = new Set<string>()
         for (const channel of ticket.channels) {
           if (channel.source === FEISHU_SOURCE && channel.thread.startsWith(prefix)) threads.add(channel.thread)
@@ -708,22 +694,24 @@ export async function createRuntime(config: Config): Promise<Runtime> {
     let engine!: Engine
     let executor!: PiExecutor
     let multiRunner!: MultiRunnerExecutor
-    let novelExecutor!: NovelExecutor
-    // Preview links and their host ports live beside the tickets; `isRunning` reads the executor once it exists.
+    // Preview links and their host ports live beside the tickets; `isRunning` reads both Pi and MultiRunner executors.
     const previews = new PreviewStore({
       db: repo.db,
       options: () => optionsStore.get().preview,
-      isRunning: ticketId => executor?.isRunning(ticketId) ?? false,
+      isRunning: ticketId => (executor?.isRunning(ticketId) ?? false) || (multiRunner?.isRunning(ticketId) ?? false),
     })
     // The Engine needs an Executor at construction; the real PiExecutor is built after the gateway and MCP ports exist.
     // Nothing calls these methods before `effects.start()`, which is the last startup step.
-    // A ticket bound to a book goes to the novel executor; non-Pi runner selections go to MultiRunnerExecutor; others go to Pi.
+    // Non-Pi runner selections go to MultiRunnerExecutor; others go to Pi.
     const executorFor = (ticket: { id: string; origin: { triggerId: string } }): Executor =>
-      novelTicket(ticket) ? novelExecutor : multiRunner?.handles(ticket) ? multiRunner : executor
+      multiRunner?.handles(ticket) ? multiRunner : executor
     const executorPort: Executor = {
       start: (ticket, assignment) => executorFor(ticket).start(ticket, assignment),
       deliver: (ticket, assignment) => executorFor(ticket).deliver(ticket, assignment),
-      stop: (ticket, assignment, reason) => executorFor(ticket).stop(ticket, assignment, reason),
+      stop: (ticket, assignment, reason) => {
+        executor.stop(ticket, assignment, reason)
+        multiRunner?.stop(ticket, assignment, reason)
+      },
     }
     /** The price of a model at a provider, read live from the console's options. */
     const priceOf = (providerId: string, modelId: string) =>
@@ -914,7 +902,7 @@ export async function createRuntime(config: Config): Promise<Runtime> {
     }
     const plugins = new PluginRegistry({ db: repo.db })
     registerBuiltinDescriptors(plugins, optionsStore)
-    const { memories, skills, contracts, scheduler, runners, missions, remoteNodes } = wireCorePlugins({
+    const { memories, skills, contracts, scheduler, runners, missions, remoteNodes, customPlugins, presets } = wireCorePlugins({
       db: repo.db,
       stateDir,
       workspaceRoot,
@@ -1286,6 +1274,15 @@ export async function createRuntime(config: Config): Promise<Runtime> {
       const verdict = parseVerdict(result.text)
       return verdict ? { ok: true, verdict } : { ok: false, error: `判定模型的回答不是合法的 JSON：${result.text.slice(0, 120)}` }
     }
+    const goalWorkspace = (ticketId: string): string => multiRunner?.getRunnerMeta(ticketId)?.cwd || join(workspaceRoot, ticketId)
+    const goalHostRun = localRunner(goalWorkspace)
+    const goalContainerRun = containerRunner()
+    const goalHostFiles = localFiles(goalWorkspace)
+    const goalContainerFiles = containerFiles()
+    const goalContainerCtx = containerContext()
+    const useContainerForGoal = (ticketId: string): boolean =>
+      goalsInContainers && !multiRunner?.handlesTicketId(ticketId) && (executor?.isRunning(ticketId) ?? false)
+
     const goals = new GoalService({
       db: repo.db,
       ticket: id => {
@@ -1303,9 +1300,15 @@ export async function createRuntime(config: Config): Promise<Runtime> {
       },
       spend: id => ledger.ticketTotals(id).usd,
       settings: () => optionsStore.get().goal,
-      run: goalsInContainers ? containerRunner() : localRunner(id => join(workspaceRoot, id)),
-      ...(goalsInContainers ? { context: containerContext() } : {}),
-      files: goalsInContainers ? containerFiles() : localFiles(id => join(workspaceRoot, id)),
+      run: goalsInContainers
+        ? (ticketId, command, timeoutSec) => (useContainerForGoal(ticketId) ? goalContainerRun : goalHostRun)(ticketId, command, timeoutSec)
+        : goalHostRun,
+      ...(goalsInContainers
+        ? { context: (ticketId: string) => (useContainerForGoal(ticketId) ? goalContainerCtx(ticketId) : Promise.resolve('')) }
+        : {}),
+      files: goalsInContainers
+        ? (ticketId, names) => (useContainerForGoal(ticketId) ? goalContainerFiles : goalHostFiles)(ticketId, names)
+        : goalHostFiles,
       judge: judgeGoal,
       report: (id, report) => { engine.report(id, report) },
       step: (id, summary, detail, status) => {
@@ -1681,124 +1684,26 @@ export async function createRuntime(config: Config): Promise<Runtime> {
       workspaceRoot,
       prepareProject: (ticketId, triggerIds) => projects.prepareWorkspace(ticketId, triggerIds),
       getTrigger: id => repo.triggers.get(id),
+      getTicket: id => repo.tickets.get(id),
+      listOpenTickets: () => repo.tickets.open(),
+      proxyEnv: (): Record<string, string> => {
+        const p = optionsStore.get().proxy
+        return p.enabled && p.applyToHostExec ? buildProxyEnv(p) : {}
+      },
+      collectPromptSections: ticket => {
+        const ticketProj = projects.ticketProject(ticket.id)
+        const originTrigger = repo.triggers.get(ticket.origin.triggerId)
+        return plugins.collectWorkerPromptSections({
+          ticketId: ticket.id,
+          title: ticket.title,
+          ...(originTrigger?.text ? { promptText: originTrigger.text } : {}),
+          ...(ticketProj ? { projectId: ticketProj.id, projectName: ticketProj.name } : {}),
+        })
+      },
       onError: error => console.error(`superagentd: multi-runner failed: ${error instanceof Error ? error.message : String(error)}`),
     })
     cleanup.push(() => multiRunner.close())
 
-    // The novel engine: resolved models, ledger rows under the arc ticket, and its own budget on top of the global one.
-    const resolveNovel = (role: NovelRole, bookId: string): { provider: string; model: string; target: ModelTarget } | undefined => {
-      const opts = optionsStore.get()
-      // `bookId` is reserved for a per-book writer override (book.json `models.writer`), read when one is set.
-      let ref: ModelRef = opts.novel.models[role] ?? opts.models.routing.worker
-      if (role === 'writer' && bookId) {
-        try {
-          const own = parseRef(new BookFiles(novelRoot, bookId).readBook().models?.writer ?? '')
-          if (own) ref = own
-        } catch { /* no such book yet (setup drafting) */ }
-      }
-      let found = findModel(opts.models, ref, { enabledOnly: true })
-      if (!found) {
-        ref = opts.models.routing.worker
-        found = findModel(opts.models, ref, { enabledOnly: true })
-      }
-      if (!found) return undefined
-      return {
-        provider: found.provider.id,
-        model: found.model.id,
-        target: {
-          api: found.provider.api,
-          baseUrl: found.provider.baseUrl,
-          apiKey: found.provider.apiKey,
-          ...(found.provider.sessionHeader ? { sessionHeader: found.provider.sessionHeader } : {}),
-        },
-      }
-    }
-    const recordNovel = (entry: { ticketId: string; provider: string; model: string; status: number; usage?: { prompt_tokens: number; completion_tokens: number; prompt_cache_hit_tokens: number; prompt_cache_miss_tokens: number }; latencyMs: number }): number => {
-      const price = priceOf(entry.provider, entry.model)
-      const cost = entry.usage && price ? costOf(price, entry.usage) : 0
-      ledger.record({
-        at: new Date().toISOString(),
-        ticketId: entry.ticketId,
-        provider: entry.provider,
-        model: entry.model,
-        status: entry.status,
-        promptHit: entry.usage?.prompt_cache_hit_tokens ?? 0,
-        promptMiss: entry.usage?.prompt_cache_miss_tokens ?? 0,
-        completion: entry.usage?.completion_tokens ?? 0,
-        costUsd: cost,
-        latencyMs: entry.latencyMs,
-      })
-      return cost
-    }
-    novelExecutor = new NovelExecutor({
-      effects,
-      engine: () => engine,
-      atomic: work => repo.atomic(work),
-      afterCommit: fn => repo.afterCommit(fn),
-      tickets: repo.tickets,
-      triggers: repo.triggers,
-      store: novelStore,
-      db: repo.db,
-      root: novelRoot,
-      resolve: resolveNovel,
-      record: recordNovel,
-      step: (ticketId, summary) => activity.note(ticketId, summary),
-      budget: ticketId => {
-        const opts = optionsStore.get()
-        return NovelService.budget({
-          db: repo.db,
-          ticketId,
-          bookId: novelStore.byTicket(ticketId)?.bookId,
-          now: new Date(),
-          novel: opts.novel,
-          global: opts.budget,
-          ticketUsd: id => ledger.ticketTotals(id).usd,
-          globalDayUsd: () => ledger.dayUsd(),
-        })
-      },
-      maxActive: () => optionsStore.get().novel.maxActiveBooks,
-      writerOptions: () => {
-        const novel = optionsStore.get().novel
-        return { maxRevisions: novel.maxRevisions, minScore: novel.minScore, extraBanned: novel.extraBanned }
-      },
-      onError: error => console.error(`superagentd: novel: ${error instanceof Error ? error.message : String(error)}`),
-    })
-    cleanup.push(() => novelExecutor.close())
-    const novels = new NovelService({
-      db: repo.db,
-      store: novelStore,
-      root: novelRoot,
-      enabled: () => optionsStore.get().novel.enabled,
-      resolve: resolveNovel,
-      record: recordNovel,
-      startArc: (text, bind) => ask(text, { novel: bind }),
-      writing: bookId => novelExecutor.writing(bookId),
-      dayUsd: () => NovelService.dayUsd(repo.db, new Date()),
-      dailyUsd: () => optionsStore.get().novel.dailyUsd,
-      onEditSettled: edit => {
-        if (edit.status !== 'done' && edit.status !== 'failed') return
-        void directorBridge?.notify({
-          kind: 'novel.edit_settled',
-          editId: edit.id,
-          bookId: edit.bookId ?? '',
-          bookTitle: edit.bookTitle ?? '未命名小说',
-          chapter: edit.n,
-          ...(edit.chapterTitle ? { chapterTitle: edit.chapterTitle } : {}),
-          status: edit.status,
-          ...(edit.source ? { source: edit.source } : {}),
-          note: edit.note,
-          ...(edit.charsBefore !== undefined ? { charsBefore: edit.charsBefore } : {}),
-          ...(edit.charsAfter !== undefined ? { charsAfter: edit.charsAfter } : {}),
-          costUsd: edit.costUsd,
-          ...(edit.error ? { error: edit.error } : {}),
-        })
-      },
-      onError: error => console.error(`superagentd: novel setup: ${error instanceof Error ? error.message : String(error)}`),
-    })
-    const fanqie = new FanqieService({
-      db: repo.db, vault, novels,
-      event: (kind, level, text) => { try { events.add({ kind, level, text }) } catch { /* best effort */ } },
-    })
     const deployDir = join(dirname(fileURLToPath(import.meta.url)), '..', 'deploy')
     // 开发环境 page: build or repack the worker toolchain image, self-test it, rebuild Pi on top, switch new tickets over.
     const devEnv = new DevEnvService({
@@ -1821,10 +1726,14 @@ export async function createRuntime(config: Config): Promise<Runtime> {
       listDevImages: async () => (await devEnv.listDevImages()).items,
       note: (level, text, data) => { try { events.add({ kind: 'system.pi', level, text, ...(data ? { data } : {}) }) } catch { /* best effort */ } },
     })
-    // Keep-alive: an authenticated call every 30 minutes keeps the login warm and notices expiry early.
-    const fanqieTimer = setInterval(() => { if (fanqie.hasCookie()) void fanqie.check().catch(() => undefined) }, 30 * 60_000)
-    fanqieTimer.unref()
-    cleanup.push(() => clearInterval(fanqieTimer))
+    // 多 AI CLI 工具版本管理中心（Claude Code / Codex / Pi CLI / OpenCode）
+    const aiTools = new AiToolVersionService({
+      getExtraEnv: () => {
+        const proxy = optionsStore.get().proxy
+        return proxy.enabled && proxy.applyToHostExec ? buildProxyEnv(proxy) : {}
+      },
+      note: (level, text, data) => { try { events.add({ kind: 'system.ai_tools', level, text, ...(data ? { data } : {}) }) } catch { /* best effort */ } },
+    })
     // The worker limit follows the console at once; budget changes clear blocked notifications immediately.
     const offOptions = optionsStore.onChange((section, next) => {
       if (section === 'executor') executor.setMaxSlots(next.executor.maxWorkers)
@@ -1833,7 +1742,7 @@ export async function createRuntime(config: Config): Promise<Runtime> {
     cleanup.push(offOptions)
 
     executor.resume()
-    novelExecutor.resume()
+    multiRunner.resume()
     engine.evaluateDue()
 
     const passTimer = setInterval(() => {
@@ -1923,7 +1832,7 @@ export async function createRuntime(config: Config): Promise<Runtime> {
     cleanup.push(() => qq.stop())
 
     const sleep = (ms: number): Promise<void> => new Promise(resolveSleep => setTimeout(resolveSleep, ms))
-    const ask = async (text: string, opts: { model?: string; secrets?: string[]; projectId?: string; projectMode?: ProjectMode; collab?: boolean; goal?: GoalSpec; novel?: { bookId: string; arc: number }; runner?: TicketRunnerSelection; forkFrom?: string } = {}): Promise<AskResult> => {
+    const ask = async (text: string, opts: { model?: string; secrets?: string[]; projectId?: string; projectMode?: ProjectMode; collab?: boolean; goal?: GoalSpec; runner?: TicketRunnerSelection; forkFrom?: string } = {}): Promise<AskResult> => {
       let personRef: ModelRef | undefined
       if (opts.model !== undefined) {
         const parsedRef = parseRef(opts.model)
@@ -1943,19 +1852,17 @@ export async function createRuntime(config: Config): Promise<Runtime> {
       if (opts.collab === false) collabChoices.setOff(trigger.id)
       // A goal is keyed by trigger id too, so the first launch already tells the worker about it.
       if (opts.goal !== undefined) goals.setPending(trigger.id, opts.goal)
-      // A book is bound the same way, so the first launch already routes to the novel executor.
-      if (opts.novel !== undefined) novelStore.bindPending(trigger.id, opts.novel.bookId, opts.novel.arc, new Date().toISOString())
       // 单机多执行器路由：优先采用工单显式选择的 runnerId；未指定时如命中带 preferredRunnerId 的启用技能则自动分流。
       let resolvedRunner = opts.runner
       let matchedSkillForRunner: ReturnType<typeof skills.match>[number] | undefined
-      if (!opts.novel && (!resolvedRunner || !resolvedRunner.runnerId)) {
+      if (!resolvedRunner || !resolvedRunner.runnerId) {
         const topSkill = skills.match(text, 'worker', 1, false)[0]
         if (topSkill?.preferredRunnerId && topSkill.preferredRunnerId !== 'pi' && runners.get(topSkill.preferredRunnerId)) {
           resolvedRunner = { runnerId: topSkill.preferredRunnerId }
           matchedSkillForRunner = topSkill
         }
       }
-      if (!opts.novel && resolvedRunner && resolvedRunner.runnerId && resolvedRunner.runnerId !== 'pi') {
+      if (resolvedRunner && resolvedRunner.runnerId && resolvedRunner.runnerId !== 'pi') {
         multiRunner.setSelection(trigger.id, resolvedRunner)
       }
       const receive = engine.receive(trigger)
@@ -1987,13 +1894,6 @@ export async function createRuntime(config: Config): Promise<Runtime> {
       if (opts.projectId !== undefined) {
         if (result.ticketId !== undefined) projects.bindTicket(result.ticketId, opts.projectId, opts.projectMode)
         else projects.clearPendingTrigger(trigger.id)
-      }
-      if (opts.novel !== undefined) {
-        if (result.ticketId !== undefined) {
-          if (novelStore.byTrigger(trigger.id)?.ticketId === undefined) novelStore.bindTicket(trigger.id, result.ticketId)
-        } else {
-          novelStore.clearPending(trigger.id)
-        }
       }
       if (result.ticketId !== undefined) {
         if (matchedSkillForRunner) {
@@ -2203,7 +2103,6 @@ export async function createRuntime(config: Config): Promise<Runtime> {
       testQq: () => qq.test(),
       qqStatus: () => qq.status(),
       reconnectQq: () => qq.restart(),
-      novelsDir: novelRoot,
       reconnectFeishu: async () => {
         const cfg = optionsStore.get().feishu
         if (cfg.enabled && cfg.mode === 'ws') await feishuWs.restart()
@@ -2221,7 +2120,10 @@ export async function createRuntime(config: Config): Promise<Runtime> {
       }),
       reply: replyOnTicket,
       goalReplied: ticketId => { goals.personReplied(ticketId) },
-      slots: () => executor.slots(),
+      slots: () => {
+        const base = executor.slots()
+        return { used: base.used + (multiRunner?.runningCount() ?? 0), max: base.max }
+      },
       startedAt,
       version: VERSION,
       stateDir,
@@ -2280,16 +2182,17 @@ export async function createRuntime(config: Config): Promise<Runtime> {
       githubToken: readGithubToken,
       readSshKey,
       councils,
-      novels,
-      fanqie,
       goals,
       contracts,
       pentest,
       piVersions,
+      aiTools,
       devEnv,
       hostOps,
       webSearch,
       plugins,
+      runners,
+      multiRunner,
       health: modelHealth,
       externalMcp,
       // executor/budget/feishu/email/wechat 的热重载均已由 optionsStore.onChange 监听器自动联动，
@@ -2416,9 +2319,10 @@ export async function createRuntime(config: Config): Promise<Runtime> {
       projects,
       councils,
       activity,
-      novels,
-      fanqie,
+      runners,
+      multiRunner,
       piVersions,
+      aiTools,
       goals,
       contracts,
       createTicketPr,
@@ -2427,6 +2331,9 @@ export async function createRuntime(config: Config): Promise<Runtime> {
       pentest,
       director,
       plugins,
+      customPlugins,
+      presets,
+      skills,
       apiKeys,
       modelHealth,
       externalMcp,

@@ -6,7 +6,7 @@
 import { createSseUsageParser, usageFrom, type Usage } from '../gateway/usage.ts'
 
 export interface ModelTarget {
-  api: 'openai-completions' | 'anthropic-messages'
+  api: 'openai-completions' | 'anthropic-messages' | 'openai-responses'
   baseUrl: string
   apiKey: string
   sessionHeader?: string
@@ -213,6 +213,16 @@ export async function callModel(target: ModelTarget, request: ModelRequest, opts
       stream: opts.stream === true,
       ...(opts.stream === true ? { stream_options: { include_usage: true } } : {}),
     }
+  } else if (target.api === 'openai-responses') {
+    url = `${base}/responses`
+    headers.authorization = `Bearer ${target.apiKey}`
+    body = {
+      model: request.model,
+      instructions: request.system,
+      input: chatMessages(request).map(m => ({ role: m.role, content: m.content })),
+      max_output_tokens: request.maxTokens,
+      stream: opts.stream === true,
+    }
   } else {
     url = `${base}/v1/messages`
     headers['x-api-key'] = target.apiKey
@@ -386,6 +396,9 @@ async function readStream(api: ModelTarget['api'], response: Response): Promise<
       const first = choices[0]
       if (typeof first?.delta?.content === 'string') text += first.delta.content
       if (first?.finish_reason === 'length') truncated = true
+    } else if (api === 'openai-responses') {
+      if (event.type === 'response.output_text.delta' && typeof event.delta === 'string') text += event.delta
+      if (event.type === 'response.incomplete') truncated = true
     } else {
       const delta = event.delta as { type?: unknown; text?: unknown; stop_reason?: unknown } | undefined
       if (event.type === 'content_block_delta' && delta?.type === 'text_delta' && typeof delta.text === 'string') text += delta.text
@@ -428,6 +441,9 @@ function isTruncated(api: ModelTarget['api'], json: unknown): boolean {
     const first = choices[0] as { finish_reason?: unknown } | undefined
     return first?.finish_reason === 'length'
   }
+  if (api === 'openai-responses') {
+    return value.status === 'incomplete'
+  }
   return value.stop_reason === 'max_tokens'
 }
 
@@ -438,6 +454,18 @@ function extractText(api: ModelTarget['api'], json: unknown): string {
     const choices = Array.isArray(value.choices) ? value.choices as unknown[] : []
     const first = choices[0] as { message?: { content?: unknown } } | undefined
     return typeof first?.message?.content === 'string' ? first.message.content : ''
+  }
+  if (api === 'openai-responses') {
+    if (typeof value.output_text === 'string') return value.output_text
+    const output = Array.isArray(value.output) ? value.output as unknown[] : []
+    return output.map(item => {
+      const msg = item as { content?: unknown } | null
+      if (!msg || !Array.isArray(msg.content)) return ''
+      return (msg.content as unknown[]).map(part => {
+        const p = part as { type?: unknown; text?: unknown } | null
+        return p && (p.type === 'output_text' || p.type === 'text') && typeof p.text === 'string' ? p.text : ''
+      }).join('')
+    }).join('')
   }
   if (!Array.isArray(value.content)) return ''
   return (value.content as unknown[]).map(block => {

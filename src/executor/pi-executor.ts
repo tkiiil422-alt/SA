@@ -65,7 +65,7 @@ export interface PiExecutorOptions {
   /** The trigger repository, read to put a ticket's original request and inputs into Pi's messages. */
   triggers?: Pick<Repositories['triggers'], 'get'>
   /** In-memory record of each worker's recent steps, shown on the task detail page. */
-  activity?: Pick<ActivityLog, 'record' | 'note'>
+  activity?: Pick<ActivityLog, 'record' | 'note'> & Partial<Pick<ActivityLog, 'recordUser'>>
   /** Base delay before retrying a turn that ended on a model error; multiplied by the attempt. Default 15s. */
   modelErrorRetryMs?: number
   /**
@@ -262,6 +262,11 @@ export class PiExecutor implements Executor {
         // 续接旧会话且已有等待投递的新指令时，只发精简提示，不再把最初的需求原文重发一遍：
         // 旧需求已经在 Pi 的历史会话里，重发会让它误以为要把旧任务从头再做。
         const latest = this.options.tickets.get(ticketId) ?? ticket
+        if (!resumed) {
+          const trigger = this.options.triggers?.get(latest.origin.triggerId)
+          const cleanInit = trigger?.text ?? latest.execution?.assignment ?? latest.title
+          this.options.activity?.recordUser?.(ticketId, cleanInit, { mode: 'initial', runnerId: 'pi' })
+        }
         const disposition = await entry.client.prompt(this.assignmentMessage(latest, resumed && latest.undelivered.length > 0))
         entry.streaming = disposition !== 'handled'
         if (entry.streaming) this.armWatchdog(entry)
@@ -295,12 +300,20 @@ export class PiExecutor implements Executor {
         if (text === undefined) { this.delivered(ticketId, assignmentId, [inputId]); continue }
 
         const person = fromPerson(input)
+        const rawUserText = input.kind === 'trigger'
+          ? (this.options.triggers?.get(input.triggerId)?.text ?? input.note ?? '')
+          : input.kind === 'text'
+            ? input.text
+            : ''
         const entry = this.clients.get(ticketId)?.client.isRunning
           ? this.clients.get(ticketId)!
           : await this.wake(ticket, assignment, person)
         if (!this.running(ticketId, assignmentId)) { this.stopEntry(entry); return }
         try {
           this.reserveForDelivery(ticketId, person)
+          if (person && rawUserText.trim()) {
+            this.options.activity?.recordUser?.(ticketId, rawUserText, { mode: entry.streaming ? 'steer' : 'reply', runnerId: 'pi' })
+          }
           if (entry.streaming) {
             if (person) await entry.client.steer(text)
             else await entry.client.followUp(text)

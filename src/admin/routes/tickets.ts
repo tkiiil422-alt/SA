@@ -134,7 +134,7 @@ const BatchDeleteSchema = z.object({
 }).strict()
 
 export async function handleTicketsAndAuditRoutes(deps: AdminRouteDeps, { req, res, url, method, route }: AdminRouteRequest): Promise<boolean> {
-  const { host, store, ledger, events, projects, councils, activity, goals, contracts, createTicketPr, handleFiles } = deps
+  const { host, store, ledger, events, projects, councils, activity, goals, contracts, createTicketPr, handleFiles, multiRunner, redact } = deps
 
   // Secrets.
   if (route === '/secrets' && method === 'GET') {
@@ -256,21 +256,72 @@ export async function handleTicketsAndAuditRoutes(deps: AdminRouteDeps, { req, r
     })
     let last = clampInt(String(req.headers['last-event-id'] ?? url.searchParams.get('after') ?? ''), 0, 0, Number.MAX_SAFE_INTEGER)
     let beat = 0
-    const push = (): void => {
+    const writeStep = (item: { seq: number }): void => {
+      res.write(`id: ${item.seq}\nevent: step\ndata: ${JSON.stringify(item)}\n\n`)
+    }
+    const pushCatchUp = (canPing = false): void => {
       if (res.writableEnded || res.destroyed) return
       const view = activity ? activity.list(id, last, 120) : { items: [], last: 0 }
       if (view.last < last) last = 0
-      for (const item of view.items) res.write(`id: ${item.seq}\nevent: step\ndata: ${JSON.stringify(item)}\n\n`)
-      if (view.items.length > 0) last = Math.max(last, view.last)
-      else if (++beat % 15 === 0) res.write(': ping\n\n')
+      for (const item of view.items) writeStep(item)
+      if (view.items.length > 0) {
+        last = Math.max(last, view.last)
+        beat = 0
+      } else if (canPing && ++beat % 3 === 0) {
+        res.write(': ping\n\n')
+      }
     }
+    const unsubscribe = activity?.subscribe?.(id, ev => {
+      if (res.writableEnded || res.destroyed) return
+      try {
+        if (ev.type === 'step' && ev.entry) {
+          if (ev.entry.seq > last) {
+            writeStep(ev.entry)
+            last = ev.entry.seq
+            beat = 0
+          }
+        } else if (ev.type === 'delta' && ev.delta) {
+          // 切勿给 delta 写入 id:，以免覆盖浏览器 SSE Last-Event-ID 游标
+          res.write(`event: delta\ndata: ${JSON.stringify(ev.delta)}\n\n`)
+          beat = 0
+        }
+      } catch { /* keep stream */ }
+    })
     res.write('retry: 3000\n\n')
-    try { push() } catch { /* next tick */ }
-    const timer = setInterval(() => { try { push() } catch { /* keep stream */ } }, 1000)
+    try { pushCatchUp(false) } catch { /* next tick */ }
+    const fallbackMs = unsubscribe ? 5000 : 1000
+    const timer = setInterval(() => {
+      try {
+        if (unsubscribe) {
+          pushCatchUp(true)
+        } else {
+          if (res.writableEnded || res.destroyed) return
+          const view = activity ? activity.list(id, last, 120) : { items: [], last: 0 }
+          if (view.last < last) last = 0
+          for (const item of view.items) writeStep(item)
+          if (view.items.length > 0) { last = Math.max(last, view.last); beat = 0 }
+          else if (++beat % 15 === 0) res.write(': ping\n\n')
+        }
+      } catch { /* keep stream */ }
+    }, fallbackMs)
     timer.unref()
-    const stopStream = (): void => clearInterval(timer)
+    const stopStream = (): void => {
+      clearInterval(timer)
+      unsubscribe?.()
+    }
     res.on('close', stopStream)
     res.on('error', stopStream)
+    return true
+  }
+
+  const terminalMatch = /^\/tickets\/([^/]+)\/terminal$/.exec(route)
+  if (terminalMatch !== null && method === 'GET') {
+    const id = decodeSegment(terminalMatch[1] ?? '')
+    if (id === undefined) { sendJson(res, 400, { error: 'invalid_path', message: '任务票编号不合法。' }); return true }
+    if (host.ticket(id) === undefined) { sendJson(res, 404, { error: 'not_found', message: '找不到这张任务票。' }); return true }
+    const buf = activity?.getTerminal?.(id) ?? { text: '' }
+    const text = redact ? redact(buf.text) : buf.text
+    sendJson(res, 200, { ticketId: id, text, ...(buf.updatedAt ? { updatedAt: buf.updatedAt } : {}) })
     return true
   }
 
@@ -290,13 +341,35 @@ export async function handleTicketsAndAuditRoutes(deps: AdminRouteDeps, { req, r
     const id = decodeSegment(sessionMatch[1] ?? '')
     if (id === undefined) { sendJson(res, 400, { error: 'invalid_path', message: '任务票编号不合法。' }); return true }
     if (host.ticket(id) === undefined) { sendJson(res, 404, { error: 'not_found', message: '找不到这张任务票。' }); return true }
+    const limit = clampInt(url.searchParams.get('limit'), 30, 1, 200)
+    const maxChars = clampInt(url.searchParams.get('maxChars'), 800, 80, 6000)
+    const includeTools = url.searchParams.get('tools') === '1'
+    const meta = multiRunner?.getRunnerMeta(id)
+    if (meta && meta.runnerId !== 'pi') {
+      const steps = activity ? activity.list(id, 0, Math.min(limit * 3, 300)).items : []
+      const filtered = steps.filter(s => includeTools || s.kind !== 'tool').slice(-limit)
+      const messages = filtered.map(s => ({
+        role: s.kind === 'user' ? 'user' : s.kind === 'tool' ? 'toolResult' : (s.kind === 'turn' ? 'system' : 'assistant'),
+        at: s.at,
+        text: (s.detail ?? s.summary).slice(0, maxChars),
+        ...(s.kind === 'think' ? { thinking: (s.detail ?? s.summary).slice(0, maxChars) } : {}),
+        ...(s.tool ? { tool: s.tool } : {}),
+        ...(s.model ? { model: s.model } : {}),
+      }))
+      sendJson(res, 200, {
+        exists: messages.length > 0 || Boolean(meta.externalSessionId),
+        engine: meta.runnerId,
+        ...(meta.externalSessionId ? { sessionId: meta.externalSessionId } : {}),
+        ...(meta.model ? { model: meta.model } : {}),
+        status: meta.status,
+        sessions: meta.externalSessionId ? 1 : 0,
+        messages,
+      })
+      return true
+    }
     const dir = host.piConfigDir?.(id)
-    const view = dir ? readLatestPiSession(dir, {
-      limit: clampInt(url.searchParams.get('limit'), 30, 1, 200),
-      maxChars: clampInt(url.searchParams.get('maxChars'), 800, 80, 6000),
-      includeTools: url.searchParams.get('tools') === '1',
-    }) : undefined
-    sendJson(res, 200, view ? { exists: true, ...view } : { exists: false, sessions: 0, messages: [] })
+    const view = dir ? readLatestPiSession(dir, { limit, maxChars, includeTools }) : undefined
+    sendJson(res, 200, view ? { exists: true, engine: 'pi', ...view } : { exists: false, sessions: 0, messages: [] })
     return true
   }
 

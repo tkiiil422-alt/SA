@@ -1,6 +1,14 @@
-import { describe, expect, it } from 'vitest'
-import { DEV_REPO, DevEnvError, DevEnvService, inspectHostToolchain, pickRecommendedDev, selfTestScript } from '../src/executor/dev-env.ts'
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import { buildSharedHostDevEnv, DEV_REPO, DevEnvError, DevEnvService, inspectHostToolchain, pickRecommendedDev, selfTestScript } from '../src/executor/dev-env.ts'
 import { PI_REPO, type Runner } from '../src/executor/pi-versions.ts'
+
+const tempDirs: string[] = []
+afterEach(() => {
+  while (tempDirs.length) rmSync(tempDirs.pop()!, { recursive: true, force: true })
+})
 
 const until = async (cond: () => boolean) => {
   for (let i = 0; i < 100 && !cond(); i += 1) await new Promise(r => setTimeout(r, 5))
@@ -122,5 +130,115 @@ describe('DevEnvService', () => {
     await expect(svc.removeDevImage(devImg)).rejects.toThrow(DevEnvError)
     await svc.removeDevImage(`${DEV_REPO}:20261122-104002`)
     expect(existing.has(`${DEV_REPO}:20261122-104002`)).toBe(false)
+  })
+
+  it('buildSharedHostDevEnv aligns host AI runners with 11 cache buckets, shared tools, mirrors, and optional flags', () => {
+    const home = join('/home', 'tester')
+    const cacheRoot = join(home, 'superagent-cache')
+    const toolsRoot = join(home, 'superagent-tools')
+
+    // 1. 默认开启共享环境与国内镜像，~/.local/bin 优先级高于共享目录与检测到存在的宿主机工具链
+    const existingSet = new Set([
+      join(home, '.bun', 'bin'),
+      join(home, '.deno', 'bin'),
+    ])
+    const res = buildSharedHostDevEnv({
+      homeDir: home,
+      baseEnv: {},
+      pathExists: p => existingSet.has(p),
+    })
+    expect(res.enabled).toBe(true)
+    expect(res.mirrorsEnabled).toBe(true)
+    expect(res.pathDirs[0]).toBe(join(home, '.local', 'bin'))
+    expect(res.pathDirs).toEqual(expect.arrayContaining([
+      join(home, '.local', 'bin'),
+      join(toolsRoot, 'bin'),
+      join(toolsRoot, 'npm', 'bin'),
+      join(toolsRoot, 'pnpm'),
+      join(toolsRoot, 'go', 'bin'),
+      join(cacheRoot, 'cargo', 'bin'),
+      join(home, '.bun', 'bin'),
+      join(home, '.deno', 'bin'),
+    ]))
+    expect(res.pathDirs).not.toContain(join(home, '.npm-global', 'bin'))
+
+    // 11 类缓存 + 共享路径元变量 + 全局安装重定向 + 国内镜像
+    expect(res.env).toMatchObject({
+      PIP_CACHE_DIR: join(cacheRoot, 'pip'),
+      UV_CACHE_DIR: join(cacheRoot, 'uv'),
+      npm_config_cache: join(cacheRoot, 'npm'),
+      npm_config_store_dir: join(cacheRoot, 'pnpm-store'),
+      YARN_CACHE_FOLDER: join(cacheRoot, 'yarn'),
+      BUN_INSTALL_CACHE_DIR: join(cacheRoot, 'bun'),
+      GOMODCACHE: join(cacheRoot, 'go-mod'),
+      GOCACHE: join(cacheRoot, 'go-build'),
+      CARGO_HOME: join(cacheRoot, 'cargo'),
+      HF_HOME: join(cacheRoot, 'huggingface'),
+      PLAYWRIGHT_BROWSERS_PATH: join(cacheRoot, 'playwright'),
+      SA_SHARED_CACHE_DIR: cacheRoot,
+      SA_SHARED_TOOLS_DIR: toolsRoot,
+      UV_PYTHON_INSTALL_DIR: join(toolsRoot, 'python'),
+      UV_TOOL_DIR: join(toolsRoot, 'uv-tools'),
+      UV_TOOL_BIN_DIR: join(toolsRoot, 'bin'),
+      npm_config_prefix: join(toolsRoot, 'npm'),
+      PNPM_HOME: join(toolsRoot, 'pnpm'),
+      GOPATH: join(toolsRoot, 'go'),
+      PIP_INDEX_URL: 'https://mirrors.aliyun.com/pypi/simple/',
+      UV_DEFAULT_INDEX: 'https://mirrors.aliyun.com/pypi/simple/',
+      npm_config_registry: 'https://registry.npmmirror.com',
+      GOPROXY: 'https://goproxy.cn,direct',
+    })
+
+    // 2. ~/.cargo/bin 已存在时，保留用户自有 CARGO_HOME
+    const cargoRes = buildSharedHostDevEnv({
+      homeDir: home,
+      baseEnv: {},
+      pathExists: p => p === join(home, '.cargo', 'bin'),
+    })
+    expect(cargoRes.env.CARGO_HOME).toBe(join(home, '.cargo'))
+    expect(cargoRes.pathDirs).toContain(join(home, '.cargo', 'bin'))
+
+    // 3. includeGlobalInstallPrefixes: false 保留缓存与镜像，但不覆盖 npm_config_prefix 等全局安装目录
+    const noPrefix = buildSharedHostDevEnv({
+      homeDir: home,
+      baseEnv: {},
+      includeGlobalInstallPrefixes: false,
+      pathExists: () => false,
+    })
+    expect(noPrefix.env.PIP_CACHE_DIR).toBe(join(cacheRoot, 'pip'))
+    expect(noPrefix.env.npm_config_registry).toBe('https://registry.npmmirror.com')
+    expect(noPrefix.env.npm_config_prefix).toBeUndefined()
+    expect(noPrefix.env.PNPM_HOME).toBeUndefined()
+    expect(noPrefix.env.GOPATH).toBeUndefined()
+
+    // 4. SA_DEV_SHARED=0 与 SA_DEV_MIRRORS=0 各自精准关闭
+    const disabled = buildSharedHostDevEnv({
+      homeDir: home,
+      baseEnv: { SA_DEV_SHARED: '0', SA_DEV_MIRRORS: '0' },
+      pathExists: () => false,
+    })
+    expect(disabled.enabled).toBe(false)
+    expect(disabled.mirrorsEnabled).toBe(false)
+    expect(disabled.pathDirs).toEqual([join(home, '.local', 'bin')])
+    expect(disabled.env).toEqual({})
+
+    // 5. ensureDirs: true 自动补齐 11 类缓存及共享工具子目录
+    const realRoot = mkdtempSync(join(tmpdir(), 'sa-shared-dirs-'))
+    tempDirs.push(realRoot)
+    const realCache = join(realRoot, 'cache')
+    const realTools = join(realRoot, 'tools')
+    buildSharedHostDevEnv({
+      homeDir: realRoot,
+      cacheDir: realCache,
+      toolsDir: realTools,
+      baseEnv: {},
+      ensureDirs: true,
+    })
+    for (const bucket of ['npm', 'pnpm-store', 'yarn', 'bun', 'pip', 'uv', 'go-mod', 'go-build', 'cargo', 'huggingface', 'playwright']) {
+      expect(existsSync(join(realCache, bucket))).toBe(true)
+    }
+    for (const sub of ['bin', join('npm', 'bin'), 'pnpm', join('go', 'bin'), 'python', 'uv-tools']) {
+      expect(existsSync(join(realTools, sub))).toBe(true)
+    }
   })
 })

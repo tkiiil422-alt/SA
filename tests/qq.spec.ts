@@ -1,16 +1,10 @@
 import { createServer } from 'node:http'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, it } from 'vitest'
-import { NovelStore } from '../src/novel/store.ts'
-import { NovelService } from '../src/novel/service.ts'
-import { BookFiles } from '../src/novel/files.ts'
-import { normalizeDraft } from '../src/novel/pipeline.ts'
 import {
   buildQqChoicePayload,
-  buildQqNovelEditPayload,
   buildQqPendingActionPayload,
   decodeQqAction,
   encodeQqAction,
@@ -109,11 +103,8 @@ describe('QQ formatter, choice extraction and action codec', () => {
     const da = encodeQqAction({ kind: 'director_action', actionId: 'act_1', decision: 'approve' })
     expect(decodeQqAction(da)).toEqual({ kind: 'director_action', actionId: 'act_1', decision: 'approve' })
 
-    const nu = encodeQqAction({ kind: 'novel_undo', bookId: 'b_1', n: 5 })
-    expect(decodeQqAction(nu)).toEqual({ kind: 'novel_undo', bookId: 'b_1', n: 5 })
-
     // 定时巡检报告与显式声明无需回复的报告不应误抽出选项按钮
-    const patrolReport = '[定时巡检：每小时小说检查]\n1. 进度正常\n2. 无需确认下一步\n无需您回复「继续」或「暂停」。'
+    const patrolReport = '[定时巡检：每小时服务检查]\n1. 进度正常\n2. 无需确认下一步\n无需您回复「继续」或「暂停」。'
     expect(extractQqChoiceButtons(patrolReport)).toEqual([])
 
     const completedList = '本轮排查汇报：\n1. 已完成数据库检查\n2. 已修复重连限流\n如需「查看日志」或「重启服务」可告知。'
@@ -186,7 +177,7 @@ describe('QQ formatter, choice extraction and action codec', () => {
     expect(extractQqChoiceButtons('请告诉我你需要我先排查哪一个节点？')).toEqual([])
   })
 
-  it('builds pending action & novel edit payloads with clickable keyboard buttons', () => {
+  it('builds pending action payloads with clickable keyboard buttons', () => {
     const p1 = buildQqPendingActionPayload({
       actionId: 'a_9',
       toolName: 'host_shell',
@@ -198,21 +189,6 @@ describe('QQ formatter, choice extraction and action codec', () => {
       'da:a_9:1',
       'da:a_9:0',
     ])
-
-    const p2 = buildQqNovelEditPayload({
-      bookId: 'b_9',
-      bookTitle: '问道长生',
-      n: 12,
-      chapterTitle: '初入宗门',
-      status: 'done',
-      note: '加强打斗描写',
-      charsBefore: 2400,
-      charsAfter: 2950,
-      costUsd: 0.0123,
-    })
-    expect(p2.text).toContain('改稿完成')
-    expect(p2.text).toContain('2400 字 → 2950 字')
-    expect(p2.keyboard?.content?.rows[0]?.buttons[0]?.action.data).toBe('nu:b_9:12')
 
     // 确认卡片含多行 heredoc 与超长 summary 时，markdown 应压缩单行并去除尖括号
     const pLong = buildQqPendingActionPayload({
@@ -602,180 +578,7 @@ describe('QqSource webhook, websocket, rich fallback and credential redaction', 
   })
 })
 
-describe('NovelService chapter edit live progress & onEditSettled', () => {
-  it('tracks live edit stages via listRecentEdits and invokes onEditSettled with stats', async () => {
-    const dir = tempDir('sa-novel-edit-')
-    const db = new DatabaseSync(join(dir, 'novel.db'))
-    const store = new NovelStore(db)
-    const root = join(dir, 'books')
-    const nowIso = '2026-11-25T12:00:00.000Z'
-    const settled: any[] = []
-    let releaseCall!: () => void
-    const callGate = new Promise<void>(r => { releaseCall = r })
-
-    const svc = new NovelService({
-      db,
-      store,
-      root,
-      enabled: () => true,
-      resolve: () => ({
-        provider: 'mock',
-        model: 'mock-writer',
-        target: { api: 'openai-completions', baseUrl: 'http://127.0.0.1:1', apiKey: 'k', model: 'mock-writer' },
-      }),
-      record: () => 0.012,
-      startArc: async () => ({}),
-      onEditSettled: edit => settled.push(edit),
-    })
-
-    const { id: bookId } = svc.importBook({
-      title: '太初剑录',
-      genre: 'xianxia',
-      chapterChars: [500, 3000],
-      setup: {
-        bible: {
-          premise: '修仙界试炼，少年凭木剑证道。',
-          sellingPoints: ['剑道逆袭'],
-          protagonistId: 'lin-chen',
-          goldenFinger: { name: '剑意共鸣', rules: ['挥剑悟道'], limits: ['消耗神识'], growth: '渐强' },
-          style: { pov: '第三人称', rules: ['短段落'], banned: [] },
-          taboos: [],
-          compass: { endgame: '剑道飞升', longLines: [] },
-        },
-        power: {
-          realms: [
-            { id: 'qi', name: '炼气', order: 1, stages: ['初期', '中期', '后期'], abilities: [], breakthrough: { requires: [], risk: '' } },
-            { id: 'ji', name: '筑基', order: 2, stages: ['初期', '中期', '后期'], abilities: [], breakthrough: { requires: [], risk: '' } },
-          ],
-          crossRealmMaxGap: 1,
-        },
-        characters: [{
-          id: 'lin-chen',
-          name: '林尘',
-          aliases: [],
-          role: 'protagonist',
-          realm: { id: 'qi', stage: 0 },
-          status: 'alive',
-          anchors: ['坚韧'],
-          relations: [],
-          knows: [],
-          firstCh: 0,
-          lastSeenCh: 0,
-        }],
-        world: { factions: [], locations: [{ id: 'shilian', name: '试炼台', region: '东域', note: '' }], routes: [] },
-        plan: {
-          volumes: [{ n: 1, title: '入门', goal: '试炼' }],
-          arcs: [{ n: 1, volume: 1, title: '初出茅庐', template: '成长突破', goal: '通过试炼', chapters: 5, status: 'done' }],
-        },
-      },
-    })
-
-    const files = new BookFiles(root, bookId)
-    const ch1Text = `# 初试锋芒\n\n${'山风猎猎，林尘握紧手中木剑站在试炼台前。'.repeat(28)}`
-    files.writeChapter(1, ch1Text)
-    store.recordChapter({
-      bookId,
-      n: 1,
-      arc: 1,
-      title: '初试锋芒',
-      status: 'committed',
-      chars: ch1Text.length,
-      sha256: 'abc',
-      costUsd: 0.01,
-      score: 8,
-      committedAt: nowIso,
-    })
-
-    // 通过 stub 替换 globalThis.fetch 模拟 OpenAI 兼容返回（仅覆盖此 test）
-    const origFetch = globalThis.fetch
-    globalThis.fetch = (async () => {
-      await callGate
-      return new Response(JSON.stringify({
-        choices: [{ message: { content: `# 初试锋芒\n\n${'狂风骤起，林尘一剑破开云雾，试炼台石柱震颤不止。'.repeat(30)}` } }],
-        usage: { prompt_tokens: 120, completion_tokens: 200 },
-      }), { status: 200, headers: { 'content-type': 'application/json' } })
-    }) as typeof fetch
-
-    try {
-      const started = svc.editChapter(bookId, 1, '把出剑场面写得更有张力')
-      expect(started.status).toBe('running')
-      expect(started.bookTitle).toBe('太初剑录')
-      expect(['queued', 'calling_model']).toContain(started.stage)
-      expect(started.progressPct).toBeGreaterThanOrEqual(10)
-
-      await new Promise(r => setTimeout(r, 40))
-      const inProgress = svc.listRecentEdits(10)
-      expect(inProgress).toHaveLength(1)
-      expect(inProgress[0]?.stage).toBe('calling_model')
-      expect(inProgress[0]?.progressPct).toBe(35)
-      expect(inProgress[0]?.stageLabel).toContain('mock/mock-writer')
-
-      releaseCall()
-      await new Promise(r => setTimeout(r, 80))
-
-      const afterDone = svc.lastEdit(bookId, 1)!
-      expect(afterDone.status).toBe('done')
-      expect(afterDone.stage).toBe('done')
-      expect(afterDone.progressPct).toBe(100)
-      expect(afterDone.charsAfter).toBeGreaterThan(afterDone.charsBefore!)
-      expect(settled).toHaveLength(1)
-      expect(settled[0]).toMatchObject({
-        id: started.id,
-        bookId,
-        bookTitle: '太初剑录',
-        n: 1,
-        status: 'done',
-      })
-
-      // 撤销恢复后状态切回 undone
-      const undone = svc.undoEdit(bookId, 1)
-      expect(undone.status).toBe('undone')
-      expect(svc.chapter(bookId, 1).text).toContain('握紧手中木剑')
-
-      // 验证 patchCanon 可结构化更新境界、禁用词与视图且经 Schema 校验
-      const patched = svc.patchCanon(bookId, {
-        characters: [{ id: 'lin-chen', realm: { id: '筑基', stage: 1 }, location: '内门峰' }],
-        style: { addBanned: ['时辰', '刻钟'] },
-      })
-      expect(patched.ok).toBe(true)
-      const canonAfter = svc.canon(bookId)
-      expect(canonAfter.characters[0]?.realm).toEqual({ id: 'ji', stage: 1 })
-      expect(canonAfter.characters[0]?.location).toBe('内门峰')
-      expect(canonAfter.bible.style.banned).toEqual(['时辰', '刻钟'])
-      expect(readFileSync(join(files.dir, 'views', '人物.md'), 'utf8')).toContain('筑基·中期')
-    } finally {
-      globalThis.fetch = origFetch
-      db.close()
-    }
-  })
-
-  it('normalizeDraft strips thought tags, English WAIT lines, bold markdown and duplicate stitched drafts', () => {
-    const p = '山风拂过青石阶，林尘收剑入鞘望向远处云海翻涌的山门。'.repeat(25)
-    const raw = [
-      '# 第1章 初试锋芒',
-      '',
-      '<thought>Let me check word count first</thought>',
-      'WAIT: revise tone',
-      `**林尘**踏步向前。\n\n${p}`,
-      '',
-      '# 第1章 初试锋芒',
-      '',
-      `林尘踏步向前。\n\n${p}结尾他转身走入大殿。`,
-      '',
-      '（注：已按要求字数生成完毕）',
-      '</turn>',
-    ].join('\n')
-    const out = normalizeDraft(raw, '初试锋芒')
-    expect(out.title).toBe('初试锋芒')
-    expect(out.text).not.toContain('thought')
-    expect(out.text).not.toContain('WAIT:')
-    expect(out.text).not.toContain('**')
-    expect(out.text).not.toContain('（注：')
-    expect(out.text).not.toContain('</turn>')
-    // 双份重复草稿已被剥离，只剩单遍正文的篇幅
-    expect(out.text.match(/林尘踏步向前/g)).toHaveLength(1)
-  })
-
+describe('QqSource gateway cooldown and rich markdown fallback', () => {
   it('reuses cached QQ /gateway URL on rapid reconnects and enforces rate-limit cooldown on 100017', async () => {
     const cfg = baseQqConfig({ mode: 'ws' })
     let gatewayCalls = 0

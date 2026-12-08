@@ -126,7 +126,7 @@ describe('Memory & Skills plugin end-to-end in Runtime', () => {
     const pluginsRes = await fetch(`${runtime.adminUrl}/api/plugins`, { headers })
     expect(pluginsRes.status).toBe(200)
     const pluginsJson = await pluginsRes.json() as { items: { id: string; enabled: boolean }[] }
-    expect(pluginsJson.items.map(p => p.id)).toEqual(expect.arrayContaining(['memory-skills', 'scheduler', 'novel', 'pentest']))
+    expect(pluginsJson.items.map(p => p.id)).toEqual(expect.arrayContaining(['memory-skills', 'scheduler', 'pentest']))
 
     // 2. 通过 HTTP API 读写记忆与技能
     const createMem = await fetch(`${runtime.adminUrl}/api/memories`, {

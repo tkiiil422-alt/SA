@@ -709,6 +709,15 @@ export async function callToolModel(
     ? flattenToolHistory(request.messages)
     : request.messages
 
+  if (target.api === 'openai-responses') {
+    return {
+      ok: false,
+      text: '',
+      toolCalls: [],
+      latencyMs: Date.now() - started,
+      error: '总控模型对话暂不支持 openai-responses 协议（请选用 openai-completions 或 anthropic-messages）',
+    }
+  }
   if (target.api === 'openai-completions') {
     url = `${base}/chat/completions`
     headers.authorization = `Bearer ${target.apiKey}`

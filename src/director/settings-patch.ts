@@ -1,10 +1,10 @@
 /**
  * 总控助手（Director）的全平台配置补丁引擎与敏感字段脱敏工具。
  *
- * 覆盖 SuperAgent 控制台的全部 17 个配置分区：
+ * 覆盖 SuperAgent 控制台的全部 18 个配置分区：
  * - models（服务商增删改、模型条目增删改、API Key 设置/轮换/清除、路由与自动选模）
  * - director / executor / budget / policy / feishu / email / wechat / github
- * - preview / projects / novel / collab / council / goal / web / ssh
+ * - preview / projects / collab / council / goal / web / ssh
  *
  * 所有写入均复刻并严于 Web 后台的校验规则与副作用联动（Vault 凭据写入、策略白名单同步、事件审计），
  * 并且任何确认摘要、工具入参审计与待确认列表均会递归脱敏敏感字段，绝不回显明文密钥。
@@ -30,7 +30,7 @@ import type { PendingAction } from './store.ts'
 export const ALL_SETTINGS_SECTIONS = [
   'executor', 'models', 'budget', 'director', 'proxy', 'policy',
   'feishu', 'qq', 'email', 'wechat', 'github',
-  'preview', 'projects', 'novel', 'collab', 'council', 'goal', 'web', 'ssh',
+  'preview', 'projects', 'collab', 'council', 'goal', 'web', 'ssh',
 ] as const
 
 export type DirectorSettingsSection = (typeof ALL_SETTINGS_SECTIONS)[number]
@@ -760,23 +760,6 @@ export async function applySettingsPatch(
     const updated = options.update('goal', merged)
     recordAudit(updated.changed)
     return { ok: true, section, changed: updated.changed, current: options.getPublic().goal }
-  }
-
-  if (section === 'novel') {
-    const cur = options.get().novel
-    const merged: Record<string, unknown> = { ...cur, ...patch }
-    if (isPlainObject(patch.models)) {
-      const nextModels: Record<string, unknown> = { ...cur.models }
-      for (const role of ['planner', 'writer', 'reviewer', 'extractor'] as const) {
-        if (role in patch.models) {
-          nextModels[role] = normalizeNullableModelRef(patch.models[role], `novel.models.${role}`)
-        }
-      }
-      merged.models = nextModels
-    }
-    const updated = options.update('novel', merged)
-    recordAudit(updated.changed)
-    return { ok: true, section, changed: updated.changed, current: options.getPublic().novel }
   }
 
   if (section === 'collab') {

@@ -16,8 +16,18 @@ export function usePoll<T>(path: string | null, ms = 5000) {
   const alive = useRef(true)
   const ctlRef = useRef<AbortController | null>(null)
   const lastJsonRef = useRef('')
-  const run = useCallback(async () => {
-    if (!path || busy.current) return
+  const pendingReloadRef = useRef(false)
+  const waitersRef = useRef<Array<() => void>>([])
+
+  const run = useCallback(async (force = false): Promise<void> => {
+    if (!path) return
+    if (busy.current) {
+      if (!force) return
+      // 手动刷新遇上后台定时轮询在途时，挂起一次紧随其后的重拉，避免状态变更被静默吞掉
+      pendingReloadRef.current = true
+      await new Promise<void>(resolve => { waitersRef.current.push(resolve) })
+      return
+    }
     busy.current = true
     const ctl = new AbortController()
     ctlRef.current = ctl
@@ -40,27 +50,40 @@ export function usePoll<T>(path: string | null, ms = 5000) {
       if (ctlRef.current === ctl) {
         ctlRef.current = null
         busy.current = false
+        if (pendingReloadRef.current && alive.current) {
+          pendingReloadRef.current = false
+          const pendingWaiters = waitersRef.current.splice(0)
+          void run(false).finally(() => { for (const fn of pendingWaiters) fn() })
+        } else {
+          for (const fn of waitersRef.current.splice(0)) fn()
+        }
       }
     }
   }, [path])
+
+  const reload = useCallback(() => run(true), [run])
+
   useEffect(() => {
     alive.current = true
     lastJsonRef.current = ''
+    pendingReloadRef.current = false
     setD(undefined); setErr(''); setStatus(0)
-    run()
-    const t = setInterval(() => { if (!document.hidden) run() }, ms)
-    const v = () => { if (!document.hidden) run() }
+    void run(false)
+    const t = setInterval(() => { if (!document.hidden) void run(false) }, ms)
+    const v = () => { if (!document.hidden) void run(false) }
     document.addEventListener('visibilitychange', v)
     window.addEventListener('pageshow', v)
     return () => {
       alive.current = false
+      pendingReloadRef.current = false
       ctlRef.current?.abort()
       ctlRef.current = null
       busy.current = false
+      for (const fn of waitersRef.current.splice(0)) fn()
       clearInterval(t)
       document.removeEventListener('visibilitychange', v)
       window.removeEventListener('pageshow', v)
     }
   }, [run, ms])
-  return { d, err, status, reload: run }
+  return { d, err, status, reload }
 }

@@ -7,10 +7,67 @@
  * - 统一处理超时（`timeoutMs`）、取消（`AbortSignal`）、恢复标识（`recoveryId`）、费用（`costUsd`）与产物清单（`artifacts`）。
  */
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
-import { join, relative } from 'node:path'
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, statSync, writeFileSync } from 'node:fs'
+import { isAbsolute, join, relative, resolve } from 'node:path'
 import { z } from 'zod'
 import type { RunnerDescriptor } from '../shared/api-types.ts'
+
+export type RunnerPermissionMode =
+  | 'acceptEdits'
+  | 'auto'
+  | 'bypassPermissions'
+  | 'plan'
+  | 'manual'
+  | 'dontAsk'
+
+export interface RunnerUsage {
+  inputTokens: number
+  cachedTokens?: number
+  outputTokens: number
+  costUsd?: number
+}
+
+export type RunnerStreamEvent =
+  | { runnerId: string; type: 'session'; sessionId: string; model?: string }
+  | { runnerId: string; type: 'thought' | 'thought_delta' | 'message' | 'text_delta'; text: string; model?: string }
+  | { runnerId: string; type: 'tool_start'; callId?: string; tool: string; summary?: string; model?: string }
+  | { runnerId: string; type: 'tool_output'; callId?: string; tool?: string; text: string }
+  | { runnerId: string; type: 'tool_end'; callId?: string; tool: string; text?: string; failed?: boolean }
+  | { runnerId: string; type: 'diff'; files: string[]; summary?: string }
+  | { runnerId: string; type: 'usage'; usage: RunnerUsage; model?: string }
+  | { runnerId: string; type: 'stderr_line'; text: string }
+
+type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never
+
+/** 执行器适配器内部发出的流式事件（分发层自动补全 `runnerId`）。 */
+export type RunnerStreamEventInput = DistributiveOmit<RunnerStreamEvent, 'runnerId'>
+
+/** 校验目标路径必须严格位于基准目录之内，防止相对路径穿越。 */
+export function assertPathInside(root: string, target: string, label = '路径'): string {
+  const base = resolve(root)
+  const resolved = resolve(base, target)
+  const rel = relative(base, resolved)
+  if (!rel || rel === '.') return resolved
+  if (rel.startsWith('..') || isAbsolute(rel)) {
+    throw new Error(`非法${label}（禁止越界访问基准目录之外）：${target}`)
+  }
+  return resolved
+}
+
+function hashFileSha256(filePath: string): string {
+  const hash = createHash('sha256')
+  const fd = openSync(filePath, 'r')
+  try {
+    const buf = Buffer.allocUnsafe(65536)
+    let bytesRead = 0
+    while ((bytesRead = readSync(fd, buf, 0, buf.length, null)) > 0) {
+      hash.update(buf.subarray(0, bytesRead))
+    }
+    return hash.digest('hex').slice(0, 16)
+  } finally {
+    closeSync(fd)
+  }
+}
 
 export interface RunnerExecutionInput {
   id: string
@@ -23,10 +80,30 @@ export interface RunnerExecutionInput {
   artifactsDir?: string
   /** 外部注入环境（仅允许受控变量）。 */
   env?: Record<string, string>
+  /** 可选代理解析环境变量（如 HTTP_PROXY / HTTPS_PROXY）。 */
+  proxyEnv?: Record<string, string>
   timeoutMs?: number
   signal?: AbortSignal
   /** 断点恢复/幂等关联 ID。 */
   recoveryId?: string
+  /** 指定覆盖模型名称。 */
+  model?: string
+  /** 断点恢复外部引擎会话 ID（Claude session_id / Codex thread_id）。 */
+  resumeSessionId?: string
+  /** 是否基于已有外部会话分支执行（Claude --fork-session）。 */
+  forkSession?: boolean
+  /** Codex 审查模式（codex exec review --json）。 */
+  reviewMode?: boolean
+  /** CLI 权限模式。 */
+  permissionMode?: RunnerPermissionMode
+  /** 受控 MCP 配置文件路径。 */
+  mcpConfigPath?: string
+  /** 追加的系统上下文提示（如 AGENTS.md / 模式提示）。 */
+  appendSystemPrompt?: string
+  /** 单次执行最大预算（美元）。 */
+  maxBudgetUsd?: number
+  /** 统一实时流式事件回调，由 MultiRunnerExecutor 桥接至 ActivityLog / SSE。 */
+  onEvent?: (event: RunnerStreamEvent) => void
 }
 
 export interface RunnerExecutionResult {
@@ -41,6 +118,9 @@ export interface RunnerExecutionResult {
   cancelled?: boolean
   timedOut?: boolean
   recoveryId?: string
+  sessionId?: string
+  model?: string
+  usage?: { inputTokens: number; cachedTokens: number; outputTokens: number }
   data?: Record<string, unknown>
 }
 
@@ -259,7 +339,7 @@ export class RegisteredScriptRunner implements RunnerAdapter {
         outputName: z.string().trim().default('sales-report.md'),
       }).strict(),
       execute: async ({ cwd, artifactsDir, params }) => {
-        const src = join(cwd, params.inputFile)
+        const src = assertPathInside(cwd, params.inputFile, '输入文件')
         if (!existsSync(src)) {
           return { ok: false, summary: `找不到输入数据文件：${params.inputFile}` }
         }
@@ -316,8 +396,8 @@ export class RegisteredScriptRunner implements RunnerAdapter {
           '## 分渠道汇总',
           ...[...byChannel.entries()].map(([ch, sum]) => `- ${ch}：${fmt(sum)}`),
         ]
-        const outMd = join(artifactsDir, params.outputName)
-        const outJson = join(artifactsDir, 'sales-summary.json')
+        const outMd = assertPathInside(artifactsDir, params.outputName, '输出文件')
+        const outJson = assertPathInside(artifactsDir, 'sales-summary.json', '汇总文件')
         writeFileSync(outMd, `${mdLines.join('\n')}\n`, 'utf8')
         writeFileSync(outJson, JSON.stringify({
           dateField: params.dateField,
@@ -345,16 +425,16 @@ export class RegisteredScriptRunner implements RunnerAdapter {
         subDir: z.string().trim().default('.'),
       }).strict(),
       execute: async ({ cwd, artifactsDir, params }) => {
-        const root = join(cwd, params.subDir)
+        const root = assertPathInside(cwd, params.subDir, '扫描目录')
         if (!existsSync(root)) return { ok: false, summary: `目录不存在：${params.subDir}` }
         const files = scanArtifacts(root).slice(0, 500)
         const items = files.map(rel => {
-          const full = join(root, rel)
+          const full = assertPathInside(root, rel, '清单文件')
           const st = statSync(full)
-          const sha256 = createHash('sha256').update(readFileSync(full)).digest('hex').slice(0, 16)
+          const sha256 = hashFileSha256(full)
           return { path: rel, bytes: st.size, sha256 }
         })
-        writeFileSync(join(artifactsDir, 'manifest.json'), JSON.stringify({ count: items.length, items }, null, 2), 'utf8')
+        writeFileSync(assertPathInside(artifactsDir, 'manifest.json', '清单输出'), JSON.stringify({ count: items.length, items }, null, 2), 'utf8')
         return {
           ok: true,
           summary: `已生成 ${items.length} 个文件的清单与校验和`,

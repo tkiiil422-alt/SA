@@ -24,6 +24,7 @@ import { SchedulerService } from '../scheduler/service.ts'
 import { createSchedulerPlugin } from '../scheduler/plugin.ts'
 import { PiRunnerDescriptor, RegisteredScriptRunner, RunnerRegistry } from '../executor/runner.ts'
 import { ClaudeCodeRunner, OpenCodeRunner } from '../executor/adapters.ts'
+import { CodexRunner } from '../executor/codex-runner.ts'
 import { createEngineeringFactoryPlugin } from '../verify/factory-plugin.ts'
 import { MissionStore } from '../missions/store.ts'
 import { MissionService, type TicketHandoffInfo } from '../missions/service.ts'
@@ -36,6 +37,9 @@ import { SkillAutoObserver } from '../skills/auto-observer.ts'
 import { PluginEvolutionService } from '../plugins/evolution.ts'
 import { BenchmarkStore } from '../eval/benchmarks.ts'
 import { createEvolutionPlugin } from '../eval/plugin.ts'
+import { createAllInOneSuitePlugins } from '../plugins/suites.ts'
+import { CustomPluginManager } from '../plugins/custom-loader.ts'
+import { AgentPresetStore } from '../plugins/presets.ts'
 
 export interface WireCorePluginsOptions {
   db: DatabaseSync
@@ -84,6 +88,8 @@ export interface CorePluginsBundle {
   readonly skillAutoObserver: SkillAutoObserver
   readonly pluginEvolution: PluginEvolutionService
   readonly benchmarks: BenchmarkStore
+  readonly customPlugins: CustomPluginManager
+  readonly presets: AgentPresetStore
 }
 
 export function wireCorePlugins(opts: WireCorePluginsOptions): CorePluginsBundle {
@@ -96,6 +102,7 @@ export function wireCorePlugins(opts: WireCorePluginsOptions): CorePluginsBundle
     .register(new PiRunnerDescriptor())
     .register(scriptRunner)
     .register(new ClaudeCodeRunner())
+    .register(new CodexRunner())
     .register(new OpenCodeRunner())
   const missionStore = new MissionStore(opts.db)
   const missions = new MissionService({
@@ -243,5 +250,36 @@ export function wireCorePlugins(opts: WireCorePluginsOptions): CorePluginsBundle
     afterCommit: opts.afterCommit,
   }))
 
-  return { memories, skills, contracts, scheduler, runners, scriptRunner, missions, remoteNodes, skillEvolution, skillAutoObserver, pluginEvolution, benchmarks }
+  for (const suite of createAllInOneSuitePlugins()) {
+    opts.plugins.register(suite)
+  }
+
+  const presets = new AgentPresetStore(opts.db)
+  const customPlugins = new CustomPluginManager({
+    stateDir: opts.stateDir,
+    registry: opts.plugins,
+    redact: opts.redact,
+    defaultCwd: opts.workspaceRoot,
+  })
+  const customScan = customPlugins.loadAll()
+  if (customScan.errors.length > 0 && !process.env.VITEST) {
+    console.warn(`superagentd: failed loading custom plugins: ${JSON.stringify(customScan.errors)}`)
+  }
+
+  return {
+    memories,
+    skills,
+    contracts,
+    scheduler,
+    runners,
+    scriptRunner,
+    missions,
+    remoteNodes,
+    skillEvolution,
+    skillAutoObserver,
+    pluginEvolution,
+    benchmarks,
+    customPlugins,
+    presets,
+  }
 }

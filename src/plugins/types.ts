@@ -10,9 +10,9 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import type { DomainEvent } from '../core/index.ts'
 import type { EventLog } from '../ledger/events.ts'
 import type { AdminIssue } from '../admin/host.ts'
-import type { PluginDescriptor } from '../shared/api-types.ts'
+import type { PluginCategory, PluginDescriptor } from '../shared/api-types.ts'
 
-export type { PluginDescriptor }
+export type { PluginCategory, PluginDescriptor }
 
 /** 插件处理 HTTP API 请求时获得的上下文（已通过登录态与 CSRF 校验）。 */
 export interface PluginRouteContext {
@@ -79,6 +79,10 @@ export interface SubsystemPlugin {
   readonly description: string
   /** 版本号。 */
   readonly version: string
+  /** 能力分组（用于能力中心分类展示）。 */
+  readonly category?: PluginCategory
+  /** 来源标记（内置能力或用户自定义插件）。 */
+  readonly source?: 'builtin' | 'custom'
   /** 声明式前缀提示（仅用于展示/自检）。 */
   readonly routesPrefix?: string
   /** 动态启用判断，省略则默认启用。 */

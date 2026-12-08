@@ -193,18 +193,6 @@ describe('defaultOptions', () => {
         moderator: null,
         roles: defaultCouncilRoles(),
       },
-      novel: {
-        enabled: false,
-        models: { planner: null, writer: null, reviewer: null, extractor: null },
-        chapterChars: [2500, 3500],
-        maxRevisions: 2,
-        minScore: 6,
-        dailyUsd: 0,
-        arcUsd: 0,
-        bookUsd: 0,
-        maxActiveBooks: 1,
-        extraBanned: [],
-      },
       collab: { enabled: true, maxConcurrent: 2, maxCalls: 0, roles: defaultCollabRoles() },
       goal: { maxRounds: 8, maxUsd: 3, maxHours: 6, commandTimeoutSec: 600, judge: null },
       web: { enabled: true, backends: ['exa', 'gemini', 'claude'], exaKey: '', claudeModel: null, geminiModel: null, maxSearches: 40, maxFetches: 100 },
@@ -722,5 +710,17 @@ describe('OptionsStore change listeners', () => {
     expect(options.get().director.maxToolSteps).toBe(50)
     expect(() => options.update('director', { ...base, maxToolSteps: 51 })).toThrow(/50/)
     expect(() => options.update('director', { ...base, maxToolSteps: 0 })).toThrow(/1/)
+  })
+
+  it('ignores retired novel section in persisted options.json instead of crashing startup', () => {
+    const file = optionsFile()
+    writeFileSync(file, JSON.stringify({
+      novel: { enabled: true, extraBanned: ['旧字段'] },
+      director: { maxToolSteps: 12 },
+    }))
+    const options = store(file)
+    expect(options.get().director.maxToolSteps).toBe(12)
+    expect((options.get() as unknown as Record<string, unknown>).novel).toBeUndefined()
+    expect((options.getPublic() as unknown as Record<string, unknown>).novel).toBeUndefined()
   })
 })

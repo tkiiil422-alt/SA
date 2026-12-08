@@ -36,7 +36,7 @@ export const ModelSchema = z.object({
 export const ProviderSchema = z.object({
   id: z.string().regex(/^[a-z0-9][a-z0-9-]{0,31}$/, '服务商 id 只能是小写字母、数字和连字符，且不超过 32 位'),
   name: z.string().trim().min(1).max(60),
-  api: z.enum(['openai-completions', 'anthropic-messages']),
+  api: z.enum(['openai-completions', 'anthropic-messages', 'openai-responses']),
   baseUrl: z.string().url().refine(u => /^https?:\/\//.test(u), '必须是 http(s) 地址'),
   apiKey: z.string().default(''),
   sessionHeader: z.string().regex(/^[A-Za-z0-9-]*$/),
@@ -293,36 +293,6 @@ export const CouncilSchema = z.object({
   }
 })
 
-/**
- * The novel engine (off by default). A null model means `routing.worker`. `dailyUsd` caps novel spend per day so a
- * book never eats the whole daily budget; the global `budget.dailyUsd` still applies on top. `arcUsd` / `bookUsd` of 0
- * mean no limit.
- */
-export const NovelSchema = z.object({
-  enabled: z.boolean(),
-  models: z.object({
-    planner: RefSchema.nullable(),
-    writer: RefSchema.nullable(),
-    reviewer: RefSchema.nullable(),
-    extractor: RefSchema.nullable(),
-  }).strict(),
-  chapterChars: z.tuple([
-    z.number().int('必须是整数').min(500, '每章最少不能低于 500 字'),
-    z.number().int('必须是整数').max(20000, '每章最多不能超过 20000 字'),
-  ]),
-  maxRevisions: z.number().int('必须是整数').min(0, '不能小于 0').max(5, '不能大于 5'),
-  minScore: z.number().int('必须是整数').min(1, '不能小于 1').max(10, '不能大于 10'),
-  dailyUsd: z.number().min(0).max(100000),
-  arcUsd: z.number().min(0).max(100000),
-  bookUsd: z.number().min(0).max(1000000),
-  maxActiveBooks: z.number().int('必须是整数').min(1, '至少 1 本').max(4, '最多 4 本'),
-  extraBanned: z.array(z.string().trim().min(1).max(40)).max(200),
-}).strict().superRefine((novel, ctx) => {
-  if (novel.chapterChars[1] < novel.chapterChars[0]) {
-    ctx.addIssue({ code: 'custom', path: ['chapterChars'], message: '每章字数上限不能小于下限' })
-  }
-})
-
 /** One sub-agent role the ticket's main worker can call through Pi's `subagent` tool (see `src/executor/collab.ts`). */
 export const CollabRoleSchema = z.object({
   id: z.string().regex(/^[a-z0-9][a-z0-9-]{0,31}$/, '角色 id 只能是小写字母、数字和连字符，且不超过 32 位'),
@@ -548,7 +518,6 @@ export const OptionsSchema = z.object({
   email: EmailSchema,
   wechat: WechatSchema,
   council: CouncilSchema,
-  novel: NovelSchema,
   collab: CollabSchema,
   goal: GoalSchema,
   web: WebSchema,
@@ -590,12 +559,6 @@ export const OptionsSchema = z.object({
       if (role.model !== undefined) check(role.model, ['council', 'roles', index, 'model'], `角色「${role.name}」使用的`)
     })
   }
-  if (options.novel.enabled) {
-    for (const role of ['planner', 'writer', 'reviewer', 'extractor'] as const) {
-      const ref = options.novel.models[role]
-      if (ref !== null) check(ref, ['novel', 'models', role], '小说')
-    }
-  }
   if (options.director.enabled && options.director.model !== null) {
     check(options.director.model, ['director', 'model'], '总控助手使用的')
   }
@@ -629,7 +592,6 @@ export type PublicWechat = Omit<WechatOptions, 'corpSecret' | 'appSecret' | 'cal
 export type ProjectsOptions = z.infer<typeof ProjectsSchema>
 export type CouncilOptions = z.infer<typeof CouncilSchema>
 export type CouncilRoleOptions = z.infer<typeof CouncilRoleSchema>
-export type NovelOptions = z.infer<typeof NovelSchema>
 export type CollabOptions = z.infer<typeof CollabSchema>
 export type GoalOptions = z.infer<typeof GoalSchema>
 export type WebOptions = z.infer<typeof WebSchema>
@@ -675,7 +637,6 @@ export interface PublicOptions {
   email: Options['email']
   wechat: PublicWechat
   council: Options['council']
-  novel: Options['novel']
   collab: Options['collab']
   goal: Options['goal']
   web: PublicWeb
@@ -764,7 +725,10 @@ export class OptionsError extends Error {
 
 type Listener = (section: OptionsSection, next: Options, changed: string[]) => void
 
-const SECTIONS: OptionsSection[] = ['executor', 'models', 'budget', 'feishu', 'qq', 'preview', 'projects', 'github', 'email', 'wechat', 'council', 'novel', 'collab', 'goal', 'web', 'ssh', 'director', 'proxy', 'mcp', 'webhooks']
+const SECTIONS: OptionsSection[] = ['executor', 'models', 'budget', 'feishu', 'qq', 'preview', 'projects', 'github', 'email', 'wechat', 'council', 'collab', 'goal', 'web', 'ssh', 'director', 'proxy', 'mcp', 'webhooks']
+
+/** 已下线并移除的旧版顶层配置键：启动加载历史 options.json 时平滑忽略，防止生产升级后因 strict 校验拒启。 */
+const RETIRED_SECTIONS = new Set(['novel'])
 
 function clone<T>(value: T): T {
   return structuredClone(value)
@@ -843,8 +807,9 @@ function mergeDefaults(defaults: Options, fileValue: unknown): unknown {
       merged[section] = override === undefined ? base : override
     }
   }
-  // Preserve unknown top-level keys so the strict schema can report them instead of silently dropping them.
+  // Preserve unknown top-level keys (excluding retired sections) so the strict schema still catches typos.
   for (const key of Object.keys(fileValue)) {
+    if (RETIRED_SECTIONS.has(key)) continue
     if (!(key in merged)) merged[key] = fileValue[key]
   }
   return merged
@@ -975,7 +940,7 @@ export class OptionsStore {
   }
 
   getPublic(): PublicOptions {
-    const { executor, models, budget, feishu, qq, preview, projects, github, email, wechat, council, novel, collab, goal, web, ssh, director, proxy, mcp, webhooks } = this.current
+    const { executor, models, budget, feishu, qq, preview, projects, github, email, wechat, council, collab, goal, web, ssh, director, proxy, mcp, webhooks } = this.current
     const { exaKey, ...webRest } = web
     return {
       feishu: publicFeishu(feishu),
@@ -996,7 +961,6 @@ export class OptionsStore {
       email: clone(email),
       wechat: publicWechat(wechat),
       council: clone(council),
-      novel: clone(novel),
       collab: clone(collab),
       goal: clone(goal),
       web: { ...clone(webRest), exaKeySet: exaKey.length > 0 },
@@ -1394,18 +1358,6 @@ export function defaultOptions(env: NodeJS.ProcessEnv): Options {
       maxCharsPerTurn: 600,
       moderator: null,
       roles: defaultCouncilRoles(),
-    },
-    novel: {
-      enabled: false,
-      models: { planner: null, writer: null, reviewer: null, extractor: null },
-      chapterChars: [2500, 3500],
-      maxRevisions: 2,
-      minScore: 6,
-      dailyUsd: 0,
-      arcUsd: 0,
-      bookUsd: 0,
-      maxActiveBooks: 1,
-      extraBanned: [],
     },
     collab: {
       enabled: true,

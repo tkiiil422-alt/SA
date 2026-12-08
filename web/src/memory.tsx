@@ -10,7 +10,6 @@ import type {
   MemoryKind,
   MemoryRecord,
   MemoryScope,
-  PluginDescriptor,
   PluginProposalRecord,
   SkillRecord,
   SkillScope,
@@ -87,11 +86,9 @@ export function MemoryPage() {
   const mems = usePoll<MemoryListApi>(memQuery, 15000)
   const profile = usePoll<OwnerProfileApi>('api/memories/profile', 20000)
   const skills = usePoll<{ items: SkillRecord[]; total: number }>(`api/skills?limit=100${q.trim() ? `&q=${encodeURIComponent(q.trim())}` : ''}`, 15000)
-  const plugins = usePoll<{ items: PluginDescriptor[] }>('api/plugins', 30000)
   const benches = usePoll<{ cases: { id: string; title: string; input: string }[]; runs: { id: string; suiteName: string; label: string; metrics: BenchmarkMetrics; createdAt: string }[] }>('api/evolution/benchmarks', 30000)
   const evoOverview = usePoll<EvolutionOverviewApi>('api/evolution/overview', 20000)
   const proposals = usePoll<{ items: PluginProposalRecord[]; total: number }>('api/evolution/proposals', 30000)
-  const runners = usePoll<{ items: { id: string; name: string; kind: string; available: boolean; detail?: string }[]; scripts: { id: string; name?: string; description: string }[] }>('api/runners', 60000)
 
   const reloadMem = () => { mems.reload(); profile.reload() }
 
@@ -142,12 +139,6 @@ export function MemoryPage() {
     )
   }
 
-  const togglePlugin = (pl: PluginDescriptor) =>
-    run(async () => {
-      await put(`api/plugins/${encodeURIComponent(pl.id)}`, { enabled: !pl.enabled })
-      window.dispatchEvent(new Event('sa-plugins-changed'))
-    }, pl.enabled ? `已停用插件「${pl.name}」` : `已启用插件「${pl.name}」`, plugins.reload)
-
   const runCoreBenchmarks = () =>
     run(
       () => post('api/evolution/benchmarks/run', {}),
@@ -189,15 +180,16 @@ export function MemoryPage() {
     <header className="phead">
       <div>
         <h1>记忆与自进化</h1>
-        <p className="phead__sub">主人意图画像、三层长期记忆、候选技能进化审批、基准评测与多执行器管理</p>
+        <p className="phead__sub">主人意图画像、三层长期记忆、技能 SOP 库与候选进化审核</p>
       </div>
       <div className="actions">
+        <a className="btn small" href="#/hub">管理插件与引擎</a>
         {tab === 'memories'
-          ? <button className="primary" onClick={() => setEditMem({ scope: 'user', kind: 'preference', title: '', content: '', tags: [], pinned: true })}>新建偏好 / 记忆</button>
+          ? <button type="button" className="primary small" onClick={() => setEditMem({ scope: 'user', kind: 'preference', title: '', content: '', tags: [], pinned: true })}>新建记忆</button>
           : tab === 'skills'
-            ? <button className="primary" onClick={() => setEditSkill({ name: '', slug: '', description: '', scope: 'both', triggers: [], tags: [], content: '', enabled: true })}>新建技能 SOP</button>
+            ? <button type="button" className="primary small" onClick={() => setEditSkill({ name: '', slug: '', description: '', scope: 'both', triggers: [], tags: [], content: '', enabled: true })}>新建技能 SOP</button>
             : tab === 'evolution'
-              ? <button className="primary" disabled={busy} onClick={runCoreBenchmarks}>{busy ? '评测中…' : '运行核心基准评测'}</button>
+              ? <button type="button" className="primary small" disabled={busy} onClick={runCoreBenchmarks}>{busy ? '评测中…' : '运行基准评测'}</button>
               : null}
       </div>
     </header>
@@ -207,10 +199,8 @@ export function MemoryPage() {
       onChange={setTab}
       items={[
         ['memories', `主人画像与记忆 (${stats?.total ?? mems.d?.total ?? 0})`],
-        ['skills', `技能库 (${skills.d?.total ?? 0})`],
+        ['skills', `技能 SOP 库 (${skills.d?.total ?? 0})`],
         ['evolution', `自进化与评测${evoBadge > 0 ? ` (${evoBadge} 待审)` : ''}`],
-        ['runners', `本机执行器 (${runners.d?.items?.length ?? 0})`],
-        ['plugins', `子系统插件 (${plugins.d?.items?.length ?? 0})`],
       ]}
     />
 
@@ -394,7 +384,7 @@ export function MemoryPage() {
       </div>
 
       {!benches.d?.runs?.length
-        ? <Empty>还没有评测记录。点击「立即跑一轮基准」建立当前基线，每次技能或策略更新后可横向对比。</Empty>
+        ? <Empty>还没有评测记录。点击「立即跑一轮」建立当前基线，每次技能或策略更新后可横向对比。</Empty>
         : <div className="list">
           {benches.d.runs.map(r => <article key={r.id} className="card mem-card">
             <div className="headrow">
@@ -436,56 +426,10 @@ export function MemoryPage() {
               {p.externalWritePermissions.length ? ` · 新增外部写权限：${p.externalWritePermissions.join('、')}` : ''}
               {p.irreversibleMigration ? ' · 含不可逆迁移' : ''}
               {p.approvedBy ? ` · 审批人：${p.approvedBy}` : ''}
-              {p.missionId ? <> · <a href="#/director">关联 DAG {p.missionId}</a></> : null}
+              {p.missionId ? <> · <a href="#/missions">关联 DAG {p.missionId}</a></> : null}
             </p>
           </article>)}
         </div>}
-    </>}
-
-    {tab === 'runners' && <>
-      <h2>已注册本机执行器</h2>
-      <div className="list">
-        {(runners.d?.items || []).map(rn => <article key={rn.id} className={rn.available ? 'card mem-card' : 'card mem-card is-dim'}>
-          <div className="mem-card__head">
-            <div className="mem-card__title"><b>{rn.name}</b> <code className="meta">{rn.id}</code></div>
-            <div className="actions">
-              <span className="tag">{rn.kind}</span>
-              {rn.kind === 'script' && <span className="tag" data-tone="run">0 Token</span>}
-              <span className="tag" data-tone={rn.available ? 'run' : 'done'}>{rn.available ? '可用' : '未检测到 CLI'}</span>
-            </div>
-          </div>
-          {rn.detail && <p className="meta">{rn.detail}</p>}
-        </article>)}
-      </div>
-      <h2>已登记的 0 Token 确定性脚本</h2>
-      {!runners.d?.scripts?.length
-        ? <Empty>暂无已登记的确定性脚本。</Empty>
-        : <div className="list">
-          {runners.d.scripts.map(sc => <article key={sc.id} className="card mem-card">
-            <b><code className="mono">{sc.id}</code>{sc.name ? ` · ${sc.name}` : ''}</b>
-            <p className="meta">{sc.description}</p>
-          </article>)}
-        </div>}
-    </>}
-
-    {tab === 'plugins' && <>
-      <div className="list">
-        {(plugins.d?.items || []).map(pl => <article key={pl.id} className={pl.enabled ? 'card mem-card' : 'card mem-card is-dim'}>
-          <div className="mem-card__head">
-            <div className="mem-card__title"><b>{pl.name}</b> <code className="meta">{pl.id} v{pl.version}</code></div>
-            <div className="actions">
-              <span className="tag" data-tone={pl.enabled ? 'run' : 'done'}>{pl.enabled ? '已启用' : '已停用'}</span>
-              {pl.routesPrefix && <button className="small" disabled={busy} onClick={() => togglePlugin(pl)}>{pl.enabled ? '停用插件' : '启用插件'}</button>}
-            </div>
-          </div>
-          <p className="mem-card__desc">{pl.description}</p>
-          <p className="meta">
-            {pl.routesPrefix ? `路由：/api${pl.routesPrefix} · ` : ''}
-            Director 动作：{pl.directorActions.length > 0 ? pl.directorActions.join(', ') : '内置'}
-            {pl.workerTools.length > 0 ? ' · Worker 工具：已挂载 MCP' : ''}
-          </p>
-        </article>)}
-      </div>
     </>}
 
     {editMem && <MemoryEditor initial={editMem} onClose={() => setEditMem(null)} onSaved={() => { setEditMem(null); reloadMem() }} />}
@@ -606,8 +550,9 @@ function SkillEditor({ initial, onClose, onSaved }: { initial: Partial<SkillReco
     <label className="field"><span>命中时优先执行器（可选）</span>
       <select value={preferredRunnerId} onChange={e => setPreferredRunnerId(e.target.value)}>
         <option value="">跟随默认（Pi 沙箱代理）</option>
-        <option value="script">script（0 Token 确定性脚本）</option>
         <option value="claude-code">claude-code（Claude Code CLI）</option>
+        <option value="codex">codex（Codex CLI）</option>
+        <option value="script">script（0 Token 确定性脚本）</option>
         <option value="opencode">opencode（OpenCode CLI）</option>
       </select>
     </label>
