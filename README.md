@@ -44,7 +44,7 @@
 ---
 
 ### 2. 万物皆插件 · 全能能力中心（`#/hub`）：四象限一键开箱 × 零代码自定义插件热装试跑
-> 顶部**办公 / 编程 / 规划 / 设计**四象限场景预设与 5 大内置角色一键开跑；切换到「零代码插件工作室」，只需表单填几项或贴一段 JSON，就能把内部 **HTTP REST 接口**、**受控宿主机 CLI**（强制 `shell:false` + 零密钥环境）或 **团队 SOP 模板**瞬间热加载为 AI 工具，**无需重启服务**，支持**一键在线试跑并自动 8 层递归脱敏**！
+> 顶部**办公 / 编程 / 规划 / 设计**四象限场景预设与 5 大内置角色一键开跑；切换到「零代码插件工作室」，只需表单填几项或贴一段 JSON，就能把内部 **HTTP REST 接口**、**受控宿主机 CLI**（强制 `shell:false` + 零密钥环境）或 **团队 SOP 模板**瞬间热加载为 AI 工具，**无需重启服务**，支持**一键在线试跑并自动经 Vault 密钥库将敏感明文打码为 `***`**！
 
 <div align="center">
   <img src="./docs/images/demo-hub-plugins.gif" alt="全能能力与插件中心动态演示：四象限预设、零代码声明式插件热启用与在线试跑脱敏" width="920" />
@@ -96,13 +96,13 @@
 ### 场景 2｜通勤路上手机微信 / 飞书 / QQ 派单，下车收可信 GitHub PR
 在个人微信（**iLink 扫码直连，免公网 IP**）、飞书（**WS Card 2.0 交互卡片**）或 QQ 机器人（**原生 Ed25519 可点击按钮**）发一句话：
 1. **0 Token 路由预分析**先比对最近工单与 **Pi 历史会话**：自动判断原地续做、`--fork` 承接旧上下文或新建工单，遇到歧义岔路口主动推卡片按钮让你点一下拍板；
-2. 复杂项目可转交 **5 席位智囊会商（Council）** 拍板方案，再拆成 **SVG 可视化 DAG（Missions）** 多分支并行开发；
+2. 复杂项目可转交 **5+1 席位智囊会商（Council）** 拍板方案，再拆成 **SVG 可视化 DAG（Missions）** 多分支并行开发；
 3. 交付物必须过 **Task Contract + 容器内 Goal 硬门禁 + 双引擎 `browser_verify` 截图留证**，随后给你推送带**交付回执（`DeliveryReceipt`）+ 令牌预览链接**的战报——哪怕容器休眠退出，预览仍自动降级静态托管随时可看，绝不 503！
 
 ### 场景 3｜3 分钟零代码把内部系统与团队 SOP 变成全能 AI 技能
 不想为接一个内部查数接口改后端源码？打开 **能力与插件中心（`#/hub`）**：
 - 日常写周报、开会纪要、写 PRD、做移动端 UI 审查？直接点顶部**办公 / 编程 / 规划 / 设计四象限预设**开箱即用；
-- 想让 AI 查公司指标库、跑特定巡检脚本或遵循发版核验 SOP？在**零代码插件工作室**填一个 `http` / `command` / `prompt_template` 清单，点「保存并零重启热启用」立刻挂载给总控与工人，当场在线试跑验证且自动把敏感字段打码为 `***REDACTED***`！
+- 想让 AI 查公司指标库、跑特定巡检脚本或遵循发版核验 SOP？在**零代码插件工作室**填一个 `http` / `command` / `prompt_template` 清单，点「保存并零重启热启用」立刻挂载给总控与工人，当场在线试跑验证且自动经 Vault 密钥库将响应中的敏感明文打码为 `***`！
 
 ### 场景 4｜凌晨脚本假死 / 退出码 0 软失败？看门狗 60 秒自愈 + 零退化自我进化
 运维最怕脚本报错却返回 `exit 0`、或中转半夜挂死拖垮整夜任务：
@@ -144,19 +144,19 @@
   - 连续的思考、文件读写、命令执行与子代理自动归组为 **ORCA ExecutionTraceCard**，运行中/异常自动展开流式输出，完成后折叠为单行分类统计摘要（如 `读 3 · 改 2 · 命令 1 · 1.8s`）；
   - 0ms 乐观用户气泡上屏 + 历史工单 `prompt/inputs` 无重复回填 + 桌面端可折叠右侧检查器（终端 / Diff 行级审查 / 应用预览 / 会话轨迹）。
 - **四大高能协同操控**：
-  - **同题对比（`/workbench/compare`）**：一次向 2~4 个执行引擎派发同一任务并自动分配独立 Git Worktree；
-  - **运行中改向（`/workbench/tickets/:id/steer`）**：支持 `steer`（立即中止当前步并携 `sessionId` 续跑）与 `follow_up`（队列排队追问）；
-  - **跨引擎热交接（`/workbench/tickets/:id/handoff`）**：运行中平滑切引擎或已完结工单分叉交接，无缝保留工作区已有成果；
-  - **预览元素批注（`/workbench/design-feedback`）**：实时预览页面直接点选 DOM 元素写意见，携带选择器、标签与坐标回传当前引擎精准改码。
+  - **同题对比（`/api/workbench/compare`）**：一次向 2~4 个执行引擎派发同一任务并自动分配独立 Git Worktree；
+  - **运行中改向（`/api/workbench/tickets/:id/steer`）**：支持 `steer`（立即中止当前步并携 `sessionId` 续跑）与 `follow_up`（队列排队追问）；
+  - **跨引擎热交接（`/api/workbench/tickets/:id/handoff`）**：运行中平滑切引擎或已完结工单分叉交接，无缝保留工作区已有成果；
+  - **预览元素批注（`/api/workbench/design-feedback`）**：实时预览页面直接点选 DOM 元素写意见，携带选择器、标签与坐标回传当前引擎精准改码。
 
 ---
 
 ### 2. 万物皆插件 · 全能能力中心（`#/hub`）
 - **四象限内置套件（开箱即用）**：`office-suite`（周报/纪要/对账/提案模版）、`coding-suite`（安全重构/PR 审查/排障/性能清单）、`planning-suite`（PRD/架构评审/Roadmap/竞品矩阵）、`design-suite`（PC+390px 手机全适配/44px 热区/无障碍审查），均作为标准插件注册并支持一键热启停。
-- **5 大场景角色预设库（`AgentPresetStore`）**：内置「办公与文档全能助手」「全栈编程工程师」「Codex 极速修复与代码审查」「架构与方案规划师」「全端界面与交互设计师」5 套受保护内置预设，同时支持用户自由增删改查自定义角色预设，一键派单直达工作台。
+- **5 大场景角色预设库（`AgentPresetStore`）**：内置「办公与文档全能助手」「全栈编程工程师」「极速修复与代码审查」「架构与方案规划师」「全端界面与交互设计师」5 套受保护内置预设，同时支持用户自由增删改查自定义角色预设，一键派单直达工作台。
 - **零代码自定义声明式插件工作室（`CustomPluginManager`）**：
   - 支持可视化表单与 JSON 清单双模同步编辑，内置 HTTP 接口、本地巡检脚本、发版核验 SOP 3 套开箱示例模板；
-  - 三类执行动作全链路安全隔离：`http`（仅放行 `http/https`、自动 URL 编码插值与响应 8 层脱敏）、`command`（强制 `shell:false` 参数数组 + `buildSafeCliEnv()` 彻底屏蔽敏感变量防注入）、`prompt_template`（零代码专家知识注入）；
+  - 三类执行动作全链路安全隔离：`http`（仅放行 `http/https`、自动 URL 编码插值与响应 Vault 密钥脱敏）、`command`（强制 `shell:false` 参数数组 + `buildSafeCliEnv()` 彻底屏蔽敏感变量防注入）、`prompt_template`（零代码专家知识注入）；
   - 持久化落盘至 `<stateDir>/plugins/<id>/manifest.json`，支持**零重启热注册 / 热更新 / 热卸载与一键在线试跑验证**；
   - **12 个内置插件全栈联动**：停用任一领域插件（如 `pentest`、`missions`、`scheduler`）即刻同步下线对应后端 API（返回 404）、总控工具枚举与控制台侧栏导航，直链访问自动展示友好的一键启用引导卡。
 
@@ -165,7 +165,7 @@
 ### 3. 总控 AI 大脑、渐进式工具披露与 L3 安全治理（Director）
 - **6 组高内聚路由工具收敛 167 个原子动作**：`platform_query`（62 查询）、`dispatch_ticket`、`ticket_manage`（6 控制）、`subsystem_action`（56 动作）、`host_ops`（21 主机/容器/SSH 运维）与 `high_risk_action`（21 高危治理）+ 插件动态扩展；支持**按对话领域渐进式裁剪工具枚举**大幅省 Token，只读批量调用自动并发执行。
 - **L3 代码级安全闸门（3 档自主权）**：支持 `confirm_all` / `confirm_destructive` / `full`；高危待确认动作生成 **4 位去混淆短码**（剔除 `0/O/1/I`）与 **10 分钟 TTL** 自动销毁；全程 **8 层递归脱敏**（穿透 `params_json` 字符串内部），永久禁止工具化读取明文密钥或修改控制台口令。
-- **0 Token 路由预分析 + 18 配置区自然语言热更新**：双字 bigram + 单号匹配 0 Token 决策 `continue / fork / new / ask`；一句话热调模型、路由、预算、并发、渠道、代理、目标、预览、项目、SSH 等 **18 个总控配置分区**（控制台另提供外部 MCP 与 Webhook 独立配置页，共 20 个系统设置分区）。
+- **0 Token 路由预分析 + 18 配置区自然语言热更新**：双字 bigram + 单号匹配 0 Token 决策 `continue / fork / new / ask`；一句话热调模型、路由、预算、并发、渠道、代理、目标、预览、项目、SSH 等 **18 个总控配置分区**（控制台 `#/settings` 共含 **20 个设置分区**：除在连接中心管理的 `ssh` 外，另覆盖外部 MCP、Webhook 与账号口令/API Key）。
 
 <details>
 <summary>🔎 展开更多总控实战抗脆弱细节（Watchdog / exit 0 软失败探测 / 宿主防护 / 带外口令）</summary>
@@ -181,12 +181,12 @@
 
 ### 4. AI 研发工厂、可信交付协议与零退化自进化引擎
 - **Git Worktree 秒级并发工厂 + 网页行级 Code Review**：同仓库多工单拉 `sa/<ticketId>` 分支互不踩踏；自动合成未追踪新文件 Diff；控制台点击代码行加 `file:line@commitSha` 批注一键打包返工；签核绑定 `headSha + treeFingerprint` 防篡改，合并前自动拍快照、冲突自动 `git merge --abort`。
-- **SVG 可视化 DAG 任务计划（Missions）+ 5 席位智囊会商（Council）+ 5 角色子代理协作（Collab）**：
+- **SVG 可视化 DAG 任务计划（Missions）+ 5+1 席位智囊会商（Council）+ 5 角色子代理协作（Collab）**：
   - DAG 支持最多 30 节点、`ticket / council / director / approval` 4 类异构节点，**恒定 `executionId` 崩溃零重派**，复合主键幂等审批；
   - 工单内 `subagent` 分派 `advisor / scout / planner / reviewer / helper`，支持最多 8 路并发与 `{previous}` 串联、全局写锁与按角色后缀令牌独立计费和 Prefix Cache 隔离。
 - **Task Contract + Goal 硬门禁 + 双引擎 `browser_verify`**：
   - 拒判空口 `{"met":true}` 幻觉，强制要求客观证据；连续 2 轮失败先用确定性分类器诊断根因（缺凭据/缺环境/真推理卡壳），仅真卡壳且预算充足才自动阶梯升模；
-  - 内置 **Playwright Chromium（全页截图 + trace.zip）** 与 **零依赖 `http-dom`** 双引擎 11 项端到端断言。
+  - 内置 **Playwright Chromium（全页截图 + trace.zip）** 与 **零依赖 `http-dom`** 双引擎 **11 种步骤与断言动作**（6 类页面交互操作 + 5 类端到端断言）。
 - **5 路无截断记忆召回 + 技能 A/B 零退化进化**：`FTS5 ∪ SQL LIKE（中文 2-gram + 唯一标识符）∪ 全置顶 ∪ 当前项目全量 ∪ 最近 100 条`，300+ 噪声下 100% 精准召回；技能连续返工自动起草候选版并在历史 Benchmarks 跑 **A/B 零退化门禁**，零退化方准晋升且支持一键回滚。
 
 ---
@@ -230,7 +230,7 @@
 
 ## 🧪 工程质量与全链路测试背书
 
-代码可靠性不是靠嘴说——全仓库包含 **191 个 TS/TSX 源文件（84,356 行 TypeScript / React 源码 + 3,180 行现代三主题响应样式）** 与 **84 套自动化测试套件（1,078 项可执行用例：82 套后端 Vitest 含 1,075 项可执行 + 1 项平台条件跳过，以及 2 套前端 DOM / 时间线测试共 3 项用例）**，核心回归覆盖：
+代码可靠性不是靠嘴说——全仓库包含 **191 个 TS/TSX 源文件（84,359 行 TypeScript / React 源码 + 3,180 行现代三主题响应样式）** 与 **84 套自动化测试套件（1,078 项可执行用例：82 套后端 Vitest 含 1,075 项可执行 + 1 项平台条件跳过，以及 2 套前端 DOM / 时间线测试共 3 项用例）**，核心回归覆盖：
 - **v3.0 多引擎与 ORCA 工作台闭环**（`upgrade-v3-engines.spec.ts` / `workbench.test.ts`）：安全路径防穿越与敏感环境剥离、Gateway `/v1` 去重与 OpenAI Responses vs Anthropic 计费区分、`ClaudeCodeRunner` / `CodexRunner` / `OpenCodeRunner` 真实子进程流式事件解析、`MultiRunnerExecutor` 排队追问/Steer 续跑/Handoff 切换/Goal 回环、SSE `delta+step` 与 `/api/workbench/*` 全链路 E2E、Claude 桌面版 × ORCA 时间线归组与乐观去重；
 - **v3.0 万物皆插件与工具版本中心**（`upgrade-v3-plugins-hub.spec.ts` / `ai-tool-versions.spec.ts` / `system-polish.spec.ts`）：四象限内置套件热启停、声明式 HTTP/CLI/SOP 插件热装试跑脱敏与重启重载、`pentest` 停用双向 404 隔离、4 大 CLI 版本探测与国内源自动回退官方源及 409 并发锁、Scoped API Key 五域最小权限边界、Vite 哈希资源 `immutable` 缓存与 `diffStats` 并发去重缓存；
 - **可信交付、并发工厂、崩溃对账与自进化**（Stage 1~4 & Stage 7）：拒判空口 `met:true`、320+ 噪声唯一记忆召回、多工单 Git Worktree 并发写同仓与行级批注返工、DAG 崩溃重启零重派、技能 A/B 退化一票否决与回滚、飞书/QQ/微信全渠道与看门狗实战自愈。
@@ -278,7 +278,7 @@ pnpm sa tickets
 pnpm sa ask "用 Codex 审查当前仓库鉴权边界并补齐回归测试" --source cli
 ```
 
-> 提示：前端真实守护进程浏览器 DOM 端到端测试位于 [`web/tests/app.test.tsx`](./web/tests/app.test.tsx)，将运行中守护进程的连接信息（`{ url, password }`）写入 `SA_UI_INFO` 指向的 JSON 文件后执行 `pnpm --dir web exec vitest run tests/app.test.tsx` 即可全自动走查登录、派单、24 路由切换、预算保存、密钥新增与退出登录全流程。
+> 提示：前端真实守护进程浏览器 DOM 端到端测试位于 [`web/tests/app.test.tsx`](./web/tests/app.test.tsx)，将运行中守护进程的连接信息（`{ url, password }`）写入 `SA_UI_INFO` 指向的 JSON 文件后执行 `pnpm --dir web exec vitest run tests/app.test.tsx` 即可全自动走查登录、派单、核心多路由切换（覆盖工作台 / 能力中心 / DAG / 记忆 / 项目 / 渗透 / 工具版本 / 多设置子页等 20+ 视图）、预算保存、密钥新增与退出登录全流程。
 
 ---
 
@@ -293,7 +293,7 @@ pnpm sa ask "用 Codex 审查当前仓库鉴权边界并补齐回归测试" --so
 superagent/
 ├── src/
 │   ├── admin/
-│   │   ├── routes/           # 模块化管理路由（workbench / hub / tickets / settings / councils / pentest 等）
+│   │   ├── routes/           # 模块化管理路由（workbench / hub / tickets / settings / councils-runtime / pentest 等）
 │   │   ├── web-next/         # React 18 + PWA 控制台生产构建产物（immutable 哈希静态资源）
 │   │   ├── api-keys.ts       # 五域最小权限 Scoped API Key（sak_）
 │   │   ├── backup.ts         # SQLite VACUUM INTO 热备与完整性校验恢复

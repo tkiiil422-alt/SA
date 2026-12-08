@@ -182,7 +182,7 @@
         </div>
         <div class="qcard" id="q4">
           <span class="qtag" style="background:#142d22;color:#52e5a5">✦ 界面设计</span>
-          <h3>全端 UI 交互设计师</h3>
+          <h3>全端界面与交互设计师</h3>
           <p>兼容 PC 宽屏与手机竖屏 390px 零溢出，44px 触控热区标准审查。</p>
           <div class="qfoot"><span>Claude + 预览</span><span class="qbtn">一键派单 →</span></div>
         </div>
@@ -226,7 +226,7 @@
           <div class="input-box mono" id="f-url"></div>
         </div>
         <div class="sec-note">
-          <b>🛡 内置安全护栏：</b>仅放行 http/https；CLI 强制 <code class="mono">shell:false</code> + <code class="mono">buildSafeCliEnv()</code> 剥除密钥；响应自动走 8 层递归脱敏。
+          <b>🛡 内置安全护栏：</b>仅放行 http/https；CLI 强制 <code class="mono">shell:false</code> + <code class="mono">buildSafeCliEnv()</code> 剥除密钥；响应自动经 Vault 密钥库脱敏为 <code class="mono">***</code>。
         </div>
         <div class="btn-row">
           <span class="btn-main" id="btn-install">⚡ 保存并零重启热启用</span>
@@ -301,7 +301,7 @@ const testResHtml = `// 在线试跑 POST /api/plugins/custom/custom-kpi-query/t
   <span class="k">"data"</span>: {
     <span class="k">"team"</span>: <span class="s">"核心平台组"</span>,
     <span class="k">"passRate"</span>: <span class="s">"99.9%"</span>,
-    <span class="k">"apiKey"</span>: <span class="redact">"***REDACTED***"</span>
+    <span class="k">"apiKey"</span>: <span class="redact">"***"</span>
   }
 }`;
 
@@ -348,7 +348,7 @@ window.renderFrame = function(t) {
 
   // Beat 4: 点击在线试跑展示脱敏返回
   const tested = t >= 0.79;
-  $("r-title").textContent = tested ? "在线试跑结果（自动 8 层脱敏）" : "实时 Manifest 预览（同步生成）";
+  $("r-title").textContent = tested ? "在线试跑结果（Vault 自动脱敏）" : "实时 Manifest 预览（同步生成）";
   $("r-badge").style.display = tested ? "inline-block" : "none";
   $("r-code").innerHTML = tested ? testResHtml : buildLiveManifestHtml(curId, curName, curUrl, focusField);
 
@@ -358,7 +358,7 @@ window.renderFrame = function(t) {
     toastTxt = "✓ 自定义插件 custom-kpi-query 已热加载生效（无需重启服务）";
     toastOp = t < 0.65 ? (t - 0.62)/0.03 : t > 0.71 ? (0.74 - t)/0.03 : 1;
   } else if (t >= 0.80 && t < 0.96) {
-    toastTxt = "✓ 试跑通过 (42ms) · 敏感字段 apiKey 已自动脱敏";
+    toastTxt = "✓ 试跑通过 (42ms) · 响应中的 Vault 密钥明文已自动打码为 ***";
     toastOp = t < 0.83 ? (t - 0.80)/0.03 : t > 0.93 ? (0.96 - t)/0.03 : 1;
   }
   $("toast").textContent = toastTxt;
