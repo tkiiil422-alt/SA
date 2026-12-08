@@ -117,10 +117,12 @@
   .redact { color: #f6b355; background: #302414; padding: 0 4px; border-radius: 3px; font-weight: 700; }
 
   .toast {
-    position: absolute; top: 54px; right: 20px; z-index: 20;
+    position: absolute; bottom: 74px; left: 32px; width: 472px; z-index: 20;
     background: #142c22; border: 1px solid #34c782; color: #b5f8da;
-    padding: 8px 13px; border-radius: 9px; font-size: 12px; font-weight: 700; opacity: 0;
+    padding: 8px 14px; border-radius: 9px; font-size: 12px; font-weight: 700; opacity: 0;
+    text-align: center; white-space: nowrap; box-shadow: 0 6px 18px rgba(0, 0, 0, .38);
   }
+  .hl-live { color: #fde68a; background: rgba(76, 141, 255, .22); padding: 0 3px; border-radius: 3px; }
   .cursor { position: absolute; z-index: 30; pointer-events: none; width: 20px; height: 20px; opacity: 0; }
   .click-ring {
     position: absolute; z-index: 29; pointer-events: none; width: 26px; height: 26px;
@@ -266,8 +268,17 @@ const idStr = "custom-kpi-query";
 const nameStr = "团队指标实时查询";
 const urlStr = "https://api.internal/kpi?team={{team}}";
 
-const manifestHtml = `{
-  <span class="k">"id"</span>: <span class="s">"custom-kpi-query"</span>,
+function escHtml(s) {
+  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+function buildLiveManifestHtml(curId, curName, curUrl, focusField) {
+  const idCls = focusField === "id" ? "hl-live" : "s";
+  const nameCls = focusField === "name" ? "hl-live" : "s";
+  const urlCls = focusField === "url" ? "hl-live" : "s";
+  return `{
+  <span class="k">"id"</span>: <span class="${idCls}">"${escHtml(curId)}"</span>,
+  <span class="k">"name"</span>: <span class="${nameCls}">"${escHtml(curName)}"</span>,
   <span class="k">"category"</span>: <span class="s">"integration"</span>,
   <span class="k">"actions"</span>: [{
     <span class="k">"name"</span>: <span class="s">"kpi_lookup"</span>,
@@ -275,10 +286,11 @@ const manifestHtml = `{
     <span class="k">"kind"</span>: <span class="s">"http"</span>,
     <span class="k">"http"</span>: {
       <span class="k">"method"</span>: <span class="s">"GET"</span>,
-      <span class="k">"url"</span>: <span class="s">"https://api.internal/kpi?team={{team}}"</span>
+      <span class="k">"url"</span>: <span class="${urlCls}">"${escHtml(curUrl)}"</span>
     }
   }]
 }`;
+}
 
 const testResHtml = `// 在线试跑 POST /api/plugins/custom/custom-kpi-query/test
 // 参数: { "actionName": "kpi_lookup", "args": { "team": "核心平台组" } }
@@ -310,16 +322,20 @@ window.renderFrame = function(t) {
   const hlIdx = t < 0.07 ? 1 : t < 0.14 ? 2 : t < 0.21 ? 3 : 4;
   for (let i = 1; i <= 4; i++) $("q" + i).className = "qcard" + (i === hlIdx ? " hl" : "");
 
-  // Beat 2: 表单逐字填充
+  // Beat 2: 表单逐字填充，并与右侧实时 Manifest JSON 同步联动
   const p1 = clamp((t - 0.30) / 0.08);
   const p2 = clamp((t - 0.38) / 0.07);
   const p3 = clamp((t - 0.45) / 0.09);
-  $("f-id").textContent = idStr.slice(0, Math.ceil(idStr.length * p1));
-  $("f-name").textContent = nameStr.slice(0, Math.ceil(nameStr.length * p2));
-  $("f-url").textContent = urlStr.slice(0, Math.ceil(urlStr.length * p3));
-  $("f-id").className = "input-box mono" + (t >= 0.30 && t < 0.38 ? " focus" : "");
-  $("f-name").className = "input-box" + (t >= 0.38 && t < 0.45 ? " focus" : "");
-  $("f-url").className = "input-box mono" + (t >= 0.45 && t < 0.55 ? " focus" : "");
+  const curId = idStr.slice(0, Math.ceil(idStr.length * p1));
+  const curName = nameStr.slice(0, Math.ceil(nameStr.length * p2));
+  const curUrl = urlStr.slice(0, Math.ceil(urlStr.length * p3));
+  const focusField = (t >= 0.30 && t < 0.38) ? "id" : (t >= 0.38 && t < 0.45) ? "name" : (t >= 0.45 && t < 0.55) ? "url" : "";
+  $("f-id").textContent = curId;
+  $("f-name").textContent = curName;
+  $("f-url").textContent = curUrl;
+  $("f-id").className = "input-box mono" + (focusField === "id" ? " focus" : "");
+  $("f-name").className = "input-box" + (focusField === "name" ? " focus" : "");
+  $("f-url").className = "input-box mono" + (focusField === "url" ? " focus" : "");
 
   // Beat 3: 点击热启用
   const installed = t >= 0.62;
@@ -332,9 +348,9 @@ window.renderFrame = function(t) {
 
   // Beat 4: 点击在线试跑展示脱敏返回
   const tested = t >= 0.79;
-  $("r-title").textContent = tested ? "在线试跑结果（自动 8 层脱敏）" : "实时 Manifest 预览";
+  $("r-title").textContent = tested ? "在线试跑结果（自动 8 层脱敏）" : "实时 Manifest 预览（同步生成）";
   $("r-badge").style.display = tested ? "inline-block" : "none";
-  $("r-code").innerHTML = tested ? testResHtml : manifestHtml;
+  $("r-code").innerHTML = tested ? testResHtml : buildLiveManifestHtml(curId, curName, curUrl, focusField);
 
   // Toast
   let toastTxt = "", toastOp = 0;
@@ -354,17 +370,17 @@ window.renderFrame = function(t) {
   if (t >= 0.22 && t < 0.30) {
     show = true;
     const p = ease(clamp((t - 0.22) / 0.05));
-    cx = lerp(520, 740, p); cy = lerp(240, 76, p);
+    cx = lerp(520, 760, p); cy = lerp(240, 78, p);
     if (t >= 0.26 && t < 0.295) cp = (t - 0.26)/0.035;
   } else if (t >= 0.55 && t < 0.66) {
     show = true;
     const p = ease(clamp((t - 0.55) / 0.05));
-    cx = lerp(320, 210, p); cy = lerp(340, 505, p);
+    cx = lerp(320, 232, p); cy = lerp(340, 514, p);
     if (t >= 0.60 && t < 0.64) cp = (t - 0.60)/0.04;
   } else if (t >= 0.71 && t < 0.83) {
     show = true;
     const p = ease(clamp((t - 0.71) / 0.06));
-    cx = lerp(210, 468, p); cy = lerp(505, 505, p);
+    cx = lerp(232, 483, p); cy = lerp(514, 514, p);
     if (t >= 0.77 && t < 0.81) cp = (t - 0.77)/0.04;
   }
   cur.style.opacity = show ? 1 : 0;

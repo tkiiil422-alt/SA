@@ -6,9 +6,9 @@
 
 **统一驾驭 Claude Code · Codex · Pi 容器 · OpenCode 的 7×24 小时自托管 AI 工程与全能控制平面**
 
-`84,500+ 行 TS/React 源码` · `84 套测试 / 1,075+ 用例` · `5 大统一执行器` · `167 个原子动作` · `12 内置插件 + 零代码自定义` · `24 路由 PC+手机全适配`
+`84,300+ 行 TS/React 源码` · `84 套测试 / 1,075+ 实测用例` · `5 大统一执行器` · `167 个原子动作` · `12 内置插件 + 零代码自定义` · `24 路由 PC+手机全适配`
 
-[![Version](https://img.shields.io/badge/Release-v3.0%20Full%20Overhaul-4C8DFF?style=flat-square)](#30-全面重构从单一容器代理跃迁为全能多引擎控制平面)
+[![Version](https://img.shields.io/badge/Release-v3.0%20Full%20Overhaul-4C8DFF?style=flat-square)](#-30-全面重构从单一容器代理跃迁为全能多引擎控制平面)
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22.19-339933?style=flat-square&logo=nodedotjs&logoColor=white)](https://nodejs.org/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-6.0-3178C6?style=flat-square&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 [![Engines](https://img.shields.io/badge/Engines-Claude%20%7C%20Codex%20%7C%20Pi%20%7C%20OpenCode%20%7C%20Script-E08B5B?style=flat-square)](#-核心功能动图实景演示)
@@ -16,7 +16,7 @@
 [![Protocol](https://img.shields.io/badge/Gateway-OpenAI%20Chat%20%7C%20Responses%20%7C%20Anthropic-111827?style=flat-square)](#5-三协议省钱模型网关与实战抗挂黑科技)
 [![Tests](https://img.shields.io/badge/Vitest-1%2C075%2B%20Cases-2AC27E?style=flat-square&logo=vitest&logoColor=white)](#-工程质量与全链路测试背书)
 
-[🎬 动图实景演示](#-核心功能动图实景演示) · [🚀 3.0 重构亮点](#-30-全面重构从单一容器代理跃迁为全能多引擎控制平面) · [🎯 四大高能场景](#-四大真实高能场景它到底能为你干什么) · [🏆 降维对比](#-为什么选择-superagent-30降维打击对比) · [🔥 七大能力全景](#-七大硬核能力全景) · [🏗 架构总览](#-五层架构总览) · [⚡ 极速上手](#-极速上手)
+[🎬 动图实景演示](#-核心功能动图实景演示) · [🚀 3.0 重构亮点](#-30-全面重构从单一容器代理跃迁为全能多引擎控制平面) · [🎯 四大高能场景](#-四大真实高能场景它到底能为你干什么) · [🏆 降维对比](#-为什么选择-superagent-30降维打击对比) · [🔥 六大能力全景](#-六大硬核能力全景) · [🏗 架构总览](#-五层架构总览) · [⚡ 极速上手](#-极速上手)
 
 </div>
 
@@ -128,9 +128,9 @@
 
 ---
 
-## 🔥 七大硬核能力全景
+## 🔥 六大硬核能力全景
 
-![SuperAgent 3.0 六大核心能力矩阵](./docs/images/features.png)
+![SuperAgent 3.0 六大核心能力全景矩阵](./docs/images/features.png)
 
 ### 1. ORCA 多引擎直播工作台与 5 大统一执行器（`#/workbench`）
 - **5 大执行器统一调度契约（`MultiRunnerExecutor`）**：
@@ -165,7 +165,7 @@
 ### 3. 总控 AI 大脑、渐进式工具披露与 L3 安全治理（Director）
 - **6 组高内聚路由工具收敛 167 个原子动作**：`platform_query`（62 查询）、`dispatch_ticket`、`ticket_manage`（6 控制）、`subsystem_action`（56 动作）、`host_ops`（21 主机/容器/SSH 运维）与 `high_risk_action`（21 高危治理）+ 插件动态扩展；支持**按对话领域渐进式裁剪工具枚举**大幅省 Token，只读批量调用自动并发执行。
 - **L3 代码级安全闸门（3 档自主权）**：支持 `confirm_all` / `confirm_destructive` / `full`；高危待确认动作生成 **4 位去混淆短码**（剔除 `0/O/1/I`）与 **10 分钟 TTL** 自动销毁；全程 **8 层递归脱敏**（穿透 `params_json` 字符串内部），永久禁止工具化读取明文密钥或修改控制台口令。
-- **0 Token 路由预分析 + 19 配置区自然语言热更新**：双字 bigram + 单号匹配 0 Token 决策 `continue / fork / new / ask`；一句话热调模型、路由、预算、并发、渠道、代理、MCP、Webhook 等 19 个配置分区。
+- **0 Token 路由预分析 + 18 配置区自然语言热更新**：双字 bigram + 单号匹配 0 Token 决策 `continue / fork / new / ask`；一句话热调模型、路由、预算、并发、渠道、代理、目标、预览、项目、SSH 等 **18 个总控配置分区**（控制台另提供外部 MCP 与 Webhook 独立配置页，共 20 个系统设置分区）。
 
 <details>
 <summary>🔎 展开更多总控实战抗脆弱细节（Watchdog / exit 0 软失败探测 / 宿主防护 / 带外口令）</summary>
@@ -201,14 +201,10 @@
 
 ---
 
-### 6. 军工容器沙箱、AI 工具版本中心与凭据数据底座
+### 6. 军工容器沙箱、AI 工具版本中心、全渠道生态与商业级 AppShell
 - **AI 工具版本管理中心（`#/tools`）**：并行探测宿主机 **Claude Code / OpenAI Codex / Pi CLI / OpenCode** 路径、真实版本与登录目录状态（只检存在性绝不读凭据），以及 Podman Pi 容器镜像；支持国内源 `npmmirror` 加速与官方源自动回退、409 并发互斥锁与安装后 `--version` 自检；支持 **20 秒极速 `repack`** 继承开发底座叠装新版本并经断网只读仿真自检通过方准上线。
-- **Rootless Podman + `pasta` 微隔离 + 共享开发环境**：只读容器仅放通本地网关与 Worker MCP 端口；11 桶持久缓存（`npm/pnpm/yarn/bun/pip/uv/go/cargo/huggingface/playwright`）与宿主机共享开发工具链按需注入（仅注入 Agent 引擎，绝不污染 0 Token 脚本环境）。
+- **Rootless Podman + `pasta` 微隔离 + 共享开发环境**：只读容器仅放通本地网关与 Worker MCP 端口；**11 桶持久缓存**（`npm / pnpm-store / yarn / bun / pip / uv / go-mod / go-build / cargo / huggingface / playwright`）与宿主机共享开发工具链按需注入（仅注入 Agent 引擎，绝不污染 0 Token 脚本环境）。
 - **零残留凭据卫生 + 断点分片 + 热备恢复**：Vault AES-256-GCM 静态加密；SSH 密钥进 `ssh-agent` 后当场 `rm -f`；GitHub PAT 仅走内存 `GIT_CONFIG`；144-bit 令牌双态实时预览锁在 **Opaque Origin CSP**（容器休眠自动降级静态页）；支持 4096 MB / 8 MiB SHA-256 断点续传与 200x 反压缩炸弹；`VACUUM INTO` 不停机一致热备与恢复前保底快照。
-
----
-
-### 7. 全渠道触达、开放生态与商业级全端控制台（AppShell）
 - **4 大 IM + 7 预设邮箱 + 开放生态**：个人微信 **iLink 扫码直连（免公网 IP）** + 企微/公众号；飞书 WS **9 种 Card 2.0 交互卡片**（3 秒快返原地刷新）；QQ 官方机器人 v2 **Ed25519 + 交互按钮 + 选项自动提取**；7 预设邮箱安全入箱；**多机远程节点池（Remote Nodes）**、**五域最小权限 Scoped API Key（`sak_`）**、**双向 HMAC Webhook（GitHub/Prometheus/Grafana/Sentry → 钉钉/企微/飞书/Slack）**、**零依赖外部 MCP 管理器**与 **AppSec 防御 / 红队渗透双安全工作台**。
 - **商业级 Precision Instrument 全端控制台（React 18 + Vite + PWA）**：
   - **24 个一级路由单一真相源注册表（`web/src/nav.ts`）**：PC 端可折叠侧边栏（228px / 64px 轨道）+ 48px 上下文域导航顶栏；移动端（`<960px`）磨砂顶栏 + 子域横滑胶囊 + 原生 5 格底栏（弹软键盘自动收起），390px 竖屏零横向溢出；
@@ -234,7 +230,7 @@
 
 ## 🧪 工程质量与全链路测试背书
 
-代码可靠性不是靠嘴说——全仓库包含 **191 个 TS/TSX 源文件（84,551 行 TypeScript / React 源码 + 3,181 行现代三主题响应样式）** 与 **84 套自动化测试套件（1,075+ 用例：82 套后端 Vitest + 2 套前端 DOM / 时间线测试）**，核心回归覆盖：
+代码可靠性不是靠嘴说——全仓库包含 **191 个 TS/TSX 源文件（84,356 行 TypeScript / React 源码 + 3,180 行现代三主题响应样式）** 与 **84 套自动化测试套件（1,078 项可执行用例：82 套后端 Vitest 含 1,075 项可执行 + 1 项平台条件跳过，以及 2 套前端 DOM / 时间线测试共 3 项用例）**，核心回归覆盖：
 - **v3.0 多引擎与 ORCA 工作台闭环**（`upgrade-v3-engines.spec.ts` / `workbench.test.ts`）：安全路径防穿越与敏感环境剥离、Gateway `/v1` 去重与 OpenAI Responses vs Anthropic 计费区分、`ClaudeCodeRunner` / `CodexRunner` / `OpenCodeRunner` 真实子进程流式事件解析、`MultiRunnerExecutor` 排队追问/Steer 续跑/Handoff 切换/Goal 回环、SSE `delta+step` 与 `/api/workbench/*` 全链路 E2E、Claude 桌面版 × ORCA 时间线归组与乐观去重；
 - **v3.0 万物皆插件与工具版本中心**（`upgrade-v3-plugins-hub.spec.ts` / `ai-tool-versions.spec.ts` / `system-polish.spec.ts`）：四象限内置套件热启停、声明式 HTTP/CLI/SOP 插件热装试跑脱敏与重启重载、`pentest` 停用双向 404 隔离、4 大 CLI 版本探测与国内源自动回退官方源及 409 并发锁、Scoped API Key 五域最小权限边界、Vite 哈希资源 `immutable` 缓存与 `diffStats` 并发去重缓存；
 - **可信交付、并发工厂、崩溃对账与自进化**（Stage 1~4 & Stage 7）：拒判空口 `met:true`、320+ 噪声唯一记忆召回、多工单 Git Worktree 并发写同仓与行级批注返工、DAG 崩溃重启零重派、技能 A/B 退化一票否决与回滚、飞书/QQ/微信全渠道与看门狗实战自愈。
@@ -268,8 +264,11 @@ pnpm --dir web exec vitest run tests/workbench.test.ts
 ### 运行守护进程与 CLI
 
 ```bash
-# 本地开发模式快速体验（自动免密登录，监听 3000 端口）
+# Linux / macOS / Git Bash 本地开发模式快速体验（自动免密登录，监听 3000 端口）
 pnpm dev
+
+# Windows PowerShell 本地开发模式启动示例
+$env:SA_ADMIN_HOST="0.0.0.0"; $env:SA_ADMIN_PORT="3000"; $env:SA_DEV_AUTO_AUTH="1"; pnpm daemon -- --config examples/config.local.json
 
 # 生产守护进程启动（完整配置参见 examples/ 与 deploy/README.md）
 pnpm daemon
@@ -278,6 +277,8 @@ pnpm daemon
 pnpm sa tickets
 pnpm sa ask "用 Codex 审查当前仓库鉴权边界并补齐回归测试" --source cli
 ```
+
+> 提示：前端真实守护进程浏览器 DOM 端到端测试位于 [`web/tests/app.test.tsx`](./web/tests/app.test.tsx)，将运行中守护进程的连接信息（`{ url, password }`）写入 `SA_UI_INFO` 指向的 JSON 文件后执行 `pnpm --dir web exec vitest run tests/app.test.tsx` 即可全自动走查登录、派单、24 路由切换、预算保存、密钥新增与退出登录全流程。
 
 ---
 
@@ -345,7 +346,7 @@ superagent/
 ├── docs/images/              # 静态架构/能力横幅（PNG）、4 组核心功能演示动图（GIF）与一键渲染源码
 ├── deploy/                   # Containerfile.dev/pi、pasta 容器脚本与 systemd 托管单元
 ├── examples/                 # 本地与生产配置示例
-└── tests/                    # 82 套后端 Vitest 单元与全链路端到端测试套件（1,073+ 用例）
+└── tests/                    # 82 套后端 Vitest 单元与全链路端到端测试套件（1,075+ 可执行用例）
 ```
 
 </details>

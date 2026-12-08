@@ -102,12 +102,16 @@
   }
   .trace-hd {
     padding: 7px 11px; background: #1e242f; border-bottom: 1px solid #272e3d;
-    display: flex; align-items: center; justify-content: space-between; font-size: 11.5px;
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11.5px;
   }
-  .trace-hd-l { display: flex; align-items: center; gap: 7px; font-weight: 700; color: #dce4f2; }
+  .trace-hd-l {
+    display: flex; align-items: center; gap: 6px; font-weight: 700; color: #dce4f2;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0;
+  }
   .badge-stat {
     font-size: 10.5px; padding: 2px 7px; border-radius: 5px;
     background: #262e3d; color: #b5c1d6; font-weight: 600;
+    white-space: nowrap; flex-shrink: 0;
   }
   .trace-body { padding: 8px 11px; display: flex; flex-direction: column; gap: 5px; }
   .tstep {
@@ -139,7 +143,10 @@
     padding: 8px 10px; display: flex; align-items: center; justify-content: space-between; gap: 8px;
   }
   .composer.focused { border-color: #4c8dff; background: #1e2533; }
-  .composer-text { flex: 1; font-size: 12.5px; color: #edf0f5; min-height: 18px; }
+  .composer-text {
+    flex: 1; font-size: 12.2px; color: #edf0f5; min-height: 18px;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0;
+  }
   .composer-placeholder { color: #677389; }
   .caret { display: inline-block; width: 2px; height: 14px; background: #4c8dff; vertical-align: -2px; margin-left: 1px; }
   .send-btn {
@@ -329,7 +336,7 @@
         <div class="trace-card" id="trace2" style="display:none;border-color:#265944">
           <div class="trace-hd" style="background:#14241e;border-bottom-color:#204536">
             <div class="trace-hd-l" style="color:#78f0ba">
-              <span>⇄</span><span>已热交接至 OpenAI Codex CLI（保留工作区与上下文）</span>
+              <span>⇄</span><span>已热交接 → Codex CLI（保留工作区）</span>
             </div>
             <span class="badge-stat mono" style="background:#19382c;color:#6ef0b4">改 1 · 审查 ✓ · 1.1s</span>
           </div>
@@ -354,7 +361,7 @@
 
       <!-- 底部输入舱 -->
       <div class="composer" id="composer">
-        <div class="composer-text" id="comp-text"><span class="composer-placeholder">输入实时改向指令（运行中立即中断纠偏，携带 sessionId 续跑）…</span></div>
+        <div class="composer-text" id="comp-text"><span class="composer-placeholder">输入实时改向指令（携 sessionId 中断续跑）…</span></div>
         <span class="send-btn" id="btn-send">⚡ 实时改向</span>
       </div>
     </section>
@@ -411,8 +418,8 @@ const thoughtFull = "思考流：正在分析 src/admin/auth.ts 鉴权边界，�
 const termLines = [
   "$ pnpm typecheck && pnpm test",
   "✓ tests/admin-auth.spec.ts (14 tests) 28ms",
-  "✓ tests/upgrade-v3-engines.spec.ts (6 tests) 412ms",
-  "Test Files 82 passed (82) · Tests 1073 passed"
+  "✓ tests/upgrade-v3-engines.spec.ts (9 tests) 412ms",
+  "Test Files 82 passed (82) · Tests 1075 passed"
 ];
 const steerFull = "手机端登录按钮触控热区加大到 44px，零横向溢出！";
 
@@ -442,7 +449,7 @@ window.renderFrame = function(t) {
   $("t1-body").style.display = collapsed ? "none" : "flex";
   $("t1-icon").textContent = collapsed ? "✓" : "●";
   $("t1-icon").style.color = collapsed ? "#34c782" : "#e08b5b";
-  $("t1-title").textContent = collapsed ? "ORCA 执行过程轨 · 已自动折叠（点击展开）" : "ORCA 执行过程轨 · 实时流式输出中";
+  $("t1-title").textContent = collapsed ? "ORCA 过程轨 · 已自动折叠" : "ORCA 执行过程轨 · 实时流式输出中";
   $("t1-stat").textContent = collapsed ? "读 2 · 改 2 · 命令 1 · 1.8s ✓" : "读 2 · 改 2 · 命令 1";
 
   const typing = t >= 0.29 && t < 0.48;
@@ -451,7 +458,7 @@ window.renderFrame = function(t) {
   if (typedLen > 0) {
     $("comp-text").innerHTML = steerFull.slice(0, typedLen) + (t < 0.47 ? '<span class="caret"></span>' : '');
   } else {
-    $("comp-text").innerHTML = '<span class="composer-placeholder">输入实时改向指令（运行中立即中断纠偏，携带 sessionId 续跑）…</span>';
+    $("comp-text").innerHTML = '<span class="composer-placeholder">输入实时改向指令（携 sessionId 中断续跑）…</span>';
   }
   $("steer-msg").style.display = t >= 0.48 ? "flex" : "none";
 
@@ -512,17 +519,17 @@ window.renderFrame = function(t) {
   if (t >= 0.42 && t < 0.52) {
     showCur = true;
     const p = ease(clamp((t - 0.42) / 0.04));
-    cx = lerp(680, 880, p); cy = lerp(490, 520, p);
+    cx = lerp(680, 889, p); cy = lerp(490, 525, p);
     if (t >= 0.46 && t < 0.50) clickP = (t - 0.46) / 0.04;
   } else if (t >= 0.54 && t < 0.66) {
     showCur = true;
     const p = ease(clamp((t - 0.54) / 0.06));
-    cx = lerp(880, 770, p); cy = lerp(520, 68, p);
+    cx = lerp(889, 812, p); cy = lerp(525, 66, p);
     if (t >= 0.60 && t < 0.64) clickP = (t - 0.60) / 0.04;
   } else if (t >= 0.78 && t < 0.90) {
     showCur = true;
     const p = ease(clamp((t - 0.78) / 0.06));
-    cx = lerp(770, 745, p); cy = lerp(68, 224, p);
+    cx = lerp(812, 774, p); cy = lerp(66, 222, p);
     if (t >= 0.84 && t < 0.88) clickP = (t - 0.84) / 0.04;
   }
   cur.style.opacity = showCur ? 1 : 0;

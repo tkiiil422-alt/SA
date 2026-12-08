@@ -108,6 +108,8 @@
   .dnode-top { display: flex; align-items: center; justify-content: space-between; font-size: 10.5px; font-weight: 700; }
   .dnode b { font-size: 12px; color: #edf0f5; }
   .dnode span { font-size: 10.8px; color: #8c98ad; }
+  .dprog { height: 4px; border-radius: 99px; background: #1e2432; overflow: hidden; margin-top: 3px; }
+  .dprog-fill { height: 100%; width: 0%; border-radius: 99px; background: #4c8dff; }
   .darrow { color: #4c6694; font-size: 15px; font-weight: 800; }
 
   /* 看门狗 + 门禁事件流 */
@@ -209,18 +211,21 @@
             <div class="dnode-top"><span class="mono">NODE 1</span><span id="dn1-s" style="color:#7bb4ff">进行中</span></div>
             <b>代码开发与单测</b>
             <span class="mono">Claude · Worktree</span>
+            <div class="dprog"><div class="dprog-fill" id="dn1-bar"></div></div>
           </div>
           <span class="darrow">→</span>
           <div class="dnode" id="dn2">
             <div class="dnode-top"><span class="mono">NODE 2</span><span id="dn2-s" style="color:#7e8a9f">等待中</span></div>
             <b>Goal + 真浏览器</b>
             <span class="mono">browser_verify</span>
+            <div class="dprog"><div class="dprog-fill" id="dn2-bar"></div></div>
           </div>
           <span class="darrow">→</span>
           <div class="dnode" id="dn3">
             <div class="dnode-top"><span class="mono">NODE 3</span><span id="dn3-s" style="color:#7e8a9f">待审批</span></div>
             <b>L3 审批并上线</b>
             <span class="mono">host_ops · K7M4</span>
+            <div class="dprog"><div class="dprog-fill" id="dn3-bar"></div></div>
           </div>
         </div>
       </div>
@@ -284,14 +289,23 @@ window.renderFrame = function(t) {
   $("dn1").className = "dnode " + (n1Done ? "ok" : "run");
   $("dn1-s").textContent = n1Done ? "已通过 ✓" : "编码中…";
   $("dn1-s").style.color = n1Done ? "#52e5a5" : "#7bb4ff";
+  const p1 = clamp(t / 0.22);
+  $("dn1-bar").style.width = Math.round(p1 * 100) + "%";
+  $("dn1-bar").style.background = n1Done ? "#2ac27e" : "#4c8dff";
 
   $("dn2").className = "dnode " + (n2Ok ? "ok" : n2Warn ? "warn" : n1Done ? "run" : "");
   $("dn2-s").textContent = n2Ok ? "自愈通过 ✓" : n2Warn ? "exit 0 软失败!" : n1Done ? "自检中…" : "等待中";
   $("dn2-s").style.color = n2Ok ? "#52e5a5" : n2Warn ? "#ff8585" : n1Done ? "#7bb4ff" : "#7e8a9f";
+  const p2 = t < 0.22 ? 0 : t < 0.34 ? lerp(0.15, 0.55, (t - 0.22) / 0.12) : t < 0.44 ? lerp(0.55, 1, (t - 0.34) / 0.10) : 1;
+  $("dn2-bar").style.width = Math.round(clamp(p2) * 100) + "%";
+  $("dn2-bar").style.background = n2Ok ? "#2ac27e" : n2Warn ? "#eb5757" : "#4c8dff";
 
   $("dn3").className = "dnode " + (n3Ok ? "ok" : n3Gate ? "gate" : "");
   $("dn3-s").textContent = n3Ok ? "已上线 ✓" : n3Gate ? "待确认 K7M4" : "待审批";
   $("dn3-s").style.color = n3Ok ? "#52e5a5" : n3Gate ? "#f6ba5c" : "#7e8a9f";
+  const p3 = t < 0.50 ? 0 : t < 0.72 ? 0.45 : lerp(0.45, 1, clamp((t - 0.72) / 0.08));
+  $("dn3-bar").style.width = Math.round(p3 * 100) + "%";
+  $("dn3-bar").style.background = n3Ok ? "#2ac27e" : "#e6a23c";
 
   // Badges
   if (n3Ok) {
@@ -318,20 +332,32 @@ window.renderFrame = function(t) {
   $("l4").style.display = t >= 0.52 ? "flex" : "none";
   $("l5").style.display = t >= 0.78 ? "flex" : "none";
 
-  // 手机端卡片
-  $("card-l3").style.display = t >= 0.52 ? "block" : "none";
+  // 手机端卡片平滑淡入
+  const showL3 = t >= 0.50;
+  $("card-l3").style.display = showL3 ? "block" : "none";
+  if (showL3) {
+    const o = ease(clamp((t - 0.50) / 0.06));
+    $("card-l3").style.opacity = o;
+    $("card-l3").style.transform = `translateY(${lerp(8, 0, o)}px)`;
+  }
   const approved = t >= 0.72;
   $("btn-approve").className = "cbtn cbtn-ok" + (approved ? " done" : "");
   $("btn-approve").textContent = approved ? "✓ 已批准 K7M4" : "✓ 确认执行 K7M4";
   $("btn-approve").style.transform = (t >= 0.70 && t < 0.73) ? "scale(0.93)" : "scale(1)";
-  $("card-receipt").style.display = t >= 0.80 ? "block" : "none";
+  const showRec = t >= 0.78;
+  $("card-receipt").style.display = showRec ? "block" : "none";
+  if (showRec) {
+    const o = ease(clamp((t - 0.78) / 0.07));
+    $("card-receipt").style.opacity = o;
+    $("card-receipt").style.transform = `translateY(${lerp(8, 0, o)}px)`;
+  }
 
-  // 指针点击手机端「确认执行 K7M4」按钮
+  // 指针点击手机端「确认执行 K7M4」按钮中心
   const cur = $("cursor"), ring = $("ring");
   if (t >= 0.61 && t < 0.78) {
     const p = ease(clamp((t - 0.61) / 0.09));
-    const cx = lerp(310, 126, p);
-    const cy = lerp(420, 268, p);
+    const cx = lerp(310, 98, p);
+    const cy = lerp(420, 266, p);
     cur.style.opacity = 1; cur.style.left = cx + "px"; cur.style.top = cy + "px";
     if (t >= 0.70 && t < 0.75) {
       const cp = (t - 0.70) / 0.05;

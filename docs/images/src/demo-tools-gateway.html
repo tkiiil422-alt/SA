@@ -51,8 +51,13 @@
   .tver b { color: #edf0f5; }
   .tbtn {
     margin-top: 2px; text-align: center; padding: 5px 8px; border-radius: 7px; font-size: 11.2px; font-weight: 700;
-    background: #232a37; border: 1px solid #323c4f; color: #cfd8e8;
+    background: #232a37; border: 1px solid #323c4f; color: #cfd8e8; position: relative; overflow: hidden;
   }
+  .tbtn .tbtn-prog {
+    position: absolute; left: 0; top: 0; bottom: 0; width: 0%;
+    background: linear-gradient(90deg, rgba(76,141,255,.45), rgba(52,199,130,.45)); z-index: 0;
+  }
+  .tbtn > span { position: relative; z-index: 1; }
   .tbtn.up { background: #233860; border-color: #4c8dff; color: #ffffff; }
   .tbtn.done { background: #163329; border-color: #2e7054; color: #6ef0b4; }
 
@@ -136,7 +141,7 @@
       <div class="tcard" id="codex-card">
         <div class="tcard-top"><span class="tbrand"><i class="tdot" style="background:#34c782"></i>Codex CLI</span><span class="tpill tp-warn" id="cx-pill">可升级 0.175.0</span></div>
         <div class="tver mono"><span>当前 <b id="cx-ver">0.174.0</b></span><span>~/.codex ✓</span></div>
-        <div class="tbtn up" id="cx-btn">⚡ 一键升级 0.175.0</div>
+        <div class="tbtn up" id="cx-btn"><div class="tbtn-prog" id="cx-prog"></div><span id="cx-btn-txt">⚡ 一键升级 0.175.0</span></div>
       </div>
 
       <div class="tcard">
@@ -242,13 +247,17 @@ window.renderFrame = function(t) {
   $("cx-ver").textContent = upgraded ? "0.175.0" : "0.174.0";
   if (upgraded) {
     $("cx-pill").className = "tpill tp-ok"; $("cx-pill").textContent = "已是最新 ✓";
-    $("cx-btn").className = "tbtn done"; $("cx-btn").textContent = "✓ v0.175.0 自检就绪";
+    $("cx-btn").className = "tbtn done"; $("cx-btn-txt").textContent = "✓ v0.175.0 自检就绪";
+    $("cx-prog").style.width = "0%";
   } else if (upgrading) {
+    const upP = ease(clamp((t - 0.16) / 0.28));
     $("cx-pill").className = "tpill tp-run"; $("cx-pill").textContent = "安装中…";
-    $("cx-btn").className = "tbtn up"; $("cx-btn").textContent = "⏳ 正在拉取 npmmirror…";
+    $("cx-btn").className = "tbtn up"; $("cx-btn-txt").textContent = `⏳ 拉取 npmmirror ${Math.round(upP * 100)}%`;
+    $("cx-prog").style.width = Math.round(upP * 100) + "%";
   } else {
     $("cx-pill").className = "tpill tp-warn"; $("cx-pill").textContent = "可升级 0.175.0";
-    $("cx-btn").className = "tbtn up"; $("cx-btn").textContent = "⚡ 一键升级 0.175.0";
+    $("cx-btn").className = "tbtn up"; $("cx-btn-txt").textContent = "⚡ 一键升级 0.175.0";
+    $("cx-prog").style.width = "0%";
   }
   $("cx-btn").style.transform = (t >= 0.15 && t < 0.18) ? "scale(0.94)" : "scale(1)";
 
@@ -271,7 +280,7 @@ window.renderFrame = function(t) {
   const failover = t >= 0.78;
   $("cb-p1").className = "cb-node" + (tripped ? " tripped" : "");
   $("cb-p1-sub").textContent = tripped
-    ? "连续 3 次 502 → 触发熔断 OPEN（5m 后自动 half_open）"
+    ? "3 次 502 → 熔断 OPEN（5m 后 half_open）"
     : "状态：CLOSED · 200 OK · P95 2.1s";
   $("cb-p1-st").className = "cb-st mono " + (tripped ? "tp-warn" : "tp-ok");
   $("cb-p1-st").style.background = tripped ? "#3d1920" : "";
@@ -292,8 +301,8 @@ window.renderFrame = function(t) {
   const cur = $("cursor"), ring = $("ring");
   if (t >= 0.05 && t < 0.22) {
     const p = ease(clamp((t - 0.05) / 0.10));
-    const cx = lerp(490, 360, p);
-    const cy = lerp(240, 164, p);
+    const cx = lerp(490, 363, p);
+    const cy = lerp(240, 159, p);
     cur.style.opacity = 1; cur.style.left = cx + "px"; cur.style.top = cy + "px";
     if (t >= 0.15 && t < 0.20) {
       const cp = (t - 0.15) / 0.05;
