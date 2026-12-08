@@ -3,7 +3,7 @@
  *
  * 支持三种动作：
  * 1. `dispatch_ticket`：定时派发工单到沙箱执行（可绑定项目/模型/验收目标）。
- * 2. `director_prompt`：定时唤醒总控助手（Director）执行巡检、汇总与汇报。
+ * 2. `director_prompt`：定时唤醒 SA助手（Director）执行巡检、汇总与汇报。
  * 3. `http_watch`：零空耗 Token 轻量 HTTP 巡检（状态码/关键词/SHA-256 变更探测），仅在变更或异常时触发告警或唤醒后续动作。
  */
 import { createHash } from 'node:crypto'
@@ -164,7 +164,7 @@ export class SchedulerService {
     if (kind === 'dispatch_ticket') {
       if (!str(cfg.prompt)) throw new Error('派单动作（dispatch_ticket）必须填写 prompt')
     } else if (kind === 'director_prompt') {
-      if (!str(cfg.prompt)) throw new Error('总控巡检动作（director_prompt）必须填写 prompt')
+      if (!str(cfg.prompt)) throw new Error('SA助手巡检动作（director_prompt）必须填写 prompt')
     } else if (kind === 'http_watch') {
       const urlText = str(cfg.url)
       if (!/^https?:\/\/\S+$/i.test(urlText)) throw new Error('HTTP 巡检动作（http_watch）必须填写合法的 http/https 地址')
@@ -266,7 +266,7 @@ export class SchedulerService {
 
       if (schedule.actionKind === 'director_prompt') {
         if (!this.deps.runDirectorPrompt) {
-          throw new Error('当前运行时未启用总控助手（Director）')
+          throw new Error('当前运行时未启用 SA助手（Director）')
         }
         const cfg = schedule.actionConfig
         const channel = cfg.channel === 'wechat' || cfg.channel === 'feishu' || cfg.channel === 'qq' || cfg.channel === 'web'
@@ -281,12 +281,12 @@ export class SchedulerService {
           userId,
           deliverToWechat,
         })
-        const summary = res.reply.replace(/\s+/g, ' ').slice(0, 260) || '总控已完成本次巡检'
+        const summary = res.reply.replace(/\s+/g, ' ').slice(0, 260) || 'SA助手已完成本次巡检'
         try {
           this.deps.events.add({
             kind: 'scheduler.ran',
             level: 'info',
-            text: `定时总控巡检「${schedule.name}」完成`,
+            text: `定时 SA助手巡检「${schedule.name}」完成`,
             data: { scheduleId: schedule.id, runId: run.id, sessionId: res.sessionId, contractVersion: contract?.version ?? null },
           })
         } catch { /* ignore */ }

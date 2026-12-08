@@ -10,6 +10,7 @@ import type { AcceptMode, ActorRef, AssignmentState, DecisionKind, ReportState, 
 import type { Reason } from '../core/reasons.ts'
 import type { TicketStage } from '../core/stage.ts'
 import type { GoalSpec } from '../goal/service.ts'
+import type { ThinkingLevel } from '../shared/api-types.ts'
 
 /** A field-level problem attached to a rejected admin request. */
 export interface AdminIssue {
@@ -237,13 +238,24 @@ export interface TicketDetailView extends TicketSummaryView {
   workspace: WorkspaceInfo
   /** Present when the ticket was started from a project in the library. */
   project?: TicketProjectView
+  /** 实际绑定的执行引擎标识（如 `pi` / `claude-code` / `codex` / `opencode` / `script`）。 */
+  runnerId?: string
+  /** 当前生效的思考深度等级。 */
+  thinkingLevel?: ThinkingLevel
+  /** 实际运行目录（含宿主机自定义目录或项目工作目录）。 */
+  cwd?: string
+  /** 外部 CLI 会话或线程 ID（如 Claude session_id / Codex thread_id）。 */
+  externalSessionId?: string
 }
 
-/** 工单级执行器选择（留空默认走 Pi；可选 `script` / `claude-code` / `opencode`）。 */
+/** 工单级执行器与启动参数选择（留空默认走 Pi；可选 `script` / `claude-code` / `codex` / `opencode`）。 */
 export interface TicketRunnerInput {
-  runnerId: string
+  runnerId?: string
   scriptId?: string
   scriptParams?: Record<string, unknown>
+  model?: string
+  thinkingLevel?: ThinkingLevel
+  customDir?: string
 }
 
 /** What `POST /tickets` reports back, mirroring `sa ask`. */
@@ -646,7 +658,17 @@ export interface AdminHost {
   noteTicket(id: string, text: string): void
 
   /** Answer the worker on the ticket's original thread, as a person. Throws `AdminError` when it has no thread to answer on. */
-  replyTicket(id: string, text: string, model?: string): void
+  replyTicket(id: string, text: string, model?: string, thinkingLevel?: ThinkingLevel): void
+
+  /** 查询工单持久化启动偏好与执行元数据（用于工作台舰队 O(1) 读取）。 */
+  ticketPrefs?(id: string): {
+    runnerId: string
+    model?: string
+    thinkingLevel?: ThinkingLevel
+    customDir?: string
+    cwd?: string
+    externalSessionId?: string
+  } | undefined
 
   /** The most recent decisions, newest first, with raw reason codes (the API translates them). */
   decisions(limit: number, offset?: number, kind?: string): DecisionView[]

@@ -6,17 +6,24 @@
  * - ORCA 执行过程轨：将连续的思考、终端命令、文件读写/修改、检索、联网、子代理与目标验收自动归组，
  *   执行中/异常自动展开并流式透出 stdout/stderr，完成后自动折叠为单行分类统计摘要（支持点击「查看 Diff」）；
  * - Claude 桌面版宽幅正文 + 居中零弹窗直聊开局页 + 悬浮圆角多行输入舱（Enter 发送 / Shift+Enter 换行 / 输入法防误触）；
- * - 桌面端可折叠右侧检查器抽屉（默认收起释放阅读宽度，随时展开终端、Diff 审查、应用预览与会话轨迹），手机端全屏零横向溢出适配。
+ * - 桌面端可折叠右侧检查器抽屉（默认收起释放阅读宽度，随时展开终端、Diff 审查与预览），手机端全屏零横向溢出适配。
  */
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
-import { API, get, post } from './api'
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
+import { API, del, get, post } from './api'
 import { ago, money, usePoll } from './hooks'
 import { Icon } from './icons'
 import { TicketDiffReviewPanel } from './ticket-review'
-import { Empty, Markdown, Sheet, bytes, toast, useAction, useMediaQuery } from './ui'
+import { Empty, Markdown, Sheet, bytes, confirmAction, copyText, hasOpenSheet, promptAction, toast, useAction, useMediaQuery } from './ui'
 import { clock, secondsSince, useLive, useTick } from './useLive'
 import { useSteps, type LiveToolOutput, type Step } from './useSteps'
-import type { WorkbenchFleetItem, WorkbenchFleetResponse } from '../../src/shared/api-types.ts'
+import type {
+  ConsoleModelOption,
+  HostDirsResponse,
+  RunnerDescriptor,
+  ThinkingLevel,
+  WorkbenchFleetItem,
+  WorkbenchFleetResponse,
+} from '../../src/shared/api-types.ts'
 
 const ENGINE_META: Record<string, { label: string; short: string; color: string; hint: string }> = {
   'claude-code': { label: 'Claude Code', short: 'Claude', color: '#E08B5B', hint: '复杂架构、多文件开发与深度推理' },
@@ -137,12 +144,142 @@ function userModeLabel(mode?: string): string {
 
 const normText = (s: string) => s.replace(/\s+/g, ' ').trim()
 
-const copyToClipboard = (text: string, okMsg = '已复制') => {
-  if (!navigator.clipboard?.writeText) {
-    toast('当前浏览器不支持剪贴板写入', true)
-    return
+const THINKING_LEVELS: Array<{ id: ThinkingLevel; label: string; desc: string }> = [
+  { id: 'off', label: '关闭', desc: '关闭扩展思考，响应最快' },
+  { id: 'minimal', label: '极简', desc: '极轻量思考' },
+  { id: 'low', label: '低', desc: '基础推理' },
+  { id: 'medium', label: '中', desc: '均衡思考深度' },
+  { id: 'high', label: '高', desc: '复杂问题深度推理' },
+  { id: 'xhigh', label: '超高', desc: '高强度深度推演' },
+  { id: 'max', label: '极限', desc: '极限思考预算' },
+]
+
+const THINKING_LABEL: Record<string, string> = Object.fromEntries(THINKING_LEVELS.map(x => [x.id, x.label]))
+
+const FALLBACK_THINKING_BY_RUNNER: Record<string, ThinkingLevel[]> = {
+  pi: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+  'claude-code': ['off', 'low', 'medium', 'high', 'max'],
+  codex: ['minimal', 'low', 'medium', 'high', 'xhigh'],
+  opencode: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+  script: [],
+}
+
+type WorkspaceChoiceMode = 'blank' | 'project' | 'custom'
+
+interface WorkbenchPrefs {
+  runnerId: string
+  modelByRunner: Record<string, string>
+  thinkingLevel: ThinkingLevel | ''
+  wsMode: WorkspaceChoiceMode
+  projectId: string
+  projectMode: 'worktree' | 'copy' | 'direct'
+  customDir: string
+  steerMode: 'steer' | 'follow_up'
+}
+
+const WB_PREFS_KEY = 'sa_wb_prefs_v1'
+const WB_TITLES_KEY = 'sa_wb_titles_v1'
+
+function loadWorkbenchPrefs(): WorkbenchPrefs {
+  const def: WorkbenchPrefs = {
+    runnerId: 'claude-code',
+    modelByRunner: {},
+    thinkingLevel: '',
+    wsMode: 'blank',
+    projectId: '',
+    projectMode: 'worktree',
+    customDir: '',
+    steerMode: 'steer',
   }
-  navigator.clipboard.writeText(text).then(() => toast(okMsg), () => toast('复制失败', true))
+  try {
+    const raw = localStorage.getItem(WB_PREFS_KEY)
+    if (!raw) return def
+    const parsed = JSON.parse(raw) as Partial<WorkbenchPrefs>
+    const wsMode: WorkspaceChoiceMode = parsed.wsMode === 'project' || parsed.wsMode === 'custom' ? parsed.wsMode : 'blank'
+    const projectMode = parsed.projectMode === 'copy' || parsed.projectMode === 'direct' ? parsed.projectMode : 'worktree'
+    const steerMode = parsed.steerMode === 'follow_up' ? 'follow_up' : 'steer'
+    const thinkingValid = THINKING_LEVELS.some(x => x.id === parsed.thinkingLevel) ? (parsed.thinkingLevel as ThinkingLevel) : ''
+    return {
+      runnerId: typeof parsed.runnerId === 'string' && parsed.runnerId ? parsed.runnerId : def.runnerId,
+      modelByRunner: parsed.modelByRunner && typeof parsed.modelByRunner === 'object' ? parsed.modelByRunner : {},
+      thinkingLevel: thinkingValid,
+      wsMode,
+      projectId: typeof parsed.projectId === 'string' ? parsed.projectId : '',
+      projectMode,
+      customDir: typeof parsed.customDir === 'string' ? parsed.customDir : '',
+      steerMode,
+    }
+  } catch {
+    return def
+  }
+}
+
+function saveWorkbenchPrefs(prefs: WorkbenchPrefs) {
+  try { localStorage.setItem(WB_PREFS_KEY, JSON.stringify(prefs)) } catch { /* 忽略无存储环境 */ }
+}
+
+function loadCustomTitles(): Record<string, string> {
+  try {
+    const raw = localStorage.getItem(WB_TITLES_KEY)
+    if (!raw) return {}
+    const parsed = JSON.parse(raw)
+    return parsed && typeof parsed === 'object' ? parsed : {}
+  } catch {
+    return {}
+  }
+}
+
+function saveCustomTitles(titles: Record<string, string>) {
+  try { localStorage.setItem(WB_TITLES_KEY, JSON.stringify(titles)) } catch { /* 忽略无存储环境 */ }
+}
+
+interface WorkbenchAttachmentDraft {
+  id: string
+  name: string
+  mimeType: string
+  size: number
+  textContent?: string
+  isImage?: boolean
+}
+
+async function readWorkbenchAttachment(file: File): Promise<WorkbenchAttachmentDraft> {
+  const mime = file.type || (/\.(png|jpe?g|gif|webp|svg)$/i.test(file.name) ? 'image/png' : 'text/plain')
+  if (mime.startsWith('image/') && !/svg/i.test(mime)) {
+    if (file.size > 4.5 * 1024 * 1024) throw new Error(`图片「${file.name}」超过 4.5 MB 上限`)
+    return {
+      id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      name: file.name || 'screenshot.png',
+      mimeType: mime,
+      size: file.size,
+      isImage: true,
+    }
+  }
+  if (file.size > 120 * 1024) throw new Error(`文件「${file.name}」超过 120 KB，请截取关键片段或使用目录挂载`)
+  const textContent = await file.text()
+  return {
+    id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    name: file.name || 'attachment.txt',
+    mimeType: mime,
+    size: file.size,
+    textContent,
+  }
+}
+
+function appendAttachmentsToText(baseText: string, attachments: WorkbenchAttachmentDraft[]): string {
+  const clean = baseText.trim()
+  if (attachments.length === 0) return clean
+  const blocks: string[] = []
+  for (const att of attachments) {
+    if (att.isImage) {
+      blocks.push(`[图片附件：${att.name}（${bytes(att.size)}）— 当前工单文本通道暂不直传二进制图片，如需分析截图请放到工作区目录或使用「SA助手」上传]`)
+    } else if (typeof att.textContent === 'string') {
+      const ext = att.name.includes('.') ? att.name.split('.').pop() || '' : ''
+      const snippet = att.textContent.length > 3600 ? `${att.textContent.slice(0, 3600)}\n...(已截断，完整内容请放在工作区目录)` : att.textContent
+      blocks.push(`[附件：${att.name}（${bytes(att.size)}）]\n\`\`\`${ext}\n${snippet}\n\`\`\``)
+    }
+  }
+  const merged = [clean, ...blocks].filter(Boolean).join('\n\n')
+  return merged.length > 9800 ? `${merged.slice(0, 9760)}\n…(附件内容已按接口上限截断)` : merged
 }
 
 const syncTextareaHeight = (el: HTMLTextAreaElement | null) => {
@@ -155,23 +292,6 @@ interface TerminalBufferRes {
   ticketId: string
   text: string
   updatedAt?: string
-}
-
-interface SessionTrajectoryRes {
-  exists: boolean
-  engine?: string
-  sessionId?: string
-  model?: string
-  status?: string
-  sessions?: number
-  messages: Array<{
-    role: string
-    at?: string
-    text?: string
-    thinking?: string
-    tool?: string
-    model?: string
-  }>
 }
 
 export interface TicketInputView {
@@ -222,21 +342,29 @@ export type ConversationBlock =
       live?: boolean
     }
 
+function unwrapUserInstructionText(raw: string): { tag?: string; text: string } {
+  const trimmed = raw.trim()
+  if (!trimmed) return { text: '' }
+  let m = /^This ticket ended earlier \([^)]*\)\. A person reopened it[\s\S]*?\n\nInstruction:\s*([\s\S]+)$/.exec(trimmed)
+  if (m) return { tag: '继续执行', text: m[1]!.trim() }
+  m = /^A person switched the model for this ticket[\s\S]*?\n\nInstruction:\s*([\s\S]+)$/.exec(trimmed)
+  if (m) return { tag: '切换模型', text: m[1]!.trim() }
+  m = /^Your last turn stopped \([^)]*\)\. A person sent a new instruction[\s\S]*?\n\nInstruction:\s*([\s\S]+)$/.exec(trimmed)
+  if (m) return { tag: '继续指示', text: m[1]!.trim() }
+  m = /^A person sent a new instruction on this ticket:\s*([\s\S]+)$/.exec(trimmed)
+  if (m) return { tag: '追加追问', text: m[1]!.trim() }
+  return { text: trimmed }
+}
+
 function parseTicketUserInput(inp: TicketInputView): { id: string; at: string; tag: string; text: string } | null {
   const raw = (inp.text || '').trim()
   if (!raw) return null
   if (inp.kind === 'trigger') return { id: inp.id, at: inp.at, tag: inp.human ? '追加追问' : '来源消息', text: raw }
   if (inp.kind === 'note') return { id: inp.id, at: inp.at, tag: '补充说明', text: raw }
   if (inp.kind !== 'text') return null
-  let m = /^This ticket ended earlier \([^)]*\)\. A person reopened it[\s\S]*?\n\nInstruction:\s*([\s\S]+)$/.exec(raw)
-  if (m) return { id: inp.id, at: inp.at, tag: '继续执行', text: m[1]!.trim() }
-  m = /^A person switched the model for this ticket[\s\S]*?\n\nInstruction:\s*([\s\S]+)$/.exec(raw)
-  if (m) return { id: inp.id, at: inp.at, tag: '切换模型', text: m[1]!.trim() }
-  m = /^Your last turn stopped \([^)]*\)\. A person sent a new instruction[\s\S]*?\n\nInstruction:\s*([\s\S]+)$/.exec(raw)
-  if (m) return { id: inp.id, at: inp.at, tag: '继续指示', text: m[1]!.trim() }
-  m = /^A person sent a new instruction on this ticket:\s*([\s\S]+)$/.exec(raw)
-  if (m) return { id: inp.id, at: inp.at, tag: '追加追问', text: m[1]!.trim() }
-  return null
+  const unwrapped = unwrapUserInstructionText(raw)
+  if (!unwrapped.tag || !unwrapped.text) return null
+  return { id: inp.id, at: inp.at, tag: unwrapped.tag, text: unwrapped.text }
 }
 
 /**
@@ -264,11 +392,11 @@ export function buildConversationBlocks(params: {
     fallbackRunnerId,
   } = params
 
-  // 收集 steps 中已经出现的 user 文本用于对齐旧工单 prompt / inputs，防止重复展示
+  // 收集 steps 中已经出现的 user 文本用于对齐旧工单 prompt / inputs，防止重复展示（先解包英文系统前缀）
   const stepUsersNorm = new Set(
     steps
       .filter(s => s.kind === 'user')
-      .map(s => normText(s.detail || s.summary || ''))
+      .map(s => normText(unwrapUserInstructionText(s.detail || s.summary || '').text))
       .filter(Boolean),
   )
 
@@ -315,14 +443,18 @@ export function buildConversationBlocks(params: {
   // 3. 加入全部实时/持久化步骤
   for (const s of steps) {
     if (s.kind === 'user') {
+      const unwrapped = unwrapUserInstructionText(s.detail || s.summary || '')
+      const modeTag = unwrapped.tag && (!s.tool || s.tool === 'initial' || s.tool === 'reply' || s.tool === 'follow_up')
+        ? unwrapped.tag
+        : userModeLabel(s.tool)
       nodes.push({
         order: 10_000 + seqIdx++,
         atMs: Date.parse(s.at) || Date.now(),
         kind: 'user',
         id: `step-user-${s.id}`,
         at: s.at,
-        tag: userModeLabel(s.tool),
-        text: s.detail || s.summary,
+        tag: modeTag,
+        text: unwrapped.text || s.detail || s.summary,
       })
     } else {
       nodes.push({
@@ -607,38 +739,372 @@ function ExecutionTraceCard({
   )
 }
 
+function getSupportedThinkingLevels(
+  runnerId: string,
+  runners: RunnerDescriptor[],
+  modelId: string,
+  gatewayModels: ConsoleModelOption[],
+): ThinkingLevel[] {
+  if (runnerId === 'script') return []
+  const runner = runners.find(r => r.id === runnerId)
+  if (runner && runner.supportsThinking === false) return []
+  const base = runner?.thinkingLevels?.length
+    ? runner.thinkingLevels
+    : (FALLBACK_THINKING_BY_RUNNER[runnerId] ?? ['off', 'low', 'medium', 'high'])
+  if (runnerId === 'pi' && modelId) {
+    const gm = gatewayModels.find(m => m.ref === modelId)
+    if (gm?.supportsThinking === false) return []
+    if (gm?.thinkingLevelMap) {
+      const mapped = base.filter(lv => gm.thinkingLevelMap![lv] !== null && gm.thinkingLevelMap![lv] !== undefined)
+      if (mapped.length > 0) return mapped
+    }
+  }
+  return base
+}
+
+function ModelSelector({
+  runnerId,
+  runners,
+  gatewayModels,
+  defaultGatewayModel,
+  value,
+  onChange,
+  compact = false,
+  ariaLabel = '选择模型',
+}: {
+  runnerId: string
+  runners: RunnerDescriptor[]
+  gatewayModels: ConsoleModelOption[]
+  defaultGatewayModel?: string
+  value: string
+  onChange: (next: string) => void
+  compact?: boolean
+  ariaLabel?: string
+}) {
+  const runner = runners.find(r => r.id === runnerId)
+  const recommended = runner?.recommendedModels ?? []
+  const isPi = runnerId === 'pi'
+  const presetIds = useMemo(() => {
+    const set = new Set<string>()
+    for (const r of recommended) set.add(r.id)
+    for (const g of gatewayModels) set.add(g.ref)
+    return set
+  }, [recommended, gatewayModels])
+
+  const [customMode, setCustomMode] = useState(false)
+  const isCustomVal = Boolean(value && !presetIds.has(value))
+  const showCustomInput = !isPi && (customMode || isCustomVal)
+
+  useEffect(() => {
+    if (!value) setCustomMode(false)
+  }, [runnerId, value])
+
+  if (runnerId === 'script') return null
+
+  return (
+    <div className={`wb-modelctrl${compact ? ' is-compact' : ''}`}>
+      <select
+        aria-label={ariaLabel}
+        value={showCustomInput ? '__custom__' : value}
+        onChange={e => {
+          const v = e.target.value
+          if (v === '__custom__') {
+            setCustomMode(true)
+            return
+          }
+          setCustomMode(false)
+          onChange(v)
+        }}
+      >
+        <option value="">
+          {isPi
+            ? `默认模型${defaultGatewayModel ? `（${defaultGatewayModel}）` : ''}`
+            : `${engineMeta(runnerId).short} 默认模型`}
+        </option>
+        {!isPi && recommended.length > 0 && (
+          <optgroup label={`${engineMeta(runnerId).short} 推荐原生模型`}>
+            {recommended.map(m => (
+              <option key={m.id} value={m.id}>
+                {m.label}{m.alias && m.alias !== m.id ? ` (${m.alias})` : ''}
+              </option>
+            ))}
+          </optgroup>
+        )}
+        {gatewayModels.length > 0 && (
+          <optgroup label="已配置网关模型">
+            {gatewayModels.map(m => (
+              <option key={m.ref} value={m.ref}>
+                {m.label}（{m.providerName}）{m.supportsThinking ? ' · 可调思考' : ''}
+              </option>
+            ))}
+          </optgroup>
+        )}
+        {!isPi && <option value="__custom__">自定义模型 ID…</option>}
+      </select>
+      {showCustomInput && (
+        <div className="wb-modelctrl__custom">
+          <input
+            type="text"
+            className="mono"
+            aria-label="自定义模型 ID"
+            value={value}
+            onChange={e => onChange(e.target.value)}
+            placeholder="例如 sonnet / opus / gpt-5.4"
+          />
+          <button
+            type="button"
+            className="wb-clearbtn"
+            title="恢复预设选择"
+            aria-label="清除自定义模型"
+            onClick={() => { setCustomMode(false); onChange('') }}
+          >
+            <Icon name="x" size={12} />
+          </button>
+        </div>
+      )}
+    </div>
+  )
+}
+
+function ThinkingLevelControl({
+  levels,
+  value,
+  onChange,
+  compact = false,
+}: {
+  levels: ThinkingLevel[]
+  value: ThinkingLevel | ''
+  onChange: (next: ThinkingLevel | '') => void
+  compact?: boolean
+}) {
+  if (levels.length === 0) return null
+  if (compact) {
+    return (
+      <select
+        className="wb-thinkselect"
+        aria-label="思考等级"
+        title="调整推理思考深度"
+        value={value}
+        onChange={e => onChange((e.target.value || '') as ThinkingLevel | '')}
+      >
+        <option value="">思考：默认</option>
+        {levels.map(lv => (
+          <option key={lv} value={lv}>思考：{THINKING_LABEL[lv] || lv}</option>
+        ))}
+      </select>
+    )
+  }
+  return (
+    <div className="wb-thinkseg" role="group" aria-label="思考等级">
+      <span className="wb-thinkseg__label">思考</span>
+      <button
+        type="button"
+        className="wb-thinkbtn"
+        aria-pressed={value === ''}
+        title="由引擎或模型自动决定"
+        onClick={() => onChange('')}
+      >
+        默认
+      </button>
+      {THINKING_LEVELS.filter(item => levels.includes(item.id)).map(item => (
+        <button
+          key={item.id}
+          type="button"
+          className="wb-thinkbtn"
+          aria-pressed={value === item.id}
+          title={item.desc}
+          onClick={() => onChange(item.id)}
+        >
+          {item.label}
+        </button>
+      ))}
+    </div>
+  )
+}
+
+function HostDirBrowserModal({
+  initialPath,
+  onClose,
+  onSelect,
+}: {
+  initialPath?: string
+  onClose: () => void
+  onSelect: (dirPath: string) => void
+}) {
+  const [data, setData] = useState<HostDirsResponse | null>(null)
+  const [err, setErr] = useState('')
+  const [loading, setLoading] = useState(true)
+  const [manualPath, setManualPath] = useState(initialPath || '')
+
+  const loadDir = useCallback(async (targetPath?: string) => {
+    setLoading(true)
+    setErr('')
+    try {
+      const q = targetPath?.trim() ? `?path=${encodeURIComponent(targetPath.trim())}` : ''
+      const res = await get<HostDirsResponse>(`api/system/dirs${q}`)
+      setData(res)
+      setManualPath(res.current)
+    } catch (e: any) {
+      setErr(String(e?.message || e || '读取目录失败'))
+    } finally {
+      setLoading(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    void loadDir(initialPath)
+  }, [initialPath, loadDir])
+
+  const normDir = (p?: string | null) => (p || '').replace(/[\\/]+$/, '').toLowerCase()
+  const isProtectedParent = Boolean(
+    data && (
+      normDir(data.current) === normDir(data.home)
+      || normDir(data.current) === normDir(data.workspaceRoot)
+      || data.items.some(it => it.name === 'state' || it.name === '.ssh')
+    ),
+  )
+
+  return (
+    <Sheet title="浏览宿主机目录" wide onClose={onClose}>
+      <div className="wb-dirbrowser">
+        <div className="wb-dirbar">
+          <input
+            className="mono"
+            value={manualPath}
+            onChange={e => setManualPath(e.target.value)}
+            onKeyDown={e => { if (e.key === 'Enter') void loadDir(manualPath) }}
+            placeholder="输入宿主机目录路径，按 Enter 跳转…"
+            aria-label="目录路径"
+          />
+          <button type="button" className="btn small" disabled={loading} onClick={() => void loadDir(manualPath)}>跳转</button>
+          {data?.parent && (
+            <button type="button" className="btn small" disabled={loading} onClick={() => void loadDir(data.parent!)}>
+              ⬑ 上级
+            </button>
+          )}
+        </div>
+
+        {data && (
+          <div className="wb-dirpresets">
+            <button type="button" className="wb-chip" onClick={() => void loadDir(data.home)}>主目录</button>
+            <button type="button" className="wb-chip" onClick={() => void loadDir(data.workspaceRoot)}>工作区根</button>
+            {data.presets.map(p => (
+              <button key={p.path} type="button" className="wb-chip" onClick={() => void loadDir(p.path)} title={p.path}>
+                {p.label}
+              </button>
+            ))}
+          </div>
+        )}
+
+        {err && (
+          <div className="wb-direrr" role="alert">
+            <span className="warn">{err}（请选择具体项目子目录）</span>
+            {data?.home && (
+              <button type="button" className="btn small" onClick={() => void loadDir(data.home)}>回到主目录</button>
+            )}
+          </div>
+        )}
+
+        {!err && isProtectedParent && (
+          <div className="wb-engine-warn" role="status">
+            <span>当前位于受保护或顶层汇总目录（如主目录 / 工作区根 / 含 state/ 的祖先路径），请选择具体项目子目录。</span>
+          </div>
+        )}
+
+        {data && (
+          <div className="wb-dircurrent">
+            <span className="meta">当前路径：</span>
+            <code className="mono">{data.current}</code>
+          </div>
+        )}
+
+        <div className="wb-dirlist">
+          {loading && !data ? (
+            <p className="meta" style={{ padding: 12 }}>正在读取宿主机目录…</p>
+          ) : data && data.items.length === 0 ? (
+            <Empty>该目录下没有可展示的子目录。</Empty>
+          ) : (
+            (data?.items ?? []).map(item => (
+              <div key={item.path} className="wb-diritem">
+                <button type="button" className="wb-diritem__nav" onClick={() => void loadDir(item.path)}>
+                  <span>📁 {item.name}</span>
+                  {item.hasGit && <span className="wb-diritem__git">Git</span>}
+                </button>
+                <button type="button" className="btn small" onClick={() => onSelect(item.path)}>
+                  选择
+                </button>
+              </div>
+            ))
+          )}
+        </div>
+
+        <div className="actions dialog__actions">
+          <button type="button" onClick={onClose}>取消</button>
+          <button
+            type="button"
+            className="primary"
+            disabled={!data?.current || Boolean(err) || isProtectedParent}
+            title={isProtectedParent ? '请选择具体项目子目录' : '使用当前浏览目录'}
+            onClick={() => data?.current && onSelect(data.current)}
+          >
+            {isProtectedParent ? '请选择具体项目子目录' : '使用当前目录'}
+          </button>
+        </div>
+      </div>
+    </Sheet>
+  )
+}
+
 export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
   const isMobile = useMediaQuery('(max-width: 959px)')
   const { board, skew, live: boardLive } = useLive()
   useTick()
 
+  const initialPrefs = useMemo(() => loadWorkbenchPrefs(), [])
+  const [customTitles, setCustomTitles] = useState<Record<string, string>>(loadCustomTitles)
+
   const fleetPoll = usePoll<WorkbenchFleetResponse>('api/workbench/fleet', 4000)
   const [engineFilter, setEngineFilter] = useState<string>('all')
   const [fleetQuery, setFleetQuery] = useState('')
+  const fleetSearchRef = useRef<HTMLInputElement>(null)
   const [selectedId, setSelectedId] = useState<string>(ticketId || '')
   const [composingNew, setComposingNew] = useState<boolean>(false)
   const [inspectorOpen, setInspectorOpen] = useState<boolean>(() => {
     try { return localStorage.getItem('sa_wb_inspector') === '1' } catch { return false }
   })
-  const [inspectorTab, setInspectorTab] = useState<'terminal' | 'diff' | 'preview' | 'session'>('terminal')
-  const [mobilePane, setMobilePane] = useState<'stream' | 'terminal' | 'diff' | 'preview' | 'session'>('stream')
+  const [inspectorTab, setInspectorTab] = useState<'terminal' | 'diff' | 'preview'>('terminal')
+  const [mobilePane, setMobilePane] = useState<'stream' | 'terminal' | 'diff' | 'preview'>('stream')
   const [fleetSheetOpen, setFleetSheetOpen] = useState(false)
+  const [sessionSheetOpen, setSessionSheetOpen] = useState(false)
+  const [deliverablesSheetOpen, setDeliverablesSheetOpen] = useState(false)
 
   // Modal states
   const [compareOpen, setCompareOpen] = useState(false)
   const [handoffOpen, setHandoffOpen] = useState(false)
+  const [dirBrowserTarget, setDirBrowserTarget] = useState<null | 'new'>(null)
 
-  // Claude 桌面版新对话直聊草稿状态（零弹窗直接发起任务）
-  const modelsPoll = usePoll<any>('api/models', 60000)
+  // Claude 桌面版新对话直聊草稿状态（支持模型 / 思考等级 / 自定义目录与偏好持久化）
+  const modelsPoll = usePoll<{ default?: string; autoSelect?: boolean; items?: ConsoleModelOption[] }>('api/models', 60000)
   const projectsPoll = usePoll<any>('api/projects', 60000)
-  const runnersPoll = usePoll<{ scripts?: { id: string; description: string }[] }>('api/runners', 60000)
-  const [newRunnerId, setNewRunnerId] = useState('claude-code')
+  const runnersPoll = usePoll<{ items?: RunnerDescriptor[]; scripts?: { id: string; description: string }[] }>('api/runners', 60000)
+  const [newRunnerId, setNewRunnerId] = useState(initialPrefs.runnerId)
   const [newScriptId, setNewScriptId] = useState('workspace-manifest')
-  const [newProjectId, setNewProjectId] = useState('')
-  const [newProjectMode, setNewProjectMode] = useState<'worktree' | 'copy' | 'direct'>('worktree')
-  const [newModel, setNewModel] = useState('')
+  const [newWsMode, setNewWsMode] = useState<WorkspaceChoiceMode>(initialPrefs.wsMode)
+  const [newProjectId, setNewProjectId] = useState(initialPrefs.projectId)
+  const [newProjectMode, setNewProjectMode] = useState<'worktree' | 'copy' | 'direct'>(initialPrefs.projectMode)
+  const [newCustomDir, setNewCustomDir] = useState(initialPrefs.customDir)
+  const [modelByRunner, setModelByRunner] = useState<Record<string, string>>(initialPrefs.modelByRunner)
+  const newModel = modelByRunner[newRunnerId] ?? ''
+  const setNewModel = useCallback((m: string) => {
+    setModelByRunner(prev => ({ ...prev, [newRunnerId]: m }))
+  }, [newRunnerId])
+  const [newThinkingLevel, setNewThinkingLevel] = useState<ThinkingLevel | ''>(initialPrefs.thinkingLevel)
+  const [steerMode, setSteerMode] = useState<'steer' | 'follow_up'>(initialPrefs.steerMode)
   const [newPrompt, setNewPrompt] = useState('')
+  const [newAttachments, setNewAttachments] = useState<WorkbenchAttachmentDraft[]>([])
+  const [newDragging, setNewDragging] = useState(false)
   const newTextareaRef = useRef<HTMLTextAreaElement>(null)
+  const newFileRef = useRef<HTMLInputElement>(null)
 
   // 乐观用户消息（发送后 0ms 展示气泡，待服务端步进返回相同原文后自动去重）
   const [optimisticMsgs, setOptimisticMsgs] = useState<OptimisticUserMessage[]>([])
@@ -646,6 +1112,20 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
   useEffect(() => {
     try { localStorage.setItem('sa_wb_inspector', inspectorOpen ? '1' : '0') } catch { /* ignore */ }
   }, [inspectorOpen])
+
+  // 统一持久化工作台启动与追问偏好
+  useEffect(() => {
+    saveWorkbenchPrefs({
+      runnerId: newRunnerId,
+      modelByRunner,
+      thinkingLevel: newThinkingLevel,
+      wsMode: newWsMode,
+      projectId: newProjectId,
+      projectMode: newProjectMode,
+      customDir: newCustomDir,
+      steerMode,
+    })
+  }, [newRunnerId, modelByRunner, newThinkingLevel, newWsMode, newProjectId, newProjectMode, newCustomDir, steerMode])
 
   // Sync URL prop -> selection
   useEffect(() => {
@@ -667,16 +1147,22 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
   }, [boardAt, fleetPoll.reload])
 
   const allItems = fleetPoll.d?.items ?? []
+  const displayTitleOf = useCallback((item?: { ticketId?: string; title?: string }) => {
+    if (!item?.ticketId) return item?.title || ''
+    return customTitles[item.ticketId] || item.title || ''
+  }, [customTitles])
+
   const filteredItems = useMemo(() => {
     const q = fleetQuery.trim().toLowerCase()
     return allItems.filter(i => {
       if (engineFilter !== 'all' && i.runnerId !== engineFilter) return false
-      if (q && !i.title.toLowerCase().includes(q) && !i.ticketId.toLowerCase().includes(q) && !(i.projectName || '').toLowerCase().includes(q)) {
+      const dTitle = (customTitles[i.ticketId] || i.title).toLowerCase()
+      if (q && !dTitle.includes(q) && !i.ticketId.toLowerCase().includes(q) && !(i.projectName || '').toLowerCase().includes(q) && !(i.cwd || '').toLowerCase().includes(q)) {
         return false
       }
       return true
     })
-  }, [allItems, engineFilter, fleetQuery])
+  }, [allItems, engineFilter, fleetQuery, customTitles])
 
   const activeId = useMemo(() => {
     if (composingNew) return ''
@@ -701,17 +1187,19 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
     if (location.hash !== targetHash) location.hash = targetHash
   }
 
-  const startNewChat = (presetRunner?: string) => {
+  const startNewChat = useCallback((presetRunner?: string) => {
     setComposingNew(true)
     setSelectedId('')
     setFleetSheetOpen(false)
+    setSessionSheetOpen(false)
+    setDeliverablesSheetOpen(false)
     setMobilePane('stream')
     if (presetRunner) setNewRunnerId(presetRunner)
     if (location.hash !== '#/workbench') location.hash = '#/workbench'
     setTimeout(() => newTextareaRef.current?.focus(), 40)
-  }
+  }, [])
 
-  const openInspectorTab = (tab: 'terminal' | 'diff' | 'preview' | 'session') => {
+  const openInspectorTab = (tab: 'terminal' | 'diff' | 'preview') => {
     if (isMobile) {
       setMobilePane(tab)
       return
@@ -727,10 +1215,6 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
   const termPoll = usePoll<TerminalBufferRes>(
     activeId ? `api/tickets/${encodeURIComponent(activeId)}/terminal` : '',
     isActiveRunning ? 2500 : 12000,
-  )
-  const sessPoll = usePoll<SessionTrajectoryRes>(
-    activeId ? `api/tickets/${encodeURIComponent(activeId)}/session?limit=50&tools=1` : '',
-    isActiveRunning ? 6000 : 20000,
   )
 
   const timelineEndRef = useRef<HTMLDivElement>(null)
@@ -752,9 +1236,9 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
       isRunning: isActiveRunning,
       streamingThought,
       streamingText,
-      fallbackRunnerId: activeItem?.runnerId ?? detail?.runnerId ?? sessPoll.d?.engine,
+      fallbackRunnerId: activeItem?.runnerId ?? detail?.runnerId,
     }),
-    [steps, detail?.prompt, detail?.inputs, activeOptimistics, isActiveRunning, streamingThought, streamingText, activeItem?.runnerId, detail?.runnerId, sessPoll.d?.engine],
+    [steps, detail?.prompt, detail?.inputs, activeOptimistics, isActiveRunning, streamingThought, streamingText, activeItem?.runnerId, detail?.runnerId],
   )
 
   // 当 steps / detail.inputs 已落库同步后清理对应的本地乐观消息，避免内存累积
@@ -762,7 +1246,7 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
     if (!activeId || activeOptimistics.length === 0) return
     const syncedNorms = new Set<string>()
     for (const s of steps) {
-      if (s.kind === 'user') syncedNorms.add(normText(s.detail || s.summary || ''))
+      if (s.kind === 'user') syncedNorms.add(normText(unwrapUserInstructionText(s.detail || s.summary || '').text))
     }
     if (detail?.prompt?.text) syncedNorms.add(normText(detail.prompt.text))
     for (const inp of detail?.inputs ?? []) {
@@ -779,52 +1263,125 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
     }
   }, [conversationBlocks.length, streamingText, streamingThought, autoScroll])
 
-  // Composer (Steer / Follow-up)
+  // Composer (Steer / Follow-up) + 运行中/追问实时模型与思考等级切换
   const [steerText, setSteerText] = useState('')
-  const [steerMode, setSteerMode] = useState<'steer' | 'follow_up'>('steer')
+  const [steerAttachments, setSteerAttachments] = useState<WorkbenchAttachmentDraft[]>([])
+  const [steerDragging, setSteerDragging] = useState(false)
   const steerTextareaRef = useRef<HTMLTextAreaElement>(null)
+  const steerFileRef = useRef<HTMLInputElement>(null)
   const { busy, run } = useAction()
 
+  const activeRunnerId = activeItem?.runnerId ?? detail?.runnerId ?? 'pi'
+  const backendActiveModel = activeItem?.model || detail?.model?.ref || liveUsage?.model || ''
+  const backendActiveThinking = (activeItem?.thinkingLevel || detail?.thinkingLevel || '') as ThinkingLevel | ''
+
+  const [sessionModel, setSessionModel] = useState('')
+  const [sessionThinking, setSessionThinking] = useState<ThinkingLevel | ''>('')
+  const dirtyConfigRef = useRef<{ ticketId: string; modelDirty: boolean; thinkingDirty: boolean }>({
+    ticketId: '',
+    modelDirty: false,
+    thinkingDirty: false,
+  })
+
+  useEffect(() => {
+    setSessionSheetOpen(false)
+    setDeliverablesSheetOpen(false)
+    if (dirtyConfigRef.current.ticketId !== activeId) {
+      dirtyConfigRef.current = { ticketId: activeId, modelDirty: false, thinkingDirty: false }
+      setSessionModel(backendActiveModel)
+      setSessionThinking(backendActiveThinking)
+      setSteerAttachments([])
+      return
+    }
+    if (!dirtyConfigRef.current.modelDirty) setSessionModel(backendActiveModel)
+    if (!dirtyConfigRef.current.thinkingDirty) setSessionThinking(backendActiveThinking)
+  }, [activeId, backendActiveModel, backendActiveThinking])
+
+  const addDraftFiles = useCallback(async (
+    files: FileList | File[],
+    setter: React.Dispatch<React.SetStateAction<WorkbenchAttachmentDraft[]>>,
+  ) => {
+    const list = Array.from(files)
+    if (list.length === 0) return
+    const next: WorkbenchAttachmentDraft[] = []
+    let hasImg = false
+    for (const f of list) {
+      try {
+        const draft = await readWorkbenchAttachment(f)
+        if (draft.isImage) hasImg = true
+        next.push(draft)
+      } catch (e: any) {
+        toast(e?.message || '读取附件失败', true)
+      }
+    }
+    if (next.length > 0) {
+      setter(prev => {
+        const merged = [...prev, ...next].slice(0, 6)
+        if (prev.length + next.length > 6) toast('单次最多附带 6 个附件', true)
+        return merged
+      })
+      if (hasImg) toast('已记录图片附件信息（文本/代码文件将直接附带内容）')
+    }
+  }, [])
+
   const sendSteer = () => {
-    const clean = steerText.trim()
-    if (!activeId || !clean || busy) return
+    const finalPayload = appendAttachmentsToText(steerText, steerAttachments)
+    if (!activeId || !finalPayload || busy) return
+    const rawDraft = steerText
+    const prevAtts = steerAttachments
     const tag = isActiveRunning ? (steerMode === 'steer' ? '实时改向' : '排队追问') : '追加追问'
     const optId = `opt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
-    setOptimisticMsgs(prev => [...prev, { id: optId, ticketId: activeId, at: new Date().toISOString(), tag, text: clean }])
+    setOptimisticMsgs(prev => [...prev, { id: optId, ticketId: activeId, at: new Date().toISOString(), tag, text: finalPayload }])
     setSteerText('')
+    setSteerAttachments([])
     if (steerTextareaRef.current) steerTextareaRef.current.style.height = '44px'
     setAutoScroll(true)
+
+    const nextModel = sessionModel.trim()
+    const nextThinking = sessionThinking
 
     void run(async () => {
       try {
         await post(`api/workbench/tickets/${encodeURIComponent(activeId)}/steer`, {
-          text: clean,
+          text: finalPayload,
           mode: steerMode,
+          ...(nextModel ? { model: nextModel } : {}),
+          ...(nextThinking ? { thinkingLevel: nextThinking } : {}),
         })
+        dirtyConfigRef.current = { ticketId: activeId, modelDirty: false, thinkingDirty: false }
         fleetPoll.reload()
         ticketPoll.reload()
       } catch (err) {
         setOptimisticMsgs(prev => prev.filter(m => m.id !== optId))
-        setSteerText(clean)
+        setSteerText(rawDraft)
+        setSteerAttachments(prevAtts)
         throw err
       }
     }, isActiveRunning ? (steerMode === 'steer' ? '已发送实时改向指令' : '已加入排队指令') : '已发送续跑指令')
   }
 
-  // 直接从 Claude 桌面版新对话画布发起新任务
+  // 直接从新对话画布发起新任务（透传 runnerId / model / thinkingLevel / projectId 或 customDir）
   const submitNewChat = () => {
-    const clean = newPrompt.trim()
-    if (!clean || busy) return
+    const finalPayload = appendAttachmentsToText(newPrompt, newAttachments)
+    if (!finalPayload || busy) return
+    if (newWsMode === 'custom' && !newCustomDir.trim()) {
+      toast('请填写或浏览选择宿主机自定义目录', true)
+      return
+    }
+    const cleanModel = newModel.trim()
     void run(async () => {
       const r = await post('api/tickets', {
-        text: clean,
-        ...(newModel ? { model: newModel } : {}),
-        ...(newProjectId ? { projectId: newProjectId, projectMode: newProjectMode } : {}),
+        text: finalPayload,
+        ...(cleanModel ? { model: cleanModel } : {}),
+        ...(newThinkingLevel ? { thinkingLevel: newThinkingLevel } : {}),
+        ...(newWsMode === 'project' && newProjectId ? { projectId: newProjectId, projectMode: newProjectMode } : {}),
+        ...(newWsMode === 'custom' && newCustomDir.trim() ? { customDir: newCustomDir.trim() } : {}),
         ...(newRunnerId && newRunnerId !== 'pi' ? { runnerId: newRunnerId } : {}),
         ...(newRunnerId === 'script' ? { scriptId: newScriptId } : {}),
       })
       const createdId: string = r?.ticketId ?? r?.id ?? ''
       setNewPrompt('')
+      setNewAttachments([])
       if (newTextareaRef.current) newTextareaRef.current.style.height = '44px'
       if (createdId) {
         setOptimisticMsgs(prev => [...prev, {
@@ -832,7 +1389,7 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
           ticketId: createdId,
           at: new Date().toISOString(),
           tag: '初始任务',
-          text: clean,
+          text: finalPayload,
         }])
         pickTicket(createdId)
       } else {
@@ -844,10 +1401,80 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
 
   const onComposerKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>, onSend: () => void) => {
     if (e.nativeEvent.isComposing || e.keyCode === 229) return
-    if (e.key === 'Enter' && !e.shiftKey) {
+    if (e.key === 'Enter' && (!e.shiftKey || e.ctrlKey || e.metaKey)) {
       e.preventDefault()
       onSend()
     }
+  }
+
+  // 工作台全局快捷键（不与 AppShell 的 Ctrl+K 冲突）
+  useEffect(() => {
+    const onGlobalKey = (e: globalThis.KeyboardEvent) => {
+      if (hasOpenSheet()) return
+      const target = e.target as HTMLElement | null
+      const inInput = Boolean(
+        target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable),
+      )
+      if (e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === 'n') {
+        e.preventDefault()
+        startNewChat()
+      } else if (e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === 'i' && !isMobile && activeId && !composingNew) {
+        e.preventDefault()
+        setInspectorOpen(v => !v)
+      } else if (!inInput && e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault()
+        fleetSearchRef.current?.focus()
+      }
+    }
+    window.addEventListener('keydown', onGlobalKey)
+    return () => window.removeEventListener('keydown', onGlobalKey)
+  }, [startNewChat, isMobile, activeId, composingNew])
+
+  const renameSession = async (item: WorkbenchFleetItem) => {
+    const cur = customTitles[item.ticketId] || item.title
+    const next = await promptAction('输入新的会话显示名称（留空并确定可恢复默认标题）：', {
+      title: '重命名会话',
+      placeholder: item.title,
+      defaultValue: cur,
+      okLabel: '保存名称',
+    })
+    if (next === null) return
+    const trimmed = next.trim()
+    setCustomTitles(prev => {
+      const updated = { ...prev }
+      if (trimmed) updated[item.ticketId] = trimmed
+      else delete updated[item.ticketId]
+      saveCustomTitles(updated)
+      return updated
+    })
+    toast(trimmed ? '会话已重命名' : '已恢复默认会话标题')
+  }
+
+  const deleteSession = async (item: WorkbenchFleetItem) => {
+    const isRun = item.status === 'open' && !item.needsPerson
+    const label = customTitles[item.ticketId] || item.title
+    const ok = await confirmAction(
+      isRun
+        ? `任务「${label}」当前仍在运行中，删除将强制停止进程并清除记录与临时工作区文件（花费记录保留）。确认继续？`
+        : `确认删除会话「${label}」？将清除任务记录和工作区文件，花费记录保留。`,
+      { title: '删除会话', danger: true, okLabel: '确认删除' },
+    )
+    if (!ok) return
+    await run(async () => {
+      await del(`api/tickets/${encodeURIComponent(item.ticketId)}`, { deleteWorkspace: true, force: isRun })
+      setCustomTitles(prev => {
+        if (!prev[item.ticketId]) return prev
+        const next = { ...prev }
+        delete next[item.ticketId]
+        saveCustomTitles(next)
+        return next
+      })
+      if (activeId === item.ticketId) {
+        setSelectedId('')
+        if (location.hash !== '#/workbench') location.hash = '#/workbench'
+      }
+      fleetPoll.reload()
+    }, '会话已删除')
   }
 
   // Preview + Design Mode feedback state
@@ -892,21 +1519,46 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
   }, [filteredItems])
 
   const deliverables: Array<{ path: string; size?: number; kind?: string }> = detail?.deliverables ?? []
-  const curRunner = engineMeta(activeItem?.runnerId ?? sessPoll.d?.engine)
-  const curSessionId = activeItem?.externalSessionId || sessPoll.d?.sessionId
+  const curRunner = engineMeta(activeRunnerId)
+  const curSessionId = activeItem?.externalSessionId
+  const curCwd = activeItem?.cwd || detail?.cwd
 
-  const availableRunners = useMemo(() => {
-    const list = fleetPoll.d?.runners ?? []
-    if (list.length > 0) return list
+  const availableRunners: RunnerDescriptor[] = useMemo(() => {
+    const fromRunners = runnersPoll.d?.items ?? []
+    const fromFleet = fleetPoll.d?.runners ?? []
+    if (fromRunners.length > 0) return fromRunners
+    if (fromFleet.length > 0) return fromFleet
     return Object.entries(ENGINE_META).map(([id, m]) => ({
       id,
       name: m.label,
       kind: id === 'script' ? 'script' : 'agent',
       available: true,
+      supportsThinking: id !== 'script',
+      thinkingLevels: FALLBACK_THINKING_BY_RUNNER[id] ?? [],
+      supportsCustomDir: true,
     }))
-  }, [fleetPoll.d?.runners])
+  }, [runnersPoll.d?.items, fleetPoll.d?.runners])
 
+  const gatewayModels: ConsoleModelOption[] = modelsPoll.d?.items ?? []
   const readyProjects = (projectsPoll.d?.items ?? []).filter((p: any) => p.status === 'ready')
+
+  const selectedNewRunner = availableRunners.find(r => r.id === newRunnerId)
+  const newSupportedThinking = useMemo(
+    () => getSupportedThinkingLevels(newRunnerId, availableRunners, newModel, gatewayModels),
+    [newRunnerId, availableRunners, newModel, gatewayModels],
+  )
+  const activeSupportedThinking = useMemo(
+    () => getSupportedThinkingLevels(activeRunnerId, availableRunners, sessionModel, gatewayModels),
+    [activeRunnerId, availableRunners, sessionModel, gatewayModels],
+  )
+
+  useEffect(() => {
+    if (newThinkingLevel && newSupportedThinking.length > 0 && !newSupportedThinking.includes(newThinkingLevel)) {
+      setNewThinkingLevel('')
+    } else if (newThinkingLevel && newSupportedThinking.length === 0) {
+      setNewThinkingLevel('')
+    }
+  }, [newThinkingLevel, newSupportedThinking])
 
   const mergedTerminalText = useMemo(() => {
     const base = termPoll.d?.text ?? ''
@@ -921,7 +1573,16 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
         <div className="wb-group">
           <div className="wb-group__label">等你拍板 ({grouped.waiting.length})</div>
           {grouped.waiting.map(item => (
-            <FleetCard key={item.ticketId} item={item} selected={!composingNew && item.ticketId === activeId} skew={skew} onSelect={() => pickTicket(item.ticketId)} />
+            <FleetCard
+              key={item.ticketId}
+              item={item}
+              displayTitle={displayTitleOf(item)}
+              selected={!composingNew && item.ticketId === activeId}
+              skew={skew}
+              onSelect={() => pickTicket(item.ticketId)}
+              onRename={() => void renameSession(item)}
+              onDelete={() => void deleteSession(item)}
+            />
           ))}
         </div>
       )}
@@ -929,7 +1590,16 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
         <div className="wb-group">
           <div className="wb-group__label">实时运行中 ({grouped.running.length})</div>
           {grouped.running.map(item => (
-            <FleetCard key={item.ticketId} item={item} selected={!composingNew && item.ticketId === activeId} skew={skew} onSelect={() => pickTicket(item.ticketId)} />
+            <FleetCard
+              key={item.ticketId}
+              item={item}
+              displayTitle={displayTitleOf(item)}
+              selected={!composingNew && item.ticketId === activeId}
+              skew={skew}
+              onSelect={() => pickTicket(item.ticketId)}
+              onRename={() => void renameSession(item)}
+              onDelete={() => void deleteSession(item)}
+            />
           ))}
         </div>
       )}
@@ -937,12 +1607,28 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
         <div className="wb-group">
           <div className="wb-group__label">最近结束 ({grouped.ended.length})</div>
           {grouped.ended.map(item => (
-            <FleetCard key={item.ticketId} item={item} selected={!composingNew && item.ticketId === activeId} skew={skew} onSelect={() => pickTicket(item.ticketId)} />
+            <FleetCard
+              key={item.ticketId}
+              item={item}
+              displayTitle={displayTitleOf(item)}
+              selected={!composingNew && item.ticketId === activeId}
+              skew={skew}
+              onSelect={() => pickTicket(item.ticketId)}
+              onRename={() => void renameSession(item)}
+              onDelete={() => void deleteSession(item)}
+            />
           ))}
         </div>
       )}
       {filteredItems.length === 0 && (
-        <Empty>{fleetQuery ? '没有找到匹配的会话。' : '暂无会话记录，可直接输入需求开聊。'}</Empty>
+        <div className="wb-emptybox">
+          <Empty>{fleetQuery ? '没有找到匹配的会话，可尝试清空筛选条件。' : '暂无会话记录，可直接输入需求开启首个多引擎对话。'}</Empty>
+          {fleetQuery && (
+            <button type="button" className="btn small" onClick={() => { setFleetQuery(''); setEngineFilter('all') }}>
+              重置筛选
+            </button>
+          )}
+        </div>
       )}
     </div>
   )
@@ -950,14 +1636,14 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
   const filterEngineIds = useMemo(() => {
     const ids = ['all', 'claude-code', 'codex', 'pi', 'opencode', 'script']
     const known = new Set(ids)
-    for (const r of fleetPoll.d?.runners ?? []) {
+    for (const r of availableRunners) {
       if (r.id && !known.has(r.id)) { ids.push(r.id); known.add(r.id) }
     }
     for (const item of allItems) {
       if (item.runnerId && !known.has(item.runnerId)) { ids.push(item.runnerId); known.add(item.runnerId) }
     }
     return ids
-  }, [fleetPoll.d?.runners, allItems])
+  }, [availableRunners, allItems])
 
   const engineFilterChips = (
     <div className="wb-filters" role="tablist" aria-label="按执行引擎筛选">
@@ -1000,32 +1686,88 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
                   aria-pressed={newRunnerId === r.id}
                   style={{ ['--eng' as any]: em.color }}
                   onClick={() => setNewRunnerId(r.id)}
-                  title={em.hint}
+                  title={r.description || em.hint}
                 >
                   <i className="wb-engselect__dot" />
                   <span>{em.label}</span>
-                  {!r.available && <small>未装</small>}
+                  {!r.available && <small>未就绪</small>}
                 </button>
               )
             })}
           </div>
           <h1>今天让哪个 AI 引擎协同开工？</h1>
           <p className="meta">
-            像使用 Claude 桌面版一样直接对话；完整保留你的发言记录，实时呈现 ORCA 思考、命令、Diff 与终端细节。
+            支持自由切换模型、思考深度与项目/自定义宿主机目录；实时呈现 ORCA 思考轨、工具输出、Diff 与终端。
           </p>
         </div>
 
-        <div className="dir-box wb-newbox">
+        {selectedNewRunner && !selectedNewRunner.available && (
+          <div className="wb-engine-warn" role="status">
+            <div>
+              <b>引擎「{engineMeta(newRunnerId).label}」当前不可用：</b>
+              <span>{selectedNewRunner.detail || '未检测到对应宿主机 CLI 或运行环境未就绪。'}</span>
+            </div>
+            <a className="btn small" href="#/tools">前往 AI 工具版本中心安装/配置 →</a>
+          </div>
+        )}
+
+        <div
+          className={`dir-box wb-newbox${newDragging ? ' is-dragging' : ''}`}
+          onDragOver={e => { e.preventDefault(); setNewDragging(true) }}
+          onDragLeave={() => setNewDragging(false)}
+          onDrop={e => {
+            e.preventDefault()
+            setNewDragging(false)
+            if (e.dataTransfer.files?.length) void addDraftFiles(e.dataTransfer.files, setNewAttachments)
+          }}
+        >
+          {newAttachments.length > 0 && (
+            <div className="dir-atts">
+              {newAttachments.map(att => (
+                <div key={att.id} className="dir-att">
+                  <Icon name={att.isImage ? 'image' : 'paperclip'} size={14} />
+                  <span className="dir-att__name" title={att.name}>{att.name}</span>
+                  <span className="meta">{bytes(att.size)}</span>
+                  <button
+                    type="button"
+                    className="dir-att__rm"
+                    aria-label={`移除 ${att.name}`}
+                    onClick={() => setNewAttachments(list => list.filter(x => x.id !== att.id))}
+                  >×</button>
+                </div>
+              ))}
+            </div>
+          )}
+          <input
+            ref={newFileRef}
+            type="file"
+            multiple
+            accept="image/*,.txt,.md,.log,.json,.yaml,.yml,.ts,.tsx,.js,.jsx,.py,.go,.rs,.sh,.sql,.csv,.css,.html"
+            style={{ display: 'none' }}
+            onChange={e => {
+              if (e.target.files?.length) void addDraftFiles(e.target.files, setNewAttachments)
+              e.target.value = ''
+            }}
+          />
           <textarea
             ref={newTextareaRef}
             value={newPrompt}
             onChange={e => { setNewPrompt(e.target.value); syncTextareaHeight(e.target) }}
+            onPaste={e => {
+              const items = Array.from(e.clipboardData?.items ?? [])
+              const files = items.filter(it => it.kind === 'file').map(it => it.getAsFile()).filter((f): f is File => f !== null)
+              if (files.length > 0) {
+                e.preventDefault()
+                void addDraftFiles(files, setNewAttachments)
+              }
+            }}
             onKeyDown={e => onComposerKeyDown(e, submitNewChat)}
-            placeholder={`向 ${engineMeta(newRunnerId).label} 发送任务或追问…（Enter 发送，Shift+Enter 换行）`}
+            placeholder={`向 ${engineMeta(newRunnerId).label} 发送任务，或粘贴/拖入日志与代码片段…（Enter / Ctrl+Enter 发送）`}
             rows={2}
           />
-          <div className="wb-newbox__bar">
-            <div className="wb-newbox__ctrls">
+
+          <div className="wb-newbox__panel">
+            <div className="wb-newbox__row">
               {newRunnerId === 'script' ? (
                 <select value={newScriptId} onChange={e => setNewScriptId(e.target.value)} aria-label="脚本动作">
                   {(runnersPoll.d?.scripts?.length
@@ -1039,31 +1781,89 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
                   ))}
                 </select>
               ) : (
-                <select value={newModel} onChange={e => setNewModel(e.target.value)} aria-label="覆盖模型">
-                  <option value="">默认模型</option>
-                  {(modelsPoll.d?.items ?? []).map((m: any) => (
-                    <option key={m.ref} value={m.ref}>{m.label}（{m.providerName}）</option>
-                  ))}
-                </select>
+                <ModelSelector
+                  runnerId={newRunnerId}
+                  runners={availableRunners}
+                  gatewayModels={gatewayModels}
+                  defaultGatewayModel={modelsPoll.d?.default}
+                  value={newModel}
+                  onChange={setNewModel}
+                />
               )}
-              <select value={newProjectId} onChange={e => setNewProjectId(e.target.value)} aria-label="关联项目">
-                <option value="">独立空白工作区</option>
-                {readyProjects.map((p: any) => (
-                  <option key={p.id} value={p.id}>📁 {p.name}</option>
-                ))}
-              </select>
-              {newProjectId && (
-                <select value={newProjectMode} onChange={e => setNewProjectMode(e.target.value as any)} aria-label="工作区隔离模式">
-                  <option value="worktree">Worktree 分支</option>
-                  <option value="copy">独立副本</option>
-                  <option value="direct">直改原件</option>
-                </select>
+
+              <ThinkingLevelControl
+                levels={newSupportedThinking}
+                value={newThinkingLevel}
+                onChange={setNewThinkingLevel}
+              />
+            </div>
+
+            <div className="wb-wspicker">
+              <div className="wb-modeseg" role="tablist" aria-label="工作区目录模式">
+                <button type="button" role="tab" className="wb-modebtn" aria-pressed={newWsMode === 'blank'} onClick={() => setNewWsMode('blank')}>
+                  空白工作区
+                </button>
+                <button type="button" role="tab" className="wb-modebtn" aria-pressed={newWsMode === 'project'} onClick={() => setNewWsMode('project')}>
+                  项目库项目
+                </button>
+                <button type="button" role="tab" className="wb-modebtn" aria-pressed={newWsMode === 'custom'} onClick={() => setNewWsMode('custom')}>
+                  宿主机自定义目录
+                </button>
+              </div>
+
+              {newWsMode === 'project' && (
+                <div className="wb-wsdetail">
+                  <select value={newProjectId} onChange={e => setNewProjectId(e.target.value)} aria-label="关联项目">
+                    <option value="">请选择项目库项目…</option>
+                    {readyProjects.map((p: any) => (
+                      <option key={p.id} value={p.id}>📁 {p.name}</option>
+                    ))}
+                  </select>
+                  {newProjectId && (
+                    <select value={newProjectMode} onChange={e => setNewProjectMode(e.target.value as any)} aria-label="工作区隔离模式">
+                      <option value="worktree">Worktree 分支</option>
+                      <option value="copy">独立副本</option>
+                      <option value="direct">直改原件</option>
+                    </select>
+                  )}
+                </div>
               )}
+
+              {newWsMode === 'custom' && (
+                <div className="wb-wsdetail wb-dirrow">
+                  <input
+                    className="mono"
+                    value={newCustomDir}
+                    onChange={e => setNewCustomDir(e.target.value)}
+                    placeholder="填写或浏览宿主机项目目录（如 /home/user/repo）"
+                    aria-label="宿主机自定义目录"
+                  />
+                  <button type="button" className="btn small" onClick={() => setDirBrowserTarget('new')}>
+                    浏览目录
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div className="wb-newbox__bar">
+            <div className="wb-newbox__ctrls">
+              <button
+                type="button"
+                className="wb-chip"
+                disabled={busy}
+                title="上传文本、日志或代码片段（也支持直接粘贴或拖拽）"
+                onClick={() => newFileRef.current?.click()}
+              >
+                <Icon name="paperclip" size={13} />
+                <span>附件{newAttachments.length > 0 ? ` (${newAttachments.length})` : ''}</span>
+              </button>
+              <span className="wb-shortcut-hint">Enter / Ctrl+Enter 发送 · Alt+N 新建</span>
             </div>
             <button
               type="button"
               className="wb-sendcircle"
-              disabled={busy || !newPrompt.trim()}
+              disabled={busy || (!newPrompt.trim() && newAttachments.length === 0)}
               aria-label="发送任务"
               onClick={submitNewChat}
             >
@@ -1103,84 +1903,184 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
     </section>
   )
 
+  const configDirty = Boolean(
+    activeId
+    && ((sessionModel !== backendActiveModel && sessionModel !== '') || (sessionThinking !== backendActiveThinking && sessionThinking !== '')),
+  )
+
   const StreamPane = composingNew || !activeId ? NewConversationCanvas : (
     <section className="wb-stream" aria-label="对话与实时执行流">
-      {/* ORCA 顶部 Execution HUD */}
-      <header className="wb-hud">
-        <div className="wb-hud__top">
-          <div className="wb-hud__titlewrap">
-            <span className="wb-engbadge" style={{ ['--eng' as any]: curRunner.color }}>
+      {/* 手机端采用超精简单行状态栏；桌面端保留完整 ORCA Execution HUD */}
+      {isMobile ? (
+        <header className="wb-mhud" aria-label="当前会话状态">
+          <div className="wb-mhud__left">
+            <span className="wb-engbadge is-xs" style={{ ['--eng' as any]: curRunner.color }}>
               {isActiveRunning && <i className="wb-pulse" />}
-              {curRunner.label}
+              {curRunner.short}
             </span>
-            <h2>{activeItem?.title || detail?.title || (ticketPoll.err ? '工单不存在或无法读取' : '加载中…')}</h2>
-          </div>
-          <div className="wb-hud__actions">
-            <button type="button" className="ghost small" onClick={() => setHandoffOpen(true)}>换引擎</button>
-            {isActiveRunning && (
-              <button
-                type="button"
-                className="ghost small danger"
-                disabled={busy}
-                onClick={() => run(() => post(`api/tickets/${encodeURIComponent(activeId)}/stop`, { reason: '工作台人工停止' }), '已停止', fleetPoll.reload)}
-              >
-                停止
+            <span className="wb-chip" data-tone={isActiveRunning ? 'run' : activeItem?.needsPerson ? 'need' : undefined}>
+              {isActiveRunning
+                ? `运行中 ${clock(activeItem?.startedAt || activeItem?.updatedAt, skew)}`
+                : activeItem?.needsPerson
+                  ? '待拍板'
+                  : (activeItem?.outcome === 'completed' ? '已完成' : activeItem?.stageLabel || '已结束')}
+            </span>
+            {activeItem?.diffStats && activeItem.diffStats.files > 0 && (
+              <button type="button" className="wb-chip is-diff mono" onClick={() => openInspectorTab('diff')}>
+                +{activeItem.diffStats.added} -{activeItem.diffStats.removed}
               </button>
             )}
-            {!isMobile && (
+            <span className="wb-chip mono">{money(activeItem?.costUsd ?? detail?.usage?.totalUsd ?? 0)}</span>
+            {deliverables.length > 0 && (
+              <button type="button" className="wb-chip" onClick={() => setSessionSheetOpen(true)} title="查看交付文件">
+                📄 {deliverables.length}
+              </button>
+            )}
+          </div>
+          <button
+            type="button"
+            className={`wb-mhud__btn${configDirty ? ' is-dirty' : ''}`}
+            aria-label="配置与详情"
+            onClick={() => setSessionSheetOpen(true)}
+          >
+            <span>配置</span>
+            {configDirty && <i className="wb-mhud__dot" aria-hidden="true" />}
+          </button>
+        </header>
+      ) : (
+        <header className="wb-hud">
+          <div className="wb-hud__top">
+            <div className="wb-hud__titlewrap">
+              <span className="wb-engbadge" style={{ ['--eng' as any]: curRunner.color }}>
+                {isActiveRunning && <i className="wb-pulse" />}
+                {curRunner.label}
+              </span>
+              <h2>{displayTitleOf(activeItem) || detail?.title || (ticketPoll.err ? '工单不存在或无法读取' : '加载中…')}</h2>
+            </div>
+            <div className="wb-hud__actions">
+              {activeItem && (
+                <button type="button" className="ghost small" onClick={() => void renameSession(activeItem)} title="重命名当前会话">
+                  重命名
+                </button>
+              )}
+              <button type="button" className="ghost small" onClick={() => setHandoffOpen(true)}>换引擎</button>
+              {isActiveRunning && (
+                <button
+                  type="button"
+                  className="ghost small danger"
+                  disabled={busy}
+                  onClick={() => run(() => post(`api/tickets/${encodeURIComponent(activeId)}/stop`, { reason: '工作台人工停止' }), '已停止', fleetPoll.reload)}
+                >
+                  停止
+                </button>
+              )}
+              {activeItem && (
+                <button
+                  type="button"
+                  className="ghost small danger"
+                  disabled={busy}
+                  title="删除当前会话与工作区"
+                  onClick={() => void deleteSession(activeItem)}
+                >
+                  删除
+                </button>
+              )}
               <button
                 type="button"
                 className={`ghost small wb-insptoggle${inspectorOpen ? ' is-open' : ''}`}
                 onClick={() => setInspectorOpen(v => !v)}
                 aria-pressed={inspectorOpen}
-                title="展开或收起右侧 ORCA 检查器（终端 / Diff / 预览 / 产物）"
+                title="展开或收起右侧 ORCA 检查器（Alt+I）"
               >
                 <Icon name="panelRight" size={15} />
                 <span>检查器</span>
               </button>
-            )}
-            <a className="ghost small" href={`#/tickets/${encodeURIComponent(activeId)}`}>详情</a>
+              <a className="ghost small" href={`#/tickets/${encodeURIComponent(activeId)}`}>详情</a>
+            </div>
           </div>
-        </div>
-        <div className="wb-hud__chips">
-          <span className="wb-chip" data-tone={isActiveRunning ? 'run' : activeItem?.needsPerson ? 'need' : undefined}>
-            {isActiveRunning
-              ? `运行中 ${clock(activeItem?.startedAt || activeItem?.updatedAt, skew)}`
-              : activeItem?.needsPerson
-                ? '等你拍板'
-                : (activeItem?.outcome === 'completed' ? '已完成' : activeItem?.stageLabel || '已结束')}
-          </span>
-          {(activeItem?.projectName || detail?.project?.name) && (
-            <button type="button" className="wb-chip" onClick={() => openInspectorTab('diff')}>
-              📁 {activeItem?.projectName || detail?.project?.name}{activeItem?.projectMode ? ` · ${activeItem.projectMode}` : ''}
-            </button>
-          )}
-          {activeItem?.diffStats && activeItem.diffStats.files > 0 && (
-            <button type="button" className="wb-chip is-diff" onClick={() => openInspectorTab('diff')}>
-              <span className="mono">+{activeItem.diffStats.added} -{activeItem.diffStats.removed}</span> · {activeItem.diffStats.files}文件
-            </button>
-          )}
-          {(activeItem?.model || liveUsage?.model || detail?.model?.label) && (
-            <span className="wb-chip">{activeItem?.model || liveUsage?.model || detail?.model?.label}</span>
-          )}
-          {liveUsage && (
-            <span className="wb-chip mono">
-              in {liveUsage.inputTokens ?? 0} / hit {liveUsage.cachedTokens ?? 0} / out {liveUsage.outputTokens ?? 0}
+          <div className="wb-hud__chips">
+            <span className="wb-chip" data-tone={isActiveRunning ? 'run' : activeItem?.needsPerson ? 'need' : undefined}>
+              {isActiveRunning
+                ? `运行中 ${clock(activeItem?.startedAt || activeItem?.updatedAt, skew)}`
+                : activeItem?.needsPerson
+                  ? '等你拍板'
+                  : (activeItem?.outcome === 'completed' ? '已完成' : activeItem?.stageLabel || '已结束')}
             </span>
-          )}
-          {curSessionId && (
-            <button
-              type="button"
-              className="wb-chip mono"
-              title="点击复制外部引擎会话 ID"
-              onClick={() => copyToClipboard(curSessionId, '已复制会话 ID')}
-            >
-              {curSessionId.slice(0, 10)}…
-            </button>
-          )}
-          <span className="wb-chip mono">{money(activeItem?.costUsd ?? detail?.usage?.totalUsd ?? 0)}</span>
-        </div>
-      </header>
+            {(activeItem?.projectName || detail?.project?.name) && (
+              <button type="button" className="wb-chip" onClick={() => openInspectorTab('diff')}>
+                📁 {activeItem?.projectName || detail?.project?.name}{activeItem?.projectMode ? ` · ${activeItem.projectMode}` : ''}
+              </button>
+            )}
+            {curCwd && (
+              <button
+                type="button"
+                className="wb-chip mono"
+                title={`点击复制工作目录：${curCwd}`}
+                onClick={() => copyText(curCwd, '已复制工作目录路径')}
+              >
+                📂 {curCwd.length > 32 ? `…${curCwd.slice(-30)}` : curCwd}
+              </button>
+            )}
+            {activeItem?.diffStats && activeItem.diffStats.files > 0 && (
+              <button type="button" className="wb-chip is-diff" onClick={() => openInspectorTab('diff')}>
+                <span className="mono">+{activeItem.diffStats.added} -{activeItem.diffStats.removed}</span> · {activeItem.diffStats.files}文件
+              </button>
+            )}
+            {deliverables.length > 0 && (
+              <button type="button" className="wb-chip" onClick={() => setDeliverablesSheetOpen(true)}>
+                📄 交付文件 ({deliverables.length})
+              </button>
+            )}
+            {activeRunnerId !== 'script' && (
+              <div className="wb-hud__controls">
+                <ModelSelector
+                  compact
+                  ariaLabel="切换当前会话模型"
+                  runnerId={activeRunnerId}
+                  runners={availableRunners}
+                  gatewayModels={gatewayModels}
+                  defaultGatewayModel={modelsPoll.d?.default}
+                  value={sessionModel}
+                  onChange={v => {
+                    dirtyConfigRef.current = { ...dirtyConfigRef.current, ticketId: activeId, modelDirty: true }
+                    setSessionModel(v)
+                  }}
+                />
+                <ThinkingLevelControl
+                  compact
+                  levels={activeSupportedThinking}
+                  value={sessionThinking}
+                  onChange={v => {
+                    dirtyConfigRef.current = { ...dirtyConfigRef.current, ticketId: activeId, thinkingDirty: true }
+                    setSessionThinking(v)
+                  }}
+                />
+                {configDirty && (
+                  <span className="wb-chip" data-tone="need" title="将在你发送下一条指令时立即切换生效">
+                    待发送生效
+                  </span>
+                )}
+              </div>
+            )}
+            {liveUsage && (
+              <span className="wb-chip mono">
+                in {liveUsage.inputTokens ?? 0} / hit {liveUsage.cachedTokens ?? 0} / out {liveUsage.outputTokens ?? 0}
+              </span>
+            )}
+            {curSessionId && (
+              <button
+                type="button"
+                className="wb-chip mono"
+                title="点击复制外部引擎会话 ID"
+                onClick={() => copyText(curSessionId, '已复制会话 ID')}
+              >
+                {curSessionId.slice(0, 10)}…
+              </button>
+            )}
+            <span className="wb-chip mono">{money(activeItem?.costUsd ?? detail?.usage?.totalUsd ?? 0)}</span>
+          </div>
+        </header>
+      )}
 
       {detail?.attention?.question && (
         <div className="wb-attention">
@@ -1216,7 +2116,7 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
                     <div className="wb-turn__meta">
                       <span className="wb-tag">{block.tag}</span>
                       <time className="mono">{new Date(block.at).toLocaleTimeString()}</time>
-                      <button type="button" className="wb-copybtn" onClick={() => copyToClipboard(block.text, '已复制我的发言')}>
+                      <button type="button" className="wb-copybtn" onClick={() => copyText(block.text, '已复制我的发言')}>
                         <Icon name="copy" size={12} /> 复制
                       </button>
                     </div>
@@ -1247,7 +2147,7 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
                       <time className="mono">{new Date(block.at).toLocaleTimeString()}</time>
                     )}
                     {!block.live && (
-                      <button type="button" className="wb-copybtn" onClick={() => copyToClipboard(block.text, '已复制 AI 回复')}>
+                      <button type="button" className="wb-copybtn" onClick={() => copyText(block.text, '已复制 AI 回复')}>
                         <Icon name="copy" size={12} /> 复制
                       </button>
                     )}
@@ -1279,73 +2179,164 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
       {/* Claude 桌面版底部悬浮输入舱 */}
       <footer className="wb-dock">
         <div className="wb-dock__inner">
-          <div className="wb-dock__top">
-            {isActiveRunning ? (
-              <div className="wb-modeseg" role="group" aria-label="指令投递方式">
-                <button
-                  type="button"
-                  className="wb-modebtn"
-                  aria-pressed={steerMode === 'steer'}
-                  onClick={() => setSteerMode('steer')}
-                >
-                  实时改向
-                </button>
-                <button
-                  type="button"
-                  className="wb-modebtn"
-                  aria-pressed={steerMode === 'follow_up'}
-                  onClick={() => setSteerMode('follow_up')}
-                >
-                  排队追问
-                </button>
-              </div>
-            ) : (
-              <span className="wb-dock__hint">继续与 {curRunner.label} 对话（保留原工作区与上下文）</span>
-            )}
-            <div className="wb-quickchips">
-              {['先跑测试验收', '总结修改清单与验证结果', '继续完成剩余项'].map(q => (
-                <button
-                  key={q}
-                  type="button"
-                  className="wb-chip"
-                  onClick={() => {
-                    setSteerText(q)
-                    setTimeout(() => {
-                      syncTextareaHeight(steerTextareaRef.current)
-                      steerTextareaRef.current?.focus()
-                    }, 0)
-                  }}
-                >
-                  {q}
-                </button>
-              ))}
+          {(!isMobile || isActiveRunning || !steerText.trim()) && (
+            <div className="wb-dock__top">
+              {isActiveRunning ? (
+                <div className="wb-modeseg" role="group" aria-label="指令投递方式">
+                  <button
+                    type="button"
+                    className="wb-modebtn"
+                    aria-pressed={steerMode === 'steer'}
+                    onClick={() => setSteerMode('steer')}
+                  >
+                    实时改向
+                  </button>
+                  <button
+                    type="button"
+                    className="wb-modebtn"
+                    aria-pressed={steerMode === 'follow_up'}
+                    onClick={() => setSteerMode('follow_up')}
+                  >
+                    排队追问
+                  </button>
+                </div>
+              ) : (
+                !isMobile && <span className="wb-dock__hint">继续与 {curRunner.label} 对话（保留原工作区与上下文）</span>
+              )}
+              {(!isMobile || !steerText.trim()) && (
+                <div className="wb-quickchips">
+                  {['先跑测试验收', '总结修改清单与验证结果', '继续完成剩余项'].map(q => (
+                    <button
+                      key={q}
+                      type="button"
+                      className="wb-chip"
+                      onClick={() => {
+                        setSteerText(q)
+                        setTimeout(() => {
+                          syncTextareaHeight(steerTextareaRef.current)
+                          steerTextareaRef.current?.focus()
+                        }, 0)
+                      }}
+                    >
+                      {q}
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
-          </div>
+          )}
 
-          <div className="dir-box wb-composebox">
+          <div
+            className={`dir-box wb-composebox${steerDragging ? ' is-dragging' : ''}`}
+            onDragOver={e => { e.preventDefault(); setSteerDragging(true) }}
+            onDragLeave={() => setSteerDragging(false)}
+            onDrop={e => {
+              e.preventDefault()
+              setSteerDragging(false)
+              if (e.dataTransfer.files?.length) void addDraftFiles(e.dataTransfer.files, setSteerAttachments)
+            }}
+          >
+            {steerAttachments.length > 0 && (
+              <div className="dir-atts">
+                {steerAttachments.map(att => (
+                  <div key={att.id} className="dir-att">
+                    <Icon name={att.isImage ? 'image' : 'paperclip'} size={14} />
+                    <span className="dir-att__name" title={att.name}>{att.name}</span>
+                    <span className="meta">{bytes(att.size)}</span>
+                    <button
+                      type="button"
+                      className="dir-att__rm"
+                      aria-label={`移除 ${att.name}`}
+                      onClick={() => setSteerAttachments(list => list.filter(x => x.id !== att.id))}
+                    >×</button>
+                  </div>
+                ))}
+              </div>
+            )}
+            <input
+              ref={steerFileRef}
+              type="file"
+              multiple
+              accept="image/*,.txt,.md,.log,.json,.yaml,.yml,.ts,.tsx,.js,.jsx,.py,.go,.rs,.sh,.sql,.csv,.css,.html"
+              style={{ display: 'none' }}
+              onChange={e => {
+                if (e.target.files?.length) void addDraftFiles(e.target.files, setSteerAttachments)
+                e.target.value = ''
+              }}
+            />
             <textarea
               ref={steerTextareaRef}
               value={steerText}
               onChange={e => { setSteerText(e.target.value); syncTextareaHeight(e.target) }}
+              onPaste={e => {
+                const items = Array.from(e.clipboardData?.items ?? [])
+                const files = items.filter(it => it.kind === 'file').map(it => it.getAsFile()).filter((f): f is File => f !== null)
+                if (files.length > 0) {
+                  e.preventDefault()
+                  void addDraftFiles(files, setSteerAttachments)
+                }
+              }}
               onKeyDown={e => onComposerKeyDown(e, sendSteer)}
               placeholder={
                 isActiveRunning
                   ? (steerMode === 'steer'
-                      ? '输入实时改向指令（立即打断当前回合并按新方向续跑，Enter 发送）…'
+                      ? '输入实时改向指令或粘贴日志（Enter / Ctrl+Enter 发送）…'
                       : '输入排队追问（等当前步骤跑完后接着处理，Enter 发送）…')
-                  : `给 ${curRunner.label} 发下一条消息…（Enter 发送，Shift+Enter 换行）`
+                  : `给 ${curRunner.label} 发下一条消息，或拖入/粘贴代码日志…`
               }
               rows={1}
             />
             <div className="wb-composebox__bar">
               <div className="wb-composebox__left">
-                <button type="button" className="wb-chip" onClick={() => setHandoffOpen(true)}>
-                  {curRunner.short} ▾
-                </button>
-                {!isMobile && (
-                  <button type="button" className="wb-chip" onClick={() => openInspectorTab('terminal')}>
-                    终端日志
-                  </button>
+                {isMobile ? (
+                  <>
+                    <button
+                      type="button"
+                      className="wb-chip"
+                      disabled={busy}
+                      title="添加文本、日志或图片附件（也可直接粘贴或拖拽）"
+                      onClick={() => steerFileRef.current?.click()}
+                    >
+                      <Icon name="paperclip" size={13} />
+                      <span>附件{steerAttachments.length > 0 ? `(${steerAttachments.length})` : ''}</span>
+                    </button>
+                    {activeRunnerId === 'script' ? (
+                      <button type="button" className="wb-chip" onClick={() => setHandoffOpen(true)}>
+                        {curRunner.short} ▾
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className={`wb-cfgpill${configDirty ? ' is-dirty' : ''}`}
+                        onClick={() => setSessionSheetOpen(true)}
+                        title="切换执行引擎、模型与思考等级"
+                      >
+                        <span className="wb-cfgpill__txt">
+                          {curRunner.short} · {sessionModel || '默认模型'} · {sessionThinking ? (THINKING_LABEL[sessionThinking] || sessionThinking) : '默认思考'}
+                        </span>
+                        <Icon name="chevronDown" size={12} />
+                      </button>
+                    )}
+                  </>
+                ) : (
+                  <>
+                    <button type="button" className="wb-chip" onClick={() => setHandoffOpen(true)}>
+                      {curRunner.short} ▾
+                    </button>
+                    <button
+                      type="button"
+                      className="wb-chip"
+                      disabled={busy}
+                      title="添加文本、日志/代码/图片附件（也可直接粘贴或拖拽）"
+                      onClick={() => steerFileRef.current?.click()}
+                    >
+                      <Icon name="paperclip" size={13} />
+                      <span>附件{steerAttachments.length > 0 ? ` (${steerAttachments.length})` : ''}</span>
+                    </button>
+                    <button type="button" className="wb-chip" onClick={() => openInspectorTab('terminal')}>
+                      终端日志
+                    </button>
+                  </>
                 )}
               </div>
               <div className="wb-composebox__right">
@@ -1363,7 +2354,7 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
                 <button
                   type="button"
                   className="wb-sendcircle"
-                  disabled={busy || !steerText.trim()}
+                  disabled={busy || (!steerText.trim() && steerAttachments.length === 0)}
                   aria-label="发送消息"
                   onClick={sendSteer}
                 >
@@ -1377,7 +2368,7 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
     </section>
   )
 
-  const renderInspectorContent = (tab: 'terminal' | 'diff' | 'preview' | 'session') => {
+  const renderInspectorContent = (tab: 'terminal' | 'diff' | 'preview') => {
     if (!activeId) return <Empty>尚未选定对话。</Empty>
     if (tab === 'terminal') {
       return (
@@ -1387,7 +2378,7 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
             <button
               type="button"
               className="ghost small"
-              onClick={() => copyToClipboard(mergedTerminalText, '已复制终端内容')}
+              onClick={() => copyText(mergedTerminalText, '已复制终端内容')}
             >
               复制日志
             </button>
@@ -1403,102 +2394,62 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
         </div>
       )
     }
-    if (tab === 'preview') {
-      return (
-        <div className="wb-previewwrap">
-          {previews.length === 0 ? (
-            <Empty>该工单暂未发布可预览的 Web 端口（当任务启动前端预览服务时会自动出现在这里）。</Empty>
-          ) : (
-            <>
-              <div className="wb-previewbar">
-                <select value={previewIdx} onChange={e => setPreviewIdx(Number(e.target.value))}>
-                  {previews.map((p, idx) => (
-                    <option key={p.port} value={idx}>{p.title || `端口 ${p.port}`} {p.active ? '(在线)' : '(静态留存)'}</option>
-                  ))}
-                </select>
-                {currentPreview?.url && (
-                  <a className="btn small" href={currentPreview.url} target="_blank" rel="noopener">新窗口打开</a>
-                )}
-              </div>
-              <iframe
-                className="wb-iframe"
-                title={currentPreview?.title || '受控应用预览'}
-                src={currentPreview?.url}
-                sandbox="allow-scripts allow-forms allow-modals allow-popups allow-downloads"
-              />
-            </>
-          )}
-          <div className="wb-designbox">
-            <div className="wb-designbox__head">
-              <b>Design Mode 界面反馈直传</b>
-              <span className="meta">填入选择器或区域名与修改要求，直接传给当前引擎修改</span>
-            </div>
-            <div className="wb-quickchips">
-              {['header nav', 'button.primary', '.card', 'main form'].map(sel => (
-                <button key={sel} type="button" className="wb-chip mono" onClick={() => setDesignSelector(sel)}>{sel}</button>
-              ))}
-            </div>
-            <input
-              value={designSelector}
-              onChange={e => setDesignSelector(e.target.value)}
-              placeholder="目标元素选择器（例如 .hero > button.primary 或 顶部导航栏）"
-            />
-            <div className="wb-designbox__row">
-              <input
-                value={designFeedback}
-                onChange={e => setDesignFeedback(e.target.value)}
-                placeholder="修改意见（例如：手机端按键太小、文字对比度需调亮）"
-                onKeyDown={e => { if (e.key === 'Enter' && designSelector.trim() && designFeedback.trim()) sendDesignFeedback() }}
-              />
-              <button
-                type="button"
-                className="primary small"
-                disabled={busy || !designSelector.trim() || !designFeedback.trim()}
-                onClick={sendDesignFeedback}
-              >
-                发送批注
-              </button>
-            </div>
-          </div>
-        </div>
-      )
-    }
-    const msgs = sessPoll.d?.messages ?? []
     return (
-      <div className="wb-sesswrap">
-        {deliverables.length > 0 && (
-          <div className="wb-deliv">
-            <div className="wb-group__label">交付产物 ({deliverables.length})</div>
-            <div className="wb-deliv__list">
-              {deliverables.map(f => (
-                <a
-                  key={f.path}
-                  className="wb-chip"
-                  href={API(`api/tickets/${encodeURIComponent(activeId)}/files?path=${encodeURIComponent(f.path)}&download=1`)}
-                >
-                  📄 {f.path}{typeof f.size === 'number' ? ` (${bytes(f.size)})` : ''}
-                </a>
-              ))}
-            </div>
-          </div>
-        )}
-        <div className="wb-group__label">统一会话轨迹 {sessPoll.d?.engine ? `(${sessPoll.d.engine})` : ''}</div>
-        {msgs.length === 0 ? (
-          <Empty>暂无持久化会话轨迹。</Empty>
+      <div className="wb-previewwrap">
+        {previews.length === 0 ? (
+          <Empty>该工单暂未发布可预览的 Web 端口（当任务启动前端预览服务时会自动出现在这里）。</Empty>
         ) : (
-          <div className="wb-sesslist">
-            {msgs.map((m, i) => (
-              <div key={i} className="wb-sessitem" data-role={m.role}>
-                <div className="wb-sessitem__head">
-                  <b>{m.role === 'user' ? '你' : (m.tool || m.role)}</b>
-                  {m.at && <time className="mono">{new Date(m.at).toLocaleTimeString()}</time>}
-                </div>
-                {m.thinking && <pre className="wb-sessitem__think">{m.thinking}</pre>}
-                {m.text && <pre className="wb-sessitem__text">{m.text}</pre>}
-              </div>
+          <>
+            <div className="wb-previewbar">
+              <select value={previewIdx} onChange={e => setPreviewIdx(Number(e.target.value))}>
+                {previews.map((p, idx) => (
+                  <option key={p.port} value={idx}>{p.title || `端口 ${p.port}`} {p.active ? '(在线)' : '(静态留存)'}</option>
+                ))}
+              </select>
+              {currentPreview?.url && (
+                <a className="btn small" href={currentPreview.url} target="_blank" rel="noopener">新窗口打开</a>
+              )}
+            </div>
+            <iframe
+              className="wb-iframe"
+              title={currentPreview?.title || '受控应用预览'}
+              src={currentPreview?.url}
+              sandbox="allow-scripts allow-forms allow-modals allow-popups allow-downloads"
+            />
+          </>
+        )}
+        <div className="wb-designbox">
+          <div className="wb-designbox__head">
+            <b>Design Mode 界面反馈直传</b>
+            <span className="meta">填入选择器或区域名与修改要求，直接传给当前引擎修改</span>
+          </div>
+          <div className="wb-quickchips">
+            {['header nav', 'button.primary', '.card', 'main form'].map(sel => (
+              <button key={sel} type="button" className="wb-chip mono" onClick={() => setDesignSelector(sel)}>{sel}</button>
             ))}
           </div>
-        )}
+          <input
+            value={designSelector}
+            onChange={e => setDesignSelector(e.target.value)}
+            placeholder="目标元素选择器（例如 .hero > button.primary 或 顶部导航栏）"
+          />
+          <div className="wb-designbox__row">
+            <input
+              value={designFeedback}
+              onChange={e => setDesignFeedback(e.target.value)}
+              placeholder="修改意见（例如：手机端按键太小、文字对比度需调亮）"
+              onKeyDown={e => { if (e.key === 'Enter' && designSelector.trim() && designFeedback.trim()) sendDesignFeedback() }}
+            />
+            <button
+              type="button"
+              className="primary small"
+              disabled={busy || !designSelector.trim() || !designFeedback.trim()}
+              onClick={sendDesignFeedback}
+            >
+              发送批注
+            </button>
+          </div>
+        </div>
       </div>
     )
   }
@@ -1512,7 +2463,7 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
             <button type="button" className="wb-mpick" onClick={() => setFleetSheetOpen(true)}>
               <i className="wb-pill__dot" style={{ background: curRunner.color }} />
               <span className="wb-mpick__txt">
-                {composingNew ? '新对话' : (activeItem?.title || detail?.title || `选择会话 (${filteredItems.length})`)}
+                {composingNew ? '新对话' : (displayTitleOf(activeItem) || detail?.title || `选择会话 (${filteredItems.length})`)}
               </span>
               <Icon name="chevronDown" size={14} />
             </button>
@@ -1528,7 +2479,6 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
                 ['terminal', '终端'],
                 ['diff', 'Diff'],
                 ['preview', '预览'],
-                ['session', '产物'],
               ] as const).map(([k, label]) => (
                 <button
                   key={k}
@@ -1559,7 +2509,7 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
           <aside className="wb-fleet" aria-label="多引擎会话列表">
             <div className="wb-fleet__head">
               <div className="wb-fleet__actions">
-                <button type="button" className="primary small wb-newbtn" onClick={() => startNewChat()}>
+                <button type="button" className="primary small wb-newbtn" onClick={() => startNewChat()} title="发起新对话（Alt+N）">
                   <Icon name="new" size={15} />
                   <span>新对话</span>
                 </button>
@@ -1570,9 +2520,10 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
               <div className="wb-fleet__searchwrap">
                 <Icon name="search" size={14} />
                 <input
+                  ref={fleetSearchRef}
                   value={fleetQuery}
                   onChange={e => setFleetQuery(e.target.value)}
-                  placeholder="搜索会话或项目…"
+                  placeholder="搜索会话、项目或目录… (/)"
                   aria-label="搜索会话"
                 />
                 {fleetQuery && (
@@ -1602,7 +2553,6 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
                     ['terminal', '终端'],
                     ['diff', 'Diff'],
                     ['preview', '预览'],
-                    ['session', '产物'],
                   ] as const).map(([k, label]) => (
                     <button
                       key={k}
@@ -1634,15 +2584,184 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
             <button type="button" className="primary small" onClick={() => startNewChat()}>
               + 开启新对话
             </button>
+            <input
+              className="search"
+              value={fleetQuery}
+              onChange={e => setFleetQuery(e.target.value)}
+              placeholder="搜索会话标题、项目或目录…"
+            />
             {engineFilterChips}
           </div>
           {FleetList}
         </Sheet>
       )}
 
+      {isMobile && sessionSheetOpen && activeId && (
+        <Sheet title="会话配置与详情" onClose={() => setSessionSheetOpen(false)}>
+          <div className="wb-msheet">
+            <div className="wb-msheet__sec">
+              <div className="wb-msheet__title">{displayTitleOf(activeItem) || detail?.title || activeId}</div>
+              <div className="wb-msheet__acts">
+                {activeItem && (
+                  <button type="button" className="btn small" onClick={() => { setSessionSheetOpen(false); void renameSession(activeItem) }}>
+                    重命名
+                  </button>
+                )}
+                <button type="button" className="btn small" onClick={() => { setSessionSheetOpen(false); setHandoffOpen(true) }}>
+                  换引擎
+                </button>
+                {isActiveRunning && (
+                  <button
+                    type="button"
+                    className="btn small btn--danger"
+                    disabled={busy}
+                    onClick={() => run(() => post(`api/tickets/${encodeURIComponent(activeId)}/stop`, { reason: '工作台人工停止' }), '已停止', fleetPoll.reload)}
+                  >
+                    停止任务
+                  </button>
+                )}
+                <a className="btn small" href={`#/tickets/${encodeURIComponent(activeId)}`} onClick={() => setSessionSheetOpen(false)}>
+                  工单详情
+                </a>
+                {activeItem && (
+                  <button
+                    type="button"
+                    className="btn small btn--danger"
+                    disabled={busy}
+                    onClick={() => { setSessionSheetOpen(false); void deleteSession(activeItem) }}
+                  >
+                    删除
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {activeRunnerId !== 'script' && (
+              <div className="wb-msheet__sec">
+                <div className="wb-group__label">执行模型与思考深度</div>
+                <ModelSelector
+                  ariaLabel="切换当前会话模型"
+                  runnerId={activeRunnerId}
+                  runners={availableRunners}
+                  gatewayModels={gatewayModels}
+                  defaultGatewayModel={modelsPoll.d?.default}
+                  value={sessionModel}
+                  onChange={v => {
+                    dirtyConfigRef.current = { ...dirtyConfigRef.current, ticketId: activeId, modelDirty: true }
+                    setSessionModel(v)
+                  }}
+                />
+                <ThinkingLevelControl
+                  levels={activeSupportedThinking}
+                  value={sessionThinking}
+                  onChange={v => {
+                    dirtyConfigRef.current = { ...dirtyConfigRef.current, ticketId: activeId, thinkingDirty: true }
+                    setSessionThinking(v)
+                  }}
+                />
+                {configDirty && (
+                  <span className="wb-chip" data-tone="need">
+                    已修改，发送下一条消息时立即切换生效
+                  </span>
+                )}
+              </div>
+            )}
+
+            <div className="wb-msheet__sec">
+              <div className="wb-group__label">运行与工作区信息</div>
+              <dl className="wb-msheet__kv">
+                <dt>引擎</dt>
+                <dd>{curRunner.label}</dd>
+                {(activeItem?.projectName || detail?.project?.name) && (
+                  <>
+                    <dt>关联项目</dt>
+                    <dd>{activeItem?.projectName || detail?.project?.name}{activeItem?.projectMode ? ` · ${activeItem.projectMode}` : ''}</dd>
+                  </>
+                )}
+                {curCwd && (
+                  <>
+                    <dt>工作目录</dt>
+                    <dd>
+                      <button type="button" className="wb-chip mono wb-msheet__path" onClick={() => copyText(curCwd, '已复制工作目录路径')}>
+                        {curCwd}
+                      </button>
+                    </dd>
+                  </>
+                )}
+                {liveUsage && (
+                  <>
+                    <dt>Token</dt>
+                    <dd className="mono">in {liveUsage.inputTokens ?? 0} / hit {liveUsage.cachedTokens ?? 0} / out {liveUsage.outputTokens ?? 0}</dd>
+                  </>
+                )}
+                <dt>费用</dt>
+                <dd className="mono">{money(activeItem?.costUsd ?? detail?.usage?.totalUsd ?? 0)}</dd>
+                {curSessionId && (
+                  <>
+                    <dt>会话 ID</dt>
+                    <dd>
+                      <button type="button" className="wb-chip mono" onClick={() => copyText(curSessionId, '已复制会话 ID')}>
+                        {curSessionId}
+                      </button>
+                    </dd>
+                  </>
+                )}
+              </dl>
+            </div>
+
+            {deliverables.length > 0 && (
+              <div className="wb-msheet__sec">
+                <div className="wb-group__label">交付文件 ({deliverables.length})</div>
+                <div className="wb-deliv__list">
+                  {deliverables.map(f => (
+                    <a
+                      key={f.path}
+                      className="wb-chip"
+                      href={API(`api/tickets/${encodeURIComponent(activeId)}/files?path=${encodeURIComponent(f.path)}&download=1`)}
+                    >
+                      📄 {f.path}{typeof f.size === 'number' ? ` (${bytes(f.size)})` : ''}
+                    </a>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        </Sheet>
+      )}
+
+      {!isMobile && deliverablesSheetOpen && activeId && deliverables.length > 0 && (
+        <Sheet title={`交付文件 (${deliverables.length})`} onClose={() => setDeliverablesSheetOpen(false)}>
+          <div className="wb-deliv__list">
+            {deliverables.map(f => (
+              <a
+                key={f.path}
+                className="wb-chip"
+                href={API(`api/tickets/${encodeURIComponent(activeId)}/files?path=${encodeURIComponent(f.path)}&download=1`)}
+              >
+                📄 {f.path}{typeof f.size === 'number' ? ` (${bytes(f.size)})` : ''}
+              </a>
+            ))}
+          </div>
+        </Sheet>
+      )}
+
+      {dirBrowserTarget === 'new' && (
+        <HostDirBrowserModal
+          initialPath={newCustomDir}
+          onClose={() => setDirBrowserTarget(null)}
+          onSelect={picked => {
+            setNewCustomDir(picked)
+            setNewWsMode('custom')
+            setDirBrowserTarget(null)
+          }}
+        />
+      )}
+
       {compareOpen && (
         <CompareModal
-          runners={fleetPoll.d?.runners ?? []}
+          runners={availableRunners}
+          gatewayModels={gatewayModels}
+          defaultGatewayModel={modelsPoll.d?.default}
           onClose={() => setCompareOpen(false)}
           onCreated={firstId => {
             setCompareOpen(false)
@@ -1655,8 +2774,12 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
       {handoffOpen && activeId && (
         <HandoffModal
           ticketId={activeId}
-          currentRunner={activeItem?.runnerId ?? 'pi'}
-          runners={fleetPoll.d?.runners ?? []}
+          currentRunner={activeRunnerId}
+          currentModel={sessionModel}
+          currentThinking={sessionThinking}
+          runners={availableRunners}
+          gatewayModels={gatewayModels}
+          defaultGatewayModel={modelsPoll.d?.default}
           onClose={() => setHandoffOpen(false)}
           onDone={() => {
             setHandoffOpen(false)
@@ -1671,67 +2794,118 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
 
 function FleetCard({
   item,
+  displayTitle,
   selected,
   skew,
   onSelect,
+  onRename,
+  onDelete,
 }: {
   item: WorkbenchFleetItem
+  displayTitle: string
   selected: boolean
   skew: number
   onSelect: () => void
+  onRename: () => void
+  onDelete: () => void
 }) {
   const em = engineMeta(item.runnerId)
   const isRun = item.status === 'open' && !item.needsPerson
   const idle = secondsSince(item.currentStep?.at || item.updatedAt, skew)
   return (
-    <button type="button" className="wb-card" aria-pressed={selected} onClick={onSelect}>
-      <div className="wb-card__top">
-        <span className="wb-engbadge is-xs" style={{ ['--eng' as any]: em.color }}>{em.short}</span>
-        <span className="wb-card__state" data-run={isRun} data-need={item.needsPerson}>
-          {item.needsPerson ? '等你拍板' : isRun ? '运行中' : item.outcome === 'completed' ? '已完成' : item.stageLabel}
-        </span>
-        <span className="wb-card__time mono">
-          {isRun ? clock(item.startedAt || item.updatedAt, skew) : ago(item.updatedAt)}
-        </span>
-      </div>
-      <div className="wb-card__title">{item.title}</div>
-      {item.currentStep && (
-        <div className="wb-card__step mono">
-          {item.currentStep.kind === 'user'
-            ? `[你] ${item.currentStep.summary}`
-            : `${item.currentStep.tool ? `[${classifyTool(item.currentStep.tool).label}] ` : ''}${item.currentStep.summary}`}
+    <div className="wb-card" data-selected={selected}>
+      <button type="button" className="wb-card__main" aria-pressed={selected} onClick={onSelect}>
+        <div className="wb-card__top">
+          <span className="wb-engbadge is-xs" style={{ ['--eng' as any]: em.color }}>{em.short}</span>
+          <span className="wb-card__state" data-run={isRun} data-need={item.needsPerson}>
+            {item.needsPerson ? '等你拍板' : isRun ? '运行中' : item.outcome === 'completed' ? '已完成' : item.stageLabel}
+          </span>
+          <span className="wb-card__time mono">
+            {isRun ? clock(item.startedAt || item.updatedAt, skew) : ago(item.updatedAt)}
+          </span>
         </div>
-      )}
-      <div className="wb-card__foot mono">
-        <span>{money(item.costUsd)}</span>
-        {item.diffStats && item.diffStats.files > 0 && (
-          <span className="wb-diffstat">+{item.diffStats.added} -{item.diffStats.removed}</span>
+        <div className="wb-card__title">{displayTitle || item.title}</div>
+        {item.currentStep && (
+          <div className="wb-card__step mono">
+            {item.currentStep.kind === 'user'
+              ? `[你] ${item.currentStep.summary}`
+              : `${item.currentStep.tool ? `[${classifyTool(item.currentStep.tool).label}] ` : ''}${item.currentStep.summary}`}
+          </div>
         )}
-        {isRun && idle > 300 && <span className="warn">停顿 {Math.floor(idle / 60)}m</span>}
+        <div className="wb-card__foot mono">
+          <span>{money(item.costUsd)}</span>
+          {item.model && <span className="wb-card__model">{item.model}</span>}
+          {item.diffStats && item.diffStats.files > 0 && (
+            <span className="wb-diffstat">+{item.diffStats.added} -{item.diffStats.removed}</span>
+          )}
+          {isRun && idle > 300 && <span className="warn">停顿 {Math.floor(idle / 60)}m</span>}
+        </div>
+      </button>
+      <div className="wb-card__acts">
+        <button
+          type="button"
+          className="wb-card__actbtn"
+          title="重命名会话"
+          aria-label={`重命名 ${displayTitle || item.title}`}
+          onClick={e => { e.stopPropagation(); onRename() }}
+        >
+          改名
+        </button>
+        <button
+          type="button"
+          className="wb-card__actbtn is-danger"
+          title="删除会话"
+          aria-label={`删除 ${displayTitle || item.title}`}
+          onClick={e => { e.stopPropagation(); onDelete() }}
+        >
+          <Icon name="trash" size={12} />
+        </button>
       </div>
-    </button>
+    </div>
   )
 }
 
 function CompareModal({
   runners,
+  gatewayModels,
+  defaultGatewayModel,
   onClose,
   onCreated,
 }: {
-  runners: WorkbenchFleetResponse['runners']
+  runners: RunnerDescriptor[]
+  gatewayModels: ConsoleModelOption[]
+  defaultGatewayModel?: string
   onClose: () => void
   onCreated: (firstTicketId?: string) => void
 }) {
   const projects = usePoll<any>('api/projects', 60000)
   const [selected, setSelected] = useState<string[]>(['claude-code', 'codex'])
   const [prompt, setPrompt] = useState('')
+  const [modelsByRunner, setModelsByRunner] = useState<Record<string, string>>({})
+  const [thinkingLevel, setThinkingLevel] = useState<ThinkingLevel | ''>('')
+  const [wsMode, setWsMode] = useState<WorkspaceChoiceMode>('blank')
   const [projectId, setProjectId] = useState('')
   const [projectMode, setProjectMode] = useState<'worktree' | 'copy'>('worktree')
+  const [customDir, setCustomDir] = useState('')
+  const [dirBrowserOpen, setDirBrowserOpen] = useState(false)
   const { busy, run } = useAction()
 
   const list = runners.length > 0
     ? runners
-    : Object.entries(ENGINE_META).map(([id, m]) => ({ id, name: m.label, kind: id === 'script' ? 'script' : 'agent', available: true }))
+    : Object.entries(ENGINE_META).map(([id, m]) => ({ id, name: m.label, kind: id === 'script' ? 'script' as const : 'agent' as const, available: true }))
+
+  const supportedThinking = useMemo(() => {
+    const union = new Set<ThinkingLevel>()
+    for (const rid of selected) {
+      for (const lv of getSupportedThinkingLevels(rid, list, modelsByRunner[rid] || '', gatewayModels)) {
+        union.add(lv)
+      }
+    }
+    return THINKING_LEVELS.map(x => x.id).filter(id => union.has(id))
+  }, [selected, list, modelsByRunner, gatewayModels])
+
+  const unavailableSelected = list.filter(r => selected.includes(r.id) && !r.available)
+  const hasMixedPi = selected.includes('pi') && selected.some(id => id !== 'pi' && id !== 'script')
 
   const toggle = (id: string) => {
     setSelected(prev => (prev.includes(id) ? prev.filter(x => x !== id) : prev.length < 4 ? [...prev, id] : prev))
@@ -1739,11 +2913,27 @@ function CompareModal({
 
   const submit = () => {
     if (selected.length < 2 || !prompt.trim()) return
+    if (wsMode === 'custom' && !customDir.trim()) {
+      toast('请填写或浏览选择宿主机自定义目录', true)
+      return
+    }
+    // 按引擎逐一装配合法模型，避免将外置 CLI 原生模型名（如 sonnet）误传给 Pi 触发 400
+    const modelsPayload: Record<string, string> = {}
+    for (const rid of selected) {
+      if (rid === 'script') continue
+      const picked = (modelsByRunner[rid] || '').trim()
+      if (!picked) continue
+      if (rid === 'pi' && !gatewayModels.some(g => g.ref === picked)) continue
+      modelsPayload[rid] = picked
+    }
     void run(async () => {
       const r = await post('api/workbench/compare', {
         prompt: prompt.trim(),
         runners: selected,
-        ...(projectId ? { projectId, projectMode } : {}),
+        ...(Object.keys(modelsPayload).length > 0 ? { models: modelsPayload } : {}),
+        ...(thinkingLevel ? { thinkingLevel } : {}),
+        ...(wsMode === 'project' && projectId ? { projectId, projectMode } : {}),
+        ...(wsMode === 'custom' && customDir.trim() ? { customDir: customDir.trim() } : {}),
       })
       const firstId = r?.tickets?.[0]?.ticketId
       onCreated(firstId)
@@ -1751,37 +2941,114 @@ function CompareModal({
   }
 
   return (
-    <Sheet title="多引擎同题并行对比（2~4 个）" onClose={onClose}>
-      <p className="meta">同一个需求同时派发给多个执行引擎，自动使用隔离工作区或独立 Worktree 分支并行竞技。</p>
+    <Sheet title="多引擎同题并行对比（2~4 个）" wide onClose={onClose}>
+      <p className="meta">同一个需求同时派发给多个执行引擎，自动使用隔离工作区、独立 Worktree 分支或指定宿主机目录并行竞技。</p>
       <div className="wb-checks">
         {list.map(r => (
           <label key={r.id} className="check">
             <input type="checkbox" checked={selected.includes(r.id)} onChange={() => toggle(r.id)} />
             <span className="wb-engbadge" style={{ ['--eng' as any]: engineMeta(r.id).color }}>{engineMeta(r.id).label}</span>
-            <span className="meta">{r.available ? '可用' : 'CLI 未检测到'}</span>
+            <span className="meta">
+              {r.available ? '可用' : <>不可用（<a href="#/tools" onClick={onClose}>去工具中心配置</a>）</>}
+            </span>
           </label>
         ))}
       </div>
-      <div className="wb-form2">
-        <label className="field">
-          <span>关联项目库（可选）</span>
-          <select value={projectId} onChange={e => setProjectId(e.target.value)}>
-            <option value="">独立空白工作区</option>
-            {(projects.d?.items ?? []).filter((p: any) => p.status === 'ready').map((p: any) => (
-              <option key={p.id} value={p.id}>{p.name}</option>
+
+      {unavailableSelected.length > 0 && (
+        <div className="wb-engine-warn" role="status">
+          <span>
+            已选引擎中有未就绪项（{unavailableSelected.map(r => engineMeta(r.id).label).join('、')}），建议前往安装配置后再对比。
+          </span>
+          <a className="btn small" href="#/tools" onClick={onClose}>前往 #/tools →</a>
+        </div>
+      )}
+
+      {selected.some(id => id !== 'script') && (
+        <div className="field">
+          <span>各引擎模型配置（可选，默认使用各自推荐/默认模型）</span>
+          {hasMixedPi && (
+            <small className="meta" style={{ marginBottom: 4 }}>
+              Pi 容器仅使用已配置网关模型（provider/model），外置 CLI 可选各自原生模型，互不冲突。
+            </small>
+          )}
+          <div className="wb-cmpmodels">
+            {selected.map(rid => (
+              <div key={rid} className="wb-cmpmodels__row">
+                <span className="wb-engbadge is-xs" style={{ ['--eng' as any]: engineMeta(rid).color }}>
+                  {engineMeta(rid).short}
+                </span>
+                {rid === 'script' ? (
+                  <span className="meta">确定性脚本（无需模型）</span>
+                ) : (
+                  <ModelSelector
+                    compact
+                    ariaLabel={`${engineMeta(rid).label} 模型`}
+                    runnerId={rid}
+                    runners={list}
+                    gatewayModels={gatewayModels}
+                    defaultGatewayModel={defaultGatewayModel}
+                    value={modelsByRunner[rid] ?? ''}
+                    onChange={val => setModelsByRunner(prev => ({ ...prev, [rid]: val }))}
+                  />
+                )}
+              </div>
             ))}
-          </select>
-        </label>
-        {projectId && (
+          </div>
+        </div>
+      )}
+
+      <div className="field">
+        <span>统一思考等级（可选）</span>
+        <ThinkingLevelControl
+          levels={supportedThinking}
+          value={thinkingLevel}
+          onChange={setThinkingLevel}
+        />
+      </div>
+
+      <div className="field">
+        <span>工作区来源</span>
+        <div className="wb-modeseg" role="tablist" aria-label="对比工作区模式">
+          <button type="button" role="tab" className="wb-modebtn" aria-pressed={wsMode === 'blank'} onClick={() => setWsMode('blank')}>空白工作区</button>
+          <button type="button" role="tab" className="wb-modebtn" aria-pressed={wsMode === 'project'} onClick={() => setWsMode('project')}>项目库项目</button>
+          <button type="button" role="tab" className="wb-modebtn" aria-pressed={wsMode === 'custom'} onClick={() => setWsMode('custom')}>宿主机目录</button>
+        </div>
+      </div>
+
+      {wsMode === 'project' && (
+        <div className="wb-form2">
           <label className="field">
-            <span>隔离方式</span>
-            <select value={projectMode} onChange={e => setProjectMode(e.target.value as any)}>
-              <option value="worktree">独立 Worktree 分支</option>
-              <option value="copy">独立完整副本</option>
+            <span>关联项目库</span>
+            <select value={projectId} onChange={e => setProjectId(e.target.value)}>
+              <option value="">请选择项目…</option>
+              {(projects.d?.items ?? []).filter((p: any) => p.status === 'ready').map((p: any) => (
+                <option key={p.id} value={p.id}>{p.name}</option>
+              ))}
             </select>
           </label>
-        )}
-      </div>
+          {projectId && (
+            <label className="field">
+              <span>隔离方式</span>
+              <select value={projectMode} onChange={e => setProjectMode(e.target.value as any)}>
+                <option value="worktree">独立 Worktree 分支</option>
+                <option value="copy">独立完整副本</option>
+              </select>
+            </label>
+          )}
+        </div>
+      )}
+
+      {wsMode === 'custom' && (
+        <label className="field">
+          <span>宿主机自定义目录</span>
+          <div className="wb-dirrow">
+            <input className="mono" value={customDir} onChange={e => setCustomDir(e.target.value)} placeholder="/home/user/my-project" />
+            <button type="button" className="btn small" onClick={() => setDirBrowserOpen(true)}>浏览目录</button>
+          </div>
+        </label>
+      )}
+
       <label className="field">
         <span>对比任务描述</span>
         <textarea rows={4} value={prompt} onChange={e => setPrompt(e.target.value)} placeholder="输入想让多个引擎同题执行的任务描述与验收要求…" />
@@ -1792,6 +3059,17 @@ function CompareModal({
           并行启动对比 ({selected.length})
         </button>
       </div>
+
+      {dirBrowserOpen && (
+        <HostDirBrowserModal
+          initialPath={customDir}
+          onClose={() => setDirBrowserOpen(false)}
+          onSelect={picked => {
+            setCustomDir(picked)
+            setDirBrowserOpen(false)
+          }}
+        />
+      )}
     </Sheet>
   )
 }
@@ -1799,27 +3077,62 @@ function CompareModal({
 function HandoffModal({
   ticketId,
   currentRunner,
+  currentThinking,
   runners,
+  gatewayModels,
+  defaultGatewayModel,
   onClose,
   onDone,
 }: {
   ticketId: string
   currentRunner: string
-  runners: WorkbenchFleetResponse['runners']
+  currentModel?: string
+  currentThinking?: ThinkingLevel | ''
+  runners: RunnerDescriptor[]
+  gatewayModels: ConsoleModelOption[]
+  defaultGatewayModel?: string
   onClose: () => void
   onDone: () => void
 }) {
-  const candidates = (runners.length > 0 ? runners : Object.keys(ENGINE_META).map(id => ({ id, name: engineMeta(id).label })))
-    .filter(r => r.id !== currentRunner && r.id !== 'script')
+  const candidates: RunnerDescriptor[] = (
+    runners.length > 0
+      ? runners
+      : Object.keys(ENGINE_META).map(id => ({ id, name: engineMeta(id).label, kind: id === 'script' ? 'script' as const : 'agent' as const, available: true }))
+  ).filter(r => r.id !== currentRunner && r.id !== 'script')
+
   const [toRunnerId, setToRunnerId] = useState(candidates[0]?.id ?? 'codex')
+  const [model, setModel] = useState('')
+  const [thinkingLevel, setThinkingLevel] = useState<ThinkingLevel | ''>(currentThinking || '')
   const [note, setNote] = useState('')
   const [startNow, setStartNow] = useState(true)
   const { busy, run } = useAction()
+
+  const targetRunner = candidates.find(r => r.id === toRunnerId)
+  const supportedThinking = useMemo(
+    () => getSupportedThinkingLevels(toRunnerId, candidates, model, gatewayModels),
+    [toRunnerId, candidates, model, gatewayModels],
+  )
+
+  const handleRunnerChange = (nextRunnerId: string) => {
+    setToRunnerId(nextRunnerId)
+    // 切换目标引擎时，若原模型并非网关 ref 且目标为 pi 则自动清空；同时校验思考等级兼容性
+    if (nextRunnerId === 'pi' && model && !gatewayModels.some(g => g.ref === model)) {
+      setModel('')
+    } else if (nextRunnerId !== 'pi' && model && !gatewayModels.some(g => g.ref === model)) {
+      setModel('')
+    }
+    const nextLevels = getSupportedThinkingLevels(nextRunnerId, candidates, '', gatewayModels)
+    if (thinkingLevel && nextLevels.length > 0 && !nextLevels.includes(thinkingLevel)) {
+      setThinkingLevel('')
+    }
+  }
 
   const submit = () => {
     void run(async () => {
       await post(`api/workbench/tickets/${encodeURIComponent(ticketId)}/handoff`, {
         toRunnerId,
+        ...(model.trim() ? { model: model.trim() } : {}),
+        ...(thinkingLevel ? { thinkingLevel } : {}),
         ...(note.trim() ? { note: note.trim() } : {}),
         startNow,
         forkIfEnded: false,
@@ -1833,12 +3146,43 @@ function HandoffModal({
       <p className="meta">保留当前工作区所有已改动代码与文件，由新引擎原地接力继续。</p>
       <label className="field">
         <span>目标引擎（当前：{engineMeta(currentRunner).label}）</span>
-        <select value={toRunnerId} onChange={e => setToRunnerId(e.target.value)}>
+        <select value={toRunnerId} onChange={e => handleRunnerChange(e.target.value)}>
           {candidates.map(r => (
-            <option key={r.id} value={r.id}>{engineMeta(r.id).label}</option>
+            <option key={r.id} value={r.id}>
+              {engineMeta(r.id).label}{r.available === false ? '（未就绪）' : ''}
+            </option>
           ))}
         </select>
       </label>
+
+      {targetRunner && targetRunner.available === false && (
+        <div className="wb-engine-warn" role="status">
+          <span>{targetRunner.detail || '目标引擎 CLI 未检测到或尚未完成配置。'}</span>
+          <a className="btn small" href="#/tools" onClick={onClose}>前往 #/tools →</a>
+        </div>
+      )}
+
+      <label className="field">
+        <span>目标引擎模型（可选）</span>
+        <ModelSelector
+          runnerId={toRunnerId}
+          runners={candidates}
+          gatewayModels={gatewayModels}
+          defaultGatewayModel={defaultGatewayModel}
+          value={model}
+          onChange={setModel}
+        />
+      </label>
+
+      <div className="field">
+        <span>思考等级（可选）</span>
+        <ThinkingLevelControl
+          levels={supportedThinking}
+          value={thinkingLevel}
+          onChange={setThinkingLevel}
+        />
+      </div>
+
       <label className="field">
         <span>交接说明 / 下一步侧重点（可选）</span>
         <textarea rows={3} value={note} onChange={e => setNote(e.target.value)} placeholder="例如：请用 Codex 重点修复单测并复查边界条件…" />

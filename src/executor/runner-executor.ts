@@ -12,6 +12,8 @@ import { existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import type { Assignment, EngineForExecutor, Executor, Ticket, Trigger, WorkerReport } from '../core/index.ts'
+import type { ThinkingLevel } from '../shared/api-types.ts'
+import { validateCustomDir } from '../shared/path-guard.ts'
 import { buildSharedHostDevEnv } from './dev-env.ts'
 import type { RunnerPermissionMode, RunnerRegistry, RunnerStreamEvent } from './runner.ts'
 import type { Ledger } from '../ledger/ledger.ts'
@@ -21,11 +23,34 @@ import type { GoalService } from '../goal/service.ts'
 
 export type TicketRunnerStatus = 'idle' | 'running' | 'completed' | 'failed' | 'cancelled'
 
+const TICKET_WRAPPER_PATTERNS: readonly RegExp[] = [
+  /^This ticket ended earlier \([^)]*\)\. A person reopened it[\s\S]*?\n\nInstruction:\s*([\s\S]+)$/,
+  /^A person switched the model for this ticket[\s\S]*?\n\nInstruction:\s*([\s\S]+)$/,
+  /^Your last turn stopped \([^)]*\)\. A person sent a new instruction[\s\S]*?\n\nInstruction:\s*([\s\S]+)$/,
+  /^A person sent a new instruction on this ticket:\s*([\s\S]+)$/,
+]
+
+/**
+ * 剥离核心引擎在重开、换模、续跑或追问时注入的英文系统前置包装，仅保留用户真实指令文本。
+ * 供 `activity.recordUser` 记录纯净对话气泡使用，不影响发往底层 AI 引擎的完整提示词。
+ */
+export function stripTicketInstructionWrapper(raw: string): string {
+  const trimmed = raw.trim()
+  if (!trimmed) return ''
+  for (const re of TICKET_WRAPPER_PATTERNS) {
+    const match = re.exec(trimmed)
+    if (match?.[1]) return match[1].trim()
+  }
+  return trimmed
+}
+
 export interface TicketRunnerSelection {
   runnerId: string
   scriptId?: string
   scriptParams?: Record<string, unknown>
   model?: string
+  thinkingLevel?: ThinkingLevel
+  customDir?: string
   permissionMode?: RunnerPermissionMode
   reviewMode?: boolean
   resumeSessionId?: string
@@ -40,8 +65,10 @@ export interface TicketRunnerMeta {
   scriptParams?: Record<string, unknown>
   externalSessionId?: string
   model?: string
+  thinkingLevel?: ThinkingLevel
   status: TicketRunnerStatus
   cwd?: string
+  customDir?: string
   updatedAt?: string
 }
 
@@ -54,6 +81,7 @@ export interface MultiRunnerExecutorDeps {
   activity?: ActivityLog
   goals?: () => Pick<GoalService, 'gate' | 'recordEvidence'> | undefined
   afterCommit?: (fn: () => void) => void
+  stateDir?: string
   workspaceRoot: string
   prepareProject?: (ticketId: string, triggerIds: readonly string[]) => Promise<{ directTree?: string; worktreeGitDir?: string; warning?: string } | unknown>
   getTrigger?: (triggerId: string) => Trigger | undefined
@@ -61,6 +89,10 @@ export interface MultiRunnerExecutorDeps {
   listOpenTickets?: () => Ticket[]
   proxyEnv?: () => Record<string, string>
   sharedDevEnv?: () => Record<string, string>
+  resolveRunnerModel?: (runnerId: string, model: string | undefined) => string | undefined
+  getCustomDir?: (ticketId: string) => string | undefined
+  onHandoff?: (ticketId: string, toRunnerId: string, opts?: { model?: string; thinkingLevel?: ThinkingLevel; customDir?: string }) => void
+  onConfigUpdated?: (ticketId: string, patch: { model?: string; thinkingLevel?: ThinkingLevel }) => void
   collectPromptSections?: (ticket: Ticket) => string[]
   onError?: (error: unknown) => void
 }
@@ -73,8 +105,10 @@ interface RunnerRow {
   script_params_json: string
   external_session_id: string | null
   model: string | null
+  thinking_level: string | null
   status: string | null
   cwd: string | null
+  custom_dir: string | null
   updated_at: string | null
 }
 
@@ -83,6 +117,8 @@ interface ActiveRun {
   steered: boolean
   stoppedByUser: boolean
   assignmentId: string
+  overrideModel?: string
+  overrideThinkingLevel?: ThinkingLevel
 }
 
 const MAX_TURNS = 20
@@ -113,8 +149,10 @@ export class MultiRunnerExecutor implements Executor {
       ['ticket_id', 'TEXT'],
       ['external_session_id', 'TEXT'],
       ['model', 'TEXT'],
+      ['thinking_level', 'TEXT'],
       ['status', "TEXT NOT NULL DEFAULT 'idle'"],
       ['cwd', 'TEXT'],
+      ['custom_dir', 'TEXT'],
       ['updated_at', 'TEXT'],
     ]
     for (const [col, ddl] of additions) {
@@ -133,6 +171,7 @@ export class MultiRunnerExecutor implements Executor {
     let scriptParams: Record<string, unknown> = {}
     try { scriptParams = JSON.parse(row.script_params_json) } catch { /* ignore */ }
     const status = STATUS_VALUES.includes(row.status as TicketRunnerStatus) ? (row.status as TicketRunnerStatus) : 'idle'
+    const thinkingLevel = row.thinking_level as ThinkingLevel | null
     return {
       triggerId: row.trigger_id,
       ...(row.ticket_id ? { ticketId: row.ticket_id } : {}),
@@ -141,8 +180,10 @@ export class MultiRunnerExecutor implements Executor {
       ...(Object.keys(scriptParams).length > 0 ? { scriptParams } : {}),
       ...(row.external_session_id ? { externalSessionId: row.external_session_id } : {}),
       ...(row.model ? { model: row.model } : {}),
+      ...(thinkingLevel ? { thinkingLevel } : {}),
       status,
       ...(row.cwd ? { cwd: row.cwd } : {}),
+      ...(row.custom_dir ? { customDir: row.custom_dir } : {}),
       ...(row.updated_at ? { updatedAt: row.updated_at } : {}),
     }
   }
@@ -153,9 +194,9 @@ export class MultiRunnerExecutor implements Executor {
     if (!runnerId || runnerId === 'pi') return
     this.deps.db.prepare(`
       INSERT OR REPLACE INTO ticket_runners (
-        trigger_id, ticket_id, runner_id, script_id, script_params_json, external_session_id, model, status, cwd, updated_at
+        trigger_id, ticket_id, runner_id, script_id, script_params_json, external_session_id, model, thinking_level, status, cwd, custom_dir, updated_at
       )
-      VALUES (?, NULL, ?, ?, ?, ?, ?, 'idle', NULL, ?)
+      VALUES (?, NULL, ?, ?, ?, ?, ?, ?, 'idle', ?, ?, ?)
     `).run(
       triggerId,
       runnerId,
@@ -163,6 +204,9 @@ export class MultiRunnerExecutor implements Executor {
       JSON.stringify(sel.scriptParams ?? {}),
       sel.resumeSessionId?.trim() || null,
       sel.model?.trim() || null,
+      sel.thinkingLevel || null,
+      sel.customDir?.trim() || null,
+      sel.customDir?.trim() || null,
       this.nowIso(),
     )
     if (sel.permissionMode || sel.reviewMode || sel.forkSession) {
@@ -188,6 +232,8 @@ export class MultiRunnerExecutor implements Executor {
       ...(row.script_id ? { scriptId: row.script_id } : {}),
       ...(Object.keys(scriptParams).length > 0 ? { scriptParams } : {}),
       ...(row.model ? { model: row.model } : {}),
+      ...(row.thinking_level ? { thinkingLevel: row.thinking_level as ThinkingLevel } : {}),
+      ...(row.custom_dir ? { customDir: row.custom_dir } : {}),
       ...(row.external_session_id ? { resumeSessionId: row.external_session_id } : {}),
       ...(extras ?? {}),
     }
@@ -234,12 +280,57 @@ export class MultiRunnerExecutor implements Executor {
     return this.running.size
   }
 
-  /** 运行中实时改向（`steer`）或排队追加（`follow_up`）。 */
-  steer(ticketId: string, text: string, mode: 'steer' | 'follow_up' = 'steer'): { ok: boolean; mode: 'steer' | 'follow_up' } {
+  /** 更新已绑定外部执行器的模型或思考等级（用于追问、steer 与交接）。 */
+  updateSelectionConfig(
+    ticketId: string,
+    patch: { model?: string | null; thinkingLevel?: ThinkingLevel | null },
+  ): void {
+    const meta = this.getRunnerMeta(ticketId)
+    if (!meta) return
+    const nextModel = patch.model === undefined ? (meta.model ?? null) : (patch.model?.trim() || null)
+    const nextThinking = patch.thinkingLevel === undefined ? (meta.thinkingLevel ?? null) : (patch.thinkingLevel || null)
+    this.deps.db.prepare(`
+      UPDATE ticket_runners
+      SET model = ?, thinking_level = ?, updated_at = ?
+      WHERE trigger_id = ?
+    `).run(nextModel, nextThinking, this.nowIso(), meta.triggerId)
+    const active = this.running.get(ticketId)
+    if (active) {
+      if (patch.model !== undefined && patch.model) active.overrideModel = patch.model
+      if (patch.thinkingLevel !== undefined && patch.thinkingLevel) active.overrideThinkingLevel = patch.thinkingLevel
+    }
+    this.deps.onConfigUpdated?.(ticketId, {
+      ...(patch.model ? { model: patch.model } : {}),
+      ...(patch.thinkingLevel ? { thinkingLevel: patch.thinkingLevel } : {}),
+    })
+  }
+
+  /** 运行中实时改向（`steer`）或排队追加（`follow_up`），支持同步更新模型或思考等级。 */
+  steer(
+    ticketId: string,
+    text: string,
+    mode: 'steer' | 'follow_up' = 'steer',
+    opts?: { model?: string; thinkingLevel?: ThinkingLevel },
+  ): { ok: boolean; mode: 'steer' | 'follow_up' } {
     const trimmed = text.trim()
     const active = this.running.get(ticketId)
     if (!trimmed || !active) return { ok: false, mode }
-    this.deps.activity?.recordUser(ticketId, trimmed, { mode, runnerId: this.getRunnerMeta(ticketId)?.runnerId })
+    if (opts?.model || opts?.thinkingLevel) {
+      this.updateSelectionConfig(ticketId, {
+        ...(opts.model ? { model: opts.model } : {}),
+        ...(opts.thinkingLevel ? { thinkingLevel: opts.thinkingLevel } : {}),
+      })
+    }
+    const meta = this.getRunnerMeta(ticketId)
+    const cleanUserText = stripTicketInstructionWrapper(trimmed) || trimmed
+    this.deps.activity?.recordUser(ticketId, cleanUserText, { mode, runnerId: meta?.runnerId })
+    if (opts?.model || opts?.thinkingLevel) {
+      this.deps.activity?.setRunnerMeta(ticketId, {
+        runnerId: meta?.runnerId ?? 'multi',
+        ...(meta?.externalSessionId ? { sessionId: meta.externalSessionId } : {}),
+        ...(opts.model ? { model: opts.model } : meta?.model ? { model: meta.model } : {}),
+      })
+    }
     const queue = this.pendingPrompts.get(ticketId) ?? []
     if (mode === 'follow_up') {
       queue.push(trimmed)
@@ -256,7 +347,11 @@ export class MultiRunnerExecutor implements Executor {
   }
 
   /** 将工单切换至另一执行引擎（如 `pi` ↔ `claude-code` ↔ `codex`）。 */
-  handoff(ticketId: string, toRunnerId: string, opts?: { model?: string; note?: string }): { ok: true; fromRunnerId: string; toRunnerId: string } {
+  handoff(
+    ticketId: string,
+    toRunnerId: string,
+    opts?: { model?: string; thinkingLevel?: ThinkingLevel; customDir?: string; note?: string },
+  ): { ok: true; fromRunnerId: string; toRunnerId: string } {
     const target = toRunnerId.trim()
     if (!target || (target !== 'pi' && !this.deps.runners.get(target))) {
       throw new Error(`未知或未注册的执行器：${target || '(空)'}`)
@@ -275,6 +370,7 @@ export class MultiRunnerExecutor implements Executor {
     if (target === 'pi') {
       this.deps.db.prepare('DELETE FROM ticket_runners WHERE ticket_id = ? OR trigger_id = ?')
         .run(ticketId, existing?.triggerId ?? ticket?.origin.triggerId ?? '')
+      this.deps.onHandoff?.(ticketId, target, opts)
       this.deps.activity?.note(ticketId, `执行引擎已交接：${fromRunnerId} -> pi${opts?.note ? `（${opts.note.slice(0, 80)}）` : ''}`)
       return { ok: true, fromRunnerId, toRunnerId: target }
     }
@@ -283,20 +379,29 @@ export class MultiRunnerExecutor implements Executor {
     if (!triggerId) {
       throw new Error(`找不到工单 ${ticketId} 对应的触发记录`)
     }
+    const nextThinking = opts?.thinkingLevel ?? existing?.thinkingLevel ?? null
+    const inheritedCustomDir = opts?.customDir?.trim() || existing?.customDir || this.deps.getCustomDir?.(ticketId) || null
+    const nextCwd = inheritedCustomDir ?? existing?.cwd ?? null
     this.deps.db.prepare(`
       INSERT OR REPLACE INTO ticket_runners (
-        trigger_id, ticket_id, runner_id, script_id, script_params_json, external_session_id, model, status, cwd, updated_at
+        trigger_id, ticket_id, runner_id, script_id, script_params_json, external_session_id, model, thinking_level, status, cwd, custom_dir, updated_at
       )
-      VALUES (?, ?, ?, NULL, '{}', NULL, ?, 'idle', ?, ?)
+      VALUES (?, ?, ?, NULL, '{}', NULL, ?, ?, 'idle', ?, ?, ?)
     `).run(
       triggerId,
       ticketId,
       target,
       opts?.model?.trim() || null,
-      existing?.cwd ?? null,
+      nextThinking,
+      nextCwd,
+      inheritedCustomDir,
       this.nowIso(),
     )
     this.selectionExtras.delete(triggerId)
+    this.deps.onHandoff?.(ticketId, target, {
+      ...opts,
+      ...(inheritedCustomDir ? { customDir: inheritedCustomDir } : {}),
+    })
     this.deps.activity?.note(ticketId, `执行引擎已交接：${fromRunnerId} -> ${target}${opts?.model ? `（${opts.model}）` : ''}`)
     return { ok: true, fromRunnerId, toRunnerId: target }
   }
@@ -336,6 +441,7 @@ export class MultiRunnerExecutor implements Executor {
       }
       this.running.set(ticket.id, active)
       void this.runTicket(ticket, assignment, currentMeta, triggerId, active).catch(err => {
+        if (active.stoppedByUser || this.running.get(ticket.id) !== active) return
         this.deps.onError?.(err)
         this.updateStatus(triggerId, ticket.id, 'failed')
         this.reportSafely(ticket.id, {
@@ -363,7 +469,10 @@ export class MultiRunnerExecutor implements Executor {
         } catch { /* ignore */ }
       }
       if (newPrompts.length > 0) {
-        this.deps.activity?.recordUser(ticket.id, newPrompts.join('\n\n'), { mode: 'follow_up', runnerId: this.getRunnerMeta(ticket.id)?.runnerId })
+        const cleanUserPrompts = newPrompts.map(stripTicketInstructionWrapper).filter(Boolean).join('\n\n')
+        if (cleanUserPrompts) {
+          this.deps.activity?.recordUser(ticket.id, cleanUserPrompts, { mode: 'follow_up', runnerId: this.getRunnerMeta(ticket.id)?.runnerId })
+        }
         const q = this.pendingPrompts.get(ticket.id) ?? []
         q.push(...newPrompts)
         this.pendingPrompts.set(ticket.id, q)
@@ -462,7 +571,9 @@ export class MultiRunnerExecutor implements Executor {
     runnerId: string,
     state: { sessionId?: string; model?: string },
     ev: RunnerStreamEvent,
+    active?: ActiveRun,
   ): void {
+    if (active && (active.stoppedByUser || this.running.get(ticketId) !== active)) return
     const activity = this.deps.activity
     switch (ev.type) {
       case 'session': {
@@ -595,15 +706,29 @@ export class MultiRunnerExecutor implements Executor {
     }
 
     const projectSubdir = join(ws, 'project')
-    // script 执行器保留工作区根 `ws`（兼容既有 `project/...` 相对路径参数）；Agent CLI 执行器优先切入项目目录
-    const cwd = sel.runnerId === 'script'
-      ? (prepared?.directTree && existsSync(prepared.directTree) ? prepared.directTree : ws)
-      : (prepared?.directTree && existsSync(prepared.directTree)
-          ? prepared.directTree
-          : existsSync(projectSubdir)
-            ? projectSubdir
-            : ws)
-    mkdirSync(cwd, { recursive: true })
+    let cwd: string
+    if (sel.customDir) {
+      const checked = validateCustomDir(sel.customDir, {
+        ...(this.deps.stateDir ? { stateDir: this.deps.stateDir } : {}),
+        workspaceRoot: this.deps.workspaceRoot,
+      })
+      if (!checked.ok) {
+        this.updateStatus(triggerId, ticket.id, 'failed')
+        this.reportSafely(ticket.id, { state: 'failed', summary: `自定义工作目录校验失败：${checked.message}` })
+        return
+      }
+      cwd = checked.realPath
+    } else {
+      // script 执行器保留工作区根 `ws`（兼容既有 `project/...` 相对路径参数）；Agent CLI 执行器优先切入项目目录
+      cwd = sel.runnerId === 'script'
+        ? (prepared?.directTree && existsSync(prepared.directTree) ? prepared.directTree : ws)
+        : (prepared?.directTree && existsSync(prepared.directTree)
+            ? prepared.directTree
+            : existsSync(projectSubdir)
+              ? projectSubdir
+              : ws)
+      mkdirSync(cwd, { recursive: true })
+    }
     this.updateStatus(triggerId, ticket.id, 'running', { cwd })
 
     const adapter = this.deps.runners.get(sel.runnerId)
@@ -634,13 +759,38 @@ export class MultiRunnerExecutor implements Executor {
         ? undeliveredAtStart.join('\n\n')
         : (this.deps.getTrigger?.(latestInitial.origin.triggerId)?.text ?? latestInitial.title)
 
-    this.deps.activity?.recordUser(ticket.id, nextPrompt, { mode: 'initial', runnerId: sel.runnerId })
+    const rawPromptSources = drainedInit.length > 0
+      ? drainedInit
+      : undeliveredAtStart.length > 0
+        ? undeliveredAtStart
+        : [this.deps.getTrigger?.(latestInitial.origin.triggerId)?.text ?? latestInitial.title]
+    const cleanInitPrompts = rawPromptSources.map(stripTicketInstructionWrapper).filter(Boolean)
+    const hasReopenedWrapper = rawPromptSources.some(src => stripTicketInstructionWrapper(src) !== src.trim())
+    const cleanRecordText = cleanInitPrompts.join('\n\n') || nextPrompt
+
+    this.deps.activity?.recordUser(ticket.id, cleanRecordText, {
+      mode: hasReopenedWrapper ? 'reply' : 'initial',
+      runnerId: sel.runnerId,
+    })
     this.deps.activity?.note(ticket.id, `多执行器分流：由 [${sel.runnerId}] 接管执行（目录：${cwd}）`)
     const extras = this.selectionExtras.get(triggerId)
     this.selectionExtras.delete(triggerId)
 
     for (let turn = 0; turn < MAX_TURNS; turn += 1) {
       if (active.stoppedByUser) return
+
+      const latestDbMeta = this.getRunnerMeta(ticket.id)
+      if (active.overrideModel) {
+        metaState.model = active.overrideModel
+        active.overrideModel = undefined
+      } else if (latestDbMeta?.model && turn === 0) {
+        metaState.model = latestDbMeta.model
+      }
+      const effectiveThinking = active.overrideThinkingLevel ?? latestDbMeta?.thinkingLevel ?? sel.thinkingLevel
+      active.overrideThinkingLevel = undefined
+      const effectiveModel = this.deps.resolveRunnerModel
+        ? this.deps.resolveRunnerModel(sel.runnerId, metaState.model)
+        : metaState.model
 
       const resumeId = metaState.sessionId
       // Codex 无独立 --append-system-prompt 参数，仅在首次非 resume 启动时精简前置说明
@@ -670,14 +820,37 @@ export class MultiRunnerExecutor implements Executor {
         ...(proxyEnv && Object.keys(proxyEnv).length > 0 ? { proxyEnv } : {}),
         signal: active.abort.signal,
         recoveryId,
-        ...(metaState.model ? { model: metaState.model } : {}),
+        ...(effectiveModel ? { model: effectiveModel } : {}),
+        ...(effectiveThinking ? { thinkingLevel: effectiveThinking } : {}),
         ...(resumeId ? { resumeSessionId: resumeId } : {}),
         ...(turn === 0 && extras?.forkSession ? { forkSession: true } : {}),
         ...(turn === 0 && extras?.reviewMode ? { reviewMode: true } : {}),
         ...(extras?.permissionMode ? { permissionMode: extras.permissionMode } : {}),
         ...(combinedSystemPrompt && sel.runnerId === 'claude-code' ? { appendSystemPrompt: combinedSystemPrompt } : {}),
-        onEvent: ev => this.bridgeStreamEvent(ticket.id, triggerId, sel.runnerId, metaState, ev),
+        onEvent: ev => this.bridgeStreamEvent(ticket.id, triggerId, sel.runnerId, metaState, ev, active),
       })
+
+      // 若在 runOnce 期间已被 handoff / stop / 新回合抢占中止，严禁覆写新回合写入的模型与状态
+      if (active.stoppedByUser || this.running.get(ticket.id) !== active) {
+        if (result.costUsd > 0 || result.usage) {
+          try {
+            this.deps.ledger.record({
+              at: this.nowIso(),
+              ticketId: ticket.id,
+              agent: `runner:${sel.runnerId}`,
+              provider: sel.runnerId,
+              model: result.model || metaState.model || sel.scriptId || sel.runnerId,
+              status: result.ok ? 200 : 500,
+              promptHit: result.usage?.cachedTokens ?? 0,
+              promptMiss: result.usage?.inputTokens ?? 0,
+              completion: result.usage?.outputTokens ?? 0,
+              costUsd: result.costUsd,
+              latencyMs: result.durationMs,
+            })
+          } catch { /* best effort */ }
+        }
+        return
+      }
 
       if (result.sessionId) metaState.sessionId = result.sessionId
       if (result.model) metaState.model = result.model

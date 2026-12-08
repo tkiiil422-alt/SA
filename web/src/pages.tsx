@@ -247,8 +247,9 @@ export function Projects() {
 
       {sourceMode === 'upload' ? (
         <div style={{ marginTop: 12 }}>
-          <input type="file" accept=".zip,.tar,.tgz,.tar.gz" onChange={e => setFile(e.target.files?.[0] || null)} />
-          <label className="field">项目名（可选）<input value={name} onChange={e => setName(e.target.value)} placeholder={file?.name.replace(/\.(zip|tgz|tar\.gz|tar)$/i, '') || ''} /></label>
+          <input type="file" accept=".zip" onChange={e => setFile(e.target.files?.[0] || null)} />
+          <p className="meta" style={{ margin: '6px 0 8px' }}>仅支持 `.zip` 压缩包（含 GitHub 下载的 zip）</p>
+          <label className="field">项目名（可选）<input value={name} onChange={e => setName(e.target.value)} placeholder={file?.name.replace(/\.zip$/i, '') || ''} /></label>
           {prog && <div className="bar"><span style={{ width: `${Math.round(prog[0] / Math.max(1, prog[1]) * 100)}%` }} /></div>}
           {prog && <p className="meta">{bytes(prog[0])} / {bytes(prog[1])}</p>}
           <button className="primary" disabled={busy || !file} onClick={upload}>{busy ? '上传中…' : '上传'}</button>
@@ -468,7 +469,7 @@ function ProjectSnapshots({ id, name }: { id: string; name: string }) {
 const RANGES: [string, string][] = [['today', '今天'], ['7d', '7 天'], ['30d', '30 天']]
 const SOURCE_LABEL: Record<string, string> = {
   worker: '工单执行',
-  director: '总控助手',
+  director: 'SA助手',
   subagent: '协作子角色',
   council: '智囊团会商',
   assessor: '模型评估',
@@ -501,7 +502,7 @@ export function Usage() {
     {!!d?.topTickets?.length && <h2>花得最多的任务</h2>}
     {(d?.topTickets || []).map((x: any, idx: number) => x.ticketId
       ? <a className="row" key={x.ticketId} href={`#/tickets/${encodeURIComponent(x.ticketId)}`}><b>{x.title || x.ticketId}</b><span className="meta">{money(x.usd)}</span></a>
-      : <div className="row" key={`sys-${idx}`}><b>系统分析 / 总控 / 会商调用</b><span className="meta">{money(x.usd)}</span></div>)}
+      : <div className="row" key={`sys-${idx}`}><b>系统分析 / SA助手 / 会商调用</b><span className="meta">{money(x.usd)}</span></div>)}
     <h2>最近调用</h2>
     {(calls.d?.items || []).map((c: any, i: number) => <div className="row" key={c.id ?? i} data-lv={c.status === 200 ? '' : 'warn'}><b>{c.model}</b><span className="meta">{c.status} · {money(c.costUsd ?? c.usd)} · {c.latencyMs ? `${(c.latencyMs / 1000).toFixed(1)}s · ` : ''}{ago(c.at)}</span></div>)}
     {calls.d && !(calls.d.items || []).length && <Empty>没有调用记录。</Empty>}</>

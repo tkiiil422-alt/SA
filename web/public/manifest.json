@@ -1,7 +1,7 @@
 {
   "name": "SuperAgent · 智能工程与多引擎指挥台",
   "short_name": "SuperAgent",
-  "description": "统一调度总控助手、Claude Code / Codex / Pi 多引擎工作台、DAG 编排、能力插件与运维监控的控制台",
+  "description": "统一调度SA助手、Claude Code / Codex / Pi 多引擎工作台、DAG 编排、能力插件与运维监控的控制台",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",

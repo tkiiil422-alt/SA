@@ -133,7 +133,7 @@ export function wireCorePlugins(opts: WireCorePluginsOptions): CorePluginsBundle
     },
     runDirectorNode: async input => {
       const director = opts.getDirector()
-      if (!director) throw new Error('总控助手尚未就绪')
+      if (!director) throw new Error('SA助手尚未就绪')
       const res = await director.chat({
         text: input.prompt,
         channel: 'web',
@@ -178,7 +178,7 @@ export function wireCorePlugins(opts: WireCorePluginsOptions): CorePluginsBundle
     },
     runDirectorPrompt: async input => {
       const director = opts.getDirector()
-      if (!director) throw new Error('总控助手尚未就绪')
+      if (!director) throw new Error('SA助手尚未就绪')
       const res = await director.chat({
         text: input.prompt,
         channel: input.channel,

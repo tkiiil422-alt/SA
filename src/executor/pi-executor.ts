@@ -75,6 +75,8 @@ export interface PiExecutorOptions {
   afterTurn?: (ticketId: string, turnAt: string | undefined) => string | undefined
   /** Something outside Pi still works for the ticket (a goal check inside `sa_report`): its silence is not a hang. */
   keepAlive?: (ticketId: string) => boolean
+  /** 解析工单当前应生效的 Pi 思考等级（用于首轮与 `--continue` 续接时同步 `set_thinking_level` RPC）。 */
+  thinkingLevelFor?: (ticket: Ticket) => string | undefined
 }
 
 interface LaunchPayload { ticketId: string; assignmentId: string }
@@ -99,6 +101,8 @@ interface ClientEntry {
   modelError?: string
   /** Automatic retries spent on model errors since the last successful message. */
   errorRetries?: number
+  /** 最近一次已下发给 Pi RPC 进程的思考等级。 */
+  lastThinkingLevel?: string
 }
 
 /** Automatic retries of a turn that ended on a model error (502, 429, ...) without a report. */
@@ -311,6 +315,15 @@ export class PiExecutor implements Executor {
         if (!this.running(ticketId, assignmentId)) { this.stopEntry(entry); return }
         try {
           this.reserveForDelivery(ticketId, person)
+          const desiredThinking = this.options.thinkingLevelFor?.(ticket)
+          if (desiredThinking && desiredThinking !== entry.lastThinkingLevel) {
+            try {
+              await entry.client.sendCommand({ type: 'set_thinking_level', level: desiredThinking })
+              entry.lastThinkingLevel = desiredThinking
+            } catch {
+              // 若进程不支持实时切换思考等级则忽略，等待下次拉起时通过 --thinking 参数生效
+            }
+          }
           if (person && rawUserText.trim()) {
             this.options.activity?.recordUser?.(ticketId, rawUserText, { mode: entry.streaming ? 'steer' : 'reply', runnerId: 'pi' })
           }
@@ -359,6 +372,15 @@ export class PiExecutor implements Executor {
     client.onExit(exit => this.onExit(entry, exit))
     await client.start()
     this.clients.set(ticket.id, entry)
+    const thinking = this.options.thinkingLevelFor?.(ticket)
+    if (thinking) {
+      entry.lastThinkingLevel = thinking
+      try {
+        await client.sendCommand({ type: 'set_thinking_level', level: thinking })
+      } catch {
+        // 部分旧版 Pi 或单测桩进程未实现 set_thinking_level RPC，启动参数 --thinking 已兜底生效
+      }
+    }
     return entry
   }
 

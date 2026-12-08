@@ -1,6 +1,10 @@
 // @vitest-environment jsdom
-import { describe, expect, it } from 'vitest'
-import { buildConversationBlocks } from '../src/workbench'
+import React from 'react'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { WorkbenchPage, buildConversationBlocks } from '../src/workbench'
+import { LiveContext } from '../src/useLive'
+import { DialogHost, ToastHost } from '../src/ui'
 import type { Step } from '../src/useSteps'
 
 describe('buildConversationBlocks (Claude Desktop × ORCA timeline)', () => {
@@ -75,5 +79,431 @@ describe('buildConversationBlocks (Claude Desktop × ORCA timeline)', () => {
 
     expect(blocks.map(b => b.type)).toEqual(['user', 'trace', 'assistant'])
     expect(blocks[0]).toMatchObject({ type: 'user', tag: '初始任务', text: '检查旧工单工作区目录' })
+  })
+
+  it('unwraps and deduplicates reopened ticket instructions across inputs and user steps', () => {
+    const wrapped = 'This ticket ended earlier (completed). A person reopened it with a new instruction; continue in the same workspace and report ready when it is done.\n\nInstruction: 看下实盘模块'
+    const blocks = buildConversationBlocks({
+      steps: [
+        { id: 1, seq: 1, at: '2026-12-08T14:30:00.000Z', kind: 'user', tool: 'initial', summary: '初始化工作区', detail: '初始化工作区', status: 'done' },
+        { id: 2, seq: 2, at: '2026-12-08T14:30:05.000Z', kind: 'say', summary: '已完成', detail: '已完成', status: 'done' },
+        { id: 3, seq: 3, at: '2026-12-08T14:39:07.000Z', kind: 'user', tool: 'follow_up', summary: wrapped, detail: wrapped, status: 'done' },
+      ],
+      prompt: { text: '初始化工作区', at: '2026-12-08T14:30:00.000Z' },
+      inputs: [
+        { id: 'in_reopen', kind: 'text', at: '2026-12-08T14:39:07.000Z', text: wrapped },
+      ],
+      isRunning: false,
+    })
+
+    const userBlocks = blocks.filter((b): b is Extract<typeof blocks[number], { type: 'user' }> => b.type === 'user')
+    expect(userBlocks).toHaveLength(2)
+    expect(userBlocks[1]?.text).toBe('看下实盘模块')
+    expect(userBlocks[1]?.tag).toBe('继续执行')
+    expect(userBlocks.some(b => b.text.includes('This ticket ended earlier'))).toBe(false)
+  })
+})
+
+describe('WorkbenchPage 交互升级：模型选择、思考等级、自定义目录、偏好持久化与 Compare/Handoff', () => {
+  const origFetch = globalThis.fetch
+  let requests: Array<{ url: string; method: string; body?: any }> = []
+  let fleetItems: any[] = []
+
+  beforeEach(() => {
+    localStorage.clear()
+    location.hash = '#/workbench'
+    requests = []
+    fleetItems = []
+    window.matchMedia = vi.fn().mockImplementation((q: string) => ({
+      matches: false,
+      media: q,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    }))
+    Element.prototype.scrollIntoView = vi.fn()
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      const method = init?.method || 'GET'
+      const parsedBody = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined
+      requests.push({ url, method, body: parsedBody })
+
+      const jsonRes = (data: unknown, status = 200) => new Response(JSON.stringify(data), {
+        status,
+        headers: { 'content-type': 'application/json' },
+      })
+
+      if (url.startsWith('api/workbench/fleet')) {
+        return jsonRes({
+          now: '2026-12-08T12:00:00.000Z',
+          slots: { used: 0, max: 4, reservedForPerson: 1 },
+          runners: [
+            {
+              id: 'claude-code',
+              name: 'Claude Code CLI',
+              kind: 'agent',
+              available: true,
+              supportsThinking: true,
+              thinkingLevels: ['off', 'low', 'medium', 'high', 'max'],
+              supportsCustomDir: true,
+              recommendedModels: [
+                { id: 'sonnet', label: 'Sonnet（默认均衡）', alias: 'sonnet', supportsThinking: true },
+                { id: 'opus', label: 'Opus（深度推理）', alias: 'opus', supportsThinking: true },
+              ],
+            },
+            {
+              id: 'codex',
+              name: 'Codex CLI',
+              kind: 'agent',
+              available: true,
+              supportsThinking: true,
+              thinkingLevels: ['minimal', 'low', 'medium', 'high', 'xhigh'],
+              supportsCustomDir: true,
+              recommendedModels: [{ id: 'gpt-5.4', label: 'GPT-5.4', supportsThinking: true }],
+            },
+            {
+              id: 'opencode',
+              name: 'OpenCode CLI',
+              kind: 'agent',
+              available: false,
+              detail: '未安装 opencode',
+              supportsThinking: true,
+              thinkingLevels: ['off', 'low', 'medium', 'high'],
+              supportsCustomDir: true,
+            },
+            {
+              id: 'pi',
+              name: 'Pi 容器',
+              kind: 'agent',
+              available: true,
+              supportsThinking: true,
+              thinkingLevels: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+              supportsCustomDir: true,
+            },
+          ],
+          items: fleetItems,
+        })
+      }
+      if (url.startsWith('api/models')) {
+        return jsonRes({
+          default: 'p1/claude-sonnet',
+          items: [
+            { ref: 'p1/claude-sonnet', provider: 'p1', providerName: 'Anthropic', model: 'claude-sonnet', label: 'Claude Sonnet', enabled: true, supportsThinking: true },
+            { ref: 'p1/gpt-5.4', provider: 'p1', providerName: 'OpenAI', model: 'gpt-5.4', label: 'GPT-5.4', enabled: true, supportsThinking: true },
+          ],
+        })
+      }
+      if (url.startsWith('api/runners')) {
+        return jsonRes({ items: [], scripts: [] })
+      }
+      if (url.startsWith('api/projects')) {
+        return jsonRes({ items: [{ id: 'p_demo', name: '演示项目', status: 'ready' }] })
+      }
+      if (url.startsWith('api/system/dirs')) {
+        return jsonRes({
+          current: '/home/dev/workspace',
+          parent: '/home/dev',
+          home: '/home/dev',
+          workspaceRoot: '/home/dev/superagent-workspaces',
+          items: [{ name: 'my-app', path: '/home/dev/workspace/my-app', hasGit: true }],
+          presets: [{ label: '主目录', path: '/home/dev' }],
+        })
+      }
+      if (url === 'api/tickets' && method === 'POST') {
+        const newItem = {
+          ticketId: 'tk_wb_1',
+          title: '工作台测试任务',
+          status: 'open',
+          stage: 'working',
+          needsPerson: false,
+          runnerId: parsedBody.runnerId || 'pi',
+          model: parsedBody.model || 'sonnet',
+          thinkingLevel: parsedBody.thinkingLevel || 'high',
+          cwd: parsedBody.customDir || '/home/dev/workspace/my-app',
+          createdAt: '2026-12-08T12:00:00.000Z',
+          updatedAt: '2026-12-08T12:00:00.000Z',
+          costUsd: 0,
+        }
+        fleetItems = [newItem]
+        return jsonRes({ ok: true, ticketId: 'tk_wb_1' })
+      }
+      if (url.startsWith('api/tickets/tk_wb_1/activity')) {
+        return jsonRes({ items: [], last: 0 })
+      }
+      if (url.startsWith('api/tickets/tk_wb_1/terminal')) {
+        return jsonRes({ ticketId: 'tk_wb_1', text: '' })
+      }
+      if (url.startsWith('api/tickets/tk_wb_1/session')) {
+        return jsonRes({ exists: false, messages: [] })
+      }
+      if (url.startsWith('api/tickets/tk_wb_1')) {
+        return jsonRes({
+          id: 'tk_wb_1',
+          title: '工作台测试任务',
+          status: 'open',
+          runnerId: fleetItems[0]?.runnerId || 'claude-code',
+          thinkingLevel: fleetItems[0]?.thinkingLevel || 'high',
+          cwd: fleetItems[0]?.cwd || '/home/dev/workspace/my-app',
+          model: { ref: fleetItems[0]?.model || 'sonnet' },
+          prompt: { text: '初始需求', at: '2026-12-08T12:00:00.000Z' },
+          inputs: [],
+          deliverables: [],
+          previews: [],
+        })
+      }
+      if (url === 'api/workbench/tickets/tk_wb_1/steer' && method === 'POST') {
+        return jsonRes({ ok: true, engine: 'claude-code', mode: 'steer', steered: true })
+      }
+      if (url === 'api/workbench/tickets/tk_wb_1/handoff' && method === 'POST') {
+        return jsonRes({ ok: true, fromRunnerId: 'claude-code', toRunnerId: parsedBody.toRunnerId, forked: false, started: true })
+      }
+      if (url === 'api/workbench/compare' && method === 'POST') {
+        return jsonRes({ ok: true, groupId: 'cmp_1', tickets: [{ ticketId: 'tk_cmp_1', runnerId: 'claude-code' }] })
+      }
+      return jsonRes({})
+    }) as typeof fetch
+  })
+
+  afterEach(() => {
+    cleanup()
+    globalThis.fetch = origFetch
+  })
+
+  it('新对话画布透传模型/思考等级/浏览目录，并持久化偏好到 localStorage', async () => {
+    const view = render(
+      React.createElement(
+        LiveContext.Provider,
+        { value: { live: true, err: '', skew: 0 } },
+        React.createElement(React.Fragment, null, React.createElement(WorkbenchPage, {}), React.createElement(ToastHost), React.createElement(DialogHost)),
+      ),
+    )
+
+    // 1. 选择模型 sonnet 与思考等级 high
+    const modelSelect = await screen.findByLabelText('选择模型')
+    fireEvent.change(modelSelect, { target: { value: 'sonnet' } })
+
+    fireEvent.click(await screen.findByRole('button', { name: '高' }))
+
+    // 2. 切换「宿主机自定义目录」并通过目录浏览器选中子目录
+    fireEvent.click(screen.getByRole('tab', { name: '宿主机自定义目录' }))
+    fireEvent.click(screen.getByRole('button', { name: '浏览目录' }))
+    const subBtn = await screen.findByText(/my-app/)
+    fireEvent.click(subBtn.closest('.wb-diritem')!.querySelector('button.btn')!)
+    await waitFor(() => expect((screen.getByLabelText('宿主机自定义目录') as HTMLInputElement).value).toContain('my-app'))
+
+    const dirInput = screen.getByLabelText('宿主机自定义目录') as HTMLInputElement
+    expect(dirInput.value).toContain('my-app')
+
+    // 3. 验证偏好持久化至 localStorage
+    const saved = JSON.parse(localStorage.getItem('sa_wb_prefs_v1') || '{}')
+    expect(saved.thinkingLevel).toBe('high')
+    expect(saved.wsMode).toBe('custom')
+    expect(saved.customDir).toContain('my-app')
+    expect(saved.modelByRunner['claude-code']).toBe('sonnet')
+
+    // 4. 发送新任务，验证 POST /api/tickets 透传 model/thinkingLevel/customDir/runnerId
+    const promptBox = screen.getByPlaceholderText(/发送任务，或粘贴\/拖入日志/)
+    fireEvent.change(promptBox, { target: { value: '请完成模块升级并跑通测试' } })
+    fireEvent.click(screen.getByRole('button', { name: '发送任务' }))
+
+    await waitFor(() => {
+      const postTicket = requests.find(r => r.url === 'api/tickets' && r.method === 'POST')
+      expect(postTicket).toBeDefined()
+      expect(postTicket!.body).toMatchObject({
+        text: '请完成模块升级并跑通测试',
+        runnerId: 'claude-code',
+        model: 'sonnet',
+        thinkingLevel: 'high',
+      })
+      expect(postTicket!.body.customDir).toContain('my-app')
+    })
+
+    // 5. 不可用执行器（OpenCode）显示引导前往 #/tools 的链接
+    view.unmount()
+    const view2 = render(
+      React.createElement(
+        LiveContext.Provider,
+        { value: { live: true, err: '', skew: 0 } },
+        React.createElement(WorkbenchPage, {}),
+      ),
+    )
+    // 验证偏好已从 localStorage 回显
+    fireEvent.click(await screen.findByRole('button', { name: /新对话/ }))
+    const dirInputAfterReload = await screen.findByLabelText('宿主机自定义目录') as HTMLInputElement
+    expect(dirInputAfterReload.value).toContain('my-app')
+
+    fireEvent.click(screen.getByRole('button', { name: /OpenCode/ }))
+    const toolsLink = await screen.findByRole('link', { name: /前往 AI 工具版本中心/ })
+    expect(toolsLink.getAttribute('href')).toBe('#/tools')
+    view2.unmount()
+  })
+
+  it('活跃会话支持运行中切换模型/思考等级发送 steer，以及 Compare / Handoff 参数传递', async () => {
+    fleetItems = [{
+      ticketId: 'tk_wb_1',
+      title: '工作台测试任务',
+      status: 'open',
+      stage: 'working',
+      needsPerson: false,
+      runnerId: 'claude-code',
+      model: 'sonnet',
+      thinkingLevel: 'medium',
+      cwd: '/home/dev/workspace/my-app',
+      createdAt: '2026-12-08T12:00:00.000Z',
+      updatedAt: '2026-12-08T12:00:00.000Z',
+      costUsd: 0.01,
+    }]
+
+    render(
+      React.createElement(
+        LiveContext.Provider,
+        { value: { live: true, err: '', skew: 0 } },
+        React.createElement(React.Fragment, null, React.createElement(WorkbenchPage, { ticketId: 'tk_wb_1' }), React.createElement(ToastHost), React.createElement(DialogHost)),
+      ),
+    )
+
+    // 1. 运行中切换会话模型与思考等级并发送 steer
+    const sessionModelSel = await screen.findByLabelText('切换当前会话模型')
+    fireEvent.change(sessionModelSel, { target: { value: 'opus' } })
+    const sessionThinkSel = screen.getAllByLabelText('思考等级')[0]!
+    fireEvent.change(sessionThinkSel, { target: { value: 'max' } })
+
+    const steerInput = screen.getByPlaceholderText(/输入实时改向指令/)
+    fireEvent.change(steerInput, { target: { value: '切换为 opus 极限思考继续' } })
+    fireEvent.click(screen.getByRole('button', { name: '发送消息' }))
+
+    await waitFor(() => {
+      const steerReq = requests.find(r => r.url === 'api/workbench/tickets/tk_wb_1/steer' && r.method === 'POST')
+      expect(steerReq).toBeDefined()
+      expect(steerReq!.body).toMatchObject({
+        text: '切换为 opus 极限思考继续',
+        model: 'opus',
+        thinkingLevel: 'max',
+      })
+    })
+
+    // 2. 打开 HandoffModal，验证传参至 /handoff
+    fireEvent.click(screen.getByRole('button', { name: '换引擎' }))
+    await screen.findByText(/热切换执行引擎交接/)
+    const handoffBtn = screen.getByRole('button', { name: '确认交接' })
+    fireEvent.click(handoffBtn)
+    await waitFor(() => {
+      const hoReq = requests.find(r => r.url === 'api/workbench/tickets/tk_wb_1/handoff' && r.method === 'POST')
+      expect(hoReq).toBeDefined()
+      expect(hoReq!.body.toRunnerId).toBe('codex')
+    })
+
+    // 3. 打开 CompareModal，混选 Claude Code + Pi 分引擎设置模型并选择宿主机目录提交 /compare
+    fireEvent.click(screen.getByRole('button', { name: '多引擎对比' }))
+    await screen.findByText(/多引擎同题并行对比/)
+
+    // 取消勾选 codex，勾选 pi，验证分引擎模型选择与混选提示
+    const checks = document.querySelectorAll('.wb-checks input[type="checkbox"]') as NodeListOf<HTMLInputElement>
+    // checks: 0=claude-code, 1=codex, 2=opencode, 3=pi
+    fireEvent.click(checks[1]!) // 取消 codex
+    fireEvent.click(checks[3]!) // 勾选 pi
+    expect(await screen.findByText(/Pi 容器仅使用已配置网关模型/)).toBeTruthy()
+
+    fireEvent.change(screen.getByLabelText('Claude Code 模型'), { target: { value: 'sonnet' } })
+    fireEvent.change(screen.getByLabelText('Pi 容器 模型'), { target: { value: 'p1/claude-sonnet' } })
+
+    fireEvent.click(screen.getByRole('tab', { name: '宿主机目录' }))
+    fireEvent.change(screen.getByPlaceholderText('/home/user/my-project'), { target: { value: '/home/dev/repo' } })
+    fireEvent.change(screen.getByPlaceholderText(/输入想让多个引擎同题执行的任务描述/), { target: { value: '同题对比优化' } })
+    fireEvent.click(screen.getByRole('button', { name: /并行启动对比/ }))
+
+    await waitFor(() => {
+      const cmpReq = requests.find(r => r.url === 'api/workbench/compare' && r.method === 'POST')
+      expect(cmpReq).toBeDefined()
+      expect(cmpReq!.body).toMatchObject({
+        prompt: '同题对比优化',
+        runners: ['claude-code', 'pi'],
+        models: { 'claude-code': 'sonnet', pi: 'p1/claude-sonnet' },
+        customDir: '/home/dev/repo',
+      })
+    })
+
+    // 4. 打开右侧检查器，确认仅保留 终端 / Diff / 预览（不再存在重复的「产物」tab）
+    fireEvent.click(screen.getByRole('button', { name: '检查器' }))
+    expect(screen.getByRole('tab', { name: '终端' })).toBeTruthy()
+    expect(screen.getByRole('tab', { name: 'Diff' })).toBeTruthy()
+    expect(screen.getByRole('tab', { name: '预览' })).toBeTruthy()
+    expect(screen.queryByRole('tab', { name: '产物' })).toBeNull()
+  })
+
+  it('手机端渲染精简状态条与 4 视图（无产物页），并可通过配置抽屉切换模型与思考等级', async () => {
+    window.matchMedia = vi.fn().mockImplementation((q: string) => ({
+      matches: q.includes('max-width: 959px'),
+      media: q,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    }))
+
+    fleetItems = [{
+      ticketId: 'tk_wb_1',
+      title: '手机端排版优化任务',
+      status: 'ended',
+      stage: 'completed',
+      outcome: 'completed',
+      needsPerson: false,
+      runnerId: 'claude-code',
+      model: 'sonnet',
+      thinkingLevel: 'high',
+      cwd: '/home/dev/workspace/my-app',
+      createdAt: '2026-12-08T12:00:00.000Z',
+      updatedAt: '2026-12-08T12:00:00.000Z',
+      costUsd: 0.42,
+    }]
+
+    render(
+      React.createElement(
+        LiveContext.Provider,
+        { value: { live: true, err: '', skew: 0 } },
+        React.createElement(React.Fragment, null, React.createElement(WorkbenchPage, { ticketId: 'tk_wb_1' }), React.createElement(ToastHost), React.createElement(DialogHost)),
+      ),
+    )
+
+    // 移动顶栏仅有 4 个 tab，无「产物」tab
+    expect(await screen.findByRole('tab', { name: '对话流' })).toBeTruthy()
+    expect(screen.getByRole('tab', { name: '终端' })).toBeTruthy()
+    expect(screen.getByRole('tab', { name: 'Diff' })).toBeTruthy()
+    expect(screen.getByRole('tab', { name: '预览' })).toBeTruthy()
+    expect(screen.queryByRole('tab', { name: '产物' })).toBeNull()
+
+    // 底部摘要胶囊与顶部单行状态条存在，且主视图不平铺重复下拉框
+    expect(document.querySelector('.wb-mhud')).toBeTruthy()
+    const cfgPill = document.querySelector('.wb-cfgpill') as HTMLButtonElement
+    expect(cfgPill).toBeTruthy()
+    expect(screen.queryByLabelText('切换当前会话模型')).toBeNull()
+
+    // 点击配置胶囊弹出「会话配置与详情」Sheet，在其中切换模型和思考等级
+    fireEvent.click(cfgPill)
+    expect(await screen.findByText('会话配置与详情')).toBeTruthy()
+    const sheetModelSel = await screen.findByLabelText('切换当前会话模型')
+    fireEvent.change(sheetModelSel, { target: { value: 'opus' } })
+    fireEvent.click(screen.getByRole('button', { name: '极限' }))
+    fireEvent.click(document.querySelector('.sheet__close') as HTMLButtonElement)
+
+    const input = screen.getByPlaceholderText(/给 Claude Code 发下一条消息/)
+    fireEvent.change(input, { target: { value: '用极限思考复查手机排版' } })
+    fireEvent.click(screen.getByRole('button', { name: '发送消息' }))
+
+    await waitFor(() => {
+      const steerReq = requests.find(r => r.url === 'api/workbench/tickets/tk_wb_1/steer' && r.method === 'POST')
+      expect(steerReq).toBeDefined()
+      expect(steerReq!.body).toMatchObject({
+        text: '用极限思考复查手机排版',
+        model: 'opus',
+        thinkingLevel: 'max',
+      })
+    })
   })
 })

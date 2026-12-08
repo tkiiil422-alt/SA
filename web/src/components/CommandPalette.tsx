@@ -1,6 +1,6 @@
 /**
  * 商业级全局命令面板（⌘K / Ctrl+K）：
- * - 全平台实时搜索（工单 / 总控历史 / 项目 / 长期记忆 / 系统事件）
+ * - 全平台实时搜索（工单 / SA助手历史 / 项目 / 长期记忆 / 系统事件）
  * - 支持键盘上下方向键、Enter 直达、Esc 关闭
  * - 一键切换界面主题与快速新开对话/派单
  */
@@ -86,7 +86,7 @@ export function CommandPalette({
         id: 'act-new-chat',
         group: '快捷操作',
         icon: 'new',
-        label: '新开总控对话（网页 / 飞书 / QQ）',
+        label: '新开SA助手对话（网页 / 飞书 / QQ）',
         hint: '创建独立网页对话或绑定即时通信通道',
         action: () => { onClose(); onNewChat() },
       })
@@ -114,7 +114,7 @@ export function CommandPalette({
       for (const d of remote.director) {
         out.push({
           id: `dir-${d.id}`,
-          group: `总控对话历史 (${remote.director.length})`,
+          group: `SA助手对话历史 (${remote.director.length})`,
           icon: 'director',
           label: d.sessionTitle || d.sessionId,
           hint: d.snippet,

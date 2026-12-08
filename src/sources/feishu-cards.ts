@@ -116,7 +116,7 @@ function buttonRow(buttons: {
   }
 }
 
-/** 1. 总控高危操作二次确认卡片（如宿主机命令、重启服务、改配置、切换镜像）。 */
+/** 1. SA助手高危操作二次确认卡片（如宿主机命令、重启服务、改配置、切换镜像）。 */
 export function buildPendingActionCard(input: {
   actionId: string
   toolName: string
@@ -300,7 +300,7 @@ export function buildTicketDecisionCard(input: {
     tag: 'markdown',
     content: '<font color="grey">也可直接回复文字补充上下文或改变执行方案</font>',
   })
-  return cardShell(`需要拍板：${input.title}`, 'red', elements, '总控已尽力自愈，请决定下一步')
+  return cardShell(`需要拍板：${input.title}`, 'red', elements, 'SA助手已尽力自愈，请决定下一步')
 }
 
 /** 5. 工单完工交付战报卡片（结构化指标栏 + 摘要 + 预览链接 + 失败时一键重试）。 */

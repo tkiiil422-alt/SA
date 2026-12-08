@@ -80,9 +80,37 @@ export function useSteps(id: string) {
     let es: EventSource | undefined
     let timer: number | undefined
     let retryTimer: number | undefined
+    let probeCtl: AbortController | undefined
+    let probing = false
+    let lastProbeAt = 0
     let dead = false
     let notFound = false
     let streaming = false
+
+    const probeUnauthorized = async () => {
+      if (dead || probing || Date.now() - lastProbeAt < 3000) return
+      probing = true
+      lastProbeAt = Date.now()
+      const ctl = new AbortController()
+      probeCtl = ctl
+      try {
+        const res = await fetch(API('api/me'), { credentials: 'same-origin', signal: ctl.signal })
+        if (!dead && !ctl.signal.aborted && res.status === 401) {
+          // 登录已过期：中止 SSE 重连与轮询并通知登录壳层
+          dead = true
+          es?.close()
+          es = undefined
+          if (timer) { clearTimeout(timer); timer = undefined }
+          if (retryTimer) { clearTimeout(retryTimer); retryTimer = undefined }
+          window.dispatchEvent(new Event('sa-401'))
+        }
+      } catch {
+        // 断网或组件卸载导致的失败不触发 401
+      } finally {
+        if (probeCtl === ctl) probeCtl = undefined
+        probing = false
+      }
+    }
 
     const merge = (items: Step[]) => setSteps(prev => {
       const m = new Map(prev.map(s => [s.id, s]))
@@ -102,6 +130,11 @@ export function useSteps(id: string) {
         if (d.items?.length) merge(d.items)
       } catch (e) {
         if (e instanceof HttpError && (e.status === 404 || e.status === 400)) notFound = true
+        else if (e instanceof HttpError && e.status === 401) {
+          dead = true
+          es?.close()
+          es = undefined
+        }
       }
     }
 
@@ -179,6 +212,7 @@ export function useSteps(id: string) {
         setLive(false)
         es?.close()
         es = undefined
+        void probeUnauthorized()
         if (!dead) {
           if (!timer) void poll()
           if (retryTimer) clearTimeout(retryTimer)
@@ -206,6 +240,8 @@ export function useSteps(id: string) {
     return () => {
       dead = true
       es?.close()
+      probeCtl?.abort()
+      probeCtl = undefined
       if (timer) clearTimeout(timer)
       if (retryTimer) clearTimeout(retryTimer)
       document.removeEventListener('visibilitychange', vis)

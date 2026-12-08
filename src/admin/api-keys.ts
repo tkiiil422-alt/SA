@@ -206,7 +206,7 @@ export function apiKeyAllowsRoute(scopes: readonly ApiKeyScope[], route: string,
   if (route === '/me' || route === '/health' || route === '/overview' || route === '/plugins' || route === '/models' || route === '/models/health' || route === '/search') {
     return isRead
   }
-  if (route === '/hub/summary') {
+  if (route === '/hub/summary' || route === '/system/dirs') {
     return isRead && (scopes.includes('read') || scopes.includes('tickets'))
   }
   if (route === '/plugins/custom') {

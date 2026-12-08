@@ -1,12 +1,14 @@
 /**
- * 支持原生 Tool Calling（Function Calling）的双协议模型调用封装。
+ * 支持原生 Tool Calling（Function Calling）与实时推理思考流的多协议模型调用封装。
  *
- * 同时兼容 OpenAI Chat Completions (`openai-completions`) 与 Anthropic Messages (`anthropic-messages`)，
+ * 兼容 OpenAI Chat Completions (`openai-completions`)、OpenAI Responses (`openai-responses`)
+ * 与 Anthropic Messages (`anthropic-messages`)，
  * 复用平台统一的用量解析（`gateway/usage.ts`）、前缀缓存策略（`sessionId` / `cache_control`）与密钥脱敏。
  */
 import { request as httpRequest, type IncomingHttpHeaders } from 'node:http'
 import { request as httpsRequest } from 'node:https'
 import { createSseUsageParser, usageFrom, type Usage } from '../gateway/usage.ts'
+import type { ThinkingLevel } from '../shared/api-types.ts'
 import {
   appendSafetyFilterHint,
   describeFetchError,
@@ -71,12 +73,20 @@ export interface ToolModelOptions {
   signal?: AbortSignal
   /** 流式响应收到文本增量分片时的实时回调。 */
   onTextDelta?: (delta: string) => void
+  /** 流式响应收到推理思考增量分片时的实时回调（如 `reasoning_content` / `thinking_delta` / `reasoning_summary_text.delta`）。 */
+  onReasoningDelta?: (delta: string) => void
+  /** 思考深度等级（非 `off` 时按协议透传给上游模型）。 */
+  reasoningEffort?: ThinkingLevel
+  /** 模型级思考深度映射表（若当前等级映射为 `null` 则不向该模型发送思考参数）。 */
+  thinkingLevelMap?: Record<string, string | null>
 }
 
 export interface ToolModelResult {
   ok: boolean
   status?: number
   text: string
+  /** 本次调用产出的推理思考全文（若有）。 */
+  reasoning?: string
   toolCalls: ToolCall[]
   usage?: Usage
   latencyMs: number
@@ -105,6 +115,57 @@ function parseJsonArgs(raw: string): Record<string, unknown> {
 function looksLikeToolsUnsupported(status: number | undefined, raw: string): boolean {
   if (status !== 400 && status !== 422) return false
   return /(tool|function).*(not\s+support|unsupported|invalid|not\s+allowed)|does\s+not\s+support\s+tools/i.test(raw)
+}
+
+function looksLikeThinkingParamUnsupported(status: number | undefined, raw: string): boolean {
+  if (status !== 400 && status !== 422) return false
+  return /(reasoning_effort|reasoning\.summary|reasoning|thinking|budget_tokens).*(not\s+support|unsupported|unknown|unrecognized|invalid|not\s+allowed|extra\s+inputs)|unknown\s+(?:parameter|field).*(reasoning|thinking)/i.test(raw)
+}
+
+function resolveMappedThinkingValue(
+  effort: ThinkingLevel | undefined,
+  map?: Record<string, string | null>,
+): string | undefined {
+  if (!effort || effort === 'off') return undefined
+  if (map && Object.prototype.hasOwnProperty.call(map, effort)) {
+    const mapped = map[effort]
+    if (mapped === null || mapped === undefined) return undefined
+    const clean = String(mapped).trim()
+    if (!clean || clean.toLowerCase() === 'off' || clean.toLowerCase() === 'none') return undefined
+    return clean
+  }
+  return effort
+}
+
+function toOpenAiReasoningEffort(mapped: string | undefined): string | undefined {
+  if (!mapped) return undefined
+  const lower = mapped.toLowerCase()
+  if (lower === 'max') return 'high'
+  if (lower === 'minimal' || lower === 'low' || lower === 'medium' || lower === 'high' || lower === 'xhigh') {
+    return lower
+  }
+  return mapped
+}
+
+function toAnthropicThinkingBudget(mapped: string | undefined, maxTokens: number): number | undefined {
+  if (!mapped) return undefined
+  const numeric = Number(mapped)
+  let rawBudget: number
+  if (Number.isFinite(numeric) && numeric >= 512) {
+    rawBudget = Math.floor(numeric)
+  } else {
+    switch (mapped.toLowerCase()) {
+      case 'minimal': rawBudget = 1024; break
+      case 'low': rawBudget = 2048; break
+      case 'medium': rawBudget = 8192; break
+      case 'high': rawBudget = 16384; break
+      case 'xhigh': rawBudget = 24576; break
+      case 'max': rawBudget = 32768; break
+      default: rawBudget = 8192; break
+    }
+  }
+  const ceiling = maxTokens > 1536 ? maxTokens - 512 : rawBudget
+  return Math.max(1024, Math.min(rawBudget, ceiling))
 }
 
 const MAX_TEXT_ATTACHMENT_CHARS = 16_000
@@ -275,13 +336,56 @@ function toAnthropicMessages(
   return out
 }
 
-function extractOpenAiResponse(json: unknown): { text: string; toolCalls: ToolCall[]; truncated: boolean } {
-  if (typeof json !== 'object' || json === null) return { text: '', toolCalls: [], truncated: false }
+function toOpenAiResponsesInput(messages: readonly AgentMessage[]): unknown[] {
+  const out: unknown[] = []
+  for (const msg of messages) {
+    if (msg.role === 'user') {
+      const attText = formatTextAttachments(msg.attachments)
+      const combinedText = attText ? `${msg.content}${msg.content ? '\n\n' : ''}${attText}` : msg.content
+      const images = (msg.attachments ?? [])
+        .map(att => parseImageDataUrl(att.dataUrl, att.mimeType))
+        .filter((item): item is NonNullable<typeof item> => item !== undefined)
+      if (images.length > 0) {
+        const parts: unknown[] = [{ type: 'input_text', text: combinedText || '请查看我附带的图片并结合上下文回答。' }]
+        for (const img of images) {
+          parts.push({ type: 'input_image', image_url: img.url })
+        }
+        out.push({ role: 'user', content: parts })
+      } else {
+        out.push({ role: 'user', content: combinedText })
+      }
+    } else if (msg.role === 'assistant') {
+      if (msg.content || !msg.toolCalls || msg.toolCalls.length === 0) {
+        out.push({ role: 'assistant', content: msg.content || '' })
+      }
+      for (const tc of msg.toolCalls ?? []) {
+        out.push({
+          type: 'function_call',
+          call_id: tc.id,
+          name: tc.name,
+          arguments: JSON.stringify(tc.arguments ?? {}),
+        })
+      }
+    } else {
+      out.push({
+        type: 'function_call_output',
+        call_id: msg.toolCallId,
+        output: msg.content,
+      })
+    }
+  }
+  return out
+}
+
+function extractOpenAiResponse(json: unknown): { text: string; reasoning: string; toolCalls: ToolCall[]; truncated: boolean } {
+  if (typeof json !== 'object' || json === null) return { text: '', reasoning: '', toolCalls: [], truncated: false }
   const obj = json as Record<string, unknown>
   const choices = Array.isArray(obj.choices) ? obj.choices : []
   const first = choices[0] as {
     message?: {
       content?: unknown
+      reasoning_content?: unknown
+      reasoning?: unknown
       tool_calls?: { id?: unknown; function?: { name?: unknown; arguments?: unknown } }[]
     }
     finish_reason?: unknown
@@ -296,6 +400,11 @@ function extractOpenAiResponse(json: unknown): { text: string; toolCalls: ToolCa
         : ''))
       .join('')
   }
+  const reasoning = typeof first?.message?.reasoning_content === 'string'
+    ? first.message.reasoning_content
+    : typeof first?.message?.reasoning === 'string'
+      ? first.message.reasoning
+      : ''
   const toolCalls: ToolCall[] = []
   if (Array.isArray(first?.message?.tool_calls)) {
     first.message.tool_calls.forEach((tc, idx) => {
@@ -310,20 +419,74 @@ function extractOpenAiResponse(json: unknown): { text: string; toolCalls: ToolCa
       toolCalls.push({ id, name, arguments: parseJsonArgs(rawArgs) })
     })
   }
-  return { text, toolCalls, truncated: first?.finish_reason === 'length' }
+  return { text, reasoning, toolCalls, truncated: first?.finish_reason === 'length' }
 }
 
-function extractAnthropicResponse(json: unknown): { text: string; toolCalls: ToolCall[]; truncated: boolean } {
-  if (typeof json !== 'object' || json === null) return { text: '', toolCalls: [], truncated: false }
+function extractOpenAiResponsesResult(json: unknown): { text: string; reasoning: string; toolCalls: ToolCall[]; truncated: boolean } {
+  if (typeof json !== 'object' || json === null) return { text: '', reasoning: '', toolCalls: [], truncated: false }
+  const obj = json as Record<string, unknown>
+  const output = Array.isArray(obj.output) ? obj.output : []
+  let text = ''
+  let reasoning = ''
+  const toolCalls: ToolCall[] = []
+  output.forEach((raw, idx) => {
+    const item = raw as {
+      type?: unknown
+      id?: unknown
+      call_id?: unknown
+      name?: unknown
+      arguments?: unknown
+      content?: unknown
+      summary?: unknown
+    } | null
+    if (!item || typeof item !== 'object') return
+    if (item.type === 'message' && Array.isArray(item.content)) {
+      for (const rawPart of item.content) {
+        const part = rawPart as { type?: unknown; text?: unknown } | null
+        if (part && (part.type === 'output_text' || part.type === 'text') && typeof part.text === 'string') {
+          text += part.text
+        }
+      }
+    } else if (item.type === 'reasoning') {
+      const parts = Array.isArray(item.summary) ? item.summary : Array.isArray(item.content) ? item.content : []
+      for (const rawPart of parts) {
+        const part = rawPart as { text?: unknown } | null
+        if (part && typeof part.text === 'string') reasoning += part.text
+      }
+    } else if (item.type === 'function_call' && typeof item.name === 'string' && item.name.trim()) {
+      const id = typeof item.call_id === 'string' && item.call_id.trim()
+        ? item.call_id.trim()
+        : typeof item.id === 'string' && item.id.trim()
+          ? item.id.trim()
+          : `call_${idx + 1}`
+      const rawArgs = typeof item.arguments === 'string'
+        ? item.arguments
+        : item.arguments && typeof item.arguments === 'object'
+          ? JSON.stringify(item.arguments)
+          : '{}'
+      toolCalls.push({ id, name: item.name.trim(), arguments: parseJsonArgs(rawArgs) })
+    }
+  })
+  if (!text && typeof obj.output_text === 'string') {
+    text = obj.output_text
+  }
+  return { text, reasoning, toolCalls, truncated: obj.status === 'incomplete' }
+}
+
+function extractAnthropicResponse(json: unknown): { text: string; reasoning: string; toolCalls: ToolCall[]; truncated: boolean } {
+  if (typeof json !== 'object' || json === null) return { text: '', reasoning: '', toolCalls: [], truncated: false }
   const obj = json as Record<string, unknown>
   const blocks = Array.isArray(obj.content) ? obj.content : []
   let text = ''
+  let reasoning = ''
   const toolCalls: ToolCall[] = []
   blocks.forEach((raw, idx) => {
-    const block = raw as { type?: unknown; text?: unknown; id?: unknown; name?: unknown; input?: unknown } | null
+    const block = raw as { type?: unknown; text?: unknown; thinking?: unknown; id?: unknown; name?: unknown; input?: unknown } | null
     if (!block || typeof block !== 'object') return
     if (block.type === 'text' && typeof block.text === 'string') {
       text += block.text
+    } else if (block.type === 'thinking' && typeof block.thinking === 'string') {
+      reasoning += block.thinking
     } else if (block.type === 'tool_use' && typeof block.name === 'string' && block.name.trim()) {
       const id = typeof block.id === 'string' && block.id.trim() ? block.id.trim() : `toolu_${idx + 1}`
       const input = typeof block.input === 'object' && block.input !== null && !Array.isArray(block.input)
@@ -332,26 +495,41 @@ function extractAnthropicResponse(json: unknown): { text: string; toolCalls: Too
       toolCalls.push({ id, name: block.name.trim(), arguments: input })
     }
   })
-  return { text, toolCalls, truncated: obj.stop_reason === 'max_tokens' }
+  return { text, reasoning, toolCalls, truncated: obj.stop_reason === 'max_tokens' }
 }
 
 async function readToolStream(
   api: ModelTarget['api'],
   response: Response,
   onTextDelta?: (delta: string) => void,
+  onReasoningDelta?: (delta: string) => void,
   onChunk?: () => void,
   signal?: AbortSignal,
-): Promise<{ text: string; toolCalls: ToolCall[]; truncated: boolean; usage?: Usage }> {
+): Promise<{ text: string; reasoning: string; toolCalls: ToolCall[]; truncated: boolean; usage?: Usage; streamError?: string }> {
   const usage = createSseUsageParser()
   const decoder = new TextDecoder()
   let buffer = ''
   let text = ''
+  let reasoning = ''
   let truncated = false
+  let streamError: string | undefined
 
-  // OpenAI 流式 tool_calls 按 index 累积
+  // OpenAI Chat Completions 流式 tool_calls 按 index 累积
   const openAiCalls = new Map<number, { id: string; name: string; argsRaw: string }>()
+  // OpenAI Responses 流式 function_call 按 itemKey 累积
+  const responsesCalls = new Map<string, { order: number; callId: string; name: string; argsRaw: string }>()
+  let responsesCallSeq = 0
   // Anthropic 流式 content_block 按 index 累积
   const anthropicBlocks = new Map<number, { id: string; name: string; argsRaw: string }>()
+
+  const getOrCreateResponseCall = (key: string): { order: number; callId: string; name: string; argsRaw: string } => {
+    let slot = responsesCalls.get(key)
+    if (!slot) {
+      slot = { order: responsesCallSeq++, callId: '', name: '', argsRaw: '' }
+      responsesCalls.set(key, slot)
+    }
+    return slot
+  }
 
   const onLine = (rawLine: string): void => {
     const trimmed = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine
@@ -371,10 +549,21 @@ async function readToolStream(
       const first = choices[0] as {
         delta?: {
           content?: unknown
+          reasoning_content?: unknown
+          reasoning?: unknown
           tool_calls?: { index?: unknown; id?: unknown; function?: { name?: unknown; arguments?: unknown } }[]
         }
         finish_reason?: unknown
       } | undefined
+      const reasoningDelta = typeof first?.delta?.reasoning_content === 'string'
+        ? first.delta.reasoning_content
+        : typeof first?.delta?.reasoning === 'string'
+          ? first.delta.reasoning
+          : ''
+      if (reasoningDelta.length > 0) {
+        reasoning += reasoningDelta
+        onReasoningDelta?.(reasoningDelta)
+      }
       if (typeof first?.delta?.content === 'string' && first.delta.content.length > 0) {
         text += first.delta.content
         onTextDelta?.(first.delta.content)
@@ -393,24 +582,115 @@ async function readToolStream(
         }
       }
       if (first?.finish_reason === 'length') truncated = true
+    } else if (api === 'openai-responses') {
+      const type = event.type
+      if (type === 'response.output_text.delta' && typeof event.delta === 'string' && event.delta.length > 0) {
+        text += event.delta
+        onTextDelta?.(event.delta)
+      } else if (
+        (type === 'response.reasoning_summary_text.delta' || type === 'response.reasoning_text.delta' || type === 'response.reasoning.delta')
+        && typeof event.delta === 'string'
+        && event.delta.length > 0
+      ) {
+        reasoning += event.delta
+        onReasoningDelta?.(event.delta)
+      } else if (type === 'response.output_item.added' || type === 'response.output_item.done') {
+        const item = event.item as { type?: unknown; id?: unknown; call_id?: unknown; name?: unknown; arguments?: unknown } | undefined
+        if (item?.type === 'function_call') {
+          const key = (typeof item.id === 'string' && item.id) ? item.id : `idx_${typeof event.output_index === 'number' ? event.output_index : responsesCallSeq}`
+          const slot = getOrCreateResponseCall(key)
+          if (typeof item.call_id === 'string' && item.call_id) slot.callId = item.call_id
+          else if (!slot.callId && typeof item.id === 'string' && item.id) slot.callId = item.id
+          if (typeof item.name === 'string' && item.name) slot.name = item.name
+          if (typeof item.arguments === 'string' && (!slot.argsRaw || item.arguments.length >= slot.argsRaw.length)) {
+            slot.argsRaw = item.arguments
+          }
+        }
+      } else if (type === 'response.function_call_arguments.delta') {
+        const key = (typeof event.item_id === 'string' && event.item_id)
+          ? event.item_id
+          : `idx_${typeof event.output_index === 'number' ? event.output_index : 0}`
+        const slot = getOrCreateResponseCall(key)
+        if (typeof event.delta === 'string') slot.argsRaw += event.delta
+      } else if (type === 'response.function_call_arguments.done') {
+        const key = (typeof event.item_id === 'string' && event.item_id)
+          ? event.item_id
+          : `idx_${typeof event.output_index === 'number' ? event.output_index : 0}`
+        const slot = getOrCreateResponseCall(key)
+        if (typeof event.name === 'string' && event.name) slot.name = event.name
+        if (typeof event.arguments === 'string' && (!slot.argsRaw || event.arguments.length >= slot.argsRaw.length)) {
+          slot.argsRaw = event.arguments
+        }
+      } else if (type === 'response.incomplete') {
+        truncated = true
+      } else if (type === 'response.completed') {
+        const resp = event.response as { status?: unknown; output?: unknown } | undefined
+        if (resp?.status === 'incomplete') truncated = true
+        if (resp && (text === '' || responsesCalls.size === 0)) {
+          const fallback = extractOpenAiResponsesResult(resp)
+          if (!text && fallback.text) {
+            text = fallback.text
+            onTextDelta?.(fallback.text)
+          }
+          if (!reasoning && fallback.reasoning) {
+            reasoning = fallback.reasoning
+            onReasoningDelta?.(fallback.reasoning)
+          }
+          if (responsesCalls.size === 0 && fallback.toolCalls.length > 0) {
+            fallback.toolCalls.forEach((tc, idx) => {
+              responsesCalls.set(`completed_${idx}`, {
+                order: responsesCallSeq++,
+                callId: tc.id,
+                name: tc.name,
+                argsRaw: JSON.stringify(tc.arguments ?? {}),
+              })
+            })
+          }
+        }
+      } else if (type === 'response.failed') {
+        const resp = event.response as { error?: { message?: unknown } } | undefined
+        const msg = typeof resp?.error?.message === 'string' ? resp.error.message : 'Responses 流式调用失败'
+        streamError = msg
+      } else if (type === 'error') {
+        const errObj = event.error as { message?: unknown } | undefined
+        const msg = typeof errObj?.message === 'string'
+          ? errObj.message
+          : typeof event.message === 'string'
+            ? event.message
+            : '上游流式返回错误事件'
+        streamError = msg
+      }
     } else {
       const type = event.type
       if (type === 'content_block_start') {
         const index = typeof event.index === 'number' ? event.index : 0
-        const block = event.content_block as { type?: unknown; id?: unknown; name?: unknown } | undefined
+        const block = event.content_block as { type?: unknown; id?: unknown; name?: unknown; thinking?: unknown } | undefined
         if (block?.type === 'tool_use' && typeof block.name === 'string') {
           anthropicBlocks.set(index, {
             id: typeof block.id === 'string' ? block.id : `toolu_${index + 1}`,
             name: block.name,
             argsRaw: '',
           })
+        } else if (block?.type === 'thinking' && typeof block.thinking === 'string' && block.thinking.length > 0) {
+          reasoning += block.thinking
+          onReasoningDelta?.(block.thinking)
         }
       } else if (type === 'content_block_delta') {
         const index = typeof event.index === 'number' ? event.index : 0
-        const delta = event.delta as { type?: unknown; text?: unknown; partial_json?: unknown } | undefined
+        const delta = event.delta as { type?: unknown; text?: unknown; thinking?: unknown; partial_json?: unknown } | undefined
         if (delta?.type === 'text_delta' && typeof delta.text === 'string' && delta.text.length > 0) {
           text += delta.text
           onTextDelta?.(delta.text)
+        } else if (delta?.type === 'thinking_delta') {
+          const chunk = typeof delta.thinking === 'string'
+            ? delta.thinking
+            : typeof delta.text === 'string'
+              ? delta.text
+              : ''
+          if (chunk.length > 0) {
+            reasoning += chunk
+            onReasoningDelta?.(chunk)
+          }
         } else if (delta?.type === 'input_json_delta' && typeof delta.partial_json === 'string') {
           const slot = anthropicBlocks.get(index)
           if (slot) slot.argsRaw += delta.partial_json
@@ -477,6 +757,15 @@ async function readToolStream(
         arguments: parseJsonArgs(slot.argsRaw),
       })
     }
+  } else if (api === 'openai-responses') {
+    for (const [key, slot] of [...responsesCalls.entries()].sort((a, b) => a[1].order - b[1].order)) {
+      if (!slot.name.trim()) continue
+      toolCalls.push({
+        id: slot.callId || key || `call_${slot.order + 1}`,
+        name: slot.name.trim(),
+        arguments: parseJsonArgs(slot.argsRaw),
+      })
+    }
   } else {
     for (const [, slot] of [...anthropicBlocks.entries()].sort((a, b) => a[0] - b[0])) {
       if (!slot.name.trim()) continue
@@ -489,7 +778,7 @@ async function readToolStream(
   }
 
   const seen = usage.usage()
-  return { text, toolCalls, truncated, ...(seen ? { usage: seen } : {}) }
+  return { text, reasoning, toolCalls, truncated, ...(seen ? { usage: seen } : {}), ...(streamError ? { streamError } : {}) }
 }
 
 const NULL_BODY_STATUSES = new Set([101, 204, 205, 304])
@@ -709,25 +998,44 @@ export async function callToolModel(
     ? flattenToolHistory(request.messages)
     : request.messages
 
+  const mappedThinking = resolveMappedThinkingValue(opts.reasoningEffort, opts.thinkingLevelMap)
+  let thinkingParamAttached = false
+
   if (target.api === 'openai-responses') {
-    return {
-      ok: false,
-      text: '',
-      toolCalls: [],
-      latencyMs: Date.now() - started,
-      error: '总控模型对话暂不支持 openai-responses 协议（请选用 openai-completions 或 anthropic-messages）',
+    url = `${base}/responses`
+    headers.authorization = `Bearer ${target.apiKey}`
+    const effort = toOpenAiReasoningEffort(mappedThinking)
+    body = {
+      model: request.model,
+      instructions: request.system,
+      input: toOpenAiResponsesInput(effectiveMessages),
+      max_output_tokens: request.maxTokens,
+      stream: opts.stream === true,
+      ...(effort ? { reasoning: { effort, summary: 'auto' } } : {}),
     }
-  }
-  if (target.api === 'openai-completions') {
+    if (effort) thinkingParamAttached = true
+    if (request.tools.length > 0) {
+      body.tools = request.tools.map(t => ({
+        type: 'function',
+        name: t.name,
+        description: t.description,
+        parameters: t.parameters,
+      }))
+      body.tool_choice = 'auto'
+    }
+  } else if (target.api === 'openai-completions') {
     url = `${base}/chat/completions`
     headers.authorization = `Bearer ${target.apiKey}`
+    const effort = toOpenAiReasoningEffort(mappedThinking)
     body = {
       model: request.model,
       messages: toOpenAiMessages(request.system, effectiveMessages),
       max_tokens: request.maxTokens,
       stream: opts.stream === true,
       ...(opts.stream === true ? { stream_options: { include_usage: true } } : {}),
+      ...(effort ? { reasoning_effort: effort } : {}),
     }
+    if (effort) thinkingParamAttached = true
     if (request.tools.length > 0) {
       body.tools = request.tools.map(t => ({
         type: 'function',
@@ -743,6 +1051,10 @@ export async function callToolModel(
     url = `${base}/v1/messages`
     headers['x-api-key'] = target.apiKey
     headers['anthropic-version'] = '2023-06-01'
+    const budgetTokens = toAnthropicThinkingBudget(mappedThinking, request.maxTokens)
+    const effectiveMaxTokens = budgetTokens !== undefined && request.maxTokens <= budgetTokens
+      ? budgetTokens + 1024
+      : request.maxTokens
     const anthropicTools = request.tools.map((t, idx) => ({
       name: t.name,
       description: t.description,
@@ -753,15 +1065,17 @@ export async function callToolModel(
       model: request.model,
       system: [{ type: 'text', text: request.system, cache_control: mark }],
       messages: toAnthropicMessages(effectiveMessages, mark),
-      max_tokens: request.maxTokens,
+      max_tokens: effectiveMaxTokens,
+      ...(budgetTokens !== undefined ? { thinking: { type: 'enabled', budget_tokens: budgetTokens } } : {}),
       ...(anthropicTools.length > 0 ? { tools: anthropicTools } : {}),
       ...(opts.stream === true ? { stream: true } : {}),
     }
+    if (budgetTokens !== undefined) thinkingParamAttached = true
   }
   if (target.sessionHeader && opts.sessionId) headers[target.sessionHeader] = opts.sessionId
 
   const deadline = started + opts.timeoutMs
-  const payload = JSON.stringify(body)
+  let payload = JSON.stringify(body)
   // 超过 4 分钟的长超时请求默认切换至 nodeHttpFetch，规避 Node 内置 undici 5 分钟隐性 headers/body 超时限制
   const doFetch = opts.fetch ?? (opts.timeoutMs > 240_000 ? nodeHttpFetch : fetch)
   const maxRetries = Math.max(0, opts.maxRetries ?? 3)
@@ -772,7 +1086,9 @@ export async function callToolModel(
     return { ok: false, text: '', toolCalls: [], latencyMs: Date.now() - started, error: '模型调用已中止' }
   }
 
-  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+  let attempt = 0
+  let strippedThinkingRetried = false
+  while (attempt <= maxRetries) {
     if (opts.signal?.aborted) {
       return { ok: false, text: '', toolCalls: [], latencyMs: Date.now() - started, error: '模型调用已中止' }
     }
@@ -865,14 +1181,29 @@ export async function callToolModel(
         signal: controller.signal,
       })
       if (opts.stream === true && response.ok && (response.headers.get('content-type') ?? '').toLowerCase().includes('text/event-stream')) {
-        const streamed = await readToolStream(target.api, response, opts.onTextDelta, resetIdleTimer, controller.signal)
+        const streamed = await readToolStream(target.api, response, opts.onTextDelta, opts.onReasoningDelta, resetIdleTimer, controller.signal)
         clearStallTimer()
         clearIdleTimer()
+        if (streamed.streamError && !streamed.text && streamed.toolCalls.length === 0) {
+          return {
+            ok: false,
+            status: response.status,
+            text: '',
+            ...(streamed.reasoning ? { reasoning: streamed.reasoning } : {}),
+            toolCalls: [],
+            latencyMs: Date.now() - started,
+            ...(streamed.usage ? { usage: streamed.usage } : {}),
+            error: `上游流式返回异常：${redact(streamed.streamError).slice(0, ERROR_TAIL_CHARS)}`,
+          }
+        }
         if (streamed.toolCalls.length === 0) {
           const disguised = detectDisguisedUpstreamError(streamed.text)
           if (disguised) {
             const failure = await handleDisguised(disguised, response.status, streamed.usage)
-            if (!failure) continue
+            if (!failure) {
+              attempt += 1
+              continue
+            }
             return failure
           }
         }
@@ -880,6 +1211,7 @@ export async function callToolModel(
           ok: true,
           status: response.status,
           text: streamed.text,
+          ...(streamed.reasoning ? { reasoning: streamed.reasoning } : {}),
           toolCalls: streamed.toolCalls,
           latencyMs: Date.now() - started,
           ...(streamed.usage ? { usage: streamed.usage } : {}),
@@ -892,6 +1224,16 @@ export async function callToolModel(
       const latencyMs = Date.now() - started
       if (!response.ok) {
         const safeRaw = redact(raw)
+        // 若上游不支持思考参数，自动剥离后立即降级重发一次（不消耗原有重试额度，确保 maxRetries=0 时也能真正重发）
+        if (thinkingParamAttached && !strippedThinkingRetried && looksLikeThinkingParamUnsupported(response.status, safeRaw)) {
+          thinkingParamAttached = false
+          strippedThinkingRetried = true
+          delete body.reasoning_effort
+          delete body.reasoning
+          delete body.thinking
+          payload = JSON.stringify(body)
+          continue
+        }
         const canRetry = !opts.signal?.aborted
           && attempt < maxRetries
           && RETRYABLE_HTTP_STATUSES.has(response.status)
@@ -905,6 +1247,7 @@ export async function callToolModel(
           if (opts.signal?.aborted) {
             return { ok: false, text: '', toolCalls: [], latencyMs: Date.now() - started, error: '模型调用已中止' }
           }
+          attempt += 1
           continue
         }
         const suffix = attempt > 0 ? `（已自动重试 ${attempt} 次）` : ''
@@ -925,12 +1268,22 @@ export async function callToolModel(
         return { ok: false, status: response.status, text: '', toolCalls: [], latencyMs, error: '上游响应不是合法 JSON' }
       }
       const usage = usageFrom(json)
-      const extracted = target.api === 'openai-completions' ? extractOpenAiResponse(json) : extractAnthropicResponse(json)
+      const extracted = target.api === 'openai-completions'
+        ? extractOpenAiResponse(json)
+        : target.api === 'openai-responses'
+          ? extractOpenAiResponsesResult(json)
+          : extractAnthropicResponse(json)
+      if (extracted.reasoning) {
+        opts.onReasoningDelta?.(extracted.reasoning)
+      }
       if (extracted.toolCalls.length === 0) {
         const disguised = detectDisguisedUpstreamError(extracted.text)
         if (disguised) {
           const failure = await handleDisguised(disguised, response.status, usage)
-          if (!failure) continue
+          if (!failure) {
+            attempt += 1
+            continue
+          }
           return failure
         }
       }
@@ -938,6 +1291,7 @@ export async function callToolModel(
         ok: true,
         status: response.status,
         text: extracted.text,
+        ...(extracted.reasoning ? { reasoning: extracted.reasoning } : {}),
         toolCalls: extracted.toolCalls,
         latencyMs,
         ...(usage ? { usage } : {}),
@@ -960,6 +1314,7 @@ export async function callToolModel(
         if (opts.signal?.aborted) {
           return { ok: false, text: '', toolCalls: [], latencyMs: Date.now() - started, error: '模型调用已中止' }
         }
+        attempt += 1
         continue
       }
       const latencyMs = Date.now() - started

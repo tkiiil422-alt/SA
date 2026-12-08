@@ -1,11 +1,14 @@
 /**
- * 总控助手（Director）对话、审批与自动续接路由（`/director/*`）。
+ * SA助手（Director）对话、审批、实时流重连与自动续接路由（`/director/*`）。
  */
 import { z } from 'zod'
 import { AdminError } from '../host.ts'
 import { SECURITY_HEADERS, decodeSegment, invalid, issuesOf, parseJsonBody, sendJson } from '../http.ts'
 import type { DirectorService } from '../../director/service.ts'
+import { validateCustomDir } from '../../shared/path-guard.ts'
 import type { AdminRouteDeps, AdminRouteRequest } from './types.ts'
+
+const ThinkingLevelSchema = z.enum(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
 
 const DirectorAttachmentSchema = z.object({
   name: z.string().trim().min(1).max(200),
@@ -15,11 +18,26 @@ const DirectorAttachmentSchema = z.object({
   size: z.number().int().min(0).max(10_000_000).optional(),
 }).strict()
 
+const DirectorChatContextSchema = z.object({
+  projectId: z.string().trim().max(120).optional(),
+  projectName: z.string().trim().max(200).optional(),
+  projectMode: z.enum(['copy', 'worktree', 'direct']).optional(),
+  customDir: z.string().trim().max(500).optional(),
+  runnerId: z.string().trim().max(60).optional(),
+  model: z.string().trim().max(200).optional(),
+  thinkingLevel: ThinkingLevelSchema.optional(),
+  strategy: z.enum(['auto', 'plan_first', 'council_first']).optional(),
+  requireVerify: z.boolean().optional(),
+}).strict()
+
 const DirectorChatSchema = z.object({
   text: z.string().trim().max(20_000, '对话内容不能超过 20000 字').default(''),
   channel: z.enum(['web', 'wechat', 'feishu', 'qq']).default('web'),
   userId: z.string().trim().min(1).max(200).default('console'),
+  sessionId: z.string().trim().min(1).max(200).optional(),
   deliverToWechat: z.boolean().default(true),
+  thinkingLevel: ThinkingLevelSchema.optional(),
+  context: DirectorChatContextSchema.optional(),
   attachments: z.array(DirectorAttachmentSchema).max(6, '单次最多附带 6 个附件').optional(),
 }).strict().superRefine((val, ctx) => {
   if (!val.text && (!val.attachments || val.attachments.length === 0)) {
@@ -29,6 +47,12 @@ const DirectorChatSchema = z.object({
 
 const DirectorSessionModelSchema = z.object({
   model: z.string().trim().max(200).nullable(),
+}).strict()
+
+const DirectorPatchSessionSchema = z.object({
+  title: z.string().trim().min(1, '会话标题不能为空').max(120, '会话标题不能超过 120 字').optional(),
+  model: z.string().trim().max(200).nullable().optional(),
+  thinkingLevel: ThinkingLevelSchema.nullable().optional(),
 }).strict()
 
 const MAX_DIRECTOR_CHAT_BODY = 12 * 1024 * 1024
@@ -53,8 +77,35 @@ const DirectorBatchDeleteMessagesSchema = z.object({
 }).strict()
 
 function requireDirector(deps: AdminRouteDeps): DirectorService {
-  if (deps.director === undefined) throw new AdminError('not_found', '这台服务器没有启用总控助手。', 404)
+  if (deps.director === undefined) throw new AdminError('not_found', '这台服务器没有启用 SA助手。', 404)
   return deps.director
+}
+
+function sanitizeChatContext(
+  deps: AdminRouteDeps,
+  rawCtx: z.infer<typeof DirectorChatContextSchema> | undefined,
+): { ok: true; context?: z.infer<typeof DirectorChatContextSchema> } | { ok: false; path: string; message: string } {
+  if (!rawCtx) return { ok: true }
+  const cleaned: z.infer<typeof DirectorChatContextSchema> = { ...rawCtx }
+  if (cleaned.customDir !== undefined) {
+    const dir = cleaned.customDir.trim()
+    if (!dir) {
+      delete cleaned.customDir
+    } else {
+      const stateDir = deps.host.info?.()?.stateDir
+      const checked = validateCustomDir(dir, {
+        ...(stateDir ? { stateDir } : {}),
+        ...(process.env.SA_WORKSPACE_ROOT ? { workspaceRoot: process.env.SA_WORKSPACE_ROOT } : {}),
+      })
+      if (!checked.ok && (checked.code === 'forbidden' || checked.code === 'invalid_path')) {
+        return { ok: false, path: 'context.customDir', message: checked.message }
+      }
+      if (checked.ok) {
+        cleaned.customDir = checked.realPath
+      }
+    }
+  }
+  return { ok: true, context: cleaned }
 }
 
 export async function handleDirectorRoutes(deps: AdminRouteDeps, { req, res, url, method, route }: AdminRouteRequest): Promise<boolean> {
@@ -116,7 +167,7 @@ export async function handleDirectorRoutes(deps: AdminRouteDeps, { req, res, url
     if (!parsed.success) { invalid(res, issuesOf(parsed.error)); return true }
     const out = sid ? requireDirector(deps).deleteMessages(sid, parsed.data.messageIds) : { ok: false, deleted: 0 }
     if (!out.ok) {
-      sendJson(res, 404, { error: 'not_found', message: '找不到这个总控会话。' })
+      sendJson(res, 404, { error: 'not_found', message: '找不到这个 SA助手会话。' })
       return true
     }
     sendJson(res, 200, out)
@@ -126,18 +177,93 @@ export async function handleDirectorRoutes(deps: AdminRouteDeps, { req, res, url
   if (dirAbortMatch !== null && method === 'POST') {
     const sid = decodeSegment(dirAbortMatch[1] ?? '')
     if (!sid || !requireDirector(deps).store.getSession(sid)) {
-      sendJson(res, 404, { error: 'not_found', message: '找不到这个总控会话。' })
+      sendJson(res, 404, { error: 'not_found', message: '找不到这个 SA助手会话。' })
       return true
     }
     const aborted = requireDirector(deps).abortSession(sid)
     sendJson(res, 200, { ok: true, aborted })
     return true
   }
+  const dirStreamMatch = /^\/director\/sessions\/([^/]+)\/stream$/.exec(route)
+  if (dirStreamMatch !== null && method === 'GET') {
+    const sid = decodeSegment(dirStreamMatch[1] ?? '')
+    const svc = requireDirector(deps)
+    if (!sid || !svc.store.getSession(sid)) {
+      sendJson(res, 404, { error: 'not_found', message: '找不到这个 SA助手会话。' })
+      return true
+    }
+    res.writeHead(200, {
+      ...SECURITY_HEADERS,
+      'content-type': 'text/event-stream; charset=utf-8',
+      'cache-control': 'no-store, no-transform',
+      'x-accel-buffering': 'no',
+      connection: 'keep-alive',
+    })
+    res.flushHeaders?.()
+    try { res.write(': ok\n\n') } catch { /* 忽略已关闭连接 */ }
+    let closed = false
+    let unsubscribe: (() => void) | null = null
+    let heartbeat: ReturnType<typeof setInterval> | undefined
+    const cleanup = (): void => {
+      if (closed) return
+      closed = true
+      if (heartbeat) { clearInterval(heartbeat); heartbeat = undefined }
+      res.off('close', cleanup)
+      req.off('close', cleanup)
+      req.off('aborted', cleanup)
+      if (unsubscribe) {
+        unsubscribe()
+        unsubscribe = null
+      }
+      if (!res.writableEnded) res.end()
+    }
+    res.on('close', cleanup)
+    req.on('close', cleanup)
+    req.on('aborted', cleanup)
+    const sub = svc.subscribeSessionStream(sid, ev => {
+      if (closed || res.writableEnded || res.destroyed) {
+        cleanup()
+        return
+      }
+      try {
+        res.write(`event: progress\ndata: ${JSON.stringify(ev)}\n\n`)
+      } catch {
+        cleanup()
+        return
+      }
+      if (ev.type === 'done' || ev.type === 'error') {
+        cleanup()
+      }
+    })
+    unsubscribe = sub.unsubscribe
+    if (closed || !sub.active) {
+      // 若同步重放期间客户端已断开或流已空闲，立即解除订阅防止回调挂留至轮次结束
+      if (unsubscribe) {
+        unsubscribe()
+        unsubscribe = null
+      }
+      cleanup()
+      return true
+    }
+    heartbeat = setInterval(() => {
+      if (closed || res.writableEnded || res.destroyed) {
+        cleanup()
+        return
+      }
+      try {
+        res.write(': keepalive\n\n')
+      } catch {
+        cleanup()
+      }
+    }, 15_000)
+    heartbeat.unref?.()
+    return true
+  }
   const dirModelMatch = /^\/director\/sessions\/([^/]+)\/model$/.exec(route)
   if (dirModelMatch !== null && method === 'PUT') {
     const sid = decodeSegment(dirModelMatch[1] ?? '')
     if (!sid) {
-      sendJson(res, 404, { error: 'not_found', message: '找不到这个总控会话。' })
+      sendJson(res, 404, { error: 'not_found', message: '找不到这个 SA助手会话。' })
       return true
     }
     const parsed = DirectorSessionModelSchema.safeParse(await parseJsonBody(req))
@@ -154,17 +280,33 @@ export async function handleDirectorRoutes(deps: AdminRouteDeps, { req, res, url
   if (dirResetMatch !== null && method === 'POST') {
     const sid = decodeSegment(dirResetMatch[1] ?? '')
     if (!sid || !requireDirector(deps).resetSession(sid)) {
-      sendJson(res, 404, { error: 'not_found', message: '找不到这个总控会话。' })
+      sendJson(res, 404, { error: 'not_found', message: '找不到这个 SA助手会话。' })
       return true
     }
     sendJson(res, 200, { ok: true })
     return true
   }
   const dirSessionMatch = /^\/director\/sessions\/([^/]+)$/.exec(route)
+  if (dirSessionMatch !== null && method === 'PATCH') {
+    const sid = decodeSegment(dirSessionMatch[1] ?? '')
+    if (!sid) {
+      sendJson(res, 404, { error: 'not_found', message: '找不到这个 SA助手会话。' })
+      return true
+    }
+    const parsed = DirectorPatchSessionSchema.safeParse(await parseJsonBody(req))
+    if (!parsed.success) { invalid(res, issuesOf(parsed.error)); return true }
+    const updated = requireDirector(deps).patchSession(sid, parsed.data)
+    if (!updated.ok) {
+      sendJson(res, updated.notFound ? 404 : 400, { error: updated.notFound ? 'not_found' : 'invalid', message: updated.error })
+      return true
+    }
+    sendJson(res, 200, updated)
+    return true
+  }
   if (dirSessionMatch !== null && method === 'DELETE') {
     const sid = decodeSegment(dirSessionMatch[1] ?? '')
     if (!sid || !requireDirector(deps).deleteSession(sid)) {
-      sendJson(res, 404, { error: 'not_found', message: '找不到这个总控会话。' })
+      sendJson(res, 404, { error: 'not_found', message: '找不到这个 SA助手会话。' })
       return true
     }
     sendJson(res, 200, { ok: true, id: sid })
@@ -180,7 +322,7 @@ export async function handleDirectorRoutes(deps: AdminRouteDeps, { req, res, url
       ...(fullTools ? { fullTools: true } : {}),
     }) : undefined
     if (!detail) {
-      sendJson(res, 404, { error: 'not_found', message: '找不到这个总控会话。' })
+      sendJson(res, 404, { error: 'not_found', message: '找不到这个 SA助手会话。' })
       return true
     }
     sendJson(res, 200, detail)
@@ -190,8 +332,11 @@ export async function handleDirectorRoutes(deps: AdminRouteDeps, { req, res, url
     const svc = requireDirector(deps)
     const parsed = DirectorChatSchema.safeParse(await parseJsonBody(req, MAX_DIRECTOR_CHAT_BODY))
     if (!parsed.success) { invalid(res, issuesOf(parsed.error)); return true }
+    const ctxCheck = sanitizeChatContext(deps, parsed.data.context)
+    if (!ctxCheck.ok) { invalid(res, [{ path: ctxCheck.path, message: ctxCheck.message }]); return true }
     const payload = {
       ...parsed.data,
+      ...(ctxCheck.context ? { context: ctxCheck.context } : {}),
       text: parsed.data.text || '请分析我附带的文件/图片。',
     }
     const resChat = await svc.chat(payload)
@@ -202,8 +347,11 @@ export async function handleDirectorRoutes(deps: AdminRouteDeps, { req, res, url
     const svc = requireDirector(deps)
     const parsed = DirectorChatSchema.safeParse(await parseJsonBody(req, MAX_DIRECTOR_CHAT_BODY))
     if (!parsed.success) { invalid(res, issuesOf(parsed.error)); return true }
+    const ctxCheck = sanitizeChatContext(deps, parsed.data.context)
+    if (!ctxCheck.ok) { invalid(res, [{ path: ctxCheck.path, message: ctxCheck.message }]); return true }
     const payload = {
       ...parsed.data,
+      ...(ctxCheck.context ? { context: ctxCheck.context } : {}),
       text: parsed.data.text || '请分析我附带的文件/图片。',
     }
     res.writeHead(200, {

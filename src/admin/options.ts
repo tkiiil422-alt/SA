@@ -105,7 +105,7 @@ export const FeishuSchema = z.object({
   encryptKey: z.string().max(500),
   apiBase: z.string().url().refine(u => /^https?:\/\//.test(u), '必须是 http(s) 地址'),
   groupMode: z.enum(['mention', 'all']),
-  /** 私聊消息处理方式：`director` 交给总控 AI 助手对话；`direct` 走原有直接建单链路。群聊始终走原链路。 */
+  /** 私聊消息处理方式：`director` 交给 SA助手对话；`direct` 走原有直接建单链路。群聊始终走原链路。 */
   routingMode: z.enum(['director', 'direct']).default('direct'),
 }).strict()
 
@@ -560,7 +560,7 @@ export const OptionsSchema = z.object({
     })
   }
   if (options.director.enabled && options.director.model !== null) {
-    check(options.director.model, ['director', 'model'], '总控助手使用的')
+    check(options.director.model, ['director', 'model'], 'SA助手使用的')
   }
 })
 

@@ -212,6 +212,39 @@ export function safeDecode(s: string): string {
   try { return decodeURIComponent(s) } catch { return s }
 }
 
+/** 兼容 HTTPS 与局域网 HTTP 环境的文本复制工具。 */
+export function copyText(text: string, okMsg = '已复制'): void {
+  const onOk = () => toast(okMsg)
+  const onFail = () => toast('复制失败', true)
+  if (navigator.clipboard?.writeText) {
+    navigator.clipboard.writeText(text).then(onOk, () => {
+      if (fallbackExecCopy(text)) onOk()
+      else onFail()
+    })
+    return
+  }
+  if (fallbackExecCopy(text)) onOk()
+  else onFail()
+}
+
+function fallbackExecCopy(text: string): boolean {
+  try {
+    const ta = document.createElement('textarea')
+    ta.value = text
+    ta.setAttribute('readonly', '')
+    ta.style.position = 'fixed'
+    ta.style.opacity = '0'
+    ta.style.pointerEvents = 'none'
+    document.body.appendChild(ta)
+    ta.select()
+    const ok = document.execCommand('copy')
+    document.body.removeChild(ta)
+    return ok
+  } catch {
+    return false
+  }
+}
+
 /**
  * CSP 安全的内联 SVG 二维码渲染器：
  * 将 `data:image/svg+xml;base64,...` 解码为纯 React `<svg>` 元素，避免 `default-src 'self'` 拦截。

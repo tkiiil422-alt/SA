@@ -49,7 +49,7 @@ export function createSchedulerPlugin(scheduler: SchedulerService, opts: Schedul
   return {
     id: 'scheduler',
     name: '主动定时与巡检调度',
-    description: '支持 5 段 Cron / 间隔 / 一次性触发，自动派单、唤醒总控巡检或零 Token HTTP 变更监控',
+    description: '支持 5 段 Cron / 间隔 / 一次性触发，自动派单、唤醒 SA助手巡检或零 Token HTTP 变更监控',
     version: '2.0.0',
     routesPrefix: '/schedules',
 
@@ -208,7 +208,7 @@ export function createSchedulerPlugin(scheduler: SchedulerService, opts: Schedul
         const cronExpr = str(args.cronExpr) || null
         const intervalSec = args.intervalSec !== undefined ? Number(args.intervalSec) : null
         const runAt = str(args.runAt) || null
-        // 防止总控/LLM 因工具调用异常重复创建同名周期定时任务
+        // 防止 SA助手/LLM 因工具调用异常重复创建同名周期定时任务
         if (enabled && args.allowDuplicate !== true && (triggerKind === 'interval' || triggerKind === 'cron')) {
           const existing = scheduler.list().find(s =>
             s.enabled && s.name.trim() === name.trim() && (s.triggerKind === 'interval' || s.triggerKind === 'cron'),

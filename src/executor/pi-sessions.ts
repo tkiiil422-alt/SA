@@ -3,7 +3,7 @@
  *
  * 每张工单的 Pi 配置目录 `<piConfigRoot>/<ticketId>/` 下，Pi 会把对话写成
  * `sessions/<cwd 编码>/<时间戳>_<sessionId>.jsonl`（首行为 `{"type":"session","id","cwd","timestamp"}` 头，
- * 之后是 `model_change` / `message` 等条目）。这里只做纯文件解析，不启动容器，因此总控与控制台可以随时回顾
+ * 之后是 `model_change` / `message` 等条目）。这里只做纯文件解析，不启动容器，因此 SA助手与控制台可以随时回顾
  * 一张工单（含已结束工单）里 Pi 上次具体做了什么，也能把旧会话复制给新工单，用 `pi --fork <id>` 继承上下文。
  */
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync } from 'node:fs'

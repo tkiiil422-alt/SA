@@ -3,7 +3,7 @@
  *
  * 解决批量脚本/复合命令返回退出码 0 但 stdout/stderr 中实际包含部分失败
  * （例如 `FAIL clone ...`、`Host key verification failed`、`command not found`、`致命错误：无法读取远程仓库`）
- * 时被误判为「✅ 已执行」且不触发总控自愈的问题。
+ * 时被误判为「✅ 已执行」且不触发 SA助手自愈的问题（向后兼容历史日志输出模式匹配）。
  */
 
 export interface CommandInspectResult {

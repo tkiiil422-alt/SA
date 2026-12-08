@@ -6,7 +6,8 @@
  *   实时上报思考过程、命令 stdout 增量、文件变更摘要、精确 Token 用量与会话 ID。
  */
 import { spawnSync } from 'node:child_process'
-import { buildSafeCliEnv, spawnCliProcess, type CliRunnerOptions } from './adapters.ts'
+import type { RunnerModelOption, ThinkingLevel } from '../shared/api-types.ts'
+import { buildSafeCliEnv, isUnknownCliFlagError, spawnCliProcess, type CliRunnerOptions } from './adapters.ts'
 import type { RunnerAdapter, RunnerExecutionInput, RunnerExecutionResult, RunnerStreamEvent, RunnerStreamEventInput } from './runner.ts'
 
 function codexExists(cmd: string): boolean {
@@ -20,8 +21,20 @@ function codexExists(cmd: string): boolean {
   }
 }
 
+/** 将统一思考等级映射为 Codex CLI `-c model_reasoning_effort=...` 参数值。 */
+export function mapCodexReasoningEffort(level?: ThinkingLevel): 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | undefined {
+  if (!level) return undefined
+  if (level === 'off' || level === 'minimal') return 'minimal'
+  if (level === 'low') return 'low'
+  if (level === 'medium') return 'medium'
+  if (level === 'high') return 'high'
+  return 'xhigh'
+}
+
 /** 构造 OpenAI Codex CLI 非交互 JSONL 流式参数（exec / resume / review）。 */
 export function buildCodexCliArgs(input: RunnerExecutionInput, prompt: string): string[] {
+  const effort = mapCodexReasoningEffort(input.thinkingLevel)
+  const effortArgs = effort ? ['-c', `model_reasoning_effort=${effort}`] : []
   if (input.reviewMode) {
     return [
       'exec',
@@ -30,6 +43,7 @@ export function buildCodexCliArgs(input: RunnerExecutionInput, prompt: string): 
       '--skip-git-repo-check',
       '-C', input.cwd,
       ...(input.model ? ['-m', input.model] : []),
+      ...effortArgs,
       ...(prompt ? [prompt] : []),
     ]
   }
@@ -41,6 +55,7 @@ export function buildCodexCliArgs(input: RunnerExecutionInput, prompt: string): 
       '--json',
       '--skip-git-repo-check',
       ...(input.model ? ['-m', input.model] : []),
+      ...effortArgs,
       prompt,
     ]
   }
@@ -51,6 +66,7 @@ export function buildCodexCliArgs(input: RunnerExecutionInput, prompt: string): 
     '-C', input.cwd,
     '--approve-for-me',
     ...(input.model ? ['-m', input.model] : []),
+    ...effortArgs,
     prompt,
   ]
 }
@@ -75,7 +91,43 @@ export class CodexRunner implements RunnerAdapter {
     return this.available() ? `已检测到 ${this.cmd} CLI（支持 exec / review / resume）` : `未在 PATH 中检测到 ${this.cmd}`
   }
 
-  runOnce(input: RunnerExecutionInput): Promise<RunnerExecutionResult> {
+  capabilities() {
+    const recommendedModels: RunnerModelOption[] = [
+      { id: 'gpt-5.4', label: 'GPT-5.4', description: '通用编码与系统推理首选', supportsThinking: true, defaultThinking: 'medium' },
+      { id: 'gpt-5.3-codex', label: 'GPT-5.3 Codex', description: '代码工程专项优化模型', supportsThinking: true, defaultThinking: 'high' },
+      { id: 'o3', label: 'o3（深度推理）', description: '高难度算法与架构推理', supportsThinking: true, defaultThinking: 'high' },
+      { id: 'o4-mini', label: 'o4-mini（高性价比）', description: '高速推理与批量改动', supportsThinking: true, defaultThinking: 'medium' },
+    ]
+    return {
+      description: 'OpenAI Codex 宿主机 CLI 执行器（支持 exec / review / resume 与 reasoning effort 调节）',
+      supportsThinking: true,
+      thinkingLevels: ['minimal', 'low', 'medium', 'high', 'xhigh'] as ThinkingLevel[],
+      supportsCustomDir: true,
+      recommendedModels,
+    }
+  }
+
+  async runOnce(input: RunnerExecutionInput): Promise<RunnerExecutionResult> {
+    const effort = this.extraArgs.length === 0 ? mapCodexReasoningEffort(input.thinkingLevel) : undefined
+    const first = await this.runAttempt(input)
+    if (
+      effort
+      && !first.ok
+      && !first.cancelled
+      && !first.timedOut
+      && isUnknownCliFlagError(first.stderr, first.stdout)
+    ) {
+      input.onEvent?.({
+        runnerId: this.id,
+        type: 'stderr_line',
+        text: `[兼容降级] 当前 ${this.cmd} 版本不支持 -c model_reasoning_effort=${effort}，已自动去掉思考参数重试一次。`,
+      })
+      return this.runAttempt({ ...input, thinkingLevel: undefined })
+    }
+    return first
+  }
+
+  private runAttempt(input: RunnerExecutionInput): Promise<RunnerExecutionResult> {
     const prompt = (input.prompt ?? '').trim()
     const args: string[] = this.extraArgs.length > 0
       ? [...this.extraArgs, prompt]

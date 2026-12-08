@@ -2,7 +2,7 @@
  * 主人意图与偏好学习纯逻辑模块（0 Token 零额外调用开销）：
  * 1. 从自然语言对话中精准识别显式偏好、习惯约定与红线纠正信号（如“以后都用…/记住…/不要再…/默认采用…”）；
  * 2. 将长期记忆中的偏好、决策、避坑与高命中记录综合为简洁的「主人画像（Owner Intent Profile）」，
- *    注入总控与执行者提示词，让系统越用越懂主人意图。
+ *    注入 SA助手与执行者提示词，让系统越用越懂主人意图（同时向后兼容历史记忆中的旧称谓匹配）。
  */
 import type { MemoryKind, MemoryRecord } from '../shared/api-types.ts'
 
@@ -110,7 +110,7 @@ export function detectIntentSignals(userText: string): DetectedIntentSignal[] {
 }
 
 /**
- * 从活跃记忆中提炼「主人意图画像与偏好档案」，用于总控提示词注入和前端可视化展示。
+ * 从活跃记忆中提炼「主人意图画像与偏好档案」，用于 SA助手提示词注入和前端可视化展示。
  */
 export function buildOwnerIntentProfile(memories: readonly MemoryRecord[]): OwnerProfileSummary {
   const active = memories.filter(m => !m.supersededBy)

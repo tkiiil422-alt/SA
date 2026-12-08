@@ -12,6 +12,7 @@ import type { SubsystemPlugin } from '../plugins/types.ts'
 import type { ProjectService } from '../projects/service.ts'
 import type { GoalService } from '../goal/service.ts'
 import type { AdminHost } from '../admin/host.ts'
+import type { RunnerDescriptor, RunnerModelOption, ThinkingLevel } from '../shared/api-types.ts'
 import type { RegisteredScriptRunner, RunnerRegistry } from '../executor/runner.ts'
 import { runBrowserVerify } from './browser.ts'
 import { issuesOf } from '../admin/http.ts'
@@ -64,10 +65,73 @@ const RunnerRunSchema = z.object({
   scriptId: z.string().trim().max(80).optional(),
   scriptParams: z.record(z.string(), z.unknown()).optional(),
   prompt: z.string().max(20_000).optional(),
+  thinkingLevel: z.enum(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']).optional(),
   timeoutMs: z.number().int().min(500).max(600_000).optional(),
   criterionId: z.string().trim().max(40).optional(),
   recoveryId: z.string().trim().max(80).optional(),
 }).strict()
+
+const RUNNER_DEFAULTS: Record<string, Partial<RunnerDescriptor>> = {
+  pi: {
+    description: '默认多轮隔离容器执行器（支持网关模型切换、思考深度调节与自定义项目挂载）',
+    supportsThinking: true,
+    thinkingLevels: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+    supportsCustomDir: true,
+    recommendedModels: [] as RunnerModelOption[],
+  },
+  'claude-code': {
+    description: 'Anthropic Claude Code 宿主机 CLI 执行器',
+    supportsThinking: true,
+    thinkingLevels: ['off', 'low', 'medium', 'high', 'max'],
+    supportsCustomDir: true,
+    recommendedModels: [
+      { id: 'sonnet', label: 'Sonnet（默认均衡）', alias: 'sonnet', supportsThinking: true, defaultThinking: 'medium' },
+      { id: 'opus', label: 'Opus（深度推理）', alias: 'opus', supportsThinking: true, defaultThinking: 'high' },
+      { id: 'haiku', label: 'Haiku（极速轻量）', alias: 'haiku', supportsThinking: false },
+      { id: 'claude-sonnet-4-6', label: 'Claude Sonnet 4.6', supportsThinking: true, defaultThinking: 'medium' },
+      { id: 'claude-opus-4-6', label: 'Claude Opus 4.6', supportsThinking: true, defaultThinking: 'high' },
+    ],
+  },
+  codex: {
+    description: 'OpenAI Codex 宿主机 CLI 执行器',
+    supportsThinking: true,
+    thinkingLevels: ['minimal', 'low', 'medium', 'high', 'xhigh'],
+    supportsCustomDir: true,
+    recommendedModels: [
+      { id: 'gpt-5.4', label: 'GPT-5.4', supportsThinking: true, defaultThinking: 'medium' },
+      { id: 'gpt-5.3-codex', label: 'GPT-5.3 Codex', supportsThinking: true, defaultThinking: 'high' },
+      { id: 'o3', label: 'o3（深度推理）', supportsThinking: true, defaultThinking: 'high' },
+      { id: 'o4-mini', label: 'o4-mini（高性价比）', supportsThinking: true, defaultThinking: 'medium' },
+    ],
+  },
+  opencode: {
+    description: 'OpenCode 多模型宿主机 CLI 执行器',
+    supportsThinking: true,
+    thinkingLevels: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+    supportsCustomDir: true,
+    recommendedModels: [] as RunnerModelOption[],
+  },
+  script: {
+    description: '确定性零 Token 注册脚本执行器',
+    supportsThinking: false,
+    thinkingLevels: [] as ThinkingLevel[],
+    supportsCustomDir: true,
+    recommendedModels: [] as RunnerModelOption[],
+  },
+}
+
+function enrichRunnerList(list: RunnerDescriptor[]): RunnerDescriptor[] {
+  return list.map(item => {
+    const fallback = RUNNER_DEFAULTS[item.id]
+    if (!fallback) return item
+    return {
+      ...fallback,
+      ...item,
+      thinkingLevels: item.thinkingLevels ?? fallback.thinkingLevels,
+      recommendedModels: item.recommendedModels ?? fallback.recommendedModels,
+    }
+  })
+}
 
 const str = (v: unknown): string => (typeof v === 'string' ? v.trim() : '')
 
@@ -85,7 +149,7 @@ export function createEngineeringFactoryPlugin(deps: EngineeringFactoryPluginDep
 
       if (route === '/runners' && method === 'GET') {
         sendJson(res, 200, {
-          items: deps.runners.list(),
+          items: enrichRunnerList(deps.runners.list()),
           scripts: deps.scriptRunner.listScripts(),
         })
         return true
@@ -116,6 +180,7 @@ export function createEngineeringFactoryPlugin(deps: EngineeringFactoryPluginDep
           ...(parsed.data.scriptId ? { scriptId: parsed.data.scriptId } : {}),
           ...(parsed.data.scriptParams ? { scriptParams: parsed.data.scriptParams } : {}),
           ...(parsed.data.prompt ? { prompt: parsed.data.prompt } : {}),
+          ...(parsed.data.thinkingLevel ? { thinkingLevel: parsed.data.thinkingLevel } : {}),
           ...(parsed.data.timeoutMs ? { timeoutMs: parsed.data.timeoutMs } : {}),
           ...(parsed.data.recoveryId ? { recoveryId: parsed.data.recoveryId } : {}),
         })
@@ -138,7 +203,7 @@ export function createEngineeringFactoryPlugin(deps: EngineeringFactoryPluginDep
 
     directorQueries: {
       runners_list: () => ({
-        items: deps.runners.list(),
+        items: enrichRunnerList(deps.runners.list()),
         scripts: deps.scriptRunner.listScripts(),
       }),
       ticket_diff: async args => {

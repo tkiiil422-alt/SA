@@ -5,6 +5,7 @@
  * Pure functions only; the runtime writes the result. Workers never see a real key: `apiKey` is the ticket token.
  */
 import type { ModelRef, Provider } from '../admin/options.ts'
+import type { ThinkingLevel } from '../shared/api-types.ts'
 
 export interface PiModelEntry {
   id: string
@@ -61,22 +62,59 @@ export function buildPiModels(providers: readonly Provider[], gatewayUrl: string
   return out
 }
 
+/** 根据模型的 `thinkingLevelMap` 将统一思考等级映射为 Pi `--thinking` / RPC `set_thinking_level` 参数。 */
+export function resolvePiThinkingLevel(
+  thinkingLevel?: ThinkingLevel,
+  thinkingLevelMap?: Record<string, string | null>,
+): string | undefined {
+  if (!thinkingLevel) return undefined
+  if (thinkingLevel === 'off') return 'off'
+  if (thinkingLevelMap && Object.prototype.hasOwnProperty.call(thinkingLevelMap, thinkingLevel)) {
+    const mapped = thinkingLevelMap[thinkingLevel]
+    if (typeof mapped === 'string' && mapped.trim() !== '') return mapped.trim()
+    // 若模型显式将该档位设为 null，则按就近可用档位降级，避免上游报错
+    const fallbacks: Record<Exclude<ThinkingLevel, 'off'>, readonly string[]> = {
+      minimal: ['off'],
+      low: ['off'],
+      medium: ['low', 'off'],
+      high: ['medium', 'low', 'off'],
+      xhigh: ['high', 'medium', 'low', 'off'],
+      max: ['xhigh', 'high', 'medium', 'low', 'off'],
+    }
+    for (const candidate of fallbacks[thinkingLevel]) {
+      if (candidate === 'off') return 'off'
+      const v = thinkingLevelMap[candidate]
+      if (typeof v === 'string' && v.trim() !== '') return v.trim()
+    }
+    return 'off'
+  }
+  return thinkingLevel === 'max' ? 'xhigh' : thinkingLevel
+}
+
 /**
- * The launcher's argument list: every `--provider X` / `--model X` (or `=` form) pair is removed from the base args,
- * then the ticket's provider and model are appended; `--continue` is added on resume, as before.
+ * The launcher's argument list: every `--provider X` / `--model X` / `--thinking X` (or `=` form) pair is removed
+ * from the base args, then the ticket's provider, model and optional thinking level are appended; `--continue` is added on resume, as before.
  */
-export function launchArgs(baseArgs: readonly string[], ref: ModelRef, resume: boolean): string[] {
+export function launchArgs(
+  baseArgs: readonly string[],
+  ref: ModelRef,
+  resume: boolean,
+  thinkingLevel?: string,
+): string[] {
   const kept: string[] = []
   for (let index = 0; index < baseArgs.length; index += 1) {
     const arg = baseArgs[index]!
-    if (arg === '--provider' || arg === '--model') {
+    if (arg === '--provider' || arg === '--model' || arg === '--thinking') {
       index += 1
       continue
     }
-    if (arg.startsWith('--provider=') || arg.startsWith('--model=')) continue
+    if (arg.startsWith('--provider=') || arg.startsWith('--model=') || arg.startsWith('--thinking=')) continue
     kept.push(arg)
   }
   kept.push('--provider', piProviderId(ref.provider), '--model', ref.model)
+  if (thinkingLevel && thinkingLevel.trim() !== '') {
+    kept.push('--thinking', thinkingLevel.trim())
+  }
   if (resume && !kept.includes('--continue')) kept.push('--continue')
   return kept
 }

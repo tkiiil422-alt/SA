@@ -1,5 +1,5 @@
 /**
- * 全能型自治总控助手（P0 飞书交互卡片一键确认 + P1 主动盯盘看门狗与故障自愈闭环 + P2 经验反哺与里程碑播报）回归测试。
+ * 全能型自治 SA助手（P0 飞书交互卡片一键确认 + P1 主动盯盘看门狗与故障自愈闭环 + P2 经验反哺与里程碑播报）回归测试。
  */
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -336,7 +336,7 @@ describe('P0: 飞书交互式按钮卡片一键点击确认', () => {
 })
 
 describe('P1 + P2: 主动盯盘看门狗、故障自愈闭环、解决后汇报与避坑经验沉淀', () => {
-  it('看门狗发现卡死工单 -> 唤醒总控 ticket_diagnose + 重试修复 -> 完工后发闭环战报并自动沉淀长期记忆，超限则推飞书决策卡片', async () => {
+  it('看门狗发现卡死工单 -> 唤醒 SA助手 ticket_diagnose + 重试修复 -> 完工后发闭环战报并自动沉淀长期记忆，超限则推飞书决策卡片', async () => {
     let callStep = 0
     const callTool = vi.fn(async (_target, req) => {
       callStep += 1
@@ -424,7 +424,7 @@ describe('P1 + P2: 主动盯盘看门狗、故障自愈闭环、解决后汇报�
     // 1. 执行一轮看门狗巡检：发现卡死工单 + 发现 DAG 待审批节点 + 发现磁盘 < 2GB 预警
     await watchdog.tick()
 
-    // 验证：总控主动查现场并调用了 ticket_retry，且记录了第 1 轮自愈计数
+    // 验证：SA助手主动查现场并调用了 ticket_retry，且记录了第 1 轮自愈计数
     expect(h.mocks.retryTicket).toHaveBeenCalledWith('tk_stalled_1')
     expect(h.store.getHealState('ticket:tk_stalled_1')?.attempts).toBe(1)
     // 验证：DAG 待审批节点自动发了飞书交互审批卡片

@@ -153,7 +153,7 @@ const SECTION_NAMES: Record<SettingsSection, string> = {
   goal: '目标设置',
   web: '搜索设置',
   ssh: 'SSH 连接',
-  director: '总控助手',
+  director: 'SA助手',
   proxy: '网络代理',
   mcp: '外部 MCP',
   webhooks: 'Webhook 联动',
@@ -174,13 +174,13 @@ function noteFor(section: SettingsSection, changed: string[], paused?: boolean):
     case 'github': return 'GitHub 设置已保存；下一次启动任务时，启用的令牌会自动授权给新票。'
     case 'email': return '邮箱设置已保存，新收到的邮件立即按新设置处理。'
     case 'wechat': return '微信设置已保存，新收到的消息和推送立即按新设置生效。'
-    case 'director': return '总控助手设置已保存并立即生效。'
+    case 'director': return 'SA助手设置已保存并立即生效。'
     case 'council': return '会商设置已保存；之后召集的会商按新角色、轮数和字数执行，正在进行的会商不受影响。'
     case 'collab': return '协作设置已保存；任务下一次启动执行者时按新角色和上限执行，正在进行的这一轮不受影响。'
     case 'goal': return '目标设置已保存；之后设定的目标按新的默认上限，判定模型和命令超时从下一次检查起生效。'
     case 'ssh': return 'SSH 连接已保存；任务下一次启动执行者时生效。'
     case 'proxy': return '代理设置已保存；GitHub、宿主机命令、联网搜索立即生效，容器任务从下一次启动执行者时生效。'
-    case 'mcp': return '外部 MCP 配置已保存；总控助手下次发现或调用工具时立即生效。'
+    case 'mcp': return '外部 MCP 配置已保存；SA助手下次发现或调用工具时立即生效。'
     case 'webhooks': return 'Webhook 联动配置已保存；新的入站触发与出站推送立即生效。'
     case 'web': return '搜索设置已保存；后端顺序和额度立即生效，开关从任务下一次启动执行者时生效。'
     case 'policy': return '受理规则已保存；新收到的消息按新规则判断，正在运行的任务不受影响。'
@@ -543,7 +543,7 @@ export function createAdminApi(options: CreateAdminApiOptions): AdminApi {
       return
     }
 
-    // 全局跨模块搜索（工单 / 总控消息 / 项目 / 记忆 / 活动日志）
+    // 全局跨模块搜索（工单 / SA助手消息 / 项目 / 记忆 / 活动日志）
     if (route === '/search' && method === 'GET') {
       const q = (url.searchParams.get('q') ?? '').trim()
       const perGroup = clampInt(url.searchParams.get('limit'), 8, 1, 30)

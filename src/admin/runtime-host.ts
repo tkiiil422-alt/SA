@@ -24,6 +24,8 @@ import type { Outbox } from '../outbox/outbox.ts'
 import type { SqliteRepositories } from '../store/sqlite.ts'
 import { findModel, type OptionsStore } from './options.ts'
 import { InvalidModelError } from '../executor/pi-models.ts'
+import type { ThinkingLevel } from '../shared/api-types.ts'
+import { validateCustomDir } from '../shared/path-guard.ts'
 import type { GoalSpec } from '../goal/service.ts'
 import { SettingsSchema, policyEffects, policyVersion } from '../policy.ts'
 import type { Settings } from '../policy.ts'
@@ -185,6 +187,19 @@ export interface RuntimeAdminDeps {
   ticketModel(ticket: Ticket): TicketModelView
   /** Make "provider/model" the ticket's model from its next launch on; throws `InvalidModelError` when not enabled. */
   chooseModel?(ticket: Ticket, ref: string): void
+  /** 查询工单启动偏好与实时执行元数据（用于 `GET /api/tickets/:id` 与工作台舰队）。 */
+  getTicketPrefs?(ticket: Ticket): {
+    runnerId: string
+    model?: string
+    thinkingLevel?: ThinkingLevel
+    customDir?: string
+    cwd?: string
+    externalSessionId?: string
+  } | undefined
+  /** 更新工单的思考深度偏好。 */
+  chooseThinkingLevel?(ticket: Ticket, level: ThinkingLevel): void
+  /** 工单删除后同步清理启动偏好等扩展状态。 */
+  onTicketDeleted?(ticketId: string, triggerId: string): void
   /** A person wrote on the ticket (reply or retry): a ticket goal stopped at a cap goes on with another batch. */
   goalReplied?(ticketId: string): void
   now?: () => Date
@@ -501,6 +516,9 @@ export function createRuntimeAdminHost(deps: RuntimeAdminDeps): AdminHost {
     }
     freedBytes += removeMeasured(resolve(deps.piConfigRoot, id), resolve(deps.piConfigRoot))
     deps.repo.deleteTicket(id)
+    try {
+      deps.onTicketDeleted?.(id, ticket.origin.triggerId)
+    } catch { /* best effort */ }
     // Preview links and their reserved ports belong to the ticket; nothing should keep answering for it.
     deps.previews?.removeTicket(id)
     // A deleted ticket's grants go with it, so a future ticket with the same id never inherits secrets.
@@ -783,10 +801,15 @@ export function createRuntimeAdminHost(deps: RuntimeAdminDeps): AdminHost {
       }
 
       const project = deps.projects?.ticketProject(ticket.id, ticket.origin.triggerId)
+      const prefs = deps.getTicketPrefs?.(ticket)
       return {
         ...base,
         model: deps.ticketModel(ticket),
         ...(project === undefined ? {} : { project }),
+        ...(prefs?.runnerId ? { runnerId: prefs.runnerId } : {}),
+        ...(prefs?.thinkingLevel ? { thinkingLevel: prefs.thinkingLevel } : {}),
+        ...(prefs?.cwd || prefs?.customDir ? { cwd: prefs.cwd ?? prefs.customDir } : {}),
+        ...(prefs?.externalSessionId ? { externalSessionId: prefs.externalSessionId } : {}),
         secrets: deps.vault.grants(ticket.id),
         mandate: {
           strength: ticket.mandate.strength,
@@ -810,6 +833,12 @@ export function createRuntimeAdminHost(deps: RuntimeAdminDeps): AdminHost {
       return deps.previews?.list(id) ?? []
     },
 
+    ticketPrefs(id: string) {
+      const ticket = deps.repo.tickets.get(id)
+      if (!ticket) return undefined
+      return deps.getTicketPrefs?.(ticket)
+    },
+
     async createTicket(text: string, model?: string, secrets?: string[], projectId?: string, collab?: boolean, goal?: GoalSpec, projectMode?: 'copy' | 'direct' | 'worktree', runner?: TicketRunnerInput, forkFromTicketId?: string): Promise<CreateTicketResult> {
       if (forkFromTicketId !== undefined && !deps.repo.tickets.get(forkFromTicketId)) {
         throw new AdminError('invalid', '提交的内容有误，请检查标出来的字段。', 400, {
@@ -824,6 +853,24 @@ export function createRuntimeAdminHost(deps: RuntimeAdminDeps): AdminHost {
             issues: [{ path: 'secrets', message: `找不到这些密钥：${missing.join('、')}` }],
           })
         }
+      }
+      if (runner?.customDir !== undefined && projectId !== undefined) {
+        throw new AdminError('invalid', '自定义宿主机目录与项目库模式不能同时使用。', 400, {
+          issues: [{ path: 'customDir', message: '自定义宿主机目录与项目库模式不能同时使用' }],
+        })
+      }
+      let normalizedRunner = runner
+      if (runner?.customDir !== undefined) {
+        const checkedDir = validateCustomDir(runner.customDir, {
+          stateDir: deps.stateDir,
+          workspaceRoot: deps.workspaceRoot,
+        })
+        if (!checkedDir.ok) {
+          throw new AdminError('invalid', checkedDir.message, 400, {
+            issues: [{ path: 'customDir', message: checkedDir.message }],
+          })
+        }
+        normalizedRunner = { ...runner, customDir: checkedDir.realPath }
       }
       if (projectMode === 'direct' && projectId === undefined) {
         throw new AdminError('invalid', '「直接修改项目原件」需要先选择一个项目。', 400)
@@ -845,7 +892,7 @@ export function createRuntimeAdminHost(deps: RuntimeAdminDeps): AdminHost {
       let result: CreateTicketResult
       try {
         // Secrets and the project go in with the message so the first launch already has them.
-        result = await deps.ask(text, model, secrets, projectId, collab, goal, projectMode, runner, forkFromTicketId)
+        result = await deps.ask(text, model, secrets, projectId, collab, goal, projectMode, normalizedRunner, forkFromTicketId)
       } catch (error) {
         if (error instanceof InvalidModelError) throw new AdminError('invalid', error.message, 400, { issues: error.issues })
         mapUserError(error)
@@ -950,12 +997,17 @@ export function createRuntimeAdminHost(deps: RuntimeAdminDeps): AdminHost {
       }
     },
 
-    replyTicket(id: string, text: string, model?: string): void {
+    replyTicket(id: string, text: string, model?: string, thinkingLevel?: ThinkingLevel): void {
       const current = deps.repo.tickets.get(id)
       if (!current) throw new AdminError('not_found', '找不到这张任务票。', 404)
+      const prefs = deps.getTicketPrefs?.(current)
+      const activeRunnerId = prefs?.runnerId ?? 'pi'
+      const currentModelRef = activeRunnerId === 'pi'
+        ? deps.ticketModel(current).ref
+        : (prefs?.model ?? '')
       // A different model chosen with the instruction applies from this round on; the same model changes nothing.
       let switched = false
-      if (model !== undefined && model !== '' && model !== deps.ticketModel(current).ref) {
+      if (model !== undefined && model !== '' && model !== currentModelRef) {
         if (deps.chooseModel === undefined) throw new AdminError('invalid', '这台服务器不支持给任务换模型。', 400)
         try {
           deps.chooseModel(current, model)
@@ -964,6 +1016,9 @@ export function createRuntimeAdminHost(deps: RuntimeAdminDeps): AdminHost {
           throw error
         }
         switched = true
+      }
+      if (thinkingLevel !== undefined) {
+        deps.chooseThinkingLevel?.(current, thinkingLevel)
       }
       // Whatever its state, a message written on the ticket page is an instruction for this ticket. Sending it down the
       // ticket's thread instead lets Eval read it as a new request and open an unrelated ticket (seen on the host).

@@ -497,7 +497,7 @@ export class FeishuSource implements SourceScope {
   }
 
   /**
-   * 总控助手专用发送：以 Markdown 卡片（JSON 2.0）发出，卡片被拒时退回纯文本；
+   * SA助手专用发送：以 Markdown 卡片（JSON 2.0）发出，卡片被拒时退回纯文本；
    * 遇到 tenant_access_token 过期时自动刷新重试一次，避免拿过期令牌降级纯文本。
    */
   async sendMarkdown(input: { openId?: string; chatId?: string; replyTo?: string; text: string }): Promise<void> {

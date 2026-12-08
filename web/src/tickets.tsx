@@ -17,6 +17,15 @@ import { clock, secondsSince, useLive, useTick, type RunningStep } from './useLi
 import { useSteps, type Step } from './useSteps'
 
 const STATUS_WORD: Record<string, string> = { completed: '已完成', stopped: '已停止', failed: '失败', abandoned: '已放弃' }
+const THINKING_LABEL: Record<string, string> = {
+  off: '关闭',
+  minimal: '极简',
+  low: '低',
+  medium: '中',
+  high: '高',
+  xhigh: '超高',
+  max: '极限',
+}
 const STALL_SEC = 300
 const TOOL_WORD: Record<string, string> = { bash: '命令', read: '读文件', write: '写文件', edit: '改文件', subagent: '协作', say: '说', think: '想', turn: '节点', goal: '目标', web_search: '搜索', web_fetch: '读网页' }
 const KIND_WORD: Record<string, string> = { say: '说', think: '想', turn: '节点', goal: '目标', web_search: '搜索', web_fetch: '读网页' }
@@ -175,12 +184,12 @@ function QuickCommand() {
             if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && text.trim()) { e.preventDefault(); dispatchNow() }
             else if (e.key === 'Enter' && text.trim()) { e.preventDefault(); askDirector() }
           }}
-          placeholder="向总控交代目标，或直接派发工单…"
+          placeholder="向 SA助手 交代目标，或直接派发工单…"
         />
       </div>
       <div className="cmdbar__acts">
         <button type="button" className="primary" disabled={busy} onClick={askDirector}>
-          <Icon name="director" size={15} />交给总控
+          <Icon name="director" size={15} />交给 SA助手
         </button>
         <button type="button" disabled={busy || !text.trim()} onClick={dispatchNow}>
           <Icon name="new" size={15} />直接派单
@@ -432,6 +441,20 @@ function PromptBox({ prompt }: { prompt: TicketPrompt }) {
   )
 }
 
+function stripTicketWrapperForStep(raw: string): { tag?: string; text: string } {
+  const trimmed = raw.trim()
+  if (!trimmed) return { text: '' }
+  let m = /^This ticket ended earlier \([^)]*\)\. A person reopened it[\s\S]*?\n\nInstruction:\s*([\s\S]+)$/.exec(trimmed)
+  if (m) return { tag: '重新打开', text: m[1]!.trim() }
+  m = /^A person switched the model for this ticket[\s\S]*?\n\nInstruction:\s*([\s\S]+)$/.exec(trimmed)
+  if (m) return { tag: '换模型', text: m[1]!.trim() }
+  m = /^Your last turn stopped \([^)]*\)\. A person sent a new instruction[\s\S]*?\n\nInstruction:\s*([\s\S]+)$/.exec(trimmed)
+  if (m) return { tag: '继续指示', text: m[1]!.trim() }
+  m = /^A person sent a new instruction on this ticket:\s*([\s\S]+)$/.exec(trimmed)
+  if (m) return { tag: '追加要求', text: m[1]!.trim() }
+  return { text: trimmed }
+}
+
 function StepList({ id, mainModel, active, goalChecking, prompt, inputs }: {
   id: string; mainModel?: string; active?: boolean; goalChecking?: boolean; prompt?: TicketPrompt; inputs?: TicketInputItem[]
 }) {
@@ -447,17 +470,19 @@ function StepList({ id, mainModel, active, goalChecking, prompt, inputs }: {
   )
   const visibleSteps = steps.filter(step => {
     if (step.kind !== 'user') return true
-    const norm = (step.detail || step.summary || '').replace(/\s+/g, ' ').trim()
+    const clean = stripTicketWrapperForStep(step.detail || step.summary || '').text
+    const norm = clean.replace(/\s+/g, ' ').trim()
     return Boolean(norm) && !knownUserTexts.has(norm)
   })
   const timeline: TimelineItem[] = [
     ...visibleSteps.map(step => {
       if (step.kind === 'user') {
-        const tag = step.tool === 'steer' ? '实时改向' : step.tool === 'follow_up' ? '排队追问' : '指令'
+        const unwrapped = stripTicketWrapperForStep(step.detail || step.summary || '')
+        const tag = unwrapped.tag || (step.tool === 'steer' ? '实时改向' : step.tool === 'follow_up' ? '排队追问' : '指令')
         return {
           kind: 'user' as const,
           at: Date.parse(step.at) || 0,
-          entry: { id: `step-${step.id}`, at: step.at, tag, text: step.detail || step.summary },
+          entry: { id: `step-${step.id}`, at: step.at, tag, text: unwrapped.text || step.detail || step.summary },
         }
       }
       return { kind: 'step' as const, at: Date.parse(step.at) || 0, step }
@@ -686,12 +711,15 @@ export function TicketDetail({ id }: { id: string }) {
       {d && (
         <div className="dmeta">
           <span className="pill" data-tone={tone}>{d.stageLabel}</span>
+          {d.runnerId && <span className="mono" title="绑定执行引擎"><Icon name="workbench" size={15} />{d.runnerId}</span>}
           {d.model?.label && <span><Icon name="model" size={15} />{d.model.label}</span>}
+          {d.thinkingLevel && <span title="思考等级">思考：{THINKING_LABEL[d.thinkingLevel] || d.thinkingLevel}</span>}
           {d.project?.name && (
             <span title={d.project.mode === 'direct' ? '直接修改项目库原件' : '在项目副本上修改'}>
               📁 {d.project.name}{d.project.mode === 'direct' ? '（直接改原件）' : ''}{d.project.preparing ? ' · 正在准备文件' : ''}
             </span>
           )}
+          {d.cwd && <span className="mono" title={d.cwd}>📂 {d.cwd}</span>}
           <span className="mono"><Icon name="coin" size={15} />{money(d.usage?.totalUsd)}</span>
           <span><Icon name="clock" size={15} />更新于 {ago(d.updatedAt)}</span>
         </div>
@@ -749,7 +777,11 @@ export function TicketDetail({ id }: { id: string }) {
         <div className="card">
           <dl className="kvs">
             <dt>编号</dt><dd className="mono">{d.id}</dd>
+            <dt>执行器</dt><dd className="mono">{d.runnerId || 'pi'}</dd>
             <dt>模型</dt><dd>{d.model?.label}（{d.model?.providerName}）</dd>
+            {d.thinkingLevel && <><dt>思考等级</dt><dd>{THINKING_LABEL[d.thinkingLevel] || d.thinkingLevel}</dd></>}
+            {d.cwd && <><dt>自定义目录</dt><dd className="mono">{d.cwd}</dd></>}
+            {d.externalSessionId && <><dt>外部会话</dt><dd className="mono">{d.externalSessionId}</dd></>}
             <dt>花费</dt><dd>{money(d.usage?.totalUsd)} · {d.usage?.calls ?? 0} 次调用 · 命中 {Math.round((d.usage?.hitRate || 0) * 100)}%</dd>
             {d.byAgent?.some((a: any) => a.agent) && (
               <><dt>按角色</dt><dd>{d.byAgent.map((a: any) => `${a.agent ? (ROLE_NAME[a.agent] || a.agent) : '主 AI'} ${money(a.usd)}（${a.calls} 次）`).join('，')}</dd></>

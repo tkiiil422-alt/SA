@@ -10,7 +10,7 @@ import { createHash } from 'node:crypto'
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, statSync, writeFileSync } from 'node:fs'
 import { isAbsolute, join, relative, resolve } from 'node:path'
 import { z } from 'zod'
-import type { RunnerDescriptor } from '../shared/api-types.ts'
+import type { RunnerDescriptor, RunnerModelOption, ThinkingLevel } from '../shared/api-types.ts'
 
 export type RunnerPermissionMode =
   | 'acceptEdits'
@@ -88,6 +88,8 @@ export interface RunnerExecutionInput {
   recoveryId?: string
   /** 指定覆盖模型名称。 */
   model?: string
+  /** 统一的思考深度等级（由各执行器按自身参数协议映射）。 */
+  thinkingLevel?: ThinkingLevel
   /** 断点恢复外部引擎会话 ID（Claude session_id / Codex thread_id）。 */
   resumeSessionId?: string
   /** 是否基于已有外部会话分支执行（Claude --fork-session）。 */
@@ -132,6 +134,8 @@ export interface RunnerAdapter {
   /** 返回执行器是否可用于当前环境。 */
   available(): boolean
   detail?(): string
+  /** 可选能力元数据（用于 `GET /api/runners` 与工作台能力展示）。 */
+  capabilities?(): Partial<Pick<RunnerDescriptor, 'description' | 'supportsThinking' | 'thinkingLevels' | 'supportsCustomDir' | 'recommendedModels'>>
   /** 统一的一次性执行接口（支持超时、取消、恢复标识、费用核算与产物清单）。 */
   runOnce?(input: RunnerExecutionInput): Promise<RunnerExecutionResult>
 }
@@ -197,6 +201,16 @@ export class RegisteredScriptRunner implements RunnerAdapter {
 
   detail(): string {
     return `已登记 ${this.scripts.size} 个确定性脚本（零 LLM 费用）`
+  }
+
+  capabilities() {
+    return {
+      description: '确定性零 Token 注册脚本执行器（用于数据核对、清单生成等固定流水线）',
+      supportsThinking: false,
+      thinkingLevels: [] as ThinkingLevel[],
+      supportsCustomDir: true,
+      recommendedModels: [] as RunnerModelOption[],
+    }
   }
 
   registerScript<TParams>(def: RegisteredScriptDefinition<TParams>): this {
@@ -453,6 +467,15 @@ export class PiRunnerDescriptor implements RunnerAdapter {
   readonly kind = 'agent' as const
   available(): boolean { return true }
   detail(): string { return '默认多轮 RPC 容器执行器（支持完整 MCP、目标门禁与子代理协作）' }
+  capabilities() {
+    return {
+      description: '默认多轮隔离容器执行器（支持网关模型切换、思考深度调节与自定义项目挂载）',
+      supportsThinking: true,
+      thinkingLevels: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as ThinkingLevel[],
+      supportsCustomDir: true,
+      recommendedModels: [] as RunnerModelOption[],
+    }
+  }
 }
 
 /** 保持向后兼容的别名导出。 */
@@ -478,12 +501,20 @@ export class RunnerRegistry {
   }
 
   list(): RunnerDescriptor[] {
-    return [...this.runners.values()].map(r => ({
-      id: r.id,
-      name: r.name,
-      kind: r.kind,
-      available: r.available(),
-      ...(r.detail ? { detail: r.detail() } : {}),
-    }))
+    return [...this.runners.values()].map(r => {
+      const caps = r.capabilities?.()
+      return {
+        id: r.id,
+        name: r.name,
+        kind: r.kind,
+        available: r.available(),
+        ...(r.detail ? { detail: r.detail() } : {}),
+        ...(caps?.description ? { description: caps.description } : {}),
+        ...(caps?.supportsThinking !== undefined ? { supportsThinking: caps.supportsThinking } : {}),
+        ...(caps?.thinkingLevels ? { thinkingLevels: caps.thinkingLevels } : {}),
+        ...(caps?.supportsCustomDir !== undefined ? { supportsCustomDir: caps.supportsCustomDir } : {}),
+        ...(caps?.recommendedModels ? { recommendedModels: caps.recommendedModels } : {}),
+      }
+    })
   }
 }

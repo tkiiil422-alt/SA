@@ -24,13 +24,13 @@ const KIND_LABEL: Record<MemoryKind, string> = {
   decision: '决策',
   retro: '复盘',
 }
-const SKILL_SCOPE_LABEL: Record<SkillScope, string> = { director: '总控', worker: '执行者', both: '通用' }
+const SKILL_SCOPE_LABEL: Record<SkillScope, string> = { director: 'SA助手', worker: '执行者', both: '通用' }
 const SOURCE_LABEL: Record<string, string> = {
   auto_intent: '对话自动习得',
   auto_retro: '工单自动复盘',
   user_correction: '主人纠正',
-  director_correction: '总控纠偏',
-  director: '总控沉淀',
+  director_correction: 'SA助手纠偏',
+  director: 'SA助手沉淀',
   worker: '执行者沉淀',
   user: '手动录入',
 }
@@ -209,7 +209,7 @@ export function MemoryPage() {
         <div className="headrow">
           <div>
             <h2>主人意图画像（越用越懂你）</h2>
-            <p className="meta">系统会自动从对话中的「以后都… / 记住… / 不要再…」和工单复盘中提炼偏好，每次调用总控与执行者时自动注入。</p>
+            <p className="meta">系统会自动从对话中的「以后都… / 记住… / 不要再…」和工单复盘中提炼偏好，每次调用SA助手与执行者时自动注入。</p>
           </div>
           <button className="ghost small" onClick={() => setEditMem({ scope: 'user', kind: 'preference', title: '', content: '', tags: ['habit'], pinned: true })}>
             ＋ 添加我的习惯
@@ -281,7 +281,7 @@ export function MemoryPage() {
       </div>
 
       {!mems.d?.items?.length
-        ? <Empty>还没有长期记忆。你可以手动新建，或在对话中直接对总控说「以后都用… / 记住…」，系统会自动学习并沉淀。</Empty>
+        ? <Empty>还没有长期记忆。你可以手动新建，或在对话中直接对SA助手说「以后都用… / 记住…」，系统会自动学习并沉淀。</Empty>
         : <div className="list">
           {mems.d.items.map(m => <article key={m.id} className="card mem-card">
             <div className="mem-card__head">
@@ -308,7 +308,7 @@ export function MemoryPage() {
     {tab === 'skills' && <>
       <input className="search" value={q} onChange={e => setQ(e.target.value)} placeholder="搜索技能名称、slug、触发词…" />
       {!skills.d?.items?.length
-        ? <Empty>还没有沉淀技能（SOP）。你可以把常用的部署、排障、代码规范保存为技能，总控和执行者会按触发词自动加载。</Empty>
+        ? <Empty>还没有沉淀技能（SOP）。你可以把常用的部署、排障、代码规范保存为技能，SA助手和执行者会按触发词自动加载。</Empty>
         : <div className="list">
           {skills.d.items.map(sk => <article key={sk.id} className={sk.enabled ? 'card mem-card' : 'card mem-card is-dim'}>
             <div className="mem-card__head">
@@ -495,7 +495,7 @@ function MemoryEditor({ initial, onClose, onSaved }: { initial: Partial<MemoryRe
     <label className="field"><span>标签（逗号分隔）</span><input value={tagsText} onChange={e => setTagsText(e.target.value)} placeholder="例如：部署, podman, python" /></label>
     <label className="check">
       <input type="checkbox" checked={pinned} onChange={e => setPinned(e.target.checked)} />
-      <span><b>置顶</b><small className="hint">始终优先注入给总控和执行者</small></span>
+      <span><b>置顶</b><small className="hint">始终优先注入给SA助手和执行者</small></span>
     </label>
     <div className="actions dialog__actions">
       <button onClick={onClose}>取消</button>
@@ -541,9 +541,9 @@ function SkillEditor({ initial, onClose, onSaved }: { initial: Partial<SkillReco
       <label className="field"><span>英文/标识 Slug（可选）</span><input value={slug} onChange={e => setSlug(e.target.value)} placeholder="deploy-debian" /></label>
       <label className="field"><span>适用范围</span>
         <select value={scope} onChange={e => setScope(e.target.value as SkillScope)}>
-          <option value="both">通用（总控 + 执行者）</option>
+          <option value="both">通用（SA助手 + 执行者）</option>
           <option value="worker">仅执行者</option>
-          <option value="director">仅总控助手</option>
+          <option value="director">仅SA助手</option>
         </select>
       </label>
     </div>

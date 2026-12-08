@@ -4,11 +4,13 @@
  */
 import { execFile } from 'node:child_process'
 import { statSync } from 'node:fs'
+import { join } from 'node:path'
 import { z } from 'zod'
 import { AdminError, type PolicyInput } from '../host.ts'
 import { decodeSegment, duplicates, invalid, issuesOf, parseJsonBody, sendJson, serveDownload } from '../http.ts'
 import { ExternalMcpServerSchema, OptionsError, OptionsSchema, OutboundWebhookTargetSchema, QqSchema, SshConnectionSchema as SshConnectionOptionSchema, findModel, formatRef } from '../options.ts'
 import { LIMITS } from '../../limits.ts'
+import { listSafeSubdirs } from '../../shared/path-guard.ts'
 import { keySecretName, looksLikeKey, scanHostKeys } from '../../ssh/connections.ts'
 import type { AdminRouteDeps, AdminRouteRequest } from './types.ts'
 
@@ -196,7 +198,7 @@ function runTerminalExec(input: {
   })
 }
 
-export async function handleSettingsAndSystemRoutes(deps: AdminRouteDeps, { req, res, method, route }: AdminRouteRequest): Promise<boolean> {
+export async function handleSettingsAndSystemRoutes(deps: AdminRouteDeps, { req, res, url, method, route }: AdminRouteRequest): Promise<boolean> {
   const { host, store, events, finishSettings, recordSettings, notify, noteFor } = deps
 
   if (route === '/settings/policy') {
@@ -401,7 +403,7 @@ export async function handleSettingsAndSystemRoutes(deps: AdminRouteDeps, { req,
       if (!parsed.success) { invalid(res, issuesOf(parsed.error)); return true }
       const model = parsed.data.model
       if (parsed.data.enabled && model !== null && findModel(store.get().models, model, { enabledOnly: true }) === undefined) {
-        invalid(res, [{ path: 'model', message: '总控模型不存在或所在服务商未启用' }])
+        invalid(res, [{ path: 'model', message: 'SA助手模型不存在或所在服务商未启用' }])
         return true
       }
       let updated
@@ -653,6 +655,11 @@ export async function handleSettingsAndSystemRoutes(deps: AdminRouteDeps, { req,
         label: model.label || model.id,
         description: model.description,
         enabled: true,
+        ...(model.thinkingLevelMap ? { thinkingLevelMap: model.thinkingLevelMap } : {}),
+        supportsThinking: Boolean(
+          model.reasoning
+          || (model.thinkingLevelMap && Object.values(model.thinkingLevelMap).some(v => v !== null && v !== '')),
+        ),
       })))
     sendJson(res, 200, {
       default: formatRef(models.routing.worker),
@@ -683,6 +690,22 @@ export async function handleSettingsAndSystemRoutes(deps: AdminRouteDeps, { req,
   // System.
   if (route === '/system' && method === 'GET') {
     sendJson(res, 200, { ...host.info(), ...(await host.system()) })
+    return true
+  }
+  if (route === '/system/dirs' && method === 'GET') {
+    const info = host.info()
+    const workspaceRoot = process.env.SA_WORKSPACE_ROOT?.trim() || join(process.env.HOME?.trim() || info.stateDir, 'superagent-workspaces')
+    const listed = listSafeSubdirs(url.searchParams.get('path') ?? undefined, {
+      stateDir: info.stateDir,
+      workspaceRoot,
+      ...(process.env.HOME ? { homeDir: process.env.HOME } : {}),
+      ...(deps.defaultTerminalCwd ? { presets: [{ label: '服务端当前目录', path: deps.defaultTerminalCwd }] } : {}),
+    })
+    if (!listed.ok) {
+      sendJson(res, listed.code === 'forbidden' ? 403 : 400, { error: listed.code, message: listed.message })
+      return true
+    }
+    sendJson(res, 200, listed.data)
     return true
   }
   if (route === '/system/cleanup' && method === 'POST') {

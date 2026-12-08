@@ -1,5 +1,5 @@
 /**
- * 总控助手（Director）的主机与全平台控制台工具集：
+ * SA助手（Director）的主机与全平台控制台工具集：
  * - L1 只读洞察（全控制台运行数据 + 宿主机资源/日志/Podman/非敏感文件只读查询，自动脱敏 + 截断 + 防路径穿越）
  * - L2 任务派发与常规控制（工单交互、多引擎工作台、会商、防御与渗透工作台、AI 工具/Pi/开发环境构建与复用、通道重连、发邮件/微信、备份）
  * - L3 高危与宿主机变更操作（代码层强制拦截，写入待确认表，经操作者显式确认后才放行执行：宿主机命令、服务启停、Podman 维护、镜像切换/删除、任意控制台设置变更、SSH/密钥管理、删除/清理/回滚）
@@ -13,8 +13,10 @@ import { inspectCommandOutput } from './command-outcome.ts'
 import { defaultHostRunner, type HostOpsService } from './host-ops.ts'
 import { readLatestPiSession } from '../executor/pi-sessions.ts'
 import { routeTask } from './router.ts'
-import type { AdminHost } from '../admin/host.ts'
-import { SshConnectionSchema, type OptionsStore } from '../admin/options.ts'
+import type { AdminHost, TicketRunnerInput } from '../admin/host.ts'
+import { findModel, parseRef, SshConnectionSchema, type OptionsStore } from '../admin/options.ts'
+import type { ThinkingLevel } from '../shared/api-types.ts'
+import { listSafeSubdirs, validateCustomDir } from '../shared/path-guard.ts'
 import type { CouncilService } from '../council/service.ts'
 import type { ActivityLog } from '../executor/activity.ts'
 import type { DevEnvService } from '../executor/dev-env.ts'
@@ -98,6 +100,17 @@ export interface ToolRunResult {
 
 const MAX_TOOL_OUTPUT_CHARS = 12_000
 const MAX_READ_BYTES = 384 * 1024
+const VALID_THINKING_LEVELS = new Set<ThinkingLevel>(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
+
+function parseThinkingLevel(v: unknown): { ok: true; value?: ThinkingLevel } | { ok: false; error: string } {
+  if (v === undefined || v === null) return { ok: true }
+  const s = typeof v === 'string' ? v.trim().toLowerCase() : String(v).trim().toLowerCase()
+  if (!s) return { ok: true }
+  if (!VALID_THINKING_LEVELS.has(s as ThinkingLevel)) {
+    return { ok: false, error: `thinkingLevel 取值无效：${s}（支持 off / minimal / low / medium / high / xhigh / max）` }
+  }
+  return { ok: true, value: s as ThinkingLevel }
+}
 
 function str(v: unknown, fallback = ''): string {
   return typeof v === 'string' ? v.trim() : fallback
@@ -252,7 +265,7 @@ export class DirectorToolExecutor {
       this.deps.onAudit?.({
         kind: 'director.confirm_requested',
         level: 'info',
-        text: `总控发起高危确认 #${pending.id}：${summary.slice(0, 60)}`,
+        text: `SA助手发起高危确认 #${pending.id}：${summary.slice(0, 60)}`,
         data: { actionId: pending.id, toolName, sessionId: ctx.session.id },
       })
       return {
@@ -1003,7 +1016,7 @@ export class DirectorToolExecutor {
           this.deps.onAudit?.({
             kind: 'director.host_exec',
             level: execOk ? 'info' : 'warn',
-            text: `总控执行宿主机命令（退出码 ${r.code}${inspected.partialFailure ? '，检测到输出失败项' : ''}）：${command.slice(0, 80)}`,
+            text: `SA助手执行宿主机命令（退出码 ${r.code}${inspected.partialFailure ? '，检测到输出失败项' : ''}）：${command.slice(0, 80)}`,
             data: { code: r.code, timedOut: Boolean(r.timedOut), partialFailure: inspected.partialFailure, sessionId: ctx.session.id },
           })
           const partialNotice = inspected.partialFailure
@@ -1032,7 +1045,7 @@ export class DirectorToolExecutor {
           this.deps.onAudit?.({
             kind: 'director.host_write_file',
             level: 'info',
-            text: `总控${append ? '追加' : '写入'}宿主机文件 ${res.path}（${res.bytes} 字节）`,
+            text: `SA助手${append ? '追加' : '写入'}宿主机文件 ${res.path}（${res.bytes} 字节）`,
             data: { path: res.path, bytes: res.bytes, append, sessionId: ctx.session.id },
           })
           return out(res)
@@ -1052,7 +1065,7 @@ export class DirectorToolExecutor {
           this.deps.onAudit?.({
             kind: 'director.host_edit_file',
             level: 'info',
-            text: `总控修改宿主机文件 ${res.path}（替换 ${res.replacements} 处）`,
+            text: `SA助手修改宿主机文件 ${res.path}（替换 ${res.replacements} 处）`,
             data: { path: res.path, replacements: res.replacements, sessionId: ctx.session.id },
           })
           return out(res)
@@ -1069,7 +1082,7 @@ export class DirectorToolExecutor {
           this.deps.onAudit?.({
             kind: 'director.host_kill',
             level: res.ok ? 'info' : 'warn',
-            text: `总控终止宿主机进程 ${pid} (${signal})：${res.ok ? '成功' : '失败'}`,
+            text: `SA助手终止宿主机进程 ${pid} (${signal})：${res.ok ? '成功' : '失败'}`,
             data: { pid, signal, ok: res.ok, sessionId: ctx.session.id },
           })
           return out(res, { ok: res.ok })
@@ -1136,7 +1149,7 @@ export class DirectorToolExecutor {
             this.deps.onAudit?.({
               kind: 'director.ssh_exec',
               level: execOk ? 'info' : 'warn',
-              text: `总控 SSH(${conn.name}) 执行（退出码 ${r.code}${inspected.partialFailure ? '，检测到失败项' : ''}）：${command.slice(0, 70)}`,
+              text: `SA助手 SSH(${conn.name}) 执行（退出码 ${r.code}${inspected.partialFailure ? '，检测到失败项' : ''}）：${command.slice(0, 70)}`,
               data: { connection: conn.name, code: r.code, timedOut: Boolean(r.timedOut), partialFailure: inspected.partialFailure, sessionId: ctx.session.id },
             })
             const partialNotice = inspected.partialFailure
@@ -1164,7 +1177,7 @@ export class DirectorToolExecutor {
           this.deps.onAudit?.({
             kind: 'director.host_service',
             level: r.ok ? 'info' : 'warn',
-            text: `总控操作宿主机服务 ${unit} (${op})：${r.ok ? '成功' : '失败'}`,
+            text: `SA助手操作宿主机服务 ${unit} (${op})：${r.ok ? '成功' : '失败'}`,
             data: { unit, op, scope, ok: r.ok, sessionId: ctx.session.id },
           })
           return out(r, { ok: Boolean(r.ok) })
@@ -1193,6 +1206,23 @@ export class DirectorToolExecutor {
           const prompt = str(args.prompt)
           if (!prompt) return fail('缺少任务描述 prompt')
           const projectId = optStr(args.projectId)
+          const rawCustomDir = optStr(args.customDir)
+          if (rawCustomDir && projectId) {
+            return fail('自定义宿主机目录（customDir）与项目库（projectId）不能同时使用')
+          }
+          const thinkingParsed = parseThinkingLevel(args.thinkingLevel)
+          if (!thinkingParsed.ok) return fail(thinkingParsed.error)
+          const thinkingLevel = thinkingParsed.value
+          let validCustomDir: string | undefined
+          if (rawCustomDir) {
+            const stateDir = this.deps.host.info?.()?.stateDir
+            const checked = validateCustomDir(rawCustomDir, {
+              ...(stateDir ? { stateDir } : {}),
+              ...(process.env.SA_WORKSPACE_ROOT ? { workspaceRoot: process.env.SA_WORKSPACE_ROOT } : {}),
+            })
+            if (!checked.ok) return fail(checked.message)
+            validCustomDir = checked.realPath
+          }
           const projectMode = args.projectMode === 'worktree'
             ? 'worktree' as const
             : args.projectMode === 'direct'
@@ -1209,10 +1239,18 @@ export class DirectorToolExecutor {
           const scriptParams = (typeof rawScriptParams === 'object' && rawScriptParams !== null && !Array.isArray(rawScriptParams) && Object.keys(rawScriptParams).length > 0)
             ? rawScriptParams as Record<string, unknown>
             : undefined
-          const runner = runnerId && runnerId !== 'pi'
-            ? { runnerId, ...(scriptId ? { scriptId } : {}), ...(scriptParams ? { scriptParams } : {}) }
-            : undefined
           const model = optStr(args.model)
+          const hasRunnerConfig = Boolean((runnerId && runnerId !== 'pi') || scriptId || scriptParams || thinkingLevel || validCustomDir)
+          const runner: TicketRunnerInput | undefined = hasRunnerConfig
+            ? {
+                ...(runnerId ? { runnerId } : {}),
+                ...(scriptId ? { scriptId } : {}),
+                ...(scriptParams ? { scriptParams } : {}),
+                ...(model ? { model } : {}),
+                ...(thinkingLevel ? { thinkingLevel } : {}),
+                ...(validCustomDir ? { customDir: validCustomDir } : {}),
+              }
+            : undefined
           const collab = typeof args.collab === 'boolean' ? args.collab : undefined
           const secrets = strArray(args.secrets, 20)
           let goal: GoalSpec | undefined
@@ -1243,10 +1281,12 @@ export class DirectorToolExecutor {
                 prompt,
                 ...(projectId ? { projectId } : {}),
                 ...(projectMode ? { projectMode } : {}),
+                ...(validCustomDir ? { customDir: validCustomDir } : {}),
                 ...(runnerId ? { runnerId } : {}),
                 ...(scriptId ? { scriptId } : {}),
                 ...(scriptParams ? { scriptParams } : {}),
                 ...(model ? { model } : {}),
+                ...(thinkingLevel ? { thinkingLevel } : {}),
                 ...(collab !== undefined ? { collab } : {}),
                 secrets,
                 ...(goal ? { goal } : {}),
@@ -1285,15 +1325,15 @@ export class DirectorToolExecutor {
               this.deps.onAudit?.({
                 kind: 'director.followup_created',
                 level: 'info',
-                text: `总控登记自动续接 #${fw.id}：等待 ${created.ticketId} 完成后执行`,
+                text: `SA助手登记自动续接 #${fw.id}：等待 ${created.ticketId} 完成后执行`,
                 data: { followupId: fw.id, ticketId: created.ticketId, sessionId: ctx.session.id },
               })
             }
             this.deps.onAudit?.({
               kind: 'director.dispatched',
               level: 'info',
-              text: `总控已派发任务 ${created.ticketId}`,
-              data: { ticketId: created.ticketId, projectId, projectMode, model, ...(followupId ? { followupId } : {}), sessionId: ctx.session.id },
+              text: `SA助手已派发任务 ${created.ticketId}`,
+              data: { ticketId: created.ticketId, projectId, projectMode, customDir: validCustomDir, runnerId, model, thinkingLevel, ...(followupId ? { followupId } : {}), sessionId: ctx.session.id },
             })
           }
           return out({
@@ -1307,6 +1347,9 @@ export class DirectorToolExecutor {
           const ticketId = str(args.ticketId)
           const text = str(args.text)
           const model = optStr(args.model)
+          const thinkingParsed = parseThinkingLevel(args.thinkingLevel)
+          if (!thinkingParsed.ok) return fail(thinkingParsed.error)
+          const thinkingLevel = thinkingParsed.value
           if (!ticketId || !text) return fail('缺少 ticketId 或 text')
           const before = this.deps.host.ticket(ticketId)
           const reopened = before?.status === 'ended'
@@ -1323,7 +1366,11 @@ export class DirectorToolExecutor {
           const goalDescription = str(goalRaw.description) || str(goalRaw.text)
           const onComplete = optStr(args.onComplete)
           const onFailure = str(args.onFailure) === 'continue' ? 'continue' as const : 'report' as const
-          this.deps.host.replyTicket(ticketId, text, model)
+          if (thinkingLevel !== undefined) {
+            this.deps.host.replyTicket(ticketId, text, model, thinkingLevel)
+          } else {
+            this.deps.host.replyTicket(ticketId, text, model)
+          }
           this.deps.store.linkTicket(ticketId, ctx.session)
           let goalSet = false
           if (goalDescription && this.deps.goals) {
@@ -1353,7 +1400,7 @@ export class DirectorToolExecutor {
             this.deps.onAudit?.({
               kind: 'director.followup_created',
               level: 'info',
-              text: `总控登记自动续接 #${fw.id}：等待续做的 ${ticketId} 完成后执行`,
+              text: `SA助手登记自动续接 #${fw.id}：等待续做的 ${ticketId} 完成后执行`,
               data: { followupId: fw.id, ticketId, sessionId: ctx.session.id },
             })
           }
@@ -1387,7 +1434,7 @@ export class DirectorToolExecutor {
         case 'ticket_stop': {
           const ticketId = str(args.ticketId)
           if (!ticketId) return fail('缺少 ticketId')
-          const reason = optStr(args.reason) ?? '由微信总控助手按用户要求停止'
+          const reason = optStr(args.reason) ?? '由 SA助手按用户要求停止'
           this.deps.host.stopTicket(ticketId, reason)
           return out({ ok: true, ticketId, message: '已停止工单' })
         }
@@ -1752,7 +1799,7 @@ export class DirectorToolExecutor {
           this.deps.onAudit?.({
             kind: 'director.followup_created',
             level: 'info',
-            text: `总控登记自动续接 #${fw.id}：等待 ${targetId} (${triggerKind}) 完成后执行`,
+            text: `SA助手登记自动续接 #${fw.id}：等待 ${targetId} (${triggerKind}) 完成后执行`,
             data: { followupId: fw.id, targetId, triggerKind, sessionId: ctx.session.id },
           })
           return out({ ok: true, followup: fw, message: `已登记自动续接触发器 #${fw.id}，${targetId} 结束后将自动唤醒并推进下一步` })
@@ -2061,7 +2108,7 @@ export class DirectorToolExecutor {
           const gated = needConfirm('断开当前个人微信插件（iLink）绑定并清除登录凭据', {}, { destructive: true })
           if (gated) return gated
           await this.deps.host.logoutWechatIlink()
-          this.deps.events.add({ kind: 'settings.changed', level: 'info', text: '总控助手断开了个人微信插件绑定', data: { section: 'wechat', by: 'director' } })
+          this.deps.events.add({ kind: 'settings.changed', level: 'info', text: 'SA助手断开了个人微信插件绑定', data: { section: 'wechat', by: 'director' } })
           return out({ ok: true, status: this.deps.host.wechatStatus?.() })
         }
 
@@ -2160,20 +2207,62 @@ export class DirectorToolExecutor {
           return out({ items: this.deps.plugins ? this.deps.plugins.list() : [] })
         }
 
+        case 'runner_models': {
+          const runnerIdFilter = optStr(args.runnerId || args.runner)
+          const pub = this.deps.options.getPublic()
+          const gatewayModels = pub.models.providers
+            .filter(p => p.enabled)
+            .flatMap(p => p.models.map(m => ({
+              ref: `${p.id}/${m.id}`,
+              provider: p.id,
+              providerName: p.name,
+              model: m.id,
+              label: m.label || m.id,
+              supportsThinking: Boolean(
+                m.reasoning
+                || (m.thinkingLevelMap && Object.values(m.thinkingLevelMap).some(v => v !== null && v !== '')),
+              ),
+              ...(m.thinkingLevelMap ? { thinkingLevelMap: m.thinkingLevelMap } : {}),
+            })))
+          const runners = (this.deps.runners?.list() ?? []).filter(r => !runnerIdFilter || r.id === runnerIdFilter)
+          return out({
+            defaultGatewayModel: `${pub.models.routing.worker.provider}/${pub.models.routing.worker.model}`,
+            runners,
+            gatewayModels,
+          })
+        }
+
+        case 'host_dirs': {
+          const stateDir = this.deps.host.info?.()?.stateDir
+          const workspaceRoot = process.env.SA_WORKSPACE_ROOT?.trim()
+          const listed = listSafeSubdirs(optStr(args.path), {
+            ...(stateDir ? { stateDir } : {}),
+            ...(workspaceRoot ? { workspaceRoot } : {}),
+            ...(process.env.HOME ? { homeDir: process.env.HOME } : {}),
+          })
+          if (!listed.ok) return fail(listed.message)
+          return out(listed.data)
+        }
+
         case 'workbench_fleet': {
           const runnerFilter = optStr(args.runner)
           const open = this.deps.host.listTickets({ status: 'open', limit: 30, offset: 0 }).items
           const items = open.map(t => {
             const meta = this.deps.multiRunner?.getRunnerMeta(t.id)
-            const runnerId = meta?.runnerId ?? 'pi'
+            const prefs = this.deps.host.ticketPrefs?.(t.id)
+            const runnerId = meta?.runnerId ?? prefs?.runnerId ?? 'pi'
             const proj = this.deps.projects?.ticketProject(t.id)
             const lastStep = this.deps.activity?.list(t.id, 0, 1).items.at(-1)
+            const thinkingLevel = meta?.thinkingLevel ?? prefs?.thinkingLevel
+            const cwd = meta?.cwd ?? prefs?.cwd ?? prefs?.customDir
             return {
               ticketId: t.id,
               title: t.title,
               runnerId,
               ...(meta?.externalSessionId ? { externalSessionId: meta.externalSessionId } : {}),
-              ...(meta?.model ? { model: meta.model } : {}),
+              ...(meta?.model ?? prefs?.model ? { model: meta?.model ?? prefs?.model } : {}),
+              ...(thinkingLevel ? { thinkingLevel } : {}),
+              ...(cwd ? { cwd } : {}),
               status: meta?.status ?? (t.needsPerson ? 'waiting' : 'running'),
               needsPerson: t.needsPerson,
               ...(proj ? { projectId: proj.id, projectName: proj.name, ...(proj.mode ? { projectMode: proj.mode } : {}) } : {}),
@@ -2203,6 +2292,24 @@ export class DirectorToolExecutor {
           if (invalidRunner) return fail(`未知的执行引擎：${invalidRunner}`)
 
           const projectId = optStr(args.projectId)
+          const rawCustomDir = optStr(args.customDir)
+          if (rawCustomDir && projectId) {
+            return fail('自定义宿主机目录（customDir）与项目库（projectId）不能同时使用')
+          }
+          const thinkingParsed = parseThinkingLevel(args.thinkingLevel)
+          if (!thinkingParsed.ok) return fail(thinkingParsed.error)
+          const thinkingLevel = thinkingParsed.value
+          let validCustomDir: string | undefined
+          if (rawCustomDir) {
+            const stateDir = this.deps.host.info?.()?.stateDir
+            const checked = validateCustomDir(rawCustomDir, {
+              ...(stateDir ? { stateDir } : {}),
+              ...(process.env.SA_WORKSPACE_ROOT ? { workspaceRoot: process.env.SA_WORKSPACE_ROOT } : {}),
+            })
+            if (!checked.ok) return fail(checked.message)
+            validCustomDir = checked.realPath
+          }
+
           const rawMode = str(args.projectMode)
           const projectMode = projectId
             ? (rawMode === 'copy' ? 'copy' as const : 'worktree' as const)
@@ -2218,7 +2325,12 @@ export class DirectorToolExecutor {
               undefined,
               undefined,
               projectMode,
-              { runnerId },
+              {
+                runnerId,
+                ...(model ? { model } : {}),
+                ...(thinkingLevel ? { thinkingLevel } : {}),
+                ...(validCustomDir ? { customDir: validCustomDir } : {}),
+              },
             )
             if (created.ticketId) this.deps.store.linkTicket(created.ticketId, ctx.session)
             return { runnerId, ticketId: created.ticketId ?? null, triggerId: created.triggerId, decision: created.decision }
@@ -2226,8 +2338,8 @@ export class DirectorToolExecutor {
           this.deps.onAudit?.({
             kind: 'director.workbench_compare',
             level: 'info',
-            text: `总控发起多引擎对比 [${groupId}]：${deduped.join(' vs ')}`,
-            data: { groupId, runners: deduped, ticketIds: tickets.map(t => t.ticketId).filter(Boolean) },
+            text: `SA助手发起多引擎对比 [${groupId}]：${deduped.join(' vs ')}`,
+            data: { groupId, runners: deduped, ticketIds: tickets.map(t => t.ticketId).filter(Boolean), thinkingLevel, customDir: validCustomDir },
           })
           return out({
             ok: true,
@@ -2246,12 +2358,25 @@ export class DirectorToolExecutor {
           if (!ticket) return fail(`找不到工单：${ticketId}`)
           const mode = str(args.mode) === 'follow_up' ? 'follow_up' as const : 'steer' as const
           const model = optStr(args.model)
+          const thinkingParsed = parseThinkingLevel(args.thinkingLevel)
+          if (!thinkingParsed.ok) return fail(thinkingParsed.error)
+          const thinkingLevel = thinkingParsed.value
           if (this.deps.multiRunner?.isRunning(ticketId)) {
-            const res = this.deps.multiRunner.steer(ticketId, text, mode)
+            const steerOpts = {
+              ...(model ? { model } : {}),
+              ...(thinkingLevel ? { thinkingLevel } : {}),
+            }
+            const res = Object.keys(steerOpts).length > 0
+              ? this.deps.multiRunner.steer(ticketId, text, mode, steerOpts)
+              : this.deps.multiRunner.steer(ticketId, text, mode)
             this.deps.store.linkTicket(ticketId, ctx.session)
             return out({ ok: res.ok, ticketId, engine: this.deps.multiRunner.getRunnerMeta(ticketId)?.runnerId ?? 'multi', mode: res.mode, steered: res.ok }, { linkedTicketId: ticketId })
           }
-          this.deps.host.replyTicket(ticketId, text, model)
+          if (thinkingLevel !== undefined) {
+            this.deps.host.replyTicket(ticketId, text, model, thinkingLevel)
+          } else {
+            this.deps.host.replyTicket(ticketId, text, model)
+          }
           this.deps.store.linkTicket(ticketId, ctx.session)
           return out({ ok: true, ticketId, engine: this.deps.multiRunner?.getRunnerMeta(ticketId)?.runnerId ?? 'pi', mode, steered: false }, { linkedTicketId: ticketId })
         }
@@ -2266,22 +2391,62 @@ export class DirectorToolExecutor {
             return fail(`未知的目标执行引擎：${toRunnerId}`)
           }
           if (!this.deps.multiRunner) return fail('多执行器调度器未挂载')
-          const fromRunnerId = this.deps.multiRunner.getRunnerMeta(ticketId)?.runnerId ?? 'pi'
+          const thinkingParsed = parseThinkingLevel(args.thinkingLevel)
+          if (!thinkingParsed.ok) return fail(thinkingParsed.error)
+          const thinkingLevel = thinkingParsed.value
+          const existingMeta = this.deps.multiRunner.getRunnerMeta(ticketId)
+          const prefs = this.deps.host.ticketPrefs?.(ticketId)
+          const fromRunnerId = existingMeta?.runnerId ?? prefs?.runnerId ?? 'pi'
           const startNow = bool(args.startNow, true)
-          const model = optStr(args.model)
-          const note = optStr(args.note)
-          if (ticket.status === 'open' && startNow && !ticket.needsPerson) {
-            this.deps.host.stopTicket(ticketId, `总控交接执行引擎：${fromRunnerId} -> ${toRunnerId}`)
+          const rawModel = optStr(args.model)
+          let resolvedModel = rawModel
+          // 从外置 CLI 切回 Pi 时若未提供合法已启用的 provider/model，清除残留原生模型名并回退默认 Pi 模型
+          if (fromRunnerId !== 'pi' && toRunnerId === 'pi' && rawModel) {
+            const parsedRef = parseRef(rawModel)
+            const validPiModel = parsedRef ? findModel(this.deps.options.get().models, parsedRef, { enabledOnly: true }) : undefined
+            if (!validPiModel) {
+              resolvedModel = undefined
+            }
           }
-          const handoffRes = this.deps.multiRunner.handoff(ticketId, toRunnerId, { ...(model ? { model } : {}), ...(note ? { note } : {}) })
+          const nextThinking = thinkingLevel ?? prefs?.thinkingLevel
+          const note = optStr(args.note)
+          // 无论 startNow 是否为 true，只要原工单正在运行中，先停止旧执行器运行态，避免双执行器并发冲突
+          if (ticket.status === 'open' && !ticket.needsPerson) {
+            this.deps.host.stopTicket(ticketId, `SA助手交接执行引擎：${fromRunnerId} -> ${toRunnerId}`)
+          }
+          // 从 pi（带 customDir）切至外部 CLI 时，若 ticket_runners 尚无 customDir，回退读取 launchPrefs 继承 customDir 传入 setSelection
+          const inheritedCustomDir = existingMeta?.customDir ?? prefs?.customDir ?? prefs?.cwd
+          const triggerId = existingMeta?.triggerId ?? ticket.inputs?.find(i => i.triggerId)?.triggerId
+          if (toRunnerId !== 'pi' && !existingMeta?.customDir && inheritedCustomDir && triggerId && typeof this.deps.multiRunner.setSelection === 'function') {
+            this.deps.multiRunner.setSelection(triggerId, {
+              runnerId: toRunnerId,
+              ...(resolvedModel ? { model: resolvedModel } : {}),
+              ...(nextThinking ? { thinkingLevel: nextThinking } : {}),
+              customDir: inheritedCustomDir,
+            })
+          }
+          const handoffRes = this.deps.multiRunner.handoff(ticketId, toRunnerId, {
+            ...(resolvedModel ? { model: resolvedModel } : {}),
+            ...(nextThinking ? { thinkingLevel: nextThinking } : {}),
+            ...(note ? { note } : {}),
+          })
+          // 当 pi 切至外部 CLI 且未显式指定 model 时，显式清除旧模型覆盖，避免回显旧 Pi 模型
+          if (fromRunnerId === 'pi' && toRunnerId !== 'pi' && !resolvedModel && typeof this.deps.multiRunner.updateSelectionConfig === 'function') {
+            this.deps.multiRunner.updateSelectionConfig(ticketId, { model: null })
+          }
           if (startNow) {
-            this.deps.host.replyTicket(ticketId, note || `已由总控交接给 [${toRunnerId}] 执行引擎，请基于当前工作区继续完成任务。`, model)
+            const handoffText = note || `已由 SA助手交接给 [${toRunnerId}] 执行引擎，请基于当前工作区继续完成任务。`
+            if (nextThinking !== undefined) {
+              this.deps.host.replyTicket(ticketId, handoffText, resolvedModel, nextThinking)
+            } else {
+              this.deps.host.replyTicket(ticketId, handoffText, resolvedModel)
+            }
           }
           this.deps.store.linkTicket(ticketId, ctx.session)
           this.deps.onAudit?.({
             kind: 'director.workbench_handoff',
             level: 'info',
-            text: `总控将工单 ${ticketId} 从 ${handoffRes.fromRunnerId} 交接给 ${handoffRes.toRunnerId}`,
+            text: `SA助手将工单 ${ticketId} 从 ${handoffRes.fromRunnerId} 交接给 ${handoffRes.toRunnerId}`,
           })
           return out({ ...handoffRes, ticketId, started: startNow }, { linkedTicketId: ticketId })
         }
@@ -2304,7 +2469,7 @@ export class DirectorToolExecutor {
           const toolNameArg = typeof args.toolName === 'string' ? args.toolName.trim() : ''
           if (!serverId || !toolNameArg) return fail('请提供 serverId 与 toolName')
           const server = mcp.servers.find(s => s.id === serverId && s.enabled && s.exposeToDirector !== false)
-          if (!server) return fail(`未找到对总控开放的已启用 MCP 服务：${serverId}`)
+          if (!server) return fail(`未找到对 SA助手开放的已启用 MCP 服务：${serverId}`)
           const callArgs = typeof args.args === 'object' && args.args !== null && !Array.isArray(args.args)
             ? (args.args as Record<string, unknown>)
             : {}
@@ -2312,7 +2477,7 @@ export class DirectorToolExecutor {
           this.deps.onAudit?.({
             kind: 'director.mcp_call',
             level: result.ok ? 'info' : 'warn',
-            text: `总控调用外部 MCP 工具 ${serverId}.${toolNameArg}（${result.ok ? '成功' : '失败'}）`,
+            text: `SA助手调用外部 MCP 工具 ${serverId}.${toolNameArg}（${result.ok ? '成功' : '失败'}）`,
             data: { serverId, toolName: toolNameArg, ok: result.ok, latencyMs: result.latencyMs },
           })
           return out(result, { ok: result.ok })

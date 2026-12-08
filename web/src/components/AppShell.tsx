@@ -511,7 +511,7 @@ export function AppShell({ hash, routeKey, isTicketDetail, onLogout, children }:
                   <Icon name="back" size={19} />
                 </a>
               ) : (
-                <a className="mbar__brand" href="#/director" aria-label="回到总控首页">
+                <a className="mbar__brand" href="#/director" aria-label="回到SA助手首页">
                   <Logo size={24} />
                 </a>
               )}
@@ -551,7 +551,7 @@ export function AppShell({ hash, routeKey, isTicketDetail, onLogout, children }:
             </nav>
           )}
 
-          {/* PC 端上下文顶栏（非总控页面展示子域导航 + 实时态势 + 搜索） */}
+          {/* PC 端上下文顶栏（非SA助手页面展示子域导航 + 实时态势 + 搜索） */}
           {!isDirector && (
             <header className="subbar only-desktop" role="banner">
               <div className="subbar__left">
@@ -619,7 +619,7 @@ export function AppShell({ hash, routeKey, isTicketDetail, onLogout, children }:
                 <Icon name="director" size={20} />
                 {need > 0 && <i className="mtabbar__badge is-warn">{need > 9 ? '9+' : need}</i>}
               </span>
-              <span>总控</span>
+              <span>SA助手</span>
             </a>
             <a href="#/workbench" className={isWorkbench ? 'mtabbar__item is-active' : 'mtabbar__item'} aria-current={isWorkbench ? 'page' : undefined}>
               <span className="mtabbar__ic">
@@ -703,7 +703,7 @@ export function AppShell({ hash, routeKey, isTicketDetail, onLogout, children }:
 
               <div className="sdrawer__quick">
                 <button type="button" className="primary wide" onClick={triggerNewChat}>
-                  <Icon name="new" size={15} />新开总控对话
+                  <Icon name="new" size={15} />新开SA助手对话
                 </button>
                 <a className="btn wide" href="#/new" onClick={() => setDrawerOpen(false)}>
                   <Icon name="tickets" size={15} />直接派发工单

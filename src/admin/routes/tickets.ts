@@ -5,7 +5,8 @@
 import { lstatSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
 import { z } from 'zod'
-import { AdminError, type TicketStatusFilter } from '../host.ts'
+import { AdminError, type TicketRunnerInput, type TicketStatusFilter } from '../host.ts'
+import { validateCustomDir } from '../../shared/path-guard.ts'
 import {
   SECURITY_HEADERS,
   SecretNameSchema,
@@ -58,6 +59,8 @@ const EvidenceInputSchema = z.object({
   detail: z.string().max(2000).optional(),
 }).strict()
 
+const ThinkingLevelSchema = z.enum(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
+
 const CreateTicketSchema = z.object({
   text: z.string().trim().min(1, '请写一句任务内容').max(10_000, '任务内容不能超过 10000 字'),
   model: z.string().max(200, '模型名过长').optional(),
@@ -69,6 +72,8 @@ const CreateTicketSchema = z.object({
   runnerId: z.string().trim().max(40).optional(),
   scriptId: z.string().trim().max(80).optional(),
   scriptParams: z.record(z.string(), z.unknown()).optional(),
+  thinkingLevel: ThinkingLevelSchema.optional(),
+  customDir: z.string().trim().min(1, '自定义目录不能为空').max(500, '目录路径不能超过 500 字符').optional(),
 }).strict()
 
 const ReviewPostSchema = z.object({
@@ -122,6 +127,7 @@ const TextSchema = z.object({ text: z.string().trim().min(1, '内容不能为空
 const ReplySchema = z.object({
   text: z.string().trim().min(1, '内容不能为空').max(10_000, '内容不能超过 10000 字'),
   model: z.string().max(200, '模型名过长').optional(),
+  thinkingLevel: ThinkingLevelSchema.optional(),
 }).strict()
 const DeleteTicketSchema = z.object({
   deleteWorkspace: z.boolean().optional(),
@@ -203,6 +209,22 @@ export async function handleTicketsAndAuditRoutes(deps: AdminRouteDeps, { req, r
   if (route === '/tickets' && method === 'POST') {
     const parsed = CreateTicketSchema.safeParse(await parseJsonBody(req))
     if (!parsed.success) { invalid(res, issuesOf(parsed.error)); return true }
+    if (parsed.data.customDir && parsed.data.projectId) {
+      invalid(res, [{ path: 'customDir', message: '自定义宿主机目录与项目库模式不能同时使用' }])
+      return true
+    }
+    let validCustomDir: string | undefined
+    if (parsed.data.customDir) {
+      const checked = validateCustomDir(parsed.data.customDir, {
+        stateDir: host.info().stateDir,
+        ...(process.env.SA_WORKSPACE_ROOT ? { workspaceRoot: process.env.SA_WORKSPACE_ROOT } : {}),
+      })
+      if (!checked.ok) {
+        invalid(res, [{ path: 'customDir', message: checked.message }])
+        return true
+      }
+      validCustomDir = checked.realPath
+    }
     let goal: GoalSpec | undefined
     if (parsed.data.goal !== undefined) {
       try { goal = resolveGoal(parsed.data.goal, store.get().goal) } catch (error) {
@@ -210,16 +232,21 @@ export async function handleTicketsAndAuditRoutes(deps: AdminRouteDeps, { req, r
         throw error
       }
     }
-    const runner = parsed.data.runnerId
-      ? {
-          runnerId: parsed.data.runnerId,
-          ...(parsed.data.scriptId ? { scriptId: parsed.data.scriptId } : {}),
-          ...(parsed.data.scriptParams ? { scriptParams: parsed.data.scriptParams } : {}),
-        }
-      : undefined
+    const cleanModel = parsed.data.model?.trim() || undefined
+    const runner: TicketRunnerInput | undefined =
+      parsed.data.runnerId || parsed.data.thinkingLevel || validCustomDir
+        ? {
+            runnerId: parsed.data.runnerId || 'pi',
+            ...(parsed.data.scriptId ? { scriptId: parsed.data.scriptId } : {}),
+            ...(parsed.data.scriptParams ? { scriptParams: parsed.data.scriptParams } : {}),
+            ...(cleanModel ? { model: cleanModel } : {}),
+            ...(parsed.data.thinkingLevel ? { thinkingLevel: parsed.data.thinkingLevel } : {}),
+            ...(validCustomDir ? { customDir: validCustomDir } : {}),
+          }
+        : undefined
     const result = await host.createTicket(
       parsed.data.text,
-      parsed.data.model || undefined,
+      cleanModel,
       parsed.data.secrets,
       parsed.data.projectId,
       parsed.data.collab,
@@ -711,8 +738,14 @@ export async function handleTicketsAndAuditRoutes(deps: AdminRouteDeps, { req, r
     if (action === 'reply' && method === 'POST') {
       const parsed = ReplySchema.safeParse(await parseJsonBody(req))
       if (!parsed.success) { invalid(res, issuesOf(parsed.error)); return true }
-      if (parsed.data.model) host.replyTicket(id, parsed.data.text, parsed.data.model)
-      else host.replyTicket(id, parsed.data.text)
+      const cleanModel = parsed.data.model?.trim() || undefined
+      if (parsed.data.thinkingLevel !== undefined) {
+        host.replyTicket(id, parsed.data.text, cleanModel, parsed.data.thinkingLevel)
+      } else if (cleanModel) {
+        host.replyTicket(id, parsed.data.text, cleanModel)
+      } else {
+        host.replyTicket(id, parsed.data.text)
+      }
       sendJson(res, 200, { ok: true })
       return true
     }

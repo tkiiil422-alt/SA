@@ -1,5 +1,5 @@
 /**
- * 总控助手后台盯盘看门狗（Director Watchdog）。
+ * SA助手后台盯盘看门狗（Director Watchdog）。
  *
  * 设计原则：
  * - 纯内存 / SQLite 低开销巡检（默认每 60 秒一轮），平时 **0 Token 消耗**，非常适合小主机长期运行；
@@ -139,7 +139,7 @@ export class DirectorWatchdog {
         ? `${lastStepItem.tool ? `[${lastStepItem.tool}] ` : ''}${lastStepItem.summary || ''}`.trim()
         : undefined
 
-      // 1. 静默卡死判定 -> 唤醒总控主动诊断并解决
+      // 1. 静默卡死判定 -> 唤醒 SA助手主动诊断并解决
       if (idleMs >= stallMs) {
         const lastAlert = this.stallNotifiedAt.get(tk.id) ?? 0
         if (nowMs - lastAlert >= STALL_COOLDOWN_MS) {
@@ -204,7 +204,7 @@ export class DirectorWatchdog {
         })
       }
 
-      // 2. 失败的 DAG 计划 -> 唤醒总控主动排查并局部重试
+      // 2. 失败的 DAG 计划 -> 唤醒 SA助手主动排查并局部重试
       if (m.status === 'failed') {
         const failedNodes = m.nodes.filter(n => n.status === 'failed').map(n => ({
           key: n.key,

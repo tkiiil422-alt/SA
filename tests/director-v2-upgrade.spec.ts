@@ -1,9 +1,9 @@
 /**
- * 总控助手（Director）V2.4 能力全面升级回归测试：
+ * SA助手（Director）V2.4 能力全面升级回归测试：
  * 1. `dispatch_ticket` 正确透传 `projectMode:'worktree'` 与单机多执行器 `runnerId/scriptId/scriptParams_json`；
  * 2. `platform_query(ticket_receipt)` 一键返回结构化交付回执与任务约定；
  * 3. 多只读工具并发加速执行，保持结果顺序与审计完整；
- * 4. 主总控模型上游故障时自动切换备选已启用模型并完成回复；
+ * 4. 主 SA助手模型上游故障时自动切换备选已启用模型并完成回复；
  * 5. 新增零成本快捷口令 `/计划`、`/帮助`，以及系统提示词实时态势快照预注入。
  */
 import { mkdtempSync, rmSync } from 'node:fs'

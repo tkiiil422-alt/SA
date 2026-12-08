@@ -1,4 +1,4 @@
-/** 主动调度引擎（Cron 解析、定时派单、总控巡检、零 Token HTTP 监控与插件 API）测试。 */
+/** 主动调度引擎（Cron 解析、定时派单、SA助手巡检、零 Token HTTP 监控与插件 API）测试。 */
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'

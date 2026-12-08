@@ -1,0 +1,264 @@
+// @vitest-environment jsdom
+import React from 'react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { Director } from '../src/director'
+import { LiveContext } from '../src/useLive'
+import { DialogHost, ToastHost } from '../src/ui'
+
+function sseResponse(events: string[]): Response {
+  const enc = new TextEncoder()
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const chunk of events) controller.enqueue(enc.encode(chunk))
+      controller.close()
+    },
+  })
+  return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+}
+
+describe('Director (SA助手 Grok Bot 级交互体验)', () => {
+  const origFetch = globalThis.fetch
+  let calls: Array<{ url: string; method: string; body?: any }> = []
+  let detailBusy = false
+  let reconnectHoldResolve: (() => void) | null = null
+
+  const baseSession = {
+    id: 'sess_web_1',
+    channel: 'web' as const,
+    userId: 'console',
+    title: '网页 SA助手 (console)',
+    summary: '',
+    preferences: { thinkingLevel: 'medium' },
+    messageCount: 4,
+    pendingActions: 0,
+    updatedAt: '2026-12-08T12:00:00.000Z',
+  }
+
+  beforeEach(() => {
+    localStorage.clear()
+    calls = []
+    detailBusy = false
+    reconnectHoldResolve = null
+    window.matchMedia = vi.fn().mockImplementation((q: string) => ({
+      matches: false,
+      media: q,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    }))
+    Element.prototype.scrollIntoView = vi.fn()
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      const method = init?.method || 'GET'
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined
+      calls.push({ url, method, body })
+
+      const jsonRes = (data: unknown, status = 200) => new Response(JSON.stringify(data), {
+        status,
+        headers: { 'content-type': 'application/json' },
+      })
+
+      if (url === 'api/director/sessions') {
+        return jsonRes({
+          status: {
+            enabled: true,
+            model: 'p1/claude-sonnet',
+            modelContextWindow: 128000,
+            contextWindowPercent: 80,
+            effectiveContextTokens: 102400,
+            effectiveOutputTokens: 8192,
+            notifyScope: 'all',
+            confirmHighRisk: true,
+            sessions: 1,
+            pendingActions: 0,
+            pendingFollowups: 0,
+            todayUsd: 0.05,
+            dailyUsd: 5,
+          },
+          items: [baseSession],
+          pendingActions: [],
+        })
+      }
+      if (url === 'api/projects') {
+        return jsonRes({ items: [{ id: 'p_1', name: '商城前端', status: 'ready' }] })
+      }
+      if (url === 'api/models') {
+        return jsonRes({
+          default: 'p1/claude-sonnet',
+          items: [{ ref: 'p1/claude-sonnet', provider: 'p1', providerName: 'P1', model: 'claude-sonnet', label: 'Sonnet', enabled: true, supportsThinking: true }],
+        })
+      }
+      if (url === 'api/runners') {
+        return jsonRes({
+          items: [{ id: 'claude-code', name: 'Claude Code CLI', kind: 'agent', available: true }],
+        })
+      }
+      if (url.startsWith('api/director/sessions/sess_web_1/stream')) {
+        const enc = new TextEncoder()
+        const stream = new ReadableStream<Uint8Array>({
+          async start(controller) {
+            controller.enqueue(enc.encode(`event: progress\ndata: ${JSON.stringify({ type: 'start', sessionId: 'sess_web_1', model: 'p1/claude-sonnet' })}\n\n`))
+            controller.enqueue(enc.encode(`event: progress\ndata: ${JSON.stringify({ type: 'thought_delta', step: 1, delta: '刷新重连后的实时思考片段' })}\n\n`))
+            controller.enqueue(enc.encode(`event: progress\ndata: ${JSON.stringify({ type: 'text_delta', step: 1, delta: '刷新重连后的实时回复正文' })}\n\n`))
+            await new Promise<void>(resolve => { reconnectHoldResolve = resolve })
+            controller.enqueue(enc.encode(`event: progress\ndata: ${JSON.stringify({ type: 'done', result: { ok: true, reply: '刷新重连后的实时回复正文' } })}\n\n`))
+            controller.close()
+          },
+        })
+        return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+      }
+      if (url.startsWith('api/director/sessions/sess_web_1') && method === 'PATCH') {
+        if (body?.title) baseSession.title = body.title
+        if (body?.thinkingLevel) baseSession.preferences = { thinkingLevel: body.thinkingLevel }
+        return jsonRes({ ok: true, session: baseSession })
+      }
+      if (url.startsWith('api/director/sessions/sess_web_1')) {
+        return jsonRes({
+          session: baseSession,
+          busy: detailBusy,
+          busySince: detailBusy ? '2026-12-08T12:00:05.000Z' : undefined,
+          messages: [
+            {
+              id: 1,
+              sessionId: 'sess_web_1',
+              role: 'user',
+              content: '帮我检查支付接口',
+              meta: { context: { projectId: 'p_1', projectName: '商城前端', projectMode: 'worktree', thinkingLevel: 'high' } },
+              archived: false,
+              createdAt: '2026-12-08T11:50:00.000Z',
+            },
+            {
+              id: 2,
+              sessionId: 'sess_web_1',
+              role: 'assistant',
+              content: '已完成支付接口安全审查。',
+              toolCalls: [{ id: 'tc_h1', name: 'platform_query', arguments: { action: 'overview' } }],
+              meta: { thought: '先看概览再查工单日志', model: 'p1/claude-sonnet', thinkingLevel: 'high', durationMs: 320, toolsCount: 1 },
+              archived: false,
+              createdAt: '2026-12-08T11:50:05.000Z',
+            },
+            {
+              id: 3,
+              sessionId: 'sess_web_1',
+              role: 'tool',
+              content: '{"ok":true,"slots":{"used":1,"max":4}}',
+              toolCallId: 'tc_h1',
+              toolName: 'platform_query',
+              meta: { ok: true, ms: 45 },
+              archived: false,
+              createdAt: '2026-12-08T11:50:02.000Z',
+            },
+            {
+              id: 4,
+              sessionId: 'sess_web_1',
+              role: 'user',
+              content: '[需求上下文约束]\n- 目标项目：legacy-proj\n- 执行策略：先出方案\n\n继续核查历史问题',
+              archived: false,
+              createdAt: '2026-12-08T11:55:00.000Z',
+            },
+          ],
+          pendingActions: [],
+          followups: [],
+          hasMore: false,
+        })
+      }
+      if (url === 'api/director/chat/stream' && method === 'POST') {
+        return sseResponse([
+          `event: progress\ndata: ${JSON.stringify({ type: 'start', sessionId: 'sess_web_1', model: 'p1/claude-sonnet' })}\n\n`,
+          `event: progress\ndata: ${JSON.stringify({ type: 'thinking', step: 1, message: '正在分析请求' })}\n\n`,
+          `event: progress\ndata: ${JSON.stringify({ type: 'thought_delta', step: 1, delta: '流式深度推理：检查当前服务负载。' })}\n\n`,
+          `event: progress\ndata: ${JSON.stringify({ type: 'tool_start', step: 1, name: 'host_ops', action: 'host_inspect', summary: '查询宿主机状态' })}\n\n`,
+          `event: progress\ndata: ${JSON.stringify({ type: 'tool_done', step: 1, name: 'host_ops', action: 'host_inspect', ok: true, ms: 25, summary: '内存 45%' })}\n\n`,
+          `event: progress\ndata: ${JSON.stringify({ type: 'text_delta', step: 1, delta: 'SA助手已完成核查，宿主机一切正常。' })}\n\n`,
+          `event: progress\ndata: ${JSON.stringify({ type: 'done', result: { sessionId: 'sess_web_1', reply: 'SA助手已完成核查，宿主机一切正常。', model: 'p1/claude-sonnet' }, durationMs: 120, toolCallsCount: 1 })}\n\n`,
+        ])
+      }
+      return jsonRes({})
+    }) as typeof fetch
+  })
+
+  afterEach(() => {
+    cleanup()
+    globalThis.fetch = origFetch
+  })
+
+  it('渲染 SA助手 思考折叠卡、结构化上下文胶囊、剥离历史 [需求上下文约束]、斜杠命令与 PATCH 重命名/思考等级', async () => {
+    render(
+      <LiveContext.Provider value={{ live: true, err: '', skew: 0 }}>
+        <Director />
+        <ToastHost />
+        <DialogHost />
+      </LiveContext.Provider>,
+    )
+
+    // 1. 验证历史结构化上下文胶囊与历史 [需求上下文约束] 自动剥离折叠
+    await screen.findByText('帮我检查支付接口')
+    expect(screen.getByText(/项目：商城前端/)).toBeTruthy()
+    expect(screen.getByText('继续核查历史问题')).toBeTruthy()
+    expect(screen.getByText('上下文约束（2 项）')).toBeTruthy()
+
+    // 2. 验证历史思考与行动轨可折叠展开
+    const trackBtn = screen.getByRole('button', { name: /已深度思考.*1 项工具调用/ })
+    fireEvent.click(trackBtn)
+    expect(await screen.findByText('先看概览再查工单日志')).toBeTruthy()
+
+    // 3. 验证斜杠命令菜单
+    const input = screen.getByPlaceholderText(/向 SA助手 下达目标/)
+    fireEvent.change(input, { target: { value: '/' } })
+    const slashList = await screen.findByRole('listbox', { name: '斜杠命令补全' })
+    expect(within(slashList).getByText('/状态')).toBeTruthy()
+    expect(within(slashList).getByText('/计划')).toBeTruthy()
+    expect(within(slashList).getByText('/SA')).toBeTruthy()
+    fireEvent.change(input, { target: { value: '' } })
+
+    // 4. 验证顶栏重命名会话（PATCH /api/director/sessions/:id）
+    fireEvent.click(screen.getByRole('button', { name: '重命名当前会话' }))
+    const renameInput = screen.getByPlaceholderText('输入新的对话标题…')
+    fireEvent.change(renameInput, { target: { value: 'SA助手支付专项' } })
+    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+    await waitFor(() => {
+      const patchTitle = calls.find(c => c.method === 'PATCH' && c.body?.title === 'SA助手支付专项')
+      expect(patchTitle).toBeDefined()
+    })
+
+    // 5. 验证切换思考等级（PATCH /api/director/sessions/:id）
+    const thinkSel = screen.getByLabelText('思考深度等级')
+    fireEvent.change(thinkSel, { target: { value: 'high' } })
+    await waitFor(() => {
+      const patchThink = calls.find(c => c.method === 'PATCH' && c.body?.thinkingLevel === 'high')
+      expect(patchThink).toBeDefined()
+    })
+
+    // 6. 验证发送消息消费 thought_delta + 结构化 context 且不拼接 [需求上下文约束]
+    fireEvent.change(input, { target: { value: '帮我巡检主机负载' } })
+    fireEvent.click(screen.getByRole('button', { name: '发送消息' }))
+    await waitFor(() => {
+      const streamCall = calls.find(c => c.url === 'api/director/chat/stream' && c.method === 'POST')
+      expect(streamCall).toBeDefined()
+      expect(streamCall!.body.text).toBe('帮我巡检主机负载')
+      expect(streamCall!.body.text).not.toContain('[需求上下文约束]')
+      expect(streamCall!.body.thinkingLevel).toBe('high')
+    })
+  })
+
+  it('检测到 detail.busy=true 时自动挂载 GET /api/director/sessions/:id/stream 刷新重连', async () => {
+    detailBusy = true
+    render(
+      <LiveContext.Provider value={{ live: true, err: '', skew: 0 }}>
+        <Director />
+      </LiveContext.Provider>,
+    )
+
+    await waitFor(() => {
+      expect(calls.some(c => c.url === 'api/director/sessions/sess_web_1/stream')).toBe(true)
+    })
+    expect(await screen.findByText(/刷新重连后的实时思考片段/)).toBeTruthy()
+    expect(await screen.findByText(/刷新重连后的实时回复正文/)).toBeTruthy()
+    reconnectHoldResolve?.()
+  })
+})

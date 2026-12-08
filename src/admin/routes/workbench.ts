@@ -11,8 +11,12 @@
 import { z } from 'zod'
 import { AdminError, type AdminHost } from '../host.ts'
 import { decodeSegment, invalid, issuesOf, labelSummary, parseJsonBody, sendJson } from '../http.ts'
-import type { WorkbenchFleetItem, WorkbenchFleetResponse } from '../../shared/api-types.ts'
+import { findModel, parseRef } from '../options.ts'
+import { validateCustomDir } from '../../shared/path-guard.ts'
+import type { ThinkingLevel, WorkbenchFleetItem, WorkbenchFleetResponse } from '../../shared/api-types.ts'
 import type { AdminRouteDeps, AdminRouteRequest } from './types.ts'
+
+const ThinkingLevelSchema = z.enum(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
 
 const CompareSchema = z.object({
   prompt: z.string().trim().min(1, '请写一句需要对比执行的任务描述').max(10_000, '任务描述不能超过 10000 字'),
@@ -20,17 +24,22 @@ const CompareSchema = z.object({
   projectId: z.string().regex(/^p_[A-Za-z0-9]{1,32}$/, '项目编号不合法').optional(),
   projectMode: z.enum(['copy', 'worktree']).optional(),
   model: z.string().max(200).optional(),
+  models: z.record(z.string().trim().min(1).max(40), z.string().max(200)).optional(),
+  thinkingLevel: ThinkingLevelSchema.optional(),
+  customDir: z.string().trim().min(1, '自定义目录不能为空').max(500, '目录路径不能超过 500 字符').optional(),
 }).strict()
 
 const SteerSchema = z.object({
   text: z.string().trim().min(1, '指令内容不能为空').max(10_000, '指令内容不能超过 10000 字'),
   mode: z.enum(['steer', 'follow_up']).default('steer'),
   model: z.string().max(200).optional(),
+  thinkingLevel: ThinkingLevelSchema.optional(),
 }).strict()
 
 const HandoffSchema = z.object({
   toRunnerId: z.string().trim().min(1, '请指定目标执行引擎').max(40),
   model: z.string().max(200).optional(),
+  thinkingLevel: ThinkingLevelSchema.optional(),
   note: z.string().trim().max(4000).optional(),
   startNow: z.boolean().default(true),
   forkIfEnded: z.boolean().default(true),
@@ -100,12 +109,16 @@ export async function handleWorkbenchRoutes(deps: AdminRouteDeps, { req, res, ur
     const mapped = await Promise.all(combined.map(async raw => {
       const labeled = labelSummary(raw)
       const meta = multiRunner?.getRunnerMeta(raw.id)
-      const runnerId = meta?.runnerId ?? 'pi'
+      const prefs = host.ticketPrefs?.(raw.id)
+      const runnerId = meta?.runnerId ?? prefs?.runnerId ?? 'pi'
       if (runnerFilter && runnerId !== runnerFilter) return undefined
 
       const proj = projects?.ticketProject(raw.id)
       const step = activity?.list(raw.id, 0, 1).items.at(-1)
       const runInfo = runningMap.get(raw.id)
+      const thinkingLevel = meta?.thinkingLevel ?? prefs?.thinkingLevel
+      const cwd = meta?.cwd ?? prefs?.cwd ?? prefs?.customDir
+      const resolvedModel = meta?.model ?? prefs?.model ?? runInfo?.model ?? step?.model
 
       let diffStats: WorkbenchFleetItem['diffStats'] | undefined
       if (raw.status === 'open' && proj && projects) {
@@ -161,7 +174,9 @@ export async function handleWorkbenchRoutes(deps: AdminRouteDeps, { req, res, ur
         ...(raw.outcome ? { outcome: raw.outcome } : {}),
         runnerId,
         ...(meta?.externalSessionId ? { externalSessionId: meta.externalSessionId } : {}),
-        ...(meta?.model || runInfo?.model || step?.model ? { model: meta?.model || runInfo?.model || step?.model } : {}),
+        ...(resolvedModel ? { model: resolvedModel } : {}),
+        ...(thinkingLevel ? { thinkingLevel } : {}),
+        ...(cwd ? { cwd } : {}),
         ...(proj ? { projectId: proj.id, projectName: proj.name, ...(proj.mode ? { projectMode: proj.mode } : {}) } : {}),
         createdAt: raw.createdAt,
         updatedAt: raw.updatedAt,
@@ -196,6 +211,22 @@ export async function handleWorkbenchRoutes(deps: AdminRouteDeps, { req, res, ur
   if (route === '/workbench/compare' && method === 'POST') {
     const parsed = CompareSchema.safeParse(await parseJsonBody(req))
     if (!parsed.success) { invalid(res, issuesOf(parsed.error)); return true }
+    if (parsed.data.customDir && parsed.data.projectId) {
+      invalid(res, [{ path: 'customDir', message: '自定义宿主机目录与项目库模式不能同时使用' }])
+      return true
+    }
+    let validCustomDir: string | undefined
+    if (parsed.data.customDir) {
+      const checked = validateCustomDir(parsed.data.customDir, {
+        stateDir: host.info().stateDir,
+        ...(process.env.SA_WORKSPACE_ROOT ? { workspaceRoot: process.env.SA_WORKSPACE_ROOT } : {}),
+      })
+      if (!checked.ok) {
+        invalid(res, [{ path: 'customDir', message: checked.message }])
+        return true
+      }
+      validCustomDir = checked.realPath
+    }
     const deduped = [...new Set(parsed.data.runners.map(r => r.trim()).filter(Boolean))]
     if (deduped.length < 2) {
       throw new AdminError('invalid', '请至少选择 2 个互不相同的执行引擎发起对比。', 400, {
@@ -210,17 +241,51 @@ export async function handleWorkbenchRoutes(deps: AdminRouteDeps, { req, res, ur
     }
     // 多引擎并行必须隔离工作区，未显式指定模式时默认使用 worktree
     const mode = parsed.data.projectId ? (parsed.data.projectMode ?? 'worktree') : undefined
+    const cleanModel = parsed.data.model?.trim() || undefined
+    if (parsed.data.projectId && projects) {
+      projects.requireReady(parsed.data.projectId)
+    }
+
+    // 预校验所有对比引擎对应的模型参数，任何一项不合法直接整体返回 400，绝不创建半截工单
+    const modelPlans = deduped.map(runnerId => {
+      const targetModel = parsed.data.models?.[runnerId]?.trim() || cleanModel
+      if (targetModel) {
+        if (runnerId === 'pi') {
+          const parsedRef = parseRef(targetModel)
+          if (!parsedRef || !findModel(deps.store.get().models, parsedRef, { enabledOnly: true })) {
+            throw new AdminError('invalid', `Pi 执行器所选模型不存在或未启用：${targetModel}`, 400, {
+              issues: [{ path: 'model', message: `Pi 执行器模型无效：${targetModel}` }],
+            })
+          }
+        } else if (runnerId === 'claude-code' || runnerId === 'codex' || runnerId === 'opencode') {
+          const parsedRef = parseRef(targetModel)
+          const isGateway = Boolean(parsedRef && findModel(deps.store.get().models, parsedRef, { enabledOnly: true }))
+          if (!isGateway && !/^[A-Za-z0-9._:/-]{1,120}$/.test(targetModel)) {
+            throw new AdminError('invalid', `外部 CLI 模型标识不合法：${targetModel}`, 400, {
+              issues: [{ path: 'model', message: `模型标识格式不合法：${targetModel}` }],
+            })
+          }
+        }
+      }
+      return { runnerId, targetModel }
+    })
+
     const groupId = `cmp_${Date.now().toString(36)}`
-    const tickets = await Promise.all(deduped.map(async runnerId => {
+    const tickets = await Promise.all(modelPlans.map(async ({ runnerId, targetModel }) => {
       const created = await host.createTicket(
         parsed.data.prompt,
-        parsed.data.model,
+        targetModel,
         undefined,
         parsed.data.projectId,
         undefined,
         undefined,
         mode,
-        { runnerId },
+        {
+          runnerId,
+          ...(targetModel ? { model: targetModel } : {}),
+          ...(parsed.data.thinkingLevel ? { thinkingLevel: parsed.data.thinkingLevel } : {}),
+          ...(validCustomDir ? { customDir: validCustomDir } : {}),
+        },
       )
       return {
         runnerId,
@@ -248,9 +313,21 @@ export async function handleWorkbenchRoutes(deps: AdminRouteDeps, { req, res, ur
     const parsed = SteerSchema.safeParse(await parseJsonBody(req))
     if (!parsed.success) { invalid(res, issuesOf(parsed.error)); return true }
 
+    const cleanModel = parsed.data.model?.trim() || undefined
+    if (cleanModel && !/^[A-Za-z0-9._:/-]{1,120}$/.test(cleanModel)) {
+      invalid(res, [{ path: 'model', message: '模型标识格式不合法。' }])
+      return true
+    }
+
     invalidateDiffCache(host, id)
     if (multiRunner?.isRunning(id)) {
-      const resSteer = multiRunner.steer(id, parsed.data.text, parsed.data.mode)
+      const steerOpts = {
+        ...(cleanModel ? { model: cleanModel } : {}),
+        ...(parsed.data.thinkingLevel ? { thinkingLevel: parsed.data.thinkingLevel } : {}),
+      }
+      const resSteer = Object.keys(steerOpts).length > 0
+        ? multiRunner.steer(id, parsed.data.text, parsed.data.mode, steerOpts)
+        : multiRunner.steer(id, parsed.data.text, parsed.data.mode)
       if (resSteer.ok) {
         events.add({
           kind: 'workbench.steer',
@@ -268,10 +345,10 @@ export async function handleWorkbenchRoutes(deps: AdminRouteDeps, { req, res, ur
       }
     }
 
-    host.replyTicket(id, parsed.data.text, parsed.data.model)
+    host.replyTicket(id, parsed.data.text, cleanModel, parsed.data.thinkingLevel)
     sendJson(res, 200, {
       ok: true,
-      engine: multiRunner?.getRunnerMeta(id)?.runnerId ?? 'pi',
+      engine: multiRunner?.getRunnerMeta(id)?.runnerId ?? host.ticketPrefs?.(id)?.runnerId ?? 'pi',
       mode: parsed.data.mode,
       steered: false,
     })
@@ -287,7 +364,7 @@ export async function handleWorkbenchRoutes(deps: AdminRouteDeps, { req, res, ur
 
     const parsed = HandoffSchema.safeParse(await parseJsonBody(req))
     if (!parsed.success) { invalid(res, issuesOf(parsed.error)); return true }
-    const { toRunnerId, model, note, startNow, forkIfEnded } = parsed.data
+    const { toRunnerId, model, thinkingLevel, note, startNow, forkIfEnded } = parsed.data
     if (!isValidRunnerId(deps, toRunnerId)) {
       throw new AdminError('invalid', `未知的执行引擎：${toRunnerId}`, 400, {
         issues: [{ path: 'toRunnerId', message: `未注册的执行器：${toRunnerId}` }],
@@ -298,18 +375,41 @@ export async function handleWorkbenchRoutes(deps: AdminRouteDeps, { req, res, ur
     }
 
     invalidateDiffCache(host, id)
-    const fromRunnerId = multiRunner.getRunnerMeta(id)?.runnerId ?? 'pi'
+    const prefs = host.ticketPrefs?.(id)
+    const fromRunnerId = multiRunner.getRunnerMeta(id)?.runnerId ?? prefs?.runnerId ?? 'pi'
+    const rawModel = model?.trim() || undefined
+    let resolvedModel = rawModel
+    // 从外置 CLI 交接切回 Pi 时，若未提供合法已启用的 provider/model，自动清除旧原生模型覆盖并回退默认 Pi 模型
+    if (fromRunnerId !== 'pi' && toRunnerId === 'pi' && rawModel) {
+      const parsedRef = parseRef(rawModel)
+      const validPiModel = parsedRef ? findModel(deps.store.get().models, parsedRef, { enabledOnly: true }) : undefined
+      if (!validPiModel) {
+        resolvedModel = undefined
+      }
+    }
+    // 从 Pi 切到外置 CLI 且未显式指定模型时，清空为目标引擎默认（不继承旧 Pi provider/model）
+    if (fromRunnerId === 'pi' && toRunnerId !== 'pi' && !rawModel) {
+      resolvedModel = undefined
+    }
+    const nextThinking: ThinkingLevel | undefined = thinkingLevel ?? prefs?.thinkingLevel
+    const inheritedCustomDir = !ticket.project?.id ? prefs?.customDir : undefined
+
     if (ticket.status === 'ended' && forkIfEnded) {
       const promptText = note || ticket.prompt?.text || ticket.title
       const created = await host.createTicket(
         promptText,
-        model,
+        resolvedModel,
         ticket.secrets,
         ticket.project?.id,
         undefined,
         undefined,
         ticket.project?.mode === 'direct' ? 'worktree' : ticket.project?.mode,
-        { runnerId: toRunnerId },
+        {
+          runnerId: toRunnerId,
+          ...(resolvedModel ? { model: resolvedModel } : {}),
+          ...(nextThinking ? { thinkingLevel: nextThinking } : {}),
+          ...(inheritedCustomDir ? { customDir: inheritedCustomDir } : {}),
+        },
         id,
       )
       events.add({
@@ -334,17 +434,19 @@ export async function handleWorkbenchRoutes(deps: AdminRouteDeps, { req, res, ur
       throw new AdminError('conflict', '系统已暂停派活，请先恢复处理后再交接并启动。', 409)
     }
 
-    // 对开放中的工单，先中止正在运行中的旧进程（特别是 Pi 容器），再切换绑定的执行器并唤醒重跑
-    if (ticket.status === 'open' && startNow && !ticket.needsPerson) {
+    // 无论 startNow 为 true 或 false，只要原工单处于运行态（含 Pi 与外置 CLI），均先中止当前运行态
+    if (ticket.status === 'open' && (!ticket.needsPerson || multiRunner.isRunning(id))) {
       host.stopTicket(id, `执行引擎交接：${fromRunnerId} -> ${toRunnerId}`)
     }
     const handoffRes = multiRunner.handoff(id, toRunnerId, {
-      ...(model ? { model } : {}),
+      ...(resolvedModel ? { model: resolvedModel } : {}),
+      ...(nextThinking ? { thinkingLevel: nextThinking } : {}),
+      ...(inheritedCustomDir ? { customDir: inheritedCustomDir } : {}),
       ...(note ? { note } : {}),
     })
     if (startNow) {
       const handoffMsg = note || `已将本任务从 [${fromRunnerId}] 交接给 [${toRunnerId}]，请基于当前工作区已有文件继续完成并验收。`
-      host.replyTicket(id, handoffMsg, model)
+      host.replyTicket(id, handoffMsg, resolvedModel, nextThinking)
     }
     events.add({
       kind: 'workbench.handoff',

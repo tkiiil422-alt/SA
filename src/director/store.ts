@@ -1,15 +1,16 @@
 /**
- * 总控助手（Director）的 SQLite 持久化存储。
+ * SA助手（Director）的 SQLite 持久化存储。
  *
  * 与任务状态共库（`state.sqlite`），随每日状态备份自动保护：
  * - `director_sessions`: 每个通道+用户的主会话、滚动摘要、偏好与聚焦工单
  * - `director_messages`: 完整对话与工具调用审计记录（支持归档重置，不丢审计）
  * - `director_pending_actions`: 高危操作二次确认记录（短码、过期时间、审批结果）
- * - `director_ticket_links`: 工单与总控会话的归属映射
+ * - `director_ticket_links`: 工单与 SA助手会话的归属映射
  * - `director_undelivered`: 微信离线推送失败时的待补报队列
  */
 import { randomBytes } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
+import type { ThinkingLevel } from '../shared/api-types.ts'
 import type { ToolCall } from './llm.ts'
 
 export type DirectorChannel = 'wechat' | 'web' | 'feishu' | 'qq'
@@ -244,8 +245,10 @@ export class DirectorStore {
     const now = this.now().toISOString()
     const id = `ds_${channel}_${randomBytes(6).toString('hex')}`
     const defaultTitle = title || (channel === 'wechat'
-      ? `微信总控 (${cleanUser.slice(0, 16)})`
-      : channel === 'feishu' ? `飞书总控 (${cleanUser.slice(0, 16)})` : `控制台总控 (${cleanUser})`)
+      ? `微信 SA助手 (${cleanUser.slice(0, 16)})`
+      : channel === 'feishu'
+        ? `飞书 SA助手 (${cleanUser.slice(0, 16)})`
+        : `控制台 SA助手 (${cleanUser})`)
     this.db.prepare(`
       INSERT INTO director_sessions (id, channel, user_id, title, summary, preferences_json, focus_ticket_id, created_at, updated_at)
       VALUES (?, ?, ?, ?, '', '{}', '', ?, ?)
@@ -313,6 +316,81 @@ export class DirectorStore {
       now,
       id,
     )
+  }
+
+  /** 设置或清除单会话思考深度偏好（传 `null` 恢复默认）。 */
+  setSessionThinkingLevel(id: string, thinkingLevel: ThinkingLevel | null): DirectorSession | undefined {
+    const cur = this.getSession(id)
+    if (!cur) return undefined
+    const nextPrefs: Record<string, unknown> = { ...cur.preferences }
+    if (thinkingLevel) {
+      nextPrefs.thinkingLevel = thinkingLevel
+    } else {
+      delete nextPrefs.thinkingLevel
+    }
+    this.updateSession(id, { preferences: nextPrefs })
+    return this.getSession(id)
+  }
+
+  /** 将最近一次结构化上下文偏好合并到会话偏好（用于跨轮连续保持项目/目录/引擎/思考等级偏好）。 */
+  mergeSessionContextPreferences(
+    id: string,
+    ctx: {
+      projectId?: string
+      projectName?: string
+      projectMode?: string
+      customDir?: string
+      runnerId?: string
+      model?: string
+      thinkingLevel?: ThinkingLevel
+    },
+  ): DirectorSession | undefined {
+    const cur = this.getSession(id)
+    if (!cur) return undefined
+    const nextPrefs: Record<string, unknown> = { ...cur.preferences }
+    let changed = false
+    if (ctx.projectId !== undefined) {
+      if (ctx.projectId) {
+        nextPrefs.projectId = ctx.projectId
+        if (ctx.projectName) nextPrefs.projectName = ctx.projectName
+        if (ctx.projectMode) nextPrefs.projectMode = ctx.projectMode
+        delete nextPrefs.customDir
+      } else {
+        delete nextPrefs.projectId
+        delete nextPrefs.projectName
+        delete nextPrefs.projectMode
+      }
+      changed = true
+    }
+    if (ctx.customDir !== undefined) {
+      if (ctx.customDir) {
+        nextPrefs.customDir = ctx.customDir
+        delete nextPrefs.projectId
+        delete nextPrefs.projectName
+        delete nextPrefs.projectMode
+      } else {
+        delete nextPrefs.customDir
+      }
+      changed = true
+    }
+    if (ctx.runnerId !== undefined) {
+      if (ctx.runnerId) nextPrefs.preferredRunner = ctx.runnerId
+      else delete nextPrefs.preferredRunner
+      changed = true
+    }
+    if (ctx.model !== undefined) {
+      if (ctx.model) nextPrefs.preferredModel = ctx.model
+      else delete nextPrefs.preferredModel
+      changed = true
+    }
+    if (ctx.thinkingLevel !== undefined) {
+      if (ctx.thinkingLevel) nextPrefs.thinkingLevel = ctx.thinkingLevel
+      else delete nextPrefs.thinkingLevel
+      changed = true
+    }
+    if (!changed) return cur
+    this.updateSession(id, { preferences: nextPrefs })
+    return this.getSession(id)
   }
 
   /** Set or clear per-session model override (`provider/model` or `null` to follow global default). */
@@ -465,12 +543,12 @@ export class DirectorStore {
     }
   }
 
-  /** 删除单个总控会话及其全部关联消息、审批、工单绑定与自动续接记录。 */
+  /** 删除单个 SA助手会话及其全部关联消息、审批、工单绑定与自动续接记录。 */
   deleteSession(sessionId: string): boolean {
     return this.deleteSessions([sessionId]).length > 0
   }
 
-  /** 批量删除多个总控会话并级联清理关联数据，返回实际被删除的会话 ID 列表。 */
+  /** 批量删除多个 SA助手会话并级联清理关联数据，返回实际被删除的会话 ID 列表。 */
   deleteSessions(sessionIds: readonly string[]): string[] {
     const uniqueIds = [...new Set(sessionIds.map(s => s.trim()).filter(Boolean))]
     if (uniqueIds.length === 0) return []

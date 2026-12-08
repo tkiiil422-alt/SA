@@ -548,7 +548,7 @@ describe('director service, tools, high-risk confirmation & wechat bridge', () =
 
   it('routes Feishu private chats through the director with threaded replies and pushes proactive notices to Feishu', async () => {
     const env = setup()
-    // 总控切到飞书：关闭微信，开启飞书总控处理方式
+    // SA助手切到飞书：关闭微信，开启飞书 SA助手处理方式
     env.options.updateWechat({ enabled: false, mode: 'ilink', routingMode: 'director', allowedUsers: ['wx_owner_1'] })
     env.options.updateFeishu({
       enabled: true, mode: 'ws', appId: 'cli_x', appSecret: 'sec_x', verificationToken: '', encryptKey: '',
@@ -577,7 +577,7 @@ describe('director service, tools, high-risk confirmation & wechat bridge', () =
     expect(sentFeishu).toEqual([{ to: 'ou_owner', text: '**今日花费** $0.12', replyTo: 'om_2' }])
     expect(env.sentWechat).toHaveLength(0)
     const fsSess = env.store.findSessionByChannelUser('feishu', 'ou_owner')!
-    expect(fsSess.title).toContain('飞书总控')
+    expect(fsSess.title).toContain('飞书 SA助手')
 
     // 控制台在飞书会话里发消息可同步推送到飞书（新消息，不带 replyTo）
     const consoleRes = await service.chat({ channel: 'feishu', userId: 'ou_owner', text: '/状态', deliverToWechat: true })

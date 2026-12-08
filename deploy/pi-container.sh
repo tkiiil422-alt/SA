@@ -170,6 +170,49 @@ if [[ -n "${SA_WORKTREE_GIT_DIR:-}" ]]; then
   PROJECT_ARGS+=(--volume "$WT_GIT_DIR:$WT_GIT_DIR:rw")
 fi
 
+# 宿主机自定义工作目录挂载（SA_CUSTOM_WORKDIR）：始终保留 /workspace 存放 inbox/output，
+# 对自定义目录去除尾部斜杠、禁止冒号（防破坏 --volume 语法）、执行 realpath -e 与反软链接校验，
+# 并拦截 $HOME 本身、SA_STATE_DIR 及其任意祖先/后代、敏感系统/凭据目录及 vault.* 后读写挂载至 /workspace/project。
+if [[ -z "${SA_PROJECT_DIR:-}" && -n "${SA_CUSTOM_WORKDIR:-}" ]]; then
+  while [[ "$SA_CUSTOM_WORKDIR" == */ && "$SA_CUSTOM_WORKDIR" != "/" ]]; do
+    SA_CUSTOM_WORKDIR="${SA_CUSTOM_WORKDIR%/}"
+  done
+  [[ "$SA_CUSTOM_WORKDIR" != *:* ]] || { echo "pi-container.sh: refusing custom workdir containing colon" >&2; exit 2; }
+  CUSTOM_DIR="$(realpath -e "$SA_CUSTOM_WORKDIR")" || { echo "pi-container.sh: custom workdir missing" >&2; exit 2; }
+  [[ "$CUSTOM_DIR" != *:* ]] || { echo "pi-container.sh: refusing custom workdir containing colon" >&2; exit 2; }
+  [[ -d "$CUSTOM_DIR" && ! -L "$SA_CUSTOM_WORKDIR" ]] || { echo "pi-container.sh: refusing symlink or non-directory custom workdir" >&2; exit 2; }
+  case "$CUSTOM_DIR" in
+    /|/etc|/etc/*|/proc|/proc/*|/sys|/sys/*|/dev|/dev/*|/boot|/boot/*)
+      echo "pi-container.sh: refusing sensitive system dir $CUSTOM_DIR" >&2; exit 2 ;;
+  esac
+  HOME_REAL="$(realpath -e "$HOME" 2>/dev/null || realpath -m "$HOME")"
+  if [[ -n "$HOME_REAL" && "$CUSTOM_DIR" == "$HOME_REAL" ]]; then
+    echo "pi-container.sh: refusing home root dir $CUSTOM_DIR" >&2; exit 2
+  fi
+  if [[ -n "${SA_STATE_DIR:-}" ]]; then
+    STATE_REAL="$(realpath -e "$SA_STATE_DIR" 2>/dev/null || realpath -m "$SA_STATE_DIR")"
+    if [[ -n "$STATE_REAL" && ( "$CUSTOM_DIR" == "$STATE_REAL" || "$CUSTOM_DIR" == "$STATE_REAL"/* || "$STATE_REAL" == "$CUSTOM_DIR"/* ) ]]; then
+      echo "pi-container.sh: refusing state dir or ancestor/descendant $CUSTOM_DIR" >&2; exit 2
+    fi
+  fi
+  for sensitive_rel in ".ssh" ".gnupg" ".config/superagent" ".aws" ".kube"; do
+    sensitive_abs="$(realpath -m "$HOME/$sensitive_rel")"
+    if [[ "$CUSTOM_DIR" == "$sensitive_abs" || "$CUSTOM_DIR" == "$sensitive_abs"/* ]]; then
+      echo "pi-container.sh: refusing sensitive dir $CUSTOM_DIR" >&2; exit 2
+    fi
+  done
+  for vf in "$CUSTOM_DIR"/vault.*; do
+    if [[ -e "$vf" && ! -d "$vf" ]]; then
+      case "${vf##*/}" in
+        vault.json|vault.key|vault.enc|vault.db|vault.sqlite|vault.sqlite3|vault.dat|vault.bin|vault.yml|vault.yaml|vault.toml|vault.env)
+          echo "pi-container.sh: refusing vault directory $CUSTOM_DIR" >&2; exit 2 ;;
+      esac
+    fi
+  done
+  mkdir -p "$WORKSPACE/project"
+  PROJECT_ARGS+=(--volume "$CUSTOM_DIR:/workspace/project:rw")
+fi
+
 exec podman run \
   --rm \
   --replace \

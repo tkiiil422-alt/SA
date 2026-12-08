@@ -462,7 +462,7 @@ export function HubPage() {
                 <button type="button" className="wb-modebtn" aria-pressed={editorMode === 'json'} onClick={() => switchEditorMode('json')}>JSON 清单</button>
               </div>
             </div>
-            <p className="meta">挑一个入门示例或直接填写下方字段，点「保存并热加载」即刻让总控和系统获得新技能，无需重启后台。</p>
+            <p className="meta">挑一个入门示例或直接填写下方字段，点「保存并热加载」即刻让SA助手和系统获得新技能，无需重启后台。</p>
             <div className="wb-quickchips" style={{ margin: '8px 0 12px' }}>
               {templates.map(t => (
                 <button
@@ -508,8 +508,8 @@ export function HubPage() {
                 </label>
                 <div className="wb-form2">
                   <label className="field">
-                    <span>注入总控提示词（可选）</span>
-                    <textarea rows={2} value={draftDirPrompt} onChange={e => setDraftDirPrompt(e.target.value)} placeholder="告诉总控何时调用本插件…" />
+                    <span>注入SA助手提示词（可选）</span>
+                    <textarea rows={2} value={draftDirPrompt} onChange={e => setDraftDirPrompt(e.target.value)} placeholder="告诉SA助手何时调用本插件…" />
                   </label>
                   <label className="field">
                     <span>注入执行工人规范（可选）</span>
@@ -518,7 +518,7 @@ export function HubPage() {
                 </div>
 
                 <div className="hub-actionbox">
-                  <b>暴露工具动作（供总控调用与在线试跑）</b>
+                  <b>暴露工具动作（供SA助手调用与在线试跑）</b>
                   <div className="wb-form2">
                     <label className="field">
                       <span>动作英文标识（如 custom_ping）</span>
@@ -546,7 +546,7 @@ export function HubPage() {
                     </label>
                   </div>
                   <label className="field">
-                    <span>动作功能说明（总控据此决定何时调用）</span>
+                    <span>动作功能说明（SA助手据此决定何时调用）</span>
                     <input value={actDesc} onChange={e => setActDesc(e.target.value)} />
                   </label>
 

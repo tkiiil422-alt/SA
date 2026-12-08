@@ -4,7 +4,7 @@
  * 特性：
  * - 针对 QQ 手机端窄屏与纯文本渲染特性，将 Markdown 表格、标题、`#`/`**`/HTML 标签清理为干净易读的分段列表
  * - 支持高危操作确认、DAG 节点审批、密钥授权、工单重试/停止、会商按结论开工的可点击回调按钮
- * - 支持从总控助手的自然语言回复中自动提取多选一建议，生成可点击的选择按钮，减少用户手动打字
+ * - 支持从 SA助手的自然语言回复中自动提取多选一建议，生成可点击的选择按钮，减少用户手动打字
  * - 紧凑回调载荷编码（<= 100 字节），超长文本选择项通过短期令牌映射保留完整语义
  */
 import { randomBytes } from 'node:crypto'
@@ -317,7 +317,7 @@ export function splitForQq(text: string, maxChars = 1500): string[] {
 }
 
 /**
- * 从总控自然语言回复中智能识别多选一建议（如 `回复「继续」或「暂停」`、`方案 A / 方案 B`、`1. ... 2. ...`），
+ * 从 SA助手自然语言回复中智能识别多选一建议（如 `回复「继续」或「暂停」`、`方案 A / 方案 B`、`1. ... 2. ...`），
  * 提取为 2~4 个可直接点击的 QQ 回调按钮，用户点按钮即可直接决策无需打字。
  */
 export function extractQqChoiceButtons(replyText: string): { label: string; text: string }[] {
@@ -598,7 +598,7 @@ export function buildQqCouncilCompletedPayload(input: {
   return { text: lines.join('\n'), ...(keyboard ? { keyboard } : {}) }
 }
 
-/** 6. 将总控回复中自动提取的多选项打包成 QQ 可点击选择按钮消息。 */
+/** 6. 将 SA助手回复中自动提取的多选项打包成 QQ 可点击选择按钮消息。 */
 export function buildQqChoicePayload(text: string, choices: readonly { label: string; text: string }[]): QqRichMessagePayload {
   const formatted = formatTextForQq(text)
   const buttons = choices.slice(0, 4).map((c, idx) =>

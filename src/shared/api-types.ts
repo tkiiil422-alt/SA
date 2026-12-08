@@ -234,6 +234,54 @@ export interface ActivityDeltaEvent {
   usage?: { inputTokens?: number; cachedTokens?: number; outputTokens?: number; costUsd?: number }
 }
 
+/** 统一的思考深度等级（按具体执行器与模型自动降级/映射）。 */
+export type ThinkingLevel = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
+
+/** 执行引擎推荐模型条目。 */
+export interface RunnerModelOption {
+  id: string
+  label: string
+  alias?: string
+  description?: string
+  supportsThinking?: boolean
+  defaultThinking?: ThinkingLevel
+}
+
+/** 扩展后的模型清单条目（`GET /api/models`）。 */
+export interface ConsoleModelOption {
+  ref: string
+  provider: string
+  providerName: string
+  model: string
+  label: string
+  description?: string
+  enabled: boolean
+  thinkingLevelMap?: Record<string, string | null>
+  supportsThinking?: boolean
+}
+
+/** 宿主机目录浏览条目与响应（`GET /api/system/dirs`）。 */
+export interface HostDirItem {
+  name: string
+  path: string
+  hasGit: boolean
+  /** 是否允许直接挂载为工单工作目录（含状态目录父目录等场景仅可向下浏览）。 */
+  canSelect?: boolean
+}
+
+export interface HostDirsResponse {
+  current: string
+  parent: string | null
+  home: string
+  workspaceRoot: string
+  /** 当前目录本身是否可直接选中挂载为工单工作目录。 */
+  canSelect?: boolean
+  /** 当 `canSelect === false` 时给出的简体中文提示原因。 */
+  browseOnlyReason?: string
+  items: HostDirItem[]
+  presets: Array<{ label: string; path: string }>
+}
+
 export interface WorkbenchFleetItem {
   ticketId: string
   title: string
@@ -246,6 +294,8 @@ export interface WorkbenchFleetItem {
   runnerId: string
   externalSessionId?: string
   model?: string
+  thinkingLevel?: ThinkingLevel
+  cwd?: string
   projectId?: string
   projectName?: string
   projectMode?: ProjectWorkspaceMode
@@ -503,23 +553,29 @@ export interface BrowserVerifyResult {
   summary: string
 }
 
-/** 多执行器描述信息。 */
+/** 多执行器描述信息（`GET /api/runners`，向后兼容扩展能力字段）。 */
 export interface RunnerDescriptor {
   id: string
   name: string
   kind: 'agent' | 'script'
   available: boolean
   detail?: string
+  description?: string
+  supportsThinking?: boolean
+  thinkingLevels?: ThinkingLevel[]
+  supportsCustomDir?: boolean
+  recommendedModels?: RunnerModelOption[]
 }
 
-/** 总控助手流式思考与工具调用进度事件（SSE `/api/director/chat/stream`）。 */
+/** SA助手流式思考与工具调用进度事件（SSE `/api/director/chat/stream`，纯增量扩展）。 */
 export type DirectorProgressEvent =
   | { type: 'start'; sessionId: string; model?: string }
   | { type: 'thinking'; step: number; message: string }
+  | { type: 'thought_delta'; step: number; delta: string }
   | { type: 'text_delta'; step: number; delta: string }
   | { type: 'tool_start'; step: number; name: string; action?: string; summary: string }
   | { type: 'tool_done'; step: number; name: string; action?: string; ok: boolean; ms: number; summary: string; pendingActionId?: string }
-  | { type: 'done'; result: Record<string, unknown> }
+  | { type: 'done'; result: Record<string, unknown>; durationMs?: number; toolCallsCount?: number; aborted?: boolean }
   | { type: 'error'; message: string }
 
 /** 统一任务约定（Task Contract）：跨对话、Web、定时调度与 DAG 共用。 */

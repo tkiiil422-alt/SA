@@ -14,7 +14,7 @@ import type {
 } from '../../src/shared/api-types.ts'
 
 const ACTION_LABEL: Record<ScheduleActionKind, string> = {
-  director_prompt: '唤醒总控巡检',
+  director_prompt: '唤醒SA助手巡检',
   dispatch_ticket: '自动派发工单',
   http_watch: 'HTTP 轻量监控',
 }
@@ -87,7 +87,7 @@ export function SchedulerPage() {
     <header className="phead">
       <div>
         <h1>定时与巡检</h1>
-        <p className="phead__sub">Cron 定时派单、总控主动巡检、零空耗 Token HTTP 变更监控</p>
+        <p className="phead__sub">Cron 定时派单、SA助手主动巡检、零空耗 Token HTTP 变更监控</p>
       </div>
       <div className="actions">
         <button className="primary" onClick={() => setEditing({
@@ -106,7 +106,7 @@ export function SchedulerPage() {
     </header>
 
     {!list.d?.items?.length
-      ? <Empty>还没有配置任何主动定时或巡检任务。点击右上角「新建计划」，或在微信/飞书直接告诉总控助手“每天早 8 点半帮我巡检服务器”。</Empty>
+      ? <Empty>还没有配置任何主动定时或巡检任务。点击右上角「新建计划」，或在微信/飞书直接告诉SA助手“每天早 8 点半帮我巡检服务器”。</Empty>
       : <div className="list">
         {list.d.items.map(s => <article key={s.id} className="card" style={{ marginBottom: 10, opacity: s.enabled ? 1 : 0.65 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, alignItems: 'flex-start', flexWrap: 'wrap' }}>
@@ -247,7 +247,7 @@ function ScheduleEditor({ initial, onClose, onSaved }: { initial: Partial<Schedu
       </label>
       <label className="field"><span>执行动作</span>
         <select value={actionKind} onChange={e => setActionKind(e.target.value as ScheduleActionKind)}>
-          <option value="director_prompt">唤醒总控巡检</option>
+          <option value="director_prompt">唤醒SA助手巡检</option>
           <option value="dispatch_ticket">自动派发工单</option>
           <option value="http_watch">HTTP 零 Token 监控</option>
         </select>
@@ -266,7 +266,7 @@ function ScheduleEditor({ initial, onClose, onSaved }: { initial: Partial<Schedu
     {triggerKind === 'once' && <label className="field"><span>执行时间（ISO，如 2026-11-23T09:00:00+08:00）</span><input value={runAt} onChange={e => setRunAt(e.target.value)} /></label>}
 
     {actionKind === 'director_prompt' && <>
-      <label className="field"><span>总控巡检指令</span><textarea rows={4} value={prompt} onChange={e => setPrompt(e.target.value)} placeholder="检查主机磁盘、Podman 状态、昨日花费和未处理工单，如有异常立即汇报。" /></label>
+      <label className="field"><span>SA助手巡检指令</span><textarea rows={4} value={prompt} onChange={e => setPrompt(e.target.value)} placeholder="检查主机磁盘、Podman 状态、昨日花费和未处理工单，如有异常立即汇报。" /></label>
       <label className="field"><span>汇报会话频道</span>
         <select value={channel} onChange={e => setChannel(e.target.value)}>
           <option value="web">控制台会话</option>

@@ -2,7 +2,7 @@
  * 平台事件回流与微信主动汇报桥接（Director Bridge）。
  *
  * 将后台异步事件（工单完工/失败、工人阻塞提问、预算熔断、密钥申请、目标验收阻塞、会商结论、DAG 审批与异常）
- * 统一写入总控会话记忆，并根据 `director.notifyScope` 决定是否整理并主动推送到微信。
+ * 统一写入 SA助手会话记忆，并根据 `director.notifyScope` 决定是否整理并主动推送到微信。
  * 微信离线推送失败时自动暂存到 `director_undelivered`，待下次对话自动补报，不漏状态。
  */
 import type { AdminHost } from '../admin/host.ts'
@@ -152,8 +152,8 @@ function parseQqTarget(userId: string): { to: string; chatType: 'c2c' | 'group' 
 
 const DEDUPE_TTL_MS = 10 * 60_000
 /**
- * 兜底检测：即使模型派单时忘了显式填写 `onComplete`，只要最近几条对话里主人或总控明确承诺过
- * 「完成后自动部署 / 执行下一步 / 接着做...」，工单成功结束时依然自动唤醒总控推进。
+ * 兜底检测：即使模型派单时忘了显式填写 `onComplete`，只要最近几条对话里主人或 SA助手明确承诺过
+ * 「完成后自动部署 / 执行下一步 / 接着做...」，工单成功结束时依然自动唤醒 SA助手推进。
  */
 const AUTO_CONTINUE_RE = /(?:(?:完成|结束|跑完|做完|改完|构建完成|通过|完毕)后.{0,16}(?:部署|发布|重启|构建|测试|验证|派单|切换|发送|推送|同步|继续|执行|推进|下一步)|下一步.{0,12}(?:部署|发布|重启|构建|测试|验证|派单|切换|发送|推送|同步|执行)|自动(?:部署|发布|重启|继续|执行|推进|切换|发邮件|同步)|我会(?:立刻|马上|自动|直接|继续|接着).{0,16}(?:部署|发布|重启|验证|执行|推进|处理|派发|切换|同步))/
 const OUTCOME_LABEL: Record<string, string> = {
@@ -215,14 +215,14 @@ export class DirectorBridge {
         ? (event.outcome === 'completed' || event.outcome === 'merged')
         : false
 
-    // 1. 若该工单此前经历过总控主动自愈，如今成功结束，立即走「故障已解决并验证完成」闭环战报 + 避坑记忆反哺
+    // 1. 若该工单此前经历过 SA助手主动自愈，如今成功结束，立即走「故障已解决并验证完成」闭环战报 + 避坑记忆反哺
     const healKeyForTicket = ticketId ? `ticket:${ticketId}` : undefined
     const priorHeal = healKeyForTicket ? store.getHealState(healKeyForTicket) : undefined
     const shouldReportHealResolved = event.kind === 'ticket.ended'
       && outcomeOk
       && Boolean(priorHeal && priorHeal.attempts > 0 && priorHeal.status !== 'resolved')
 
-    // 2. 判断是否属于「需要总控主动诊断并解决」的异常事件
+    // 2. 判断是否属于「需要 SA助手主动诊断并解决」的异常事件
     const healIncident = this.toHealIncident(event)
     let autoHealAttempted = false
     let healExhaustedAttempts = 0
@@ -319,7 +319,7 @@ export class DirectorBridge {
             kind: 'director.proactive',
             level: 'info',
             ...(ticketId ? { ticketId } : {}),
-            text: `总控主动向${PUSH_LABEL[channel]}汇报（${event.kind}）`,
+            text: `SA助手主动向${PUSH_LABEL[channel]}汇报（${event.kind}）`,
             data: { userId: target.session.userId, kind: event.kind, channel, interactiveCard: Boolean(card || qqPayload?.keyboard) },
           })
         } catch { /* best effort */ }
@@ -330,7 +330,7 @@ export class DirectorBridge {
     }
   }
 
-  /** 将需要总控主动诊断解决的异常事件转换为统一自愈入参。 */
+  /** 将需要 SA助手主动诊断解决的异常事件转换为统一自愈入参。 */
   private toHealIncident(event: PlatformNoticeEvent): {
     targetKey: string
     incidentKind: 'ticket_failed' | 'ticket_attention' | 'ticket_stalled' | 'mission_failed'
@@ -539,7 +539,7 @@ export class DirectorBridge {
     return recent.some(m => AUTO_CONTINUE_RE.test(m.content))
   }
 
-  /** 当前开启了「总控助手」处理方式且具备发送能力的通道。 */
+  /** 当前开启了「SA助手」处理方式且具备发送能力的通道。 */
   private activeChannels(): PushChannel[] {
     const opts = this.deps.options.get()
     const out: PushChannel[] = []
@@ -630,7 +630,7 @@ export class DirectorBridge {
           map.set(session.id, { session, push: true })
         }
       }
-      // 即使未开启微信/飞书，若存在控制台会话，异常/审批事件仍写入并唤醒控制台总控
+      // 即使未开启微信/飞书，若存在控制台会话，异常/审批事件仍写入并唤醒控制台 SA助手
       if (map.size === 0) {
         const webSessions = store.listSessions('web')
         const primaryWeb = webSessions[0] ?? store.getOrCreateSession('web', 'console')
@@ -702,7 +702,7 @@ export class DirectorBridge {
       let body = event.summary.trim() || '（无详细摘要）'
       if (summarizeReports && body.length > 420) {
         const polished = await this.deps.director.summarizeForWechat(
-          '你是 SuperAgent 总控助手，请把下面的工单完工报告提炼成 3~5 条适合手机端快速阅读的中文要点（总字数不超过 260 字，不用 Markdown 表格，保留关键结论、产出文件名和遗留问题）。',
+          '你是 SuperAgent SA助手，请把下面的工单完工报告提炼成 3~5 条适合手机端快速阅读的中文要点（总字数不超过 260 字，不用 Markdown 表格，保留关键结论、产出文件名和遗留问题）。',
           `任务：${event.title}\n状态：${label}\n报告原文：\n${body.slice(0, 4000)}`,
           `director-report-${event.ticketId}`,
         ).catch(() => undefined)

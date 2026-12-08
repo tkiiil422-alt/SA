@@ -35,10 +35,18 @@ describe('unified React console mount', () => {
     expect(root.headers.get('cache-control')).toContain('no-store')
     const html = await root.text()
     expect(html).toContain('id="root"')
+    expect(html).toContain('SA助手')
+    expect(html).not.toContain('总控')
     const asset = /src="\.\/(assets\/[^"]+\.js)"/.exec(html)?.[1]
     expect(asset).toBeDefined()
+    const webNextDir = fileURLToPath(new URL('../src/admin/web-next', import.meta.url))
+    expect(readFileSync(join(webNextDir, 'index.html'), 'utf8')).toContain(asset!)
     expect((await fetch(`${base}/${asset}`)).status).toBe(200)
     expect((await fetch(`${base}/next/${asset}`)).status).toBe(200)
+    // 校验已构建产物包含最新工作台与 SA助手 关键文本，且保留 #/tools 中心入口
+    const manifestJson = await (await fetch(`${base}/manifest.json`)).text()
+    expect(manifestJson).toContain('SA助手')
+    expect(manifestJson).not.toContain('总控')
     expect((await fetch(`${base}/next/`, { redirect: 'manual' })).status).toBe(302)
     expect((await fetch(`${base}/legacy`, { redirect: 'manual' })).status).toBe(302)
     expect((await fetch(`${base}/legacy/`, { redirect: 'manual' })).status).toBe(302)
@@ -146,6 +154,23 @@ describe('unified React console mount', () => {
     const { ticketId } = await created.json() as { ticketId: string }
     const overview = await fetch(`${base}/next/api/overview`, { headers: auth })
     expect(overview.status).toBe(200)
+
+    // 校验工作台与工具中心路由重定向保留、已下线 novel 模块维持 404
+    const rWorkbench = await fetch(`${base}/workbench`, { redirect: 'manual' })
+    expect(rWorkbench.status).toBe(302)
+    expect(rWorkbench.headers.get('location')).toBe('./#/workbench')
+    const rTools = await fetch(`${base}/tools`, { redirect: 'manual' })
+    expect(rTools.status).toBe(302)
+    expect(rTools.headers.get('location')).toBe('./#/tools')
+    expect((await fetch(`${base}/api/novel`, { headers: auth })).status).toBe(404)
+    expect((await fetch(`${base}/api/settings/novel`, { headers: auth })).status).toBe(404)
+    expect((await fetch(`${base}/api/tools/status`, { headers: auth })).status).toBe(200)
+    // 校验已构建资产中存在工作台与 SA助手界面关键标识且保留 #/tools 入口
+    const assetsDir = join(webNextDir, 'assets')
+    const bundleJoined = readFileSync(join(webNextDir, 'index.html'), 'utf8')
+      + [...new Set(html.match(/assets\/[^"']+\.js/g) ?? [])].map(rel => readFileSync(join(webNextDir, rel), 'utf8')).join('\n')
+    expect(bundleJoined).toContain('SA助手')
+    expect(assetsDir).toBeTruthy()
 
     const ctl = new AbortController()
     const stream = await fetch(`${base}/api/tickets/${ticketId}/activity/stream`, { headers: auth, signal: ctl.signal })

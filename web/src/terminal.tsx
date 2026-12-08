@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { post } from './api'
 import { usePoll } from './hooks'
 import { Icon } from './icons'
-import { toast } from './ui'
+import { copyText, toast } from './ui'
 
 interface TerminalEntry {
   id: number
@@ -17,6 +17,7 @@ interface TerminalEntry {
   stderr: string
   durationMs: number
   timedOut: boolean
+  requestError?: boolean
 }
 
 const PRESETS: Array<{ label: string; cmd: string }> = [
@@ -26,6 +27,14 @@ const PRESETS: Array<{ label: string; cmd: string }> = [
   { label: 'Podman 容器', cmd: 'podman ps -a' },
   { label: '监听端口', cmd: 'ss -tlnp 2>/dev/null || netstat -tlnp 2>/dev/null' },
 ]
+
+function formatEntryText(entry: TerminalEntry): string {
+  const prefix = entry.target === 'container' ? `[podman:${entry.container || '?'}]` : `[host:${entry.cwd || '.'}]`
+  const parts = [`${prefix} $ ${entry.command}`]
+  if (entry.stdout) parts.push(entry.stdout)
+  if (entry.stderr) parts.push(entry.stderr)
+  return parts.join('\n')
+}
 
 export function TerminalPage() {
   const sys = usePoll<{ containers?: Array<{ name: string; status?: string; ticketId?: string }>; stateDir?: string }>('api/system', 10000)
@@ -44,8 +53,10 @@ export function TerminalPage() {
   const inputRef = useRef<HTMLInputElement>(null)
 
   useEffect(() => {
-    if (target === 'container' && !container && containers.length > 0) {
+    if (target === 'container' && containers.length > 0 && (!container || !containers.some(c => c.name === container))) {
       setContainer(containers[0]!.name)
+    } else if (target === 'container' && containers.length === 0 && container) {
+      setContainer('')
     }
   }, [target, container, containers])
 
@@ -57,7 +68,22 @@ export function TerminalPage() {
     const cmd = (overrideCmd ?? command).trim()
     if (!cmd || running) return
     if (target === 'container' && !container) {
-      toast('当前没有可选择的容器，请先切回宿主机或等待任务启动', true)
+      const msg = '当前没有可选择的容器，请先切回宿主机或等待任务启动'
+      toast(msg, true)
+      setEntries(list => [...list, {
+        id: Date.now() + Math.random(),
+        at: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
+        target,
+        cwd: '',
+        command: cmd,
+        ok: false,
+        code: null,
+        stdout: '',
+        stderr: `[前置拦截] ${msg}`,
+        durationMs: 0,
+        timedOut: false,
+        requestError: true,
+      }])
       return
     }
     setRunning(true)
@@ -88,11 +114,34 @@ export function TerminalPage() {
         timedOut: Boolean(res.timedOut),
       }])
     } catch (e: any) {
-      toast(e?.message || '命令执行失败', true)
+      const errMsg = String(e?.message || '命令执行失败')
+      toast(errMsg, true)
+      // 在输出流内联记录请求级异常，方便连续排查与复制上下文
+      setEntries(list => [...list, {
+        id: Date.now() + Math.random(),
+        at: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
+        target,
+        ...(target === 'container' ? { container } : {}),
+        cwd: cwd || '',
+        command: cmd,
+        ok: false,
+        code: null,
+        stdout: '',
+        stderr: `[请求错误] ${errMsg}`,
+        durationMs: 0,
+        timedOut: false,
+        requestError: true,
+      }])
     } finally {
       setRunning(false)
       setTimeout(() => inputRef.current?.focus(), 20)
     }
+  }
+
+  const copyAllOutput = () => {
+    if (entries.length === 0) return
+    const text = entries.map(formatEntryText).join('\n\n')
+    copyText(text, `已复制 ${entries.length} 条终端记录`)
   }
 
   const onKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
@@ -119,8 +168,13 @@ export function TerminalPage() {
           <h1><Icon name="terminal" size={20} /> 受控调试终端</h1>
           <p className="muted">在线执行宿主机或运行中 Podman 容器的诊断命令；输出自动脱敏，所有命令全程写入审计日志</p>
         </div>
-        <div className="fx" style={{ gap: 8 }}>
-          <button className="btn btn--sm" type="button" onClick={() => setEntries([])} disabled={entries.length === 0}>清屏</button>
+        <div className="fx fx-wrap" style={{ gap: 8 }}>
+          <button className="btn btn--sm" type="button" onClick={copyAllOutput} disabled={entries.length === 0}>
+            <Icon name="copy" size={14} /> 复制结果
+          </button>
+          <button className="btn btn--sm" type="button" onClick={() => setEntries([])} disabled={entries.length === 0}>
+            清空输出
+          </button>
           <button className="btn btn--sm" type="button" onClick={() => sys.reload()}>刷新容器列表</button>
         </div>
       </header>
@@ -131,9 +185,12 @@ export function TerminalPage() {
             <span className="muted" style={{ whiteSpace: 'nowrap', flexShrink: 0 }}>执行目标</span>
             <select value={target} onChange={e => setTarget(e.target.value as 'host' | 'container')}>
               <option value="host">宿主机 Shell</option>
-              <option value="container">运行中容器（Podman）</option>
+              <option value="container">运行中容器（Podman · {containers.length} 个）</option>
             </select>
           </label>
+          <span className="wb-chip mono" data-tone={containers.length > 0 ? 'run' : undefined}>
+            运行中容器 {containers.length} 个
+          </span>
           {target === 'container' ? (
             <label className="fx" style={{ gap: 6, fontSize: 13, flex: '1 1 200px' }}>
               <span className="muted" style={{ whiteSpace: 'nowrap', flexShrink: 0 }}>容器</span>
@@ -159,6 +216,16 @@ export function TerminalPage() {
           </label>
         </div>
 
+        {target === 'container' && containers.length === 0 && (
+          <div className="term-alert" role="status">
+            <span>当前没有正在运行的 Podman 任务容器（共 0 个），无法直接进入容器 Shell。</span>
+            <div className="fx" style={{ gap: 6 }}>
+              <button type="button" className="btn small" onClick={() => sys.reload()}>刷新检测</button>
+              <button type="button" className="primary small" onClick={() => setTarget('host')}>一键切回宿主机 Shell</button>
+            </div>
+          </div>
+        )}
+
         <div className="fx fx-wrap" style={{ gap: 6, marginTop: 10 }}>
           <span className="muted" style={{ fontSize: 12 }}>快捷诊断：</span>
           {PRESETS.map(p => (
@@ -172,20 +239,28 @@ export function TerminalPage() {
       <div className="term-screen">
         {entries.length === 0 ? (
           <div className="term-empty">
-            <div>SuperAgent Controlled Diagnostic Console · 输出已自动过滤密钥库敏感值</div>
+            <div>SuperAgent 受控诊断终端 · 输出已自动过滤密钥库敏感值</div>
             <div style={{ opacity: 0.65, marginTop: 6 }}>在下方输入命令按 Enter 执行，支持 ↑ / ↓ 翻查历史命令。</div>
           </div>
         ) : entries.map(entry => (
-          <div key={entry.id} className="term-entry">
+          <div key={entry.id} className={`term-entry${entry.requestError ? ' is-reqerr' : ''}`}>
             <div className="term-entry__head">
               <span className="term-prompt">
-                {entry.target === 'container' ? `[podman:${entry.container}]` : `[host:${entry.cwd || '.'}]`} $ {entry.command}
+                {entry.target === 'container' ? `[podman:${entry.container || '未选择'}]` : `[host:${entry.cwd || '.'}]`} $ {entry.command}
               </span>
               <span className="term-meta">
                 {entry.at} · {entry.durationMs}ms ·{' '}
                 <span className={entry.ok ? 'term-ok' : 'term-bad'}>
-                  {entry.timedOut ? 'TIMEOUT' : `exit ${entry.code ?? '?'}`}
+                  {entry.requestError ? '请求失败' : entry.timedOut ? 'TIMEOUT' : `exit ${entry.code ?? '?'}`}
                 </span>
+                {' · '}
+                <button
+                  type="button"
+                  className="term-copybtn"
+                  onClick={() => copyText(formatEntryText(entry), '已复制该条输出')}
+                >
+                  复制
+                </button>
               </span>
             </div>
             {entry.stdout && <pre className="term-out">{entry.stdout}</pre>}

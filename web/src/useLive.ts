@@ -17,8 +17,34 @@ export function useLiveSource(enabled: boolean): Live {
     let es: EventSource | undefined
     let timer: number | undefined
     let retry: number | undefined
+    let probeCtl: AbortController | undefined
+    let probing = false
+    let lastProbeAt = 0
     let dead = false
     const take = (b: Board, live: boolean) => setState({ board: b, live, err: '', skew: Date.parse(b.now) - Date.now() || 0 })
+    const probeUnauthorized = async () => {
+      if (dead || probing || Date.now() - lastProbeAt < 3000) return
+      probing = true
+      lastProbeAt = Date.now()
+      const ctl = new AbortController()
+      probeCtl = ctl
+      try {
+        const res = await fetch(API('api/me'), { credentials: 'same-origin', signal: ctl.signal })
+        if (!dead && !ctl.signal.aborted && res.status === 401) {
+          // 登录态已失效：关闭流与轮询/重连定时器，避免无限重连死循环
+          dead = true
+          es?.close(); es = undefined
+          if (timer) { clearTimeout(timer); timer = undefined }
+          if (retry) { clearTimeout(retry); retry = undefined }
+          window.dispatchEvent(new Event('sa-401'))
+        }
+      } catch {
+        // 断网或组件卸载导致的请求取消，不触发 401 登录弹窗
+      } finally {
+        if (probeCtl === ctl) probeCtl = undefined
+        probing = false
+      }
+    }
     const poll = async () => {
       timer = undefined
       if (dead || es?.readyState === 1) return
@@ -36,6 +62,7 @@ export function useLiveSource(enabled: boolean): Live {
       es.onerror = () => {
         es?.close(); es = undefined
         setState(s => ({ ...s, live: false }))
+        void probeUnauthorized()
         if (!dead && !timer) poll()
         if (!dead && !retry) retry = window.setTimeout(() => { retry = undefined; open() }, 8000)
       }
@@ -46,6 +73,7 @@ export function useLiveSource(enabled: boolean): Live {
     window.addEventListener('online', vis)
     return () => {
       dead = true; es?.close()
+      probeCtl?.abort(); probeCtl = undefined
       if (timer) clearTimeout(timer)
       if (retry) clearTimeout(retry)
       document.removeEventListener('visibilitychange', vis)

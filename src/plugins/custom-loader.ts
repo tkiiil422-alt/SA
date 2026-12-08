@@ -156,11 +156,11 @@ export const CUSTOM_PLUGIN_STARTER_TEMPLATES: Array<{
   {
     id: 'prompt-expert',
     title: '领域专家与 SOP 插件',
-    description: '无需写任何后端代码，把团队规范、写作模板或审计方法注入总控和执行工人。',
+    description: '无需写任何后端代码，把团队规范、写作模板或审计方法注入 SA助手和执行工人。',
     manifest: {
       id: 'custom-release-sop',
       name: '示例：发版前核验清单',
-      description: '为团队发布流程注入标准核对项，提醒总控和工人逐项确认。',
+      description: '为团队发布流程注入标准核对项，提醒 SA助手和工人逐项确认。',
       version: '1.0.0',
       category: 'office',
       directorPrompt: '发布新版本前必须核对版本号、变更日志、回滚预案与健康探针结果。',

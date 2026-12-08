@@ -8,6 +8,7 @@
 import { spawn, spawnSync } from 'node:child_process'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
+import type { RunnerModelOption, ThinkingLevel } from '../shared/api-types.ts'
 import { buildSharedHostDevEnv } from './dev-env.ts'
 import {
   scanArtifacts,
@@ -21,6 +22,22 @@ import {
 export interface CliRunnerOptions {
   command?: string
   extraArgs?: string[]
+}
+
+const UNKNOWN_FLAG_RE = /unknown option|unrecognized arguments|unknown configuration|unexpected argument|unknown flag|unknown argument|invalid option/i
+
+/** 判断外部 CLI 是否因版本过旧而不识别新增的思考参数。 */
+export function isUnknownCliFlagError(stderr: string, stdout = ''): boolean {
+  return UNKNOWN_FLAG_RE.test(stderr) || UNKNOWN_FLAG_RE.test(stdout)
+}
+
+/** 将统一思考等级映射为 Claude Code CLI `--effort` 参数值（`off` 返回 undefined 以省略参数）。 */
+export function mapClaudeEffort(level?: ThinkingLevel): 'low' | 'medium' | 'high' | 'max' | undefined {
+  if (!level || level === 'off') return undefined
+  if (level === 'minimal' || level === 'low') return 'low'
+  if (level === 'medium') return 'medium'
+  if (level === 'high') return 'high'
+  return 'max'
 }
 
 const SAFE_ENV_KEYS_UPPER = new Set([
@@ -322,6 +339,7 @@ function summarizeClaudeTool(name: string, inp: Record<string, unknown>): { summ
 /** Claude Code CLI 执行器适配器（支持 `stream-json` 实时思考/工具/费用/会话持久化及 `--resume` 续接）。 */
 /** 构造 Claude Code CLI 非交互实时流式参数。 */
 export function buildClaudeCliArgs(input: RunnerExecutionInput, prompt: string): string[] {
+  const effort = mapClaudeEffort(input.thinkingLevel)
   return [
     '-p',
     prompt,
@@ -333,6 +351,7 @@ export function buildClaudeCliArgs(input: RunnerExecutionInput, prompt: string):
     ...(input.resumeSessionId ? ['--resume', input.resumeSessionId] : []),
     ...(input.forkSession ? ['--fork-session'] : []),
     ...(input.model ? ['--model', input.model] : []),
+    ...(effort ? ['--effort', effort] : []),
     ...(input.mcpConfigPath ? ['--mcp-config', input.mcpConfigPath] : []),
     ...(input.appendSystemPrompt ? ['--append-system-prompt', input.appendSystemPrompt] : []),
     ...(typeof input.maxBudgetUsd === 'number' && input.maxBudgetUsd > 0 ? ['--max-budget-usd', String(input.maxBudgetUsd)] : []),
@@ -359,7 +378,44 @@ export class ClaudeCodeRunner implements RunnerAdapter {
     return this.available() ? `已检测到 ${this.cmd} CLI` : `未在 PATH 中检测到 ${this.cmd}`
   }
 
-  runOnce(input: RunnerExecutionInput): Promise<RunnerExecutionResult> {
+  capabilities() {
+    const recommendedModels: RunnerModelOption[] = [
+      { id: 'sonnet', label: 'Sonnet（默认均衡）', alias: 'sonnet', description: '日常开发与代码修改首选', supportsThinking: true, defaultThinking: 'medium' },
+      { id: 'opus', label: 'Opus（深度推理）', alias: 'opus', description: '复杂架构设计与疑难排障', supportsThinking: true, defaultThinking: 'high' },
+      { id: 'haiku', label: 'Haiku（极速轻量）', alias: 'haiku', description: '快速检索与简单修改', supportsThinking: false },
+      { id: 'claude-sonnet-4-6', label: 'Claude Sonnet 4.6', supportsThinking: true, defaultThinking: 'medium' },
+      { id: 'claude-opus-4-6', label: 'Claude Opus 4.6', supportsThinking: true, defaultThinking: 'high' },
+    ]
+    return {
+      description: 'Anthropic Claude Code 宿主机 CLI 执行器（支持 stream-json 实时流与 --effort 思考调节）',
+      supportsThinking: true,
+      thinkingLevels: ['off', 'low', 'medium', 'high', 'max'] as ThinkingLevel[],
+      supportsCustomDir: true,
+      recommendedModels,
+    }
+  }
+
+  async runOnce(input: RunnerExecutionInput): Promise<RunnerExecutionResult> {
+    const effort = this.extraArgs.length === 0 ? mapClaudeEffort(input.thinkingLevel) : undefined
+    const first = await this.runAttempt(input)
+    if (
+      effort
+      && !first.ok
+      && !first.cancelled
+      && !first.timedOut
+      && isUnknownCliFlagError(first.stderr, first.stdout)
+    ) {
+      input.onEvent?.({
+        runnerId: this.id,
+        type: 'stderr_line',
+        text: `[兼容降级] 当前 ${this.cmd} 版本不支持 --effort ${effort} 参数，已自动去掉思考参数重试一次。`,
+      })
+      return this.runAttempt({ ...input, thinkingLevel: undefined })
+    }
+    return first
+  }
+
+  private runAttempt(input: RunnerExecutionInput): Promise<RunnerExecutionResult> {
     const prompt = (input.prompt ?? '').trim()
     const args: string[] = this.extraArgs.length > 0
       ? [...this.extraArgs, prompt]
@@ -482,10 +538,13 @@ export class ClaudeCodeRunner implements RunnerAdapter {
 /** 构造 OpenCode CLI 非交互 JSONL 流式参数（兼容 `opencode run --format json --thinking`）。 */
 export function buildOpenCodeCliArgs(input: RunnerExecutionInput, prompt: string): string[] {
   const autoApprove = input.permissionMode !== 'plan' && input.permissionMode !== 'manual'
+  const skipThinking = input.thinkingLevel === 'off'
+  const variant = input.thinkingLevel && input.thinkingLevel !== 'off' ? input.thinkingLevel : undefined
   return [
     'run',
     '--format', 'json',
-    '--thinking',
+    ...(skipThinking ? [] : ['--thinking']),
+    ...(variant ? ['--variant', variant] : []),
     ...(input.resumeSessionId ? ['-s', input.resumeSessionId] : []),
     ...(input.forkSession ? ['--fork'] : []),
     ...(input.model ? ['-m', input.model] : []),
@@ -515,7 +574,37 @@ export class OpenCodeRunner implements RunnerAdapter {
     return this.available() ? `已检测到 ${this.cmd} CLI` : `未在 PATH 中检测到 ${this.cmd}`
   }
 
-  runOnce(input: RunnerExecutionInput): Promise<RunnerExecutionResult> {
+  capabilities() {
+    return {
+      description: 'OpenCode 多模型宿主机 CLI 执行器（支持网关模型与本机已配置模型）',
+      supportsThinking: true,
+      thinkingLevels: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as ThinkingLevel[],
+      supportsCustomDir: true,
+      recommendedModels: [] as RunnerModelOption[],
+    }
+  }
+
+  async runOnce(input: RunnerExecutionInput): Promise<RunnerExecutionResult> {
+    const hasVariant = this.extraArgs.length === 0 && Boolean(input.thinkingLevel && input.thinkingLevel !== 'off')
+    const first = await this.runAttempt(input)
+    if (
+      hasVariant
+      && !first.ok
+      && !first.cancelled
+      && !first.timedOut
+      && isUnknownCliFlagError(first.stderr, first.stdout)
+    ) {
+      input.onEvent?.({
+        runnerId: this.id,
+        type: 'stderr_line',
+        text: `[兼容降级] 当前 ${this.cmd} 版本不支持 --variant/--thinking 参数，已自动去掉思考参数重试一次。`,
+      })
+      return this.runAttempt({ ...input, thinkingLevel: 'off' })
+    }
+    return first
+  }
+
+  private runAttempt(input: RunnerExecutionInput): Promise<RunnerExecutionResult> {
     const prompt = (input.prompt ?? '').trim()
     const args = this.extraArgs.length > 0
       ? [...this.extraArgs, prompt]

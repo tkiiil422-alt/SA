@@ -1,35 +1,167 @@
-/** Paths stay relative ("api/..."), so the console works at the root, under /next/ and behind a /sa/ proxy prefix. */
+/** 接口路径保持相对地址（"api/..."），兼容根路径、/next/ 以及 /sa/ 反向代理前缀。 */
 export const API = (path: string) => path
-export class HttpError extends Error { constructor(public status: number, message: string) { super(message) } }
+
+export interface ApiRequestOptions {
+  signal?: AbortSignal
+  timeoutMs?: number
+}
+
+export class HttpError extends Error {
+  constructor(public status: number, message: string) {
+    super(message)
+  }
+}
+
+function isAbortSignal(v: unknown): v is AbortSignal {
+  return Boolean(v && typeof v === 'object' && 'aborted' in v && typeof (v as AbortSignal).addEventListener === 'function')
+}
+
+interface ResolvedSignal {
+  signal?: AbortSignal
+  didTimeout: () => boolean
+  cleanup: () => void
+}
+
+function resolveRequestSignal(opts: AbortSignal | ApiRequestOptions | undefined, defaultTimeoutMs: number): ResolvedSignal {
+  const external = isAbortSignal(opts) ? opts : opts?.signal
+  const timeoutMs = isAbortSignal(opts) ? defaultTimeoutMs : (opts?.timeoutMs ?? defaultTimeoutMs)
+  if (!external && !(timeoutMs > 0)) {
+    return { didTimeout: () => false, cleanup: () => {} }
+  }
+  const ctl = new AbortController()
+  let timedOut = false
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const onExternalAbort = () => {
+    ctl.abort((external as AbortSignal | undefined)?.reason)
+  }
+  if (external) {
+    if (external.aborted) {
+      ctl.abort(external.reason)
+    } else {
+      external.addEventListener('abort', onExternalAbort, { once: true })
+    }
+  }
+  if (timeoutMs > 0 && !ctl.signal.aborted) {
+    timer = setTimeout(() => {
+      timedOut = true
+      ctl.abort(new Error(`请求超时（${Math.max(1, Math.round(timeoutMs / 1000))} 秒）`))
+    }, timeoutMs)
+  }
+  return {
+    signal: ctl.signal,
+    didTimeout: () => timedOut,
+    cleanup: () => {
+      if (timer !== undefined) clearTimeout(timer)
+      if (external) external.removeEventListener('abort', onExternalAbort)
+    },
+  }
+}
+
 async function fail(r: Response): Promise<never> {
   let msg = String(r.status)
   try {
     const j = await r.json()
     if (j?.message) msg = j.message
     if (Array.isArray(j?.issues) && j.issues.length) msg += '：' + j.issues.map((i: any) => (i.path ? `${i.path} ` : '') + i.message).join('；')
-  } catch { /* not json */ }
+  } catch { /* 非 JSON 响应体 */ }
   if (r.status === 401) window.dispatchEvent(new Event('sa-401'))
   throw new HttpError(r.status, msg)
 }
-export async function get<T = any>(path: string, signal?: AbortSignal): Promise<T> {
-  const r = await fetch(API(path), { credentials: 'same-origin', headers: { Accept: 'application/json' }, ...(signal ? { signal } : {}) })
-  if (!r.ok) return fail(r)
-  return r.json()
+
+async function requestJson<T>(
+  path: string,
+  init: RequestInit,
+  opts: AbortSignal | ApiRequestOptions | undefined,
+  defaultTimeoutMs: number,
+  parseFallbackEmpty = false,
+): Promise<T> {
+  const { signal, didTimeout, cleanup } = resolveRequestSignal(opts, defaultTimeoutMs)
+  const timeoutSec = isAbortSignal(opts)
+    ? Math.max(1, Math.round(defaultTimeoutMs / 1000))
+    : Math.max(1, Math.round((opts?.timeoutMs ?? defaultTimeoutMs) / 1000))
+  try {
+    const r = await fetch(API(path), {
+      ...init,
+      credentials: 'same-origin',
+      ...(signal ? { signal } : {}),
+    })
+    if (!r.ok) return fail(r)
+    if (parseFallbackEmpty) return (await r.json().catch(() => ({}))) as T
+    return (await r.json()) as T
+  } catch (err) {
+    if (didTimeout()) {
+      throw new Error(`请求超时（${timeoutSec} 秒），请检查网络或后台执行状态`)
+    }
+    throw err
+  } finally {
+    cleanup()
+  }
 }
-export async function post<T = any>(path: string, body: unknown = {}): Promise<T> {
-  const r = await fetch(API(path), { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json', 'x-sa-request': '1' }, body: JSON.stringify(body) })
-  if (!r.ok) return fail(r)
-  return r.json().catch(() => ({}))
+
+export async function get<T = any>(path: string, signalOrOpts?: AbortSignal | ApiRequestOptions): Promise<T> {
+  return requestJson<T>(
+    path,
+    { headers: { Accept: 'application/json' } },
+    signalOrOpts,
+    30_000,
+    false,
+  )
 }
-export async function put(path: string, body: unknown) {
-  const r = await fetch(API(path), { method: 'PUT', credentials: 'same-origin', headers: { 'content-type': 'application/json', 'x-sa-request': '1' }, body: JSON.stringify(body) })
-  if (!r.ok) return fail(r)
-  return r.json().catch(() => ({}))
+
+export async function post<T = any>(path: string, body: unknown = {}, opts?: ApiRequestOptions): Promise<T> {
+  return requestJson<T>(
+    path,
+    {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-sa-request': '1' },
+      body: JSON.stringify(body),
+    },
+    opts,
+    0,
+    true,
+  )
 }
-export async function del(path: string, body: unknown = {}) {
-  const r = await fetch(API(path), { method: 'DELETE', credentials: 'same-origin', headers: { 'content-type': 'application/json', 'x-sa-request': '1' }, body: JSON.stringify(body) })
-  if (!r.ok) return fail(r)
-  return r.json().catch(() => ({}))
+
+export async function put<T = any>(path: string, body: unknown, opts?: ApiRequestOptions): Promise<T> {
+  return requestJson<T>(
+    path,
+    {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json', 'x-sa-request': '1' },
+      body: JSON.stringify(body),
+    },
+    opts,
+    0,
+    true,
+  )
+}
+
+export async function patch<T = any>(path: string, body: unknown = {}, opts?: ApiRequestOptions): Promise<T> {
+  return requestJson<T>(
+    path,
+    {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json', 'x-sa-request': '1' },
+      body: JSON.stringify(body),
+    },
+    opts,
+    0,
+    true,
+  )
+}
+
+export async function del<T = any>(path: string, body: unknown = {}, opts?: ApiRequestOptions): Promise<T> {
+  return requestJson<T>(
+    path,
+    {
+      method: 'DELETE',
+      headers: { 'content-type': 'application/json', 'x-sa-request': '1' },
+      body: JSON.stringify(body),
+    },
+    opts,
+    0,
+    true,
+  )
 }
 /** Chunked project upload: create → PUT chunks (resumes from the server's offset on 409) → finish. */
 export async function uploadProject(file: File, name: string, onProgress: (done: number, total: number) => void): Promise<string> {

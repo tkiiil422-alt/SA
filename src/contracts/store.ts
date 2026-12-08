@@ -472,7 +472,7 @@ export class ContractStore {
     }, now)
   }
 
-  /** 渲染供 Worker 或总控直接阅读的结构化约定文本。 */
+  /** 渲染供 Worker 或 SA助手直接阅读的结构化约定文本。 */
   formatForPrompt(contract: TaskContractRecord): string {
     const lines: string[] = [
       `## 统一任务约定（v${contract.version} · ${contract.targetKind}:${contract.targetId}）`,

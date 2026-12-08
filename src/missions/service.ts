@@ -603,12 +603,12 @@ export class MissionService {
       }
 
       if (node.kind === 'director') {
-        if (!this.deps.runDirectorNode) throw new Error('当前运行时未启用总控助手节点执行器')
+        if (!this.deps.runDirectorNode) throw new Error('当前运行时未启用 SA助手节点执行器')
         const res = await this.deps.runDirectorNode({ sessionId: mission.sessionId, executionId, prompt })
         this.deps.store.updateNode(mission.id, node.key, {
           status: 'completed',
           ...(res.artifacts ? { artifacts: res.artifacts } : {}),
-          outputSummary: res.reply.slice(0, 2000) || '总控节点已完成',
+          outputSummary: res.reply.slice(0, 2000) || 'SA助手节点已完成',
           finishedAt: this.doNow().toISOString(),
         }, this.doNow())
       }

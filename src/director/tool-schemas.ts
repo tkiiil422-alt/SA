@@ -1,5 +1,5 @@
 /**
- * 总控助手（Director）暴露给 LLM 的 6 个高内聚路由工具 Schema 定义。
+ * SA助手（Director）暴露给 LLM 的 6 个高内聚路由工具 Schema 定义。
  *
  * 支持通过 `PluginRegistry` 动态扩展 `platform_query` / `subsystem_action` / `high_risk_action`
  * 的枚举清单，让新插件无需改写核心 Schema 即可被 Director 发现与调用。
@@ -9,7 +9,7 @@ import type { PluginRegistry } from '../plugins/registry.ts'
 
 const BASE_QUERY_ACTIONS = [
   'platform_overview', 'system_status', 'orphans_list', 'plugins_list',
-  'workbench_fleet',
+  'workbench_fleet', 'runner_models', 'host_dirs',
   'ai_tools_status', 'pi_status', 'devenv_status',
   'tickets_list', 'ticket_detail', 'ticket_receipt', 'ticket_diagnose', 'ticket_activity', 'ticket_session_history', 'task_route', 'ticket_files', 'ticket_read_file',
   'usage_summary', 'usage_calls', 'events_list', 'decisions_list',
@@ -86,7 +86,7 @@ export function buildDirectorToolDefinitions(
   return [
     {
       name: 'platform_query',
-      description: '只读查询整个 SuperAgent 控制台与已加载插件的任意数据（总览/多引擎舰队/系统/插件/孤儿目录/多AI工具与Pi版本/开发环境/工单与交付物/费用/日志/决策/项目源码与快照Diff/记忆与技能/定时调度/全部系统设置/模型与通道连通性测试/密钥元数据/SSH/联网搜索）。',
+      description: '只读查询整个 SuperAgent 控制台与已加载插件的任意数据（总览/多引擎舰队与推荐模型 runner_models/宿主机安全目录浏览 host_dirs/系统/插件/孤儿目录/多AI工具与Pi版本/开发环境/工单与交付物/费用/日志/决策/项目源码与快照Diff/记忆与技能/定时调度/全部系统设置/模型与通道连通性测试/密钥元数据/SSH/联网搜索）。',
       parameters: {
         type: 'object',
         properties: {
@@ -110,16 +110,18 @@ export function buildDirectorToolDefinitions(
         type: 'object',
         properties: {
           prompt: { type: 'string', description: '整理后的清晰任务说明书与验收要求' },
-          projectId: { type: 'string', description: '可选：项目库 ID（先经 projects_list 或实时态势快照确认存在且就绪）' },
+          projectId: { type: 'string', description: '可选：项目库 ID（先经 projects_list 或实时态势快照确认存在且就绪；与 customDir 互斥）' },
           projectMode: { type: 'string', enum: ['copy', 'direct', 'worktree'], description: '可选：copy（默认）副本模式；worktree 推荐用于同一 Git 仓库并发开发（秒级隔离分支，改完可审 Diff 并一键合并）；direct 直接改项目原件（同一项目同时只能有一个 direct 任务）' },
+          customDir: { type: 'string', description: '可选：宿主机自定义项目工作目录绝对路径（与 projectId 互斥；系统会按安全白名单/黑名单校验并防止软链接逃逸）' },
           runnerId: { type: 'string', enum: ['pi', 'claude-code', 'codex', 'opencode', 'script'], description: '可选：执行引擎（默认 pi；复杂架构与多文件改造可用 claude-code；快速定点修复/单测/审查可用 codex；零 Token 确定性核对用 script）' },
           scriptId: { type: 'string', description: '可选：当 runnerId="script" 时必填的已登记脚本 ID（如 sales-report-check、workspace-manifest）' },
           scriptParams_json: { type: 'string', description: '可选：当 runnerId="script" 时的结构化参数 JSON 对象字符串' },
-          model: { type: 'string', description: '可选：指定执行模型 ref（如 provider/model）' },
+          model: { type: 'string', description: '可选：指定执行模型 ref（Pi 需为已启用 provider/model，外部 CLI 可传原生模型标识如 sonnet/opus/gpt-5.4）' },
+          thinkingLevel: { type: 'string', enum: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'], description: '可选：思考深度等级（按执行引擎与模型自动映射或降级）' },
           collab: { type: 'boolean', description: '可选：是否开启工单内多模型协作，默认 true' },
           secrets: { type: 'array', items: { type: 'string' }, description: '可选：需授予该工单的已有密钥名称（触发二次确认）' },
           goal_json: { type: 'string', description: '可选：目标验收 JSON 字符串，格式 {"description":"...","criteria":["..."],"commands":["..."],"requireEvidence":true,"maxRounds":8,"maxUsd":3}' },
-          onComplete: { type: 'string', description: '可选：该工单完成后自动唤醒总控执行的下一步动作说明（如“核验测试通过后执行主机部署并重启服务”）。填写后系统会在工单结束时自动唤醒你执行，无需主人再发指令！' },
+          onComplete: { type: 'string', description: '可选：该工单完成后自动唤醒 SA助手执行的下一步动作说明（如“核验测试通过后执行主机部署并重启服务”）。填写后系统会在工单结束时自动唤醒你执行，无需主人再发指令！' },
           onFailure: { type: 'string', enum: ['report', 'continue'], description: '可选：配合 onComplete 使用，report（默认）表示若工单失败仅分析汇报；continue 表示无论成败都按 onComplete 继续处理' },
           fromTicketId: { type: 'string', description: '可选：承接某张旧工单——新工单会分叉继承它最新的 Pi 会话历史（之前的调研、决策与结论都记得），但使用全新工作区。仅当旧工单工作区已清理/已合并归档，或想在独立新分支上延伸时使用；旧工单工作区还在时优先用 ticket_manage(ticket_reply) 原地续做。' },
         },
@@ -140,7 +142,7 @@ export function buildDirectorToolDefinitions(
           ticketId: { type: 'string', description: '目标工单 ID' },
           params_json: {
             type: 'string',
-            description: '附加参数 JSON 字符串（无参数传 "{}"）：reply 传 {"text":"...","model":"?","goal":{"description":"...","criteria":[],"commands":[]},"onComplete":"?","onFailure":"report|continue"}（原工单续做时 goal/onComplete 可选）；note 传 {"text":"..."}；stop 传 {"reason":"..."}；goal_set 传 {"description":"...","criteria":[],"commands":[]}',
+            description: '附加参数 JSON 字符串（无参数传 "{}"）：reply 传 {"text":"...","model":"?","thinkingLevel":"off|minimal|low|medium|high|xhigh|max","goal":{"description":"...","criteria":[],"commands":[]},"onComplete":"?","onFailure":"report|continue"}（原工单续做时 goal/onComplete 可选）；note 传 {"text":"..."}；stop 传 {"reason":"..."}；goal_set 传 {"description":"...","criteria":[],"commands":[]}',
           },
         },
         required: ['action', 'ticketId', 'params_json'],
@@ -148,7 +150,7 @@ export function buildDirectorToolDefinitions(
     },
     {
       name: 'subsystem_action',
-      description: '调用控制台各子系统与扩展插件的常规执行动作：多引擎工作台对比/改向/热交接、AI 工具版本检测、构建 Pi 版本镜像、构建或极速复用开发环境镜像、会商发起/取消/提交开票、防御与渗透工作台、记忆与技能沉淀、定时任务与主动巡检管理、通道重连、发邮件或微信通知、立即备份平台状态。',
+      description: '调用控制台各子系统与扩展插件的常规执行动作：多引擎工作台对比/改向/热交接（均支持 thinkingLevel，workbench_compare 额外支持 customDir）、AI 工具版本检测、构建 Pi 版本镜像、构建或极速复用开发环境镜像、会商发起/取消/提交开票、防御与渗透工作台、记忆与技能沉淀、定时任务与主动巡检管理、通道重连、发邮件或微信通知、立即备份平台状态。',
       parameters: {
         type: 'object',
         properties: {

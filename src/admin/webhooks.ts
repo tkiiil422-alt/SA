@@ -4,8 +4,8 @@
  * - 入站（`POST /github/events`、`POST /webhooks/:id`）：
  *   1) 校验 HMAC-SHA256 签名（`x-hub-signature-256` / `x-sa-signature`）或 `Authorization: Bearer <secret>`；
  *   2) GitHub `push` 自动同步已绑定的系统项目；
- *   3) GitHub `issues` / `issue_comment` / `pull_request` 命中触发词或标签自动建单或唤醒总控；
- *   4) 通用告警（Grafana / Sentry / Uptime Kuma / Prometheus / 自定义 JSON）自动转成总控排查或建单；
+ *   3) GitHub `issues` / `issue_comment` / `pull_request` 命中触发词或标签自动建单或唤醒 SA助手；
+ *   4) 通用告警（Grafana / Sentry / Uptime Kuma / Prometheus / 自定义 JSON）自动转成 SA助手排查或建单；
  * - 出站：监听系统关键事件（`ticket.ended` / `ticket.needs_person` / `director.confirm_requested` / `budget.warning` / `project.github_synced` / `*`），
  *   按目标格式（`generic` / `dingtalk` / `wecom` / `feishu` / `slack`）异步签名推送并记录最近投递状态。
  */
@@ -260,7 +260,7 @@ export class WebhookService {
       return true
     }
 
-    // 2) Issues / Issue Comment / PR 评论：命中关键词或标签触发派单/总控
+    // 2) Issues / Issue Comment / PR 评论：命中关键词或标签触发派单 / SA助手
     const keyword = (rule.triggerKeyword || '@superagent').toLowerCase()
     let summary = ''
     let shouldTrigger = false
@@ -314,7 +314,7 @@ export class WebhookService {
           text: prompt,
           deliverToWechat: false,
         })
-        this.recordEvent('webhook.inbound', 'info', `入站 Webhook「${rule.name}」已交由总控处理`, { ...meta, sessionId: res.sessionId })
+        this.recordEvent('webhook.inbound', 'info', `入站 Webhook「${rule.name}」已交由 SA助手处理`, { ...meta, sessionId: res.sessionId })
         return { action: 'director', sessionId: res.sessionId }
       }
     }

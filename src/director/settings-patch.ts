@@ -1,5 +1,5 @@
 /**
- * 总控助手（Director）的全平台配置补丁引擎与敏感字段脱敏工具。
+ * SA助手（Director）的全平台配置补丁引擎与敏感字段脱敏工具。
  *
  * 覆盖 SuperAgent 控制台的全部 18 个配置分区：
  * - models（服务商增删改、模型条目增删改、API Key 设置/轮换/清除、路由与自动选模）
@@ -562,7 +562,7 @@ export async function applySettingsPatch(
       events?.add({
         kind: 'settings.changed',
         level: 'info',
-        text: `总控助手修改了「${section}」配置（${changed.slice(0, 6).join('、')}${changed.length > 6 ? ' 等' : ''}）`,
+        text: `SA助手修改了「${section}」配置（${changed.slice(0, 6).join('、')}${changed.length > 6 ? ' 等' : ''}）`,
         data: { section, changed, by: 'director' },
       })
     } catch { /* 审计失败不影响已持久化配置 */ }

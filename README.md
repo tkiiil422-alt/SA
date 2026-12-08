@@ -6,7 +6,7 @@
 
 **统一驾驭 Claude Code · Codex · Pi 容器 · OpenCode 的 7×24 小时自托管 AI 工程与全能控制平面**
 
-`84,300+ 行 TS/React 源码` · `84 套测试 / 1,075+ 实测用例` · `5 大统一执行器` · `167 个原子动作` · `12 内置插件 + 零代码自定义` · `24 路由 PC+手机全适配`
+`84,300+ 行 TS/React 源码` · `87 套测试 / 1,095+ 实测用例` · `5 大统一执行器` · `167 个原子动作` · `12 内置插件 + 零代码自定义` · `24 路由 PC+手机全适配`
 
 [![Version](https://img.shields.io/badge/Release-v3.0%20Full%20Overhaul-4C8DFF?style=flat-square)](#-30-全面重构从单一容器代理跃迁为全能多引擎控制平面)
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22.19-339933?style=flat-square&logo=nodedotjs&logoColor=white)](https://nodejs.org/)
@@ -52,11 +52,11 @@
 
 ---
 
-### 3. 多端总控大脑 × 0 Token 路由 × 60s 看门狗软失败自愈 × L3 短码审批交付
-> 在手机微信 / 飞书 / QQ 发出需求：**0 Token 路由预分析**秒级拆解 3 节点 DAG；遇到脚本返回 `exit 0` 却暗藏 `ECONNREFUSED` 的软失败，**60 秒看门狗自动捕获并唤醒总控自愈**；触及重启宿主机服务等高危动作时自动停在 **L3 安全闸门**，向手机推送 **4 位去混淆短码确认卡片**，点一下确认即可完成原子发布与 **Playwright `browser_verify` 留证交付**！
+### 3. 多端 SA助手 × 0 Token 路由 × 60s 看门狗软失败自愈 × L3 短码审批交付
+> 在手机微信 / 飞书 / QQ 发出需求：**0 Token 路由预分析**秒级拆解 3 节点 DAG；遇到脚本返回 `exit 0` 却暗藏 `ECONNREFUSED` 的软失败，**60 秒看门狗自动捕获并唤醒 SA助手自愈**；触及重启宿主机服务等高危动作时自动停在 **L3 安全闸门**，向手机推送 **4 位去混淆短码确认卡片**，点一下确认即可完成原子发布与 **Playwright `browser_verify` 留证交付**！
 
 <div align="center">
-  <img src="./docs/images/demo-director-safety.gif" alt="总控大脑与 L3 安全闸门动态演示：手机派单、0 Token 路由、软失败自愈、L3 短码确认与交付回执" width="920" />
+  <img src="./docs/images/demo-director-safety.gif" alt="SA助手与 L3 安全闸门动态演示：手机派单、0 Token 路由、软失败自愈、L3 短码确认与交付回执" width="920" />
 </div>
 
 ---
@@ -102,11 +102,11 @@
 ### 场景 3｜3 分钟零代码把内部系统与团队 SOP 变成全能 AI 技能
 不想为接一个内部查数接口改后端源码？打开 **能力与插件中心（`#/hub`）**：
 - 日常写周报、开会纪要、写 PRD、做移动端 UI 审查？直接点顶部**办公 / 编程 / 规划 / 设计四象限预设**开箱即用；
-- 想让 AI 查公司指标库、跑特定巡检脚本或遵循发版核验 SOP？在**零代码插件工作室**填一个 `http` / `command` / `prompt_template` 清单，点「保存并零重启热启用」立刻挂载给总控与工人，当场在线试跑验证且自动经 Vault 密钥库将响应中的敏感明文打码为 `***`！
+- 想让 AI 查公司指标库、跑特定巡检脚本或遵循发版核验 SOP？在**零代码插件工作室**填一个 `http` / `command` / `prompt_template` 清单，点「保存并零重启热启用」立刻挂载给 SA助手与工人，当场在线试跑验证且自动经 Vault 密钥库将响应中的敏感明文打码为 `***`！
 
 ### 场景 4｜凌晨脚本假死 / 退出码 0 软失败？看门狗 60 秒自愈 + 零退化自我进化
 运维最怕脚本报错却返回 `exit 0`、或中转半夜挂死拖垮整夜任务：
-- **`command-outcome` 软失败识别 + 60 秒看门狗**：逐行扫描 `FAIL / fatal: / ECONNREFUSED / Traceback` 异常并自动拉起总控排障；HTTP 巡检（`http_watch`）靠 ETag `304` + SHA-256 指纹跑 **0 Token 零费用监控**；
+- **`command-outcome` 软失败识别 + 60 秒看门狗**：逐行扫描 `FAIL / fatal: / ECONNREFUSED / Traceback` 异常并自动拉起 SA助手排障；HTTP 巡检（`http_watch`）靠 ETag `304` + SHA-256 指纹跑 **0 Token 零费用监控**；
 - **三协议抗挂网关 + L3 安全护栏**：中转特征重写提速 **23 倍（实测 140s → 6s）**；3 连败熔断 5 分钟无缝切备源；高危宿主机变更自动停在 **L3 闸门** 发 4 位短码等你拍板；
 - **越用越懂你**：随口提一句偏好即由 **0 Token 学习器**置顶沉淀；SOP 技能连续返工自动起草候选版并跑历史 Benchmark **A/B 零退化门禁**——只要退化 1 条旧用例即一票否决！
 
@@ -158,20 +158,20 @@
   - 支持可视化表单与 JSON 清单双模同步编辑，内置 HTTP 接口、本地巡检脚本、发版核验 SOP 3 套开箱示例模板；
   - 三类执行动作全链路安全隔离：`http`（仅放行 `http/https`、自动 URL 编码插值与响应 Vault 密钥脱敏）、`command`（强制 `shell:false` 参数数组 + `buildSafeCliEnv()` 彻底屏蔽敏感变量防注入）、`prompt_template`（零代码专家知识注入）；
   - 持久化落盘至 `<stateDir>/plugins/<id>/manifest.json`，支持**零重启热注册 / 热更新 / 热卸载与一键在线试跑验证**；
-  - **12 个内置插件全栈联动**：停用任一领域插件（如 `pentest`、`missions`、`scheduler`）即刻同步下线对应后端 API（返回 404）、总控工具枚举与控制台侧栏导航，直链访问自动展示友好的一键启用引导卡。
+  - **12 个内置插件全栈联动**：停用任一领域插件（如 `pentest`、`missions`、`scheduler`）即刻同步下线对应后端 API（返回 404）、SA助手工具枚举与控制台侧栏导航，直链访问自动展示友好的一键启用引导卡。
 
 ---
 
-### 3. 总控 AI 大脑、渐进式工具披露与 L3 安全治理（Director）
+### 3. SA助手 AI 大脑、渐进式工具披露与 L3 安全治理（Director）
 - **6 组高内聚路由工具收敛 167 个原子动作**：`platform_query`（62 查询）、`dispatch_ticket`、`ticket_manage`（6 控制）、`subsystem_action`（56 动作）、`host_ops`（21 主机/容器/SSH 运维）与 `high_risk_action`（21 高危治理）+ 插件动态扩展；支持**按对话领域渐进式裁剪工具枚举**大幅省 Token，只读批量调用自动并发执行。
 - **L3 代码级安全闸门（3 档自主权）**：支持 `confirm_all` / `confirm_destructive` / `full`；高危待确认动作生成 **4 位去混淆短码**（剔除 `0/O/1/I`）与 **10 分钟 TTL** 自动销毁；全程 **8 层递归脱敏**（穿透 `params_json` 字符串内部），永久禁止工具化读取明文密钥或修改控制台口令。
-- **0 Token 路由预分析 + 18 配置区自然语言热更新**：双字 bigram + 单号匹配 0 Token 决策 `continue / fork / new / ask`；一句话热调模型、路由、预算、并发、渠道、代理、目标、预览、项目、SSH 等 **18 个总控配置分区**（控制台 `#/settings` 共含 **20 个设置分区**：除在连接中心管理的 `ssh` 外，另覆盖外部 MCP、Webhook 与账号口令/API Key）。
+- **0 Token 路由预分析 + 18 配置区自然语言热更新**：双字 bigram + 单号匹配 0 Token 决策 `continue / fork / new / ask`；一句话热调模型、路由、预算、并发、渠道、代理、目标、预览、项目、SSH 等 **18 个 SA助手配置分区**（控制台 `#/settings` 共含 **20 个设置分区**：除在连接中心管理的 `ssh` 外，另覆盖外部 MCP、Webhook 与账号口令/API Key）。
 
 <details>
-<summary>🔎 展开更多总控实战抗脆弱细节（Watchdog / exit 0 软失败探测 / 宿主防护 / 带外口令）</summary>
+<summary>🔎 展开更多 SA助手实战抗脆弱细节（Watchdog / exit 0 软失败探测 / 宿主防护 / 带外口令）</summary>
 
 - **60 秒零 Token 看门狗**：盯紧工单静默卡死（≥8m 无新步）、长单里程碑播报、DAG 待审批/失败节点、磁盘 `< 2 GB` 告警与宿主机代理健康（2 秒防抖复检）。
-- **`command-outcome` 软失败识别**：哪怕脚本返回退出码 `0`，依然自动剥离噪声扫描 `FAIL / fatal: / ECONNREFUSED / Traceback` 异常并判定 `partialFailure` 触发总控自愈。
+- **`command-outcome` 软失败识别**：哪怕脚本返回退出码 `0`，依然自动剥离噪声扫描 `FAIL / fatal: / ECONNREFUSED / Traceback` 异常并判定 `partialFailure` 触发 SA助手自愈。
 - **高危运维硬护栏**：`isSensitiveHostPath` + `realpathSync` 父子双校验封死私钥/`.env`/`vault.key`（防 symlink 逃逸）；写文件 `.tmp + renameSync` 原子落盘；禁止杀 `PID ≤ 1` 或自身进程；重启 `superagent.service` 延迟 1.5s 确保消息先送达。
 - **带外零延迟口令**：`/停止`、`/状态`、`/计划`、`/帮助`、`/确认`、`/取消`、`/新对话`、`/直通` 无视阻塞队列即时响应。
 
@@ -209,7 +209,7 @@
 - **商业级 Precision Instrument 全端控制台（React 18 + Vite + PWA）**：
   - **24 个一级路由单一真相源注册表（`web/src/nav.ts`）**：PC 端可折叠侧边栏（228px / 64px 轨道）+ 48px 上下文域导航顶栏；移动端（`<960px`）磨砂顶栏 + 子域横滑胶囊 + 原生 5 格底栏（弹软键盘自动收起），390px 竖屏零横向溢出；
   - **三套高质感工程主题秒切**：「**钛灰工作站**（默认深灰）」「**暗夜曜石**（纯黑 OLED）」「**晴空工程**（通透明亮白）」；
-  - **⌘K / Ctrl+K 全局瞬搜 + 受控 Web 终端**：跨工单 / 总控历史 / 项目 / 记忆 / 事件防抖瞬搜与子设置直达；受控 Web 终端支持宿主机与任意运行中 Podman 容器切换，输出实时脱敏留痕；Vite 哈希资源 `immutable` 强缓存 + PWA 桌面/手机安装。
+  - **⌘K / Ctrl+K 全局瞬搜 + 受控 Web 终端**：跨工单 / SA助手历史 / 项目 / 记忆 / 事件防抖瞬搜与子设置直达；受控 Web 终端支持宿主机与任意运行中 Podman 容器切换，输出实时脱敏留痕；Vite 哈希资源 `immutable` 强缓存 + PWA 桌面/手机安装。
 
 ---
 
@@ -219,7 +219,7 @@
 
 系统采用严格分层与插件化松耦合设计，自上而下分为五层：
 1. **Layer 01 · 多端与开放接入层**：微信 iLink & 企微 / 飞书 WS Card 2.0 / QQ 官方机器人 / 7 预设邮箱 / 商业级 AppShell PWA（24 路由 + ⌘K）/ 双向 Webhook / `sa` CLI & `onComplete` 续接。
-2. **Layer 02 · 总控与任务编排层**：0 Token 路由预分析、6 组工具 167 动作渐进式领域披露、L3 三档安全闸门、60s 看门狗与 `exit 0` 软失败自愈、SVG DAG Missions、5+1 智囊会商与 Task Contract 契约。
+2. **Layer 02 · SA助手与任务编排层**：0 Token 路由预分析、6 组工具 167 动作渐进式领域披露、L3 三档安全闸门、60s 看门狗与 `exit 0` 软失败自愈、SVG DAG Missions、5+1 智囊会商与 Task Contract 契约。
 3. **Layer 03 · 能力插件与可信子系统层**：四象限内置套件 & 5 角色预设、零代码自定义声明式插件热插拔、Goal 硬门禁与根因升模、`browser_verify` 双引擎、5 路记忆与技能 A/B 零退化进化、0 Token `http_watch` & Cron、AppSec 攻防工作台与外部 MCP。
 4. **Layer 04 · 多引擎与隔离工厂层**：ORCA 实时工作台（Compare / Steer / Handoff / 预览批注）、5 大统一执行器（Pi / Claude Code / Codex / OpenCode / Script）、AI 工具版本管理中心、Rootless Podman + `pasta`、Git Worktree 并发 + 行级审查、5 角色 Collab 协作、DevEnv 11 桶共享缓存与远程节点集群。
 5. **Layer 05 · 三协议网关与安全治理底座**：三协议本地网关（OpenAI Chat / Responses / Anthropic）、5 层 Prefix Cache 与字节重写、滑动窗口健康熔断与 4 级降级、AES-256-GCM Vault & SSH 零残留、双态 Opaque CSP 预览代理、Scoped API Key（`sak_` 五域）、8 MiB 反炸弹分片与 `VACUUM INTO` 热备。
@@ -230,7 +230,7 @@
 
 ## 🧪 工程质量与全链路测试背书
 
-代码可靠性不是靠嘴说——全仓库包含 **191 个 TS/TSX 源文件（84,359 行 TypeScript / React 源码 + 3,180 行现代三主题响应样式）** 与 **84 套自动化测试套件（1,078 项可执行用例：82 套后端 Vitest 含 1,075 项可执行 + 1 项平台条件跳过，以及 2 套前端 DOM / 时间线测试共 3 项用例）**，核心回归覆盖：
+代码可靠性不是靠嘴说——全仓库包含 **191 个 TS/TSX 源文件（84,359 行 TypeScript / React 源码 + 3,180 行现代三主题响应样式）** 与 **87 套自动化测试套件（84 套后端 Vitest 共 1,085 项用例，以及 3 套前端 Vitest 测试 `app.test.tsx`、`workbench.test.ts`、`director.test.tsx` 共 12 个用例）**，核心回归覆盖：
 - **v3.0 多引擎与 ORCA 工作台闭环**（`upgrade-v3-engines.spec.ts` / `workbench.test.ts`）：安全路径防穿越与敏感环境剥离、Gateway `/v1` 去重与 OpenAI Responses vs Anthropic 计费区分、`ClaudeCodeRunner` / `CodexRunner` / `OpenCodeRunner` 真实子进程流式事件解析、`MultiRunnerExecutor` 排队追问/Steer 续跑/Handoff 切换/Goal 回环、SSE `delta+step` 与 `/api/workbench/*` 全链路 E2E、Claude 桌面版 × ORCA 时间线归组与乐观去重；
 - **v3.0 万物皆插件与工具版本中心**（`upgrade-v3-plugins-hub.spec.ts` / `ai-tool-versions.spec.ts` / `system-polish.spec.ts`）：四象限内置套件热启停、声明式 HTTP/CLI/SOP 插件热装试跑脱敏与重启重载、`pentest` 停用双向 404 隔离、4 大 CLI 版本探测与国内源自动回退官方源及 409 并发锁、Scoped API Key 五域最小权限边界、Vite 哈希资源 `immutable` 缓存与 `diffStats` 并发去重缓存；
 - **可信交付、并发工厂、崩溃对账与自进化**（Stage 1~4 & Stage 7）：拒判空口 `met:true`、320+ 噪声唯一记忆召回、多工单 Git Worktree 并发写同仓与行级批注返工、DAG 崩溃重启零重派、技能 A/B 退化一票否决与回滚、飞书/QQ/微信全渠道与看门狗实战自愈。
@@ -254,11 +254,11 @@ pnpm install
 pnpm --dir web install
 pnpm --dir web build
 
-# 3. 前后端 TypeScript 类型检查 + 全量 1,075+ 自动化测试校验
+# 3. 前后端 TypeScript 类型检查 + 全量自动化测试校验
 pnpm typecheck
 pnpm --dir web typecheck
 pnpm test
-pnpm --dir web exec vitest run tests/workbench.test.ts
+pnpm --dir web exec vitest run
 ```
 
 ### 运行守护进程与 CLI
@@ -304,7 +304,7 @@ superagent/
 │   ├── control/              # 守护进程本地控制面
 │   ├── core/                 # 工单状态机与领域内核
 │   ├── council/              # 5+1 多角色智囊会商服务
-│   ├── director/             # 总控大脑（0 Token 路由、167 动作渐进披露、L3 闸门、看门狗、软失败自愈、主机运维）
+│   ├── director/             # SA助手大脑（0 Token 路由、167 动作渐进披露、L3 闸门、看门狗、软失败自愈、主机运维）
 │   ├── effects/              # 副作用队列与持久化调度
 │   ├── eval/                 # 持续基准评测运行器
 │   ├── executor/             # 5 大统一执行器（Pi RPC / Claude Code / Codex / OpenCode / Script）、MultiRunnerExecutor、ActivityLog SSE 总线、AI 工具版本中心与 DevEnv
@@ -339,7 +339,7 @@ superagent/
 │   │   ├── workbench.tsx     # ORCA 多引擎直播工作台 × Claude 桌面版时间线
 │   │   ├── hub.tsx           # 全能能力与零代码插件中心
 │   │   ├── tools.tsx         # 多 AI CLI 与 Podman Pi 镜像版本管理中心
-│   │   ├── director.tsx      # 总控助手实时流式工作区
+│   │   ├── director.tsx      # SA助手实时流式工作区
 │   │   ├── tickets.tsx       # 全部任务管理与审批
 │   │   └── style.css         # Precision Instrument 三主题 PC+手机全适配设计系统
 │   └── tests/                # 前端真实守护进程 DOM 测试与 ORCA 时间线单元测试

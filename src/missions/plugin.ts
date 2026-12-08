@@ -43,7 +43,7 @@ export function createMissionsPlugin(deps: MissionPluginDeps): SubsystemPlugin {
   return {
     id: 'missions',
     name: 'DAG 任务计划编排',
-    description: '将复杂多步骤需求拆解为并行依赖图（工单 / 会商 / 总控 / 人工拍板），支持产物与提交交接、断点恢复与幂等审批',
+    description: '将复杂多步骤需求拆解为并行依赖图（工单 / 会商 / SA助手 / 人工拍板），支持产物与提交交接、断点恢复与幂等审批',
     version: '2.2.0',
     routesPrefix: '/missions',
 

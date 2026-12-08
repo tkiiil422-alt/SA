@@ -26,6 +26,7 @@ import { Engine, UserError, canRetry, key, latestAssignment, latestReport, threa
 import { Ledger } from './ledger/ledger.ts'
 import { EventLog, describeDomainEvent } from './ledger/events.ts'
 import { AdminAuth, createCliToken } from './admin/auth.ts'
+import { AdminError } from './admin/host.ts'
 import { OptionsStore, defaultOptions, findModel, formatRef, parseRef, type ModelRef } from './admin/options.ts'
 import { Vault, VaultError } from './admin/vault.ts'
 import { GithubClient } from './admin/github.ts'
@@ -89,7 +90,10 @@ import { discoverModels as discoverProviderModels } from './admin/model-discover
 import type { DiscoverInput, DiscoverResult } from './admin/host.ts'
 import { ModelChoices } from './ledger/choices.ts'
 import { costOf } from './gateway/pricing.ts'
-import { buildPiModels, launchArgs, InvalidModelError } from './executor/pi-models.ts'
+import { buildPiModels, launchArgs, resolvePiThinkingLevel, InvalidModelError } from './executor/pi-models.ts'
+import { TicketLaunchPrefsStore } from './executor/launch-prefs.ts'
+import { validateCustomDir } from './shared/path-guard.ts'
+import type { ThinkingLevel } from './shared/api-types.ts'
 import { Outbox } from './outbox/outbox.ts'
 import { createControlServer, type AskResult, type ControlServer, type Overview, type TicketSummary, type TicketView } from './control/server.ts'
 import { loadSettings, saveSettings, type Config } from './config.ts'
@@ -296,6 +300,7 @@ export async function createRuntime(config: Config): Promise<Runtime> {
     if (seededKey) defaults.models.providers[0]!.apiKey = seededKey
     // Per-ticket model choices, keyed by trigger id; they share the runtime database.
     const choices = new ModelChoices(repo.db)
+    const launchPrefs = new TicketLaunchPrefsStore(repo.db)
     const collabChoices = new CollabChoices(repo.db)
     /** Secrets requested with a new ticket, keyed by its trigger id until the first launch grants them. */
     const pendingSecrets = new Map<string, string[]>()
@@ -437,7 +442,7 @@ export async function createRuntime(config: Config): Promise<Runtime> {
     }
     /** The intake both Feishu transports share: store the Trigger, then let the engine and the effect queue run. */
     const feishuIntake = (trigger: Trigger): void => {
-      // 私聊 + 已允许的发送者 + 飞书开启「总控助手」处理方式：交给总控对话，不直接建单
+      // 私聊 + 已允许的发送者 + 飞书开启「SA助手」处理方式：交给SA助手对话，不直接建单
       const fsOpts = optionsStore.get()
       if (
         director && fsOpts.director.enabled && fsOpts.feishu.routingMode === 'director'
@@ -448,7 +453,7 @@ export async function createRuntime(config: Config): Promise<Runtime> {
         recordFeishu({
           kind: 'feishu.received',
           level: 'info',
-          text: '收到飞书消息（已交由总控助手）',
+          text: '收到飞书消息（已交由SA助手）',
           data: { chatType: 'p2p', route: 'director' },
         })
         director.handleFeishuInbound({ from: trigger.actor.id, chatId, messageId, text: trigger.text })
@@ -493,7 +498,7 @@ export async function createRuntime(config: Config): Promise<Runtime> {
       })
     }
     const feishuCardAction = async (event: import('./sources/feishu-cards.ts').FeishuCardActionEvent) => {
-      if (!director) return { toast: { type: 'warning' as const, content: '总控助手尚未就绪，请稍后再试' } }
+      if (!director) return { toast: { type: 'warning' as const, content: 'SA助手尚未就绪，请稍后再试' } }
       return director.handleFeishuCardAction(event)
     }
     const feishu = new FeishuSource({
@@ -597,7 +602,7 @@ export async function createRuntime(config: Config): Promise<Runtime> {
         recordWechat({
           kind: 'wechat.received',
           level: 'info',
-          text: '收到微信消息（已交由总控助手）',
+          text: '收到微信消息（已交由SA助手）',
           data: { from, route: 'director' },
         })
         director.handleWechatInbound({ from, chatId, messageId, text: trigger.text })
@@ -638,7 +643,7 @@ export async function createRuntime(config: Config): Promise<Runtime> {
           recordQq({
             kind: 'qq.ws',
             level: 'info',
-            text: `收到 QQ ${msg.chatType === 'group' ? '群聊' : '单聊'}消息（已交由总控助手）`,
+            text: `收到 QQ ${msg.chatType === 'group' ? '群聊' : '单聊'}消息（已交由SA助手）`,
             data: { chatType: msg.chatType, route: 'director' },
           })
           director.handleQqInbound({
@@ -659,7 +664,7 @@ export async function createRuntime(config: Config): Promise<Runtime> {
         void ask(msg.text).then(async result => {
           const target = msg.chatType === 'group' ? msg.chatId : msg.from
           const tip = result.ticketId
-            ? `已为你创建工单 ${result.ticketId}，完成后可通过总控助手或控制台查看交付。`
+            ? `已为你创建工单 ${result.ticketId}，完成后可通过SA助手或控制台查看交付。`
             : '消息已受理。'
           await qq.send({ to: target, chatType: msg.chatType, replyTo: msg.messageId, text: tip })
         }).catch(err => {
@@ -667,7 +672,7 @@ export async function createRuntime(config: Config): Promise<Runtime> {
         })
       },
       onInteraction: async ev => {
-        if (!director) return { code: 1, replyText: '总控助手尚未就绪，请稍后再试。' }
+        if (!director) return { code: 1, replyText: 'SA助手尚未就绪，请稍后再试。' }
         return director.handleQqInteraction(ev)
       },
       onEvent: recordQq,
@@ -746,15 +751,94 @@ export async function createRuntime(config: Config): Promise<Runtime> {
       }
     }
 
+    const CLI_NATIVE_MODEL_RE = /^[A-Za-z0-9._:/-]{1,120}$/
+    /** 按目标执行器校验模型参数：`pi` 要求已启用网关模型；外置 CLI 允许网关模型 ref 或合法原生模型标识。 */
+    const validateAndNormalizeModel = (
+      runnerId: string,
+      modelText: string | undefined,
+    ): { personRef?: ModelRef; storedModel?: string } => {
+      if (modelText === undefined) return {}
+      const raw = modelText.trim()
+      if (!raw) return {}
+      if (runnerId === 'pi') {
+        const parsedRef = parseRef(raw)
+        if (!parsedRef || !findModel(optionsStore.get().models, parsedRef, { enabledOnly: true })) {
+          throw new InvalidModelError()
+        }
+        return { personRef: parsedRef, storedModel: formatRef(parsedRef) }
+      }
+      if (runnerId === 'claude-code' || runnerId === 'codex' || runnerId === 'opencode') {
+        const parsedRef = parseRef(raw)
+        if (parsedRef && findModel(optionsStore.get().models, parsedRef, { enabledOnly: true })) {
+          return { personRef: parsedRef, storedModel: formatRef(parsedRef) }
+        }
+        if (CLI_NATIVE_MODEL_RE.test(raw)) {
+          return { storedModel: raw }
+        }
+        throw new InvalidModelError('外部 CLI 模型标识不合法（仅允许字母、数字及 . _ : / -，长度不超过 120）。')
+      }
+      return {}
+    }
+
+    /** 将网关 model ref 映射为外部 CLI 可直接识别的参数（claude-code / codex 剥离已配置服务商前缀）。 */
+    const resolveRunnerModelForCli = (runnerId: string, modelText: string | undefined): string | undefined => {
+      const raw = modelText?.trim()
+      if (!raw) return undefined
+      if (runnerId === 'claude-code' || runnerId === 'codex') {
+        const parsed = parseRef(raw)
+        if (parsed && findModel(optionsStore.get().models, parsed, { enabledOnly: true })) {
+          return parsed.model
+        }
+      }
+      return raw
+    }
+
     /** The model a ticket runs on: the person's or auto choice while it is still valid, else the default worker model. */
-    const resolveTicketModel = (ticket: { origin: { triggerId: string } }): {
+    const resolveTicketModel = (ticket: { id?: string; origin: { triggerId: string } }): {
       ref: ModelRef
+      rawRef?: string
       label: string
       providerName: string
       source: 'person' | 'auto' | 'default'
       reason?: string
     } => {
       const models = optionsStore.get().models
+      const prefs = ticket.id
+        ? launchPrefs.getByTicketId(ticket.id, ticket.origin.triggerId)
+        : launchPrefs.getByTriggerId(ticket.origin.triggerId)
+      const runnerMeta = ticket.id ? multiRunner?.getRunnerMeta(ticket.id) : undefined
+      const activeRunner = runnerMeta?.runnerId ?? prefs?.runnerId ?? 'pi'
+      if (activeRunner !== 'pi') {
+        const rawModel = runnerMeta?.model ?? prefs?.model
+        if (rawModel) {
+          const parsed = parseRef(rawModel)
+          const found = parsed ? findModel(models, parsed, { enabledOnly: true }) : undefined
+          if (parsed && found) {
+            return {
+              ref: parsed,
+              rawRef: formatRef(parsed),
+              label: found.model.label || found.model.id,
+              providerName: found.provider.name,
+              source: 'person',
+            }
+          }
+          return {
+            ref: { provider: activeRunner, model: rawModel },
+            rawRef: rawModel,
+            label: rawModel,
+            providerName: activeRunner,
+            source: 'person',
+          }
+        }
+        // 外置 CLI 未显式指定模型时，不回退展示旧的 Pi 模型，避免跨引擎状态混淆
+        return {
+          ref: { provider: activeRunner, model: '' },
+          rawRef: '',
+          label: `${activeRunner} 默认模型`,
+          providerName: activeRunner,
+          source: 'default',
+        }
+      }
       const choice = choices.get(ticket.origin.triggerId)
       if (choice) {
         const ref = { provider: choice.provider, model: choice.model }
@@ -1064,7 +1148,7 @@ export async function createRuntime(config: Config): Promise<Runtime> {
       }
     }
     engine = new Engine({ repo, scope: composite, policy, assessor, executor: executorPort, outbox, emit })
-    // 监听工人报告中的阻塞、失败与人工提问，统一回流给总控助手形成闭环汇报
+    // 监听工人报告中的阻塞、失败与人工提问，统一回流给SA助手形成闭环汇报
     const origEngineReport = engine.report.bind(engine)
     engine.report = (ticketId, report) => {
       const updated = origEngineReport(ticketId, report)
@@ -1641,13 +1725,39 @@ export async function createRuntime(config: Config): Promise<Runtime> {
         const proxyCfg = optionsStore.get().proxy
         const proxyPort = proxyCfg.enabled && proxyCfg.applyToContainers ? parseLocalProxyPort(proxyCfg.url) : undefined
         const containerProxyUrl = proxyPort !== undefined ? `http://127.0.0.1:${proxyPort}` : ''
+        const ticketLaunchPrefs = launchPrefs.getByTicketId(ticket.id, ticket.origin.triggerId)
+        const pickedModelEntry = findModel(optionsStore.get().models, picked.ref, { enabledOnly: true })?.model
+        const piThinking = resolvePiThinkingLevel(ticketLaunchPrefs?.thinkingLevel, pickedModelEntry?.thinkingLevelMap)
+        let customWorkdir: string | undefined
+        let customDirPromptArgs: string[] = []
+        if (ticketLaunchPrefs?.customDir && !preparedProject.directTree) {
+          const checkedDir = validateCustomDir(ticketLaunchPrefs.customDir, { stateDir, workspaceRoot })
+          if (checkedDir.ok) {
+            customWorkdir = checkedDir.realPath
+            customDirPromptArgs = [
+              '--append-system-prompt',
+              goalsInContainers
+                ? '工作目录说明：宿主机项目目录已读写挂载至 /workspace/project。请在 /workspace/project 内阅读并修改代码；最终交付物、报告与导出文件请写入 /workspace/output/。'
+                : `工作目录说明：当前任务关联的宿主机项目目录为 ${customWorkdir}（输出目录为工作区 output/）。`,
+            ]
+          }
+        }
         return {
           command: config.launcher.command,
-          args: [...launchArgs(config.launcher.args, picked.ref, context.resume), ...forkArgs, ...goalArgs(ticket.id), ...collabPromptArgs, ...pluginPromptArgs],
+          ...(!goalsInContainers && customWorkdir ? { cwd: customWorkdir } : {}),
+          args: [
+            ...launchArgs(config.launcher.args, picked.ref, context.resume, piThinking),
+            ...forkArgs,
+            ...goalArgs(ticket.id),
+            ...collabPromptArgs,
+            ...pluginPromptArgs,
+            ...customDirPromptArgs,
+          ],
           env: {
             ...config.launcher.env,
             // The console's Pi version page switches this; it wins over the config file so the switch takes effect.
             SA_PI_IMAGE: optionsStore.get().executor.image,
+            SA_STATE_DIR: stateDir,
             ...secretEnv.env,
             SA_TICKET_TOKEN: token,
             SA_MCP_URL: mcpUrl,
@@ -1657,6 +1767,7 @@ export async function createRuntime(config: Config): Promise<Runtime> {
             ...(proxyPort !== undefined ? { SA_PROXY_PORT: String(proxyPort), SA_PROXY_URL: containerProxyUrl, SA_NO_PROXY: proxyCfg.noProxy } : {}),
             ...(preparedProject.directTree ? { SA_PROJECT_DIR: preparedProject.directTree, SA_PROJECTS_ROOT: projectsRoot } : {}),
             ...(preparedProject.worktreeGitDir ? { SA_WORKTREE_GIT_DIR: preparedProject.worktreeGitDir, SA_PROJECTS_ROOT: projectsRoot } : {}),
+            ...(customWorkdir ? { SA_CUSTOM_WORKDIR: customWorkdir } : {}),
           },
         }
       },
@@ -1669,6 +1780,13 @@ export async function createRuntime(config: Config): Promise<Runtime> {
       activity,
       afterTurn: (ticketId, turnAt) => goals.afterTurn(ticketId, turnAt),
       keepAlive: ticketId => goals.isChecking(ticketId),
+      thinkingLevelFor: ticket => {
+        const ticketLaunchPrefs = launchPrefs.getByTicketId(ticket.id, ticket.origin.triggerId)
+        if (!ticketLaunchPrefs?.thinkingLevel) return undefined
+        const picked = resolveTicketModel(ticket)
+        const modelEntry = findModel(optionsStore.get().models, picked.ref, { enabledOnly: true })?.model
+        return resolvePiThinkingLevel(ticketLaunchPrefs.thinkingLevel, modelEntry?.thinkingLevelMap)
+      },
     })
     cleanup.push(() => executor.close())
 
@@ -1681,6 +1799,7 @@ export async function createRuntime(config: Config): Promise<Runtime> {
       activity,
       goals: () => goals,
       afterCommit: fn => repo.afterCommit(fn),
+      stateDir,
       workspaceRoot,
       prepareProject: (ticketId, triggerIds) => projects.prepareWorkspace(ticketId, triggerIds),
       getTrigger: id => repo.triggers.get(id),
@@ -1689,6 +1808,49 @@ export async function createRuntime(config: Config): Promise<Runtime> {
       proxyEnv: (): Record<string, string> => {
         const p = optionsStore.get().proxy
         return p.enabled && p.applyToHostExec ? buildProxyEnv(p) : {}
+      },
+      resolveRunnerModel: resolveRunnerModelForCli,
+      getCustomDir: ticketId => {
+        const ticketRow = repo.tickets.get(ticketId)
+        return launchPrefs.getByTicketId(ticketId, ticketRow?.origin.triggerId)?.customDir
+      },
+      onHandoff: (ticketId, toRunnerId, opts) => {
+        const ticketRow = repo.tickets.get(ticketId)
+        const triggerId = ticketRow?.origin.triggerId
+        if (toRunnerId === 'pi') {
+          let nextPiModel: string | null = null
+          if (opts?.model) {
+            const parsed = parseRef(opts.model)
+            if (parsed && findModel(optionsStore.get().models, parsed, { enabledOnly: true })) {
+              nextPiModel = formatRef(parsed)
+              if (triggerId) choices.set(triggerId, { ...parsed, source: 'person', reason: '引擎交接切换回 Pi' })
+            }
+          }
+          if (!nextPiModel && triggerId) {
+            try { repo.db.prepare('DELETE FROM model_choices WHERE trigger_id = ?').run(triggerId) } catch { /* ignore */ }
+          }
+          launchPrefs.updateByTicketId(ticketId, {
+            runnerId: 'pi',
+            model: nextPiModel,
+            ...(opts?.thinkingLevel ? { thinkingLevel: opts.thinkingLevel } : {}),
+            ...(opts?.customDir ? { customDir: opts.customDir } : {}),
+          }, triggerId)
+          return
+        }
+        // 从 Pi 切至外置 CLI 且未传新模型时，清除旧 Pi 模型选择，防止继续回显 Pi 模型
+        if (!opts?.model && triggerId) {
+          try { repo.db.prepare('DELETE FROM model_choices WHERE trigger_id = ?').run(triggerId) } catch { /* ignore */ }
+        }
+        launchPrefs.updateByTicketId(ticketId, {
+          runnerId: toRunnerId,
+          model: opts?.model?.trim() || null,
+          ...(opts?.thinkingLevel ? { thinkingLevel: opts.thinkingLevel } : {}),
+          ...(opts?.customDir ? { customDir: opts.customDir } : {}),
+        }, triggerId)
+      },
+      onConfigUpdated: (ticketId, patch) => {
+        const ticketRow = repo.tickets.get(ticketId)
+        launchPrefs.updateByTicketId(ticketId, patch, ticketRow?.origin.triggerId)
       },
       collectPromptSections: ticket => {
         const ticketProj = projects.ticketProject(ticket.id)
@@ -1832,16 +1994,49 @@ export async function createRuntime(config: Config): Promise<Runtime> {
     cleanup.push(() => qq.stop())
 
     const sleep = (ms: number): Promise<void> => new Promise(resolveSleep => setTimeout(resolveSleep, ms))
-    const ask = async (text: string, opts: { model?: string; secrets?: string[]; projectId?: string; projectMode?: ProjectMode; collab?: boolean; goal?: GoalSpec; runner?: TicketRunnerSelection; forkFrom?: string } = {}): Promise<AskResult> => {
-      let personRef: ModelRef | undefined
-      if (opts.model !== undefined) {
-        const parsedRef = parseRef(opts.model)
-        if (!parsedRef || !findModel(optionsStore.get().models, parsedRef, { enabledOnly: true })) throw new InvalidModelError()
-        personRef = parsedRef
+    const ask = async (text: string, opts: { model?: string; secrets?: string[]; projectId?: string; projectMode?: ProjectMode; collab?: boolean; goal?: GoalSpec; runner?: TicketRunnerSelection; forkFrom?: string; thinkingLevel?: ThinkingLevel; customDir?: string } = {}): Promise<AskResult> => {
+      // 单机多执行器路由：优先采用工单显式选择的 runnerId；未指定时如命中带 preferredRunnerId 的启用技能则自动分流。
+      let resolvedRunner = opts.runner
+      let matchedSkillForRunner: ReturnType<typeof skills.match>[number] | undefined
+      if (!resolvedRunner || !resolvedRunner.runnerId) {
+        const topSkill = skills.match(text, 'worker', 1, false)[0]
+        if (topSkill?.preferredRunnerId && topSkill.preferredRunnerId !== 'pi' && runners.get(topSkill.preferredRunnerId)) {
+          resolvedRunner = { ...(resolvedRunner ?? {}), runnerId: topSkill.preferredRunnerId }
+          matchedSkillForRunner = topSkill
+        }
       }
+      const effectiveRunnerId = resolvedRunner?.runnerId?.trim() || 'pi'
+      const effectiveThinkingLevel = opts.thinkingLevel ?? resolvedRunner?.thinkingLevel
+      const rawCustomDir = opts.customDir ?? resolvedRunner?.customDir
+      if (rawCustomDir !== undefined && opts.projectId !== undefined) {
+        throw new AdminError('invalid', '自定义宿主机目录与项目库模式不能同时使用。', 400, {
+          issues: [{ path: 'customDir', message: '自定义宿主机目录与项目库模式不能同时使用' }],
+        })
+      }
+      let validatedCustomDir: string | undefined
+      if (rawCustomDir !== undefined) {
+        const checkedDir = validateCustomDir(rawCustomDir, { stateDir, workspaceRoot })
+        if (!checkedDir.ok) {
+          throw new AdminError('invalid', checkedDir.message, 400, {
+            issues: [{ path: 'customDir', message: checkedDir.message }],
+          })
+        }
+        validatedCustomDir = checkedDir.realPath
+      }
+
+      const validatedModel = validateAndNormalizeModel(effectiveRunnerId, opts.model ?? resolvedRunner?.model)
       const trigger = source.ask(text)
       // A person's choice is written before the message is received, so the assessor never overrides it.
-      if (personRef) choices.set(trigger.id, { ...personRef, source: 'person' })
+      if (effectiveRunnerId === 'pi' && validatedModel.personRef) {
+        choices.set(trigger.id, { ...validatedModel.personRef, source: 'person' })
+      }
+      launchPrefs.setByTrigger({
+        triggerId: trigger.id,
+        runnerId: effectiveRunnerId,
+        model: validatedModel.storedModel ?? null,
+        thinkingLevel: effectiveThinkingLevel ?? null,
+        customDir: validatedCustomDir ?? null,
+      })
       // Secrets chosen at creation must be in place before the first launch, which can run before `ask` returns.
       if (opts.secrets && opts.secrets.length > 0) pendingSecrets.set(trigger.id, [...new Set(opts.secrets)])
       // 分叉承接旧工单的会话：同样按 trigger id 登记，首次启动时把旧会话复制过来并用 `--fork` 继承。
@@ -1852,18 +2047,14 @@ export async function createRuntime(config: Config): Promise<Runtime> {
       if (opts.collab === false) collabChoices.setOff(trigger.id)
       // A goal is keyed by trigger id too, so the first launch already tells the worker about it.
       if (opts.goal !== undefined) goals.setPending(trigger.id, opts.goal)
-      // 单机多执行器路由：优先采用工单显式选择的 runnerId；未指定时如命中带 preferredRunnerId 的启用技能则自动分流。
-      let resolvedRunner = opts.runner
-      let matchedSkillForRunner: ReturnType<typeof skills.match>[number] | undefined
-      if (!resolvedRunner || !resolvedRunner.runnerId) {
-        const topSkill = skills.match(text, 'worker', 1, false)[0]
-        if (topSkill?.preferredRunnerId && topSkill.preferredRunnerId !== 'pi' && runners.get(topSkill.preferredRunnerId)) {
-          resolvedRunner = { runnerId: topSkill.preferredRunnerId }
-          matchedSkillForRunner = topSkill
-        }
-      }
-      if (resolvedRunner && resolvedRunner.runnerId && resolvedRunner.runnerId !== 'pi') {
-        multiRunner.setSelection(trigger.id, resolvedRunner)
+      if (effectiveRunnerId !== 'pi') {
+        multiRunner.setSelection(trigger.id, {
+          ...(resolvedRunner ?? { runnerId: effectiveRunnerId }),
+          runnerId: effectiveRunnerId,
+          ...(validatedModel.storedModel ? { model: validatedModel.storedModel } : {}),
+          ...(effectiveThinkingLevel ? { thinkingLevel: effectiveThinkingLevel } : {}),
+          ...(validatedCustomDir ? { customDir: validatedCustomDir } : {}),
+        })
       }
       const receive = engine.receive(trigger)
       if (receive === 'stored') {
@@ -1896,6 +2087,7 @@ export async function createRuntime(config: Config): Promise<Runtime> {
         else projects.clearPendingTrigger(trigger.id)
       }
       if (result.ticketId !== undefined) {
+        launchPrefs.bindTicket(trigger.id, result.ticketId)
         if (matchedSkillForRunner) {
           try { skills.recordTicketUse(result.ticketId, matchedSkillForRunner) } catch { /* best effort */ }
         }
@@ -2115,7 +2307,18 @@ export async function createRuntime(config: Config): Promise<Runtime> {
         ...(projectId === undefined ? {} : { projectId }),
         ...(projectMode === undefined ? {} : { projectMode }),
         ...(collab === undefined ? {} : { collab }),
-        ...(runner === undefined ? {} : { runner }),
+        ...(runner === undefined ? {} : {
+          runner: {
+            runnerId: runner.runnerId ?? 'pi',
+            ...(runner.scriptId ? { scriptId: runner.scriptId } : {}),
+            ...(runner.scriptParams ? { scriptParams: runner.scriptParams } : {}),
+            ...(runner.model ? { model: runner.model } : {}),
+            ...(runner.thinkingLevel ? { thinkingLevel: runner.thinkingLevel } : {}),
+            ...(runner.customDir ? { customDir: runner.customDir } : {}),
+          },
+        }),
+        ...(runner?.thinkingLevel ? { thinkingLevel: runner.thinkingLevel } : {}),
+        ...(runner?.customDir ? { customDir: runner.customDir } : {}),
         ...(forkFrom === undefined ? {} : { forkFrom }),
       }),
       reply: replyOnTicket,
@@ -2137,13 +2340,55 @@ export async function createRuntime(config: Config): Promise<Runtime> {
       discoverModels,
       ticketModel: ticket => {
         const info = resolveTicketModel(ticket)
-        return { ...info, ref: formatRef(info.ref) }
+        return { ...info, ref: info.rawRef ?? formatRef(info.ref) }
+      },
+      getTicketPrefs: ticket => {
+        const eff = launchPrefs.getEffective(ticket.id, ticket.origin.triggerId)
+        const meta = multiRunner?.getRunnerMeta(ticket.id)
+        const runnerId = meta?.runnerId ?? eff.runnerId
+        const thinkingLevel = meta?.thinkingLevel ?? eff.thinkingLevel
+        const customDir = meta?.customDir ?? eff.customDir
+        const cwd = meta?.cwd ?? customDir
+        const model = meta?.model ?? eff.model
+        return {
+          runnerId,
+          ...(model ? { model } : {}),
+          ...(thinkingLevel ? { thinkingLevel } : {}),
+          ...(customDir ? { customDir } : {}),
+          ...(cwd ? { cwd } : {}),
+          ...(meta?.externalSessionId ? { externalSessionId: meta.externalSessionId } : {}),
+        }
       },
       // A person's model switch is stored on the ticket's origin trigger, which every later launch reads.
       chooseModel: (ticket, refText) => {
-        const parsed = parseRef(refText)
-        if (!parsed || !findModel(optionsStore.get().models, parsed, { enabledOnly: true })) throw new InvalidModelError()
-        choices.set(ticket.origin.triggerId, { ...parsed, source: 'person', reason: '在任务里换了模型' })
+        const meta = multiRunner?.getRunnerMeta(ticket.id)
+        const eff = launchPrefs.getEffective(ticket.id, ticket.origin.triggerId)
+        const activeRunnerId = meta?.runnerId ?? eff.runnerId
+        const validated = validateAndNormalizeModel(activeRunnerId, refText)
+        if (activeRunnerId === 'pi') {
+          if (!validated.personRef) throw new InvalidModelError()
+          choices.set(ticket.origin.triggerId, { ...validated.personRef, source: 'person', reason: '在任务里换了模型' })
+          launchPrefs.updateByTicketId(ticket.id, { runnerId: 'pi', model: validated.storedModel ?? refText }, ticket.origin.triggerId)
+          return
+        }
+        const nextModel = validated.storedModel ?? refText.trim()
+        multiRunner.updateSelectionConfig(ticket.id, { model: nextModel })
+        launchPrefs.updateByTicketId(ticket.id, { runnerId: activeRunnerId, model: nextModel }, ticket.origin.triggerId)
+      },
+      chooseThinkingLevel: (ticket, level) => {
+        const meta = multiRunner?.getRunnerMeta(ticket.id)
+        const eff = launchPrefs.getEffective(ticket.id, ticket.origin.triggerId)
+        const activeRunnerId = meta?.runnerId ?? eff.runnerId
+        launchPrefs.updateByTicketId(ticket.id, { runnerId: activeRunnerId, thinkingLevel: level }, ticket.origin.triggerId)
+        if (activeRunnerId !== 'pi') {
+          multiRunner.updateSelectionConfig(ticket.id, { thinkingLevel: level })
+        }
+      },
+      onTicketDeleted: (ticketId, triggerId) => {
+        launchPrefs.deleteByTicketId(ticketId, triggerId)
+        try {
+          repo.db.prepare('DELETE FROM ticket_runners WHERE ticket_id = ? OR trigger_id = ?').run(ticketId, triggerId)
+        } catch { /* best effort */ }
       },
     })
     adminHostRef = adminHost
@@ -2153,7 +2398,7 @@ export async function createRuntime(config: Config): Promise<Runtime> {
       if (boundUser && !initialAllowed.includes(boundUser)) initialAllowed.push(boundUser)
       if (initialAllowed.length > 0) adminHost.setWechatAllowedUsers?.(initialAllowed)
     }
-    // 平台总控 AI 助手（Director）：接管微信/飞书/控制台多轮对话，掌管宿主机运维与控制台全部能力
+    // SA助手（Director）：接管微信/飞书/控制台多轮对话，掌管宿主机运维与控制台全部能力
     const directorStore = new DirectorStore(repo.db)
     const hostOps = new HostOpsService({
       stateDir,

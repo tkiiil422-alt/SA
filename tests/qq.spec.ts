@@ -130,7 +130,7 @@ describe('QQ formatter, choice extraction and action codec', () => {
       { label: '只先同步PX', text: '只先同步PX' },
     ])
 
-    // 实测总控回复形态 1：独立换行列表项（• 「...」）+ 超 28 字选项 + 「你可以选一个：」
+    // 实测 SA助手回复形态 1：独立换行列表项（• 「...」）+ 超 28 字选项 + 「你可以选一个：」
     const bulletChoices = [
       '【建议操作】',
       '需要我直接补齐吗？你可以选一个：',
@@ -144,7 +144,7 @@ describe('QQ formatter, choice extraction and action codec', () => {
       '只存进项目长期记忆，仓库看 DEPLOY-GUIDE.md 就够了',
     ])
 
-    // 实测总控回复形态 2：「需要我...吗？」且选项里含「不用改」不得被误过滤
+    // 实测 SA助手回复形态 2：「需要我...吗？」且选项里含「不用改」不得被误过滤
     const needMeChoices = [
       '需要我直接帮你把现有节点改掉吗？',
       '「把 oracle-arm-1 设为基准机」「保持主服做基准，不用改」',
@@ -154,7 +154,7 @@ describe('QQ formatter, choice extraction and action codec', () => {
       '保持主服做基准，不用改',
     ])
 
-    // 实测总控回复形态 3：正文带叙述性引号 + 末尾独立选项行（不得把正文引号混入选项）
+    // 实测 SA助手回复形态 3：正文带叙述性引号 + 末尾独立选项行（不得把正文引号混入选项）
     const narrativePlusChoices = [
       '【后续衔接】',
       '目前自动续接只配了「验收通过 → 合并 main → 平滑上线生产」，未包含自动推 GitHub。需要我在上线验通后顺手把这版修复也推上去吗？',
@@ -166,7 +166,7 @@ describe('QQ formatter, choice extraction and action codec', () => {
       '先不推，等我确认',
     ])
 
-    // 实测总控回复形态 4：明确是非确认问句自动生成「执行/暂不」按钮
+    // 实测 SA助手回复形态 4：明确是非确认问句自动生成「执行/暂不」按钮
     const yesNoAsk = '已核查完毕，配置路径正确。需要我直接帮你应用并重启服务吗？'
     expect(extractQqChoiceButtons(yesNoAsk)).toEqual([
       { label: '✅ 好的，执行', text: '好的，请执行' },

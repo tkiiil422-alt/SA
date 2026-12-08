@@ -1,5 +1,5 @@
 /**
- * 总控助手（Director）的宿主机管理服务：
+ * SA助手（Director）的宿主机管理服务：
  * - 只读巡检（主机资源、磁盘/目录占用、Podman 容器与镜像、systemd 服务状态、服务日志、非敏感文件浏览与读取）
  * - 受 L3 二次确认保护的宿主机运维动作（执行 shell 命令、服务启停重启、Podman 容器/镜像清理）
  *
@@ -502,7 +502,7 @@ export class HostOpsService {
     return { ok: true, scope, lines: lines.slice(0, 80) }
   }
 
-  /** 通过直连或代理发起 HTTP/HTTPS 探测（用于总控主动排查 404/400、端口转发及上游接口状态）。 */
+  /** 通过直连或代理发起 HTTP/HTTPS 探测（用于 SA助手主动排查 404/400、端口转发及上游接口状态）。 */
   async httpProbe(input: {
     url: string
     method?: string
