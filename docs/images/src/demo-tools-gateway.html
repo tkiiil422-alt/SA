@@ -1,0 +1,313 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 960px; height: 560px; overflow: hidden;
+    background: #111317; color: #edf0f5;
+    font-family: "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Segoe UI", sans-serif;
+    font-size: 13px; -webkit-font-smoothing: antialiased;
+  }
+  .mono { font-family: "Cascadia Code", "Consolas", "JetBrains Mono", monospace; }
+  .app { display: flex; flex-direction: column; width: 960px; height: 560px; background: #111317; border: 1px solid #262c38; position: relative; }
+
+  .topbar {
+    height: 44px; background: #141820; border-bottom: 1px solid #242a36;
+    display: flex; align-items: center; justify-content: space-between; padding: 0 16px;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .dots { display: flex; gap: 6px; }
+  .dots i { width: 10px; height: 10px; border-radius: 50%; display: block; }
+  .logo-badge { font-size: 12px; font-weight: 800; color: #edf0f5; padding: 3px 9px; border-radius: 6px; background: #1f2634; border: 1px solid #323c4f; }
+  .logo-badge b { color: #a78bfa; }
+  .route-pill { font-size: 11.5px; color: #8c98ad; background: #1a1f29; padding: 3px 9px; border-radius: 6px; border: 1px solid #262d3b; }
+  .steps-nav { display: flex; gap: 6px; }
+  .step-chip { font-size: 11.5px; padding: 4px 10px; border-radius: 999px; color: #7e899e; background: #191e28; border: 1px solid #262d3a; font-weight: 600; }
+  .step-chip.active { color: #fff; background: #2c214a; border-color: #a78bfa; }
+  .step-chip.done { color: #34c782; background: #142822; border-color: #265944; }
+
+  .body { flex: 1; padding: 13px 16px; background: #16191f; display: flex; flex-direction: column; gap: 12px; }
+
+  /* 上半区：AI 工具版本管理中心 */
+  .sec-hd { display: flex; align-items: center; justify-content: space-between; }
+  .sec-hd h2 { font-size: 14px; font-weight: 800; color: #edf0f5; display: flex; align-items: center; gap: 8px; }
+  .sec-hd span { font-size: 11.5px; color: #8b97ae; }
+  .tools-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
+  .tcard {
+    background: #1b2029; border: 1px solid #2a3140; border-radius: 11px; padding: 11px;
+    display: flex; flex-direction: column; gap: 6px;
+  }
+  .tcard.hl { border-color: #34c782; background: #142620; }
+  .tcard-top { display: flex; align-items: center; justify-content: space-between; }
+  .tbrand { display: flex; align-items: center; gap: 6px; font-size: 12.2px; font-weight: 800; color: #edf0f5; }
+  .tdot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+  .tpill { font-size: 10.2px; font-weight: 700; padding: 2px 7px; border-radius: 99px; }
+  .tp-ok { background: #153026; color: #54e0a0; }
+  .tp-warn { background: #382813; color: #f6ba5c; }
+  .tp-run { background: #1c2f50; color: #86b7ff; }
+  .tver { font-size: 11.5px; color: #9eaac0; display: flex; justify-content: space-between; }
+  .tver b { color: #edf0f5; }
+  .tbtn {
+    margin-top: 2px; text-align: center; padding: 5px 8px; border-radius: 7px; font-size: 11.2px; font-weight: 700;
+    background: #232a37; border: 1px solid #323c4f; color: #cfd8e8;
+  }
+  .tbtn.up { background: #233860; border-color: #4c8dff; color: #ffffff; }
+  .tbtn.done { background: #163329; border-color: #2e7054; color: #6ef0b4; }
+
+  .install-log {
+    background: #0e1117; border: 1px solid #252c3a; border-radius: 9px; padding: 8px 11px;
+    font-size: 11.2px; color: #95e8c1; line-height: 1.5; height: 64px; overflow: hidden;
+  }
+
+  /* 下半区：三协议本地省钱网关 + 熔断健康 */
+  .gw-grid { display: grid; grid-template-columns: 1.05fr 0.95fr; gap: 12px; flex: 1; min-height: 0; }
+  .gw-card {
+    background: #1b2029; border: 1px solid #2a3140; border-radius: 12px; padding: 12px 14px;
+    display: flex; flex-direction: column; gap: 9px;
+  }
+  .gw-hd { display: flex; align-items: center; justify-content: space-between; }
+  .gw-hd h3 { font-size: 13px; font-weight: 800; color: #edf0f5; }
+  .proto-row { display: flex; gap: 6px; }
+  .proto {
+    flex: 1; text-align: center; padding: 5px 4px; border-radius: 7px; font-size: 11px; font-weight: 700;
+    background: #141821; border: 1px solid #2b3344; color: #b9c5da;
+  }
+  .proto.lit { background: #1b2d4d; border-color: #4c8dff; color: #ffffff; }
+  .bar-wrap { display: flex; flex-direction: column; gap: 5px; }
+  .bar-lbl { display: flex; justify-content: space-between; font-size: 11.5px; color: #9eaac0; }
+  .bar-track { height: 10px; border-radius: 99px; background: #12151c; border: 1px solid #252c3a; overflow: hidden; }
+  .bar-fill { height: 100%; border-radius: 99px; background: linear-gradient(90deg, #4c8dff, #34c782); width: 20%; }
+
+  .stat-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: auto; }
+  .sbox { background: #141821; border: 1px solid #262e3d; border-radius: 8px; padding: 7px 10px; }
+  .sbox small { display: block; font-size: 10.5px; color: #8490a6; }
+  .sbox b { font-size: 15px; font-weight: 800; color: #edf0f5; }
+
+  /* 熔断器与跨商自动降级节点 */
+  .cb-list { display: flex; flex-direction: column; gap: 7px; flex: 1; justify-content: center; }
+  .cb-node {
+    background: #141821; border: 1px solid #272f3f; border-radius: 9px; padding: 8px 11px;
+    display: flex; align-items: center; justify-content: space-between;
+  }
+  .cb-node.tripped { border-color: #eb5757; background: #29161b; }
+  .cb-node.active-bak { border-color: #34c782; background: #132820; }
+  .cb-l b { display: block; font-size: 12px; color: #edf0f5; }
+  .cb-l span { font-size: 10.8px; color: #8894aa; }
+  .cb-st { font-size: 11px; font-weight: 800; padding: 3px 8px; border-radius: 6px; white-space: nowrap; flex-shrink: 0; }
+
+  .cursor { position: absolute; z-index: 30; pointer-events: none; width: 20px; height: 20px; opacity: 0; }
+  .click-ring {
+    position: absolute; z-index: 29; pointer-events: none; width: 26px; height: 26px;
+    border-radius: 50%; border: 2px solid #4c8dff; opacity: 0; transform: translate(-13px, -13px) scale(0.3);
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <div class="topbar">
+    <div class="brand">
+      <div class="dots"><i style="background:#eb5757"></i><i style="background:#e6a23c"></i><i style="background:#2ac27e"></i></div>
+      <span class="logo-badge"><b>Infra</b> 工具中心 × 网关</span>
+      <span class="route-pill mono">#/tools · Gateway Telemetry</span>
+    </div>
+    <div class="steps-nav">
+      <span class="step-chip" id="sc1">① 一键升级 AI CLI</span>
+      <span class="step-chip" id="sc2">② 镜像加速 + 自检</span>
+      <span class="step-chip" id="sc3">③ 5 层缓存省钱</span>
+      <span class="step-chip" id="sc4">④ 3 错熔断切备源</span>
+    </div>
+  </div>
+
+  <div class="body">
+    <div class="sec-hd">
+      <h2>AI 工具版本管理中心（4 大 CLI + Podman Pi 容器镜像）</h2>
+      <span class="mono">优先 npmmirror 国内源 · 失败自动回退 official npm · 409 并发互斥锁</span>
+    </div>
+
+    <div class="tools-grid">
+      <div class="tcard">
+        <div class="tcard-top"><span class="tbrand"><i class="tdot" style="background:#e08b5b"></i>Claude Code</span><span class="tpill tp-ok">已是最新</span></div>
+        <div class="tver mono"><span>当前 <b>2.1.340</b></span><span>~/.claude ✓</span></div>
+        <div class="tbtn">切换历史版本</div>
+      </div>
+
+      <div class="tcard" id="codex-card">
+        <div class="tcard-top"><span class="tbrand"><i class="tdot" style="background:#34c782"></i>Codex CLI</span><span class="tpill tp-warn" id="cx-pill">可升级 0.175.0</span></div>
+        <div class="tver mono"><span>当前 <b id="cx-ver">0.174.0</b></span><span>~/.codex ✓</span></div>
+        <div class="tbtn up" id="cx-btn">⚡ 一键升级 0.175.0</div>
+      </div>
+
+      <div class="tcard">
+        <div class="tcard-top"><span class="tbrand"><i class="tdot" style="background:#6b9eff"></i>Pi + 容器</span><span class="tpill tp-ok">v1.8.0</span></div>
+        <div class="tver mono"><span>repack <b>20s</b></span><span>开发底座 ✓</span></div>
+        <div class="tbtn">管理 Podman 镜像</div>
+      </div>
+
+      <div class="tcard">
+        <div class="tcard-top"><span class="tbrand"><i class="tdot" style="background:#a78bfa"></i>OpenCode</span><span class="tpill tp-ok">v0.3.12</span></div>
+        <div class="tver mono"><span>当前 <b>0.3.12</b></span><span>已认证 ✓</span></div>
+        <div class="tbtn">切换历史版本</div>
+      </div>
+    </div>
+
+    <div class="install-log mono" id="inst-log">
+      <div>$ ai-tools probe --all → 已检测 4 大 CLI 路径与认证状态（buildToolEnv 零密钥透传）</div>
+    </div>
+
+    <div class="gw-grid">
+      <!-- 左下：三协议 5 层 Prefix Cache -->
+      <div class="gw-card">
+        <div class="gw-hd">
+          <h3>三协议本地网关 · 5 层 Prefix Cache 省钱引擎</h3>
+          <span class="tpill tp-ok mono">0 密钥入容器</span>
+        </div>
+        <div class="proto-row mono">
+          <span class="proto lit" id="pr1">OpenAI Chat</span>
+          <span class="proto lit" id="pr2">OpenAI Responses ★</span>
+          <span class="proto lit" id="pr3">Anthropic Messages</span>
+        </div>
+        <div class="bar-wrap">
+          <div class="bar-lbl"><span>5 层 Prefix Cache 实时命中率（SSE 缓存精确分账）</span><b class="mono" style="color:#52e5a5" id="hit-pct">48.2%</b></div>
+          <div class="bar-track"><div class="bar-fill" id="hit-bar"></div></div>
+        </div>
+        <div class="stat-row">
+          <div class="sbox">
+            <small>中转字节重写提速</small>
+            <b class="mono" style="color:#67e8f9">140s → 6s <span style="font-size:11px">(23×)</span></b>
+          </div>
+          <div class="sbox">
+            <small>长思考不断流 + 视觉防 413</small>
+            <b class="mono" style="color:#a78bfa">60m / 96MiB</b>
+          </div>
+        </div>
+      </div>
+
+      <!-- 右下：滑动窗口健康熔断与跨商 4 级降级 -->
+      <div class="gw-card">
+        <div class="gw-hd">
+          <h3>滑动窗口健康熔断 &amp; 跨商 4 级自动降级</h3>
+          <span class="tpill tp-ok mono" id="cb-hdr">24h P50 1.4s</span>
+        </div>
+        <div class="cb-list">
+          <div class="cb-node" id="cb-p1">
+            <div class="cb-l">
+              <b>主路由 · Provider-A / claude-sonnet-4-6</b>
+              <span class="mono" id="cb-p1-sub">状态：CLOSED · 200 OK · P95 2.1s</span>
+            </div>
+            <span class="cb-st tp-ok mono" id="cb-p1-st">HEALTHY</span>
+          </div>
+          <div class="cb-node" id="cb-p2">
+            <div class="cb-l">
+              <b>备路由 · Provider-B / claude-sonnet-4-6（跨商同级）</b>
+              <span class="mono" id="cb-p2-sub">状态：STANDBY · 待命热备</span>
+            </div>
+            <span class="cb-st tp-run mono" id="cb-p2-st">STANDBY</span>
+          </div>
+          <div class="cb-node">
+            <div class="cb-l">
+              <b>兜底路由 · OpenAI Responses / gpt-5-codex</b>
+              <span class="mono">流式 90s 伪 ping 检测 · 自动续跑不丢进度</span>
+            </div>
+            <span class="cb-st tp-ok mono">READY</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="click-ring" id="ring"></div>
+  <svg class="cursor" id="cursor" viewBox="0 0 24 24">
+    <path d="M4 2 L4 19 L9 14.5 L12.5 22 L15 20.8 L11.5 13.5 L18 13.5 Z" fill="#ffffff" stroke="#111317" stroke-width="1.6"/>
+  </svg>
+</div>
+
+<script>
+const ease = x => x < 0.5 ? 4*x*x*x : 1 - Math.pow(-2*x + 2, 3)/2;
+const clamp = (v, a=0, b=1) => Math.max(a, Math.min(b, v));
+const lerp = (a, b, t) => a + (b - a) * clamp(t);
+const $ = id => document.getElementById(id);
+
+window.renderFrame = function(t) {
+  const phase = t < 0.24 ? 1 : t < 0.50 ? 2 : t < 0.74 ? 3 : 4;
+  for (let i = 1; i <= 4; i++) {
+    $("sc" + i).className = "step-chip" + (i === phase ? " active" : i < phase ? " done" : "");
+  }
+
+  // Beat 1 & 2: 一键升级 Codex CLI -> npmmirror -> --version 自检
+  const upgrading = t >= 0.16 && t < 0.44;
+  const upgraded = t >= 0.44;
+  $("codex-card").className = "tcard" + (upgraded ? " hl" : "");
+  $("cx-ver").textContent = upgraded ? "0.175.0" : "0.174.0";
+  if (upgraded) {
+    $("cx-pill").className = "tpill tp-ok"; $("cx-pill").textContent = "已是最新 ✓";
+    $("cx-btn").className = "tbtn done"; $("cx-btn").textContent = "✓ v0.175.0 自检就绪";
+  } else if (upgrading) {
+    $("cx-pill").className = "tpill tp-run"; $("cx-pill").textContent = "安装中…";
+    $("cx-btn").className = "tbtn up"; $("cx-btn").textContent = "⏳ 正在拉取 npmmirror…";
+  } else {
+    $("cx-pill").className = "tpill tp-warn"; $("cx-pill").textContent = "可升级 0.175.0";
+    $("cx-btn").className = "tbtn up"; $("cx-btn").textContent = "⚡ 一键升级 0.175.0";
+  }
+  $("cx-btn").style.transform = (t >= 0.15 && t < 0.18) ? "scale(0.94)" : "scale(1)";
+
+  const logLines = [
+    "$ ai-tools probe --all → 已检测 4 大 CLI 路径与登录态（buildToolEnv 零密钥透传）",
+  ];
+  if (t >= 0.17) logLines.push("$ npm install -g --registry=https://registry.npmmirror.com @openai/codex@0.175.0");
+  if (t >= 0.30) logLines.push("$ codex --version（安装后自动自检）→ codex-cli 0.175.0");
+  if (t >= 0.44) logLines.push("✓ OpenAI Codex CLI 已升级至 0.175.0，运行中任务零中断！");
+  $("inst-log").innerHTML = logLines.slice(-3).map(l => `<div>${l}</div>`).join("");
+
+  // Beat 3: Prefix Cache 命中率动画跃升 48.2% -> 86.4%
+  const cacheP = ease(clamp((t - 0.46) / 0.24));
+  const hitVal = lerp(48.2, 86.4, cacheP);
+  $("hit-pct").textContent = hitVal.toFixed(1) + "%";
+  $("hit-bar").style.width = hitVal.toFixed(1) + "%";
+
+  // Beat 4: 主供应商 3 连败 502 -> 熔断 OPEN (5m) -> 毫秒级无缝切至跨商备路由
+  const tripped = t >= 0.72;
+  const failover = t >= 0.78;
+  $("cb-p1").className = "cb-node" + (tripped ? " tripped" : "");
+  $("cb-p1-sub").textContent = tripped
+    ? "连续 3 次 502 → 触发熔断 OPEN（5m 后自动 half_open）"
+    : "状态：CLOSED · 200 OK · P95 2.1s";
+  $("cb-p1-st").className = "cb-st mono " + (tripped ? "tp-warn" : "tp-ok");
+  $("cb-p1-st").style.background = tripped ? "#3d1920" : "";
+  $("cb-p1-st").style.color = tripped ? "#ff8585" : "";
+  $("cb-p1-st").textContent = tripped ? "OPEN · 5m" : "HEALTHY";
+
+  $("cb-p2").className = "cb-node" + (failover ? " active-bak" : "");
+  $("cb-p2-sub").textContent = failover
+    ? "✓ 毫秒级无缝切流接管 · HTTP 200 · 任务零断流续跑"
+    : "状态：STANDBY · 待命热备";
+  $("cb-p2-st").className = "cb-st mono " + (failover ? "tp-ok" : "tp-run");
+  $("cb-p2-st").textContent = failover ? "ACTIVE ✓" : "STANDBY";
+
+  $("cb-hdr").textContent = failover ? "已自动切换备源 · 0 丢单" : tripped ? "⚠ 主源熔断触发" : "24h P50 1.4s";
+  $("cb-hdr").className = "tpill mono " + (failover ? "tp-ok" : tripped ? "tp-warn" : "tp-ok");
+
+  // 指针点击 Codex 一键升级
+  const cur = $("cursor"), ring = $("ring");
+  if (t >= 0.05 && t < 0.22) {
+    const p = ease(clamp((t - 0.05) / 0.10));
+    const cx = lerp(490, 360, p);
+    const cy = lerp(240, 164, p);
+    cur.style.opacity = 1; cur.style.left = cx + "px"; cur.style.top = cy + "px";
+    if (t >= 0.15 && t < 0.20) {
+      const cp = (t - 0.15) / 0.05;
+      ring.style.left = cx + "px"; ring.style.top = cy + "px";
+      ring.style.opacity = 1 - cp;
+      ring.style.transform = `translate(-13px, -13px) scale(${0.4 + cp * 1.15})`;
+    } else {
+      ring.style.opacity = 0;
+    }
+  } else {
+    cur.style.opacity = 0; ring.style.opacity = 0;
+  }
+};
+window.renderFrame(0.88);
+</script>
+</body>
+</html>

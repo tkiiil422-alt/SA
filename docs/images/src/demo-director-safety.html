@@ -1,0 +1,351 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 960px; height: 560px; overflow: hidden;
+    background: #111317; color: #edf0f5;
+    font-family: "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Segoe UI", sans-serif;
+    font-size: 13px; -webkit-font-smoothing: antialiased;
+  }
+  .mono { font-family: "Cascadia Code", "Consolas", "JetBrains Mono", monospace; }
+  .app { display: flex; flex-direction: column; width: 960px; height: 560px; background: #111317; border: 1px solid #262c38; position: relative; }
+
+  .topbar {
+    height: 44px; background: #141820; border-bottom: 1px solid #242a36;
+    display: flex; align-items: center; justify-content: space-between; padding: 0 16px;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .dots { display: flex; gap: 6px; }
+  .dots i { width: 10px; height: 10px; border-radius: 50%; display: block; }
+  .logo-badge { font-size: 12px; font-weight: 800; color: #edf0f5; padding: 3px 9px; border-radius: 6px; background: #1f2634; border: 1px solid #323c4f; }
+  .logo-badge b { color: #e6a23c; }
+  .route-pill { font-size: 11.5px; color: #8c98ad; background: #1a1f29; padding: 3px 9px; border-radius: 6px; border: 1px solid #262d3b; }
+  .steps-nav { display: flex; gap: 6px; }
+  .step-chip { font-size: 11.5px; padding: 4px 10px; border-radius: 999px; color: #7e899e; background: #191e28; border: 1px solid #262d3a; font-weight: 600; }
+  .step-chip.active { color: #fff; background: #362914; border-color: #e6a23c; }
+  .step-chip.done { color: #34c782; background: #142822; border-color: #265944; }
+
+  .split { flex: 1; display: grid; grid-template-columns: 316px 1fr; background: #16191f; min-height: 0; }
+
+  /* 左：手机端 IM 交互卡片模拟（微信 / 飞书 Card 2.0 / QQ 按钮） */
+  .phone-col {
+    background: #12151c; border-right: 1px solid #242b38;
+    padding: 14px 16px; display: flex; align-items: center; justify-content: center;
+  }
+  .phone {
+    width: 280px; height: 486px; background: #181c24; border: 2px solid #2f384a; border-radius: 24px;
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+  .phone-notch {
+    height: 36px; background: #141820; border-bottom: 1px solid #242b38;
+    display: flex; align-items: center; justify-content: space-between; padding: 0 14px; font-size: 11px; color: #9aa6bc;
+  }
+  .im-tags { display: flex; gap: 4px; }
+  .im-tag { font-size: 10px; padding: 1px 6px; border-radius: 4px; background: #1e283c; color: #8ab4ff; font-weight: 700; }
+  .phone-chat { flex: 1; padding: 10px; display: flex; flex-direction: column; gap: 8px; overflow: hidden; }
+  .im-user {
+    align-self: flex-end; background: #264275; color: #f2f6ff; border-radius: 11px 11px 3px 11px;
+    padding: 7px 10px; font-size: 11.8px; line-height: 1.42; max-width: 90%;
+  }
+  .im-card {
+    background: #1e232e; border: 1px solid #30394c; border-radius: 10px; overflow: hidden;
+  }
+  .im-card-hd {
+    padding: 6px 9px; font-size: 11.2px; font-weight: 800; display: flex; align-items: center; justify-content: space-between;
+  }
+  .im-card-hd.warn { background: #362613; color: #f6ba5c; border-bottom: 1px solid #593e1d; }
+  .im-card-hd.ok { background: #142c22; color: #5ce6a9; border-bottom: 1px solid #245741; }
+  .im-card-bd { padding: 8px 9px; font-size: 11px; color: #c4cedf; line-height: 1.48; display: flex; flex-direction: column; gap: 5px; }
+  .code-pill {
+    display: inline-block; background: #2c2113; border: 1px solid #b57b28; color: #ffd180;
+    padding: 2px 7px; border-radius: 5px; font-weight: 800; letter-spacing: 1px;
+  }
+  .card-btns { display: flex; gap: 6px; margin-top: 3px; }
+  .cbtn {
+    flex: 1; text-align: center; padding: 6px 4px; border-radius: 6px; font-size: 11px; font-weight: 800;
+  }
+  .cbtn-ok { background: #2ac27e; color: #081c13; }
+  .cbtn-ok.done { background: #1a3b2d; color: #6ef0b4; border: 1px solid #2e7054; }
+  .cbtn-no { background: #262c38; color: #9ba6bc; }
+
+  /* 右：总控大脑编排、DAG 与看门狗自愈面板 */
+  .brain { padding: 14px 16px; display: flex; flex-direction: column; gap: 11px; min-width: 0; }
+  .card {
+    background: #1b2029; border: 1px solid #2a3140; border-radius: 11px; padding: 11px 13px;
+    display: flex; flex-direction: column; gap: 8px;
+  }
+  .card-hd { display: flex; align-items: center; justify-content: space-between; }
+  .card-hd h3 { font-size: 13px; font-weight: 800; color: #edf0f5; display: flex; align-items: center; gap: 7px; }
+  .pill { font-size: 10.8px; font-weight: 700; padding: 2px 8px; border-radius: 99px; }
+  .p-blue { background: #1c2f50; color: #86b7ff; }
+  .p-amber { background: #362714; color: #f6b856; }
+  .p-red { background: #3a191f; color: #ff8585; }
+  .p-green { background: #142f24; color: #54e0a0; }
+
+  /* 0 Token 路由条 */
+  .route-bar {
+    display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px;
+  }
+  .rmetric {
+    background: #141821; border: 1px solid #252d3b; border-radius: 8px; padding: 7px 9px;
+  }
+  .rmetric small { display: block; font-size: 10.5px; color: #7e8a9f; margin-bottom: 2px; }
+  .rmetric b { font-size: 12px; color: #edf0f5; }
+
+  /* DAG 3 节点可视化 */
+  .dag-row { display: flex; align-items: center; gap: 8px; }
+  .dnode {
+    flex: 1; background: #141821; border: 1px solid #283040; border-radius: 9px; padding: 9px 10px;
+    display: flex; flex-direction: column; gap: 4px;
+  }
+  .dnode.run { border-color: #4c8dff; background: #182338; }
+  .dnode.warn { border-color: #eb5757; background: #2c171b; }
+  .dnode.gate { border-color: #e6a23c; background: #2b2113; }
+  .dnode.ok { border-color: #2ac27e; background: #132820; }
+  .dnode-top { display: flex; align-items: center; justify-content: space-between; font-size: 10.5px; font-weight: 700; }
+  .dnode b { font-size: 12px; color: #edf0f5; }
+  .dnode span { font-size: 10.8px; color: #8c98ad; }
+  .darrow { color: #4c6694; font-size: 15px; font-weight: 800; }
+
+  /* 看门狗 + 门禁事件流 */
+  .log-box {
+    background: #0f1218; border: 1px solid #242b38; border-radius: 9px; padding: 9px 11px;
+    display: flex; flex-direction: column; gap: 6px; flex: 1;
+  }
+  .log-row { display: flex; align-items: flex-start; gap: 8px; font-size: 11.5px; line-height: 1.42; }
+  .log-tag {
+    flex: none; font-size: 10.2px; font-weight: 800; padding: 1px 6px; border-radius: 4px; margin-top: 1px;
+  }
+
+  .cursor { position: absolute; z-index: 30; pointer-events: none; width: 20px; height: 20px; opacity: 0; }
+  .click-ring {
+    position: absolute; z-index: 29; pointer-events: none; width: 28px; height: 28px;
+    border-radius: 50%; border: 2px solid #34c782; opacity: 0; transform: translate(-14px, -14px) scale(0.3);
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <div class="topbar">
+    <div class="brand">
+      <div class="dots"><i style="background:#eb5757"></i><i style="background:#e6a23c"></i><i style="background:#2ac27e"></i></div>
+      <span class="logo-badge"><b>Director</b> 总控大脑</span>
+      <span class="route-pill mono">6 路由 · 167 动作 · L3 闸门</span>
+    </div>
+    <div class="steps-nav">
+      <span class="step-chip" id="sc1">① 手机派单 + 0 Token 路由</span>
+      <span class="step-chip" id="sc2">② 软失败看门狗自愈</span>
+      <span class="step-chip" id="sc3">③ L3 短码审批</span>
+      <span class="step-chip" id="sc4">④ 浏览器留证交付</span>
+    </div>
+  </div>
+
+  <div class="split">
+    <!-- 左：手机端交互卡片 -->
+    <div class="phone-col">
+      <div class="phone">
+        <div class="phone-notch">
+          <b>SuperAgent 总控</b>
+          <div class="im-tags"><span class="im-tag">微信</span><span class="im-tag">飞书</span><span class="im-tag">QQ</span></div>
+        </div>
+        <div class="phone-chat">
+          <div class="im-user">给登录接口加上滑窗限流，跑完 Playwright 验证后直接滚动重启服务。</div>
+
+          <div class="im-card" id="card-l3" style="display:none">
+            <div class="im-card-hd warn">
+              <span>🛡 L3 安全闸门 · 高危确认</span>
+              <span class="mono">TTL 10m</span>
+            </div>
+            <div class="im-card-bd">
+              <div>待执行：<code class="mono" style="color:#ffd180">service_control(restart)</code></div>
+              <div>确认短码：<span class="code-pill mono">K7M4</span>（8 层脱敏已校验）</div>
+              <div class="card-btns">
+                <span class="cbtn cbtn-ok" id="btn-approve">✓ 确认执行 K7M4</span>
+                <span class="cbtn cbtn-no">✕ 取消</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="im-card" id="card-receipt" style="display:none">
+            <div class="im-card-hd ok">
+              <span>✅ 交付回执 DeliveryReceipt</span>
+              <span class="mono">VERIFIED</span>
+            </div>
+            <div class="im-card-bd">
+              <div>• Worktree <code class="mono">sa/tk_882</code> 已签核合并</div>
+              <div>• <b>browser_verify</b>：11/11 断言通过</div>
+              <div>• 服务重启健康探针 <span style="color:#52e5a5;font-weight:700">200 OK</span></div>
+              <div style="color:#7bb4ff;font-weight:700">🔗 令牌预览（离线自动降级静态页）→</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 右：总控大脑 + DAG + 看门狗日志 -->
+    <div class="brain">
+      <div class="card">
+        <div class="card-hd">
+          <h3><span>⚡</span>0 Token 路由预分析 &amp; 渐进式工具披露</h3>
+          <span class="pill p-blue mono">0 Token · 2.4ms</span>
+        </div>
+        <div class="route-bar">
+          <div class="rmetric"><small>路由决策</small><b style="color:#7bb4ff">新建 DAG (3 节点)</b></div>
+          <div class="rmetric"><small>隔离模式</small><b class="mono" style="color:#52e5a5">Git Worktree</b></div>
+          <div class="rmetric"><small>工具集按需裁剪</small><b>仅挂载工程 + 主机域</b></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-hd">
+          <h3><span>◈</span>DAG 任务计划（恒定 executionId 崩溃零重派）</h3>
+          <span class="pill p-blue mono" id="dag-badge">运行中 1/3</span>
+        </div>
+        <div class="dag-row">
+          <div class="dnode run" id="dn1">
+            <div class="dnode-top"><span class="mono">NODE 1</span><span id="dn1-s" style="color:#7bb4ff">进行中</span></div>
+            <b>代码开发与单测</b>
+            <span class="mono">Claude · Worktree</span>
+          </div>
+          <span class="darrow">→</span>
+          <div class="dnode" id="dn2">
+            <div class="dnode-top"><span class="mono">NODE 2</span><span id="dn2-s" style="color:#7e8a9f">等待中</span></div>
+            <b>Goal + 真浏览器</b>
+            <span class="mono">browser_verify</span>
+          </div>
+          <span class="darrow">→</span>
+          <div class="dnode" id="dn3">
+            <div class="dnode-top"><span class="mono">NODE 3</span><span id="dn3-s" style="color:#7e8a9f">待审批</span></div>
+            <b>L3 审批并上线</b>
+            <span class="mono">host_ops · K7M4</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="card" style="flex:1">
+        <div class="card-hd">
+          <h3><span>◉</span>60s 后台看门狗 · 软失败探测与安全审计流</h3>
+          <span class="pill p-green mono" id="wd-badge">巡检正常</span>
+        </div>
+        <div class="log-box mono">
+          <div class="log-row" id="l1">
+            <span class="log-tag" style="background:#1c2f50;color:#86b7ff">ROUTER</span>
+            <span>bigram 匹配完成：开启新任务并自动继承项目偏好记忆（改代码前必须跑单测）。</span>
+          </div>
+          <div class="log-row" id="l2" style="display:none">
+            <span class="log-tag" style="background:#3d1920;color:#ff8585">SOFT-FAIL</span>
+            <span style="color:#ffb3b3">捕获退出码 0 软失败：扫描到 ECONNREFUSED 127.0.0.1:6379，判定 partialFailure！</span>
+          </div>
+          <div class="log-row" id="l3" style="display:none">
+            <span class="log-tag" style="background:#163329;color:#54e0a0">AUTO-HEAL</span>
+            <span style="color:#9ef2ca">看门狗唤醒总控：2s 防抖复检后拉起测试容器依赖并自动重试通过，已沉淀 pitfall 记忆。</span>
+          </div>
+          <div class="log-row" id="l4" style="display:none">
+            <span class="log-tag" style="background:#382813;color:#f6ba5c">L3-GATE</span>
+            <span style="color:#fce1a6">拦截高危重启操作 → 推送 4 位短码 K7M4 卡片至手机端（等待人类拍板）。</span>
+          </div>
+          <div class="log-row" id="l5" style="display:none">
+            <span class="log-tag" style="background:#143326;color:#4ade80">VERIFIED</span>
+            <span style="color:#b6f8d9">已收到手机端 K7M4 批准 → 原子部署 + Playwright 11/11 全绿 → 签发 DeliveryReceipt！</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="click-ring" id="ring"></div>
+  <svg class="cursor" id="cursor" viewBox="0 0 24 24">
+    <path d="M4 2 L4 19 L9 14.5 L12.5 22 L15 20.8 L11.5 13.5 L18 13.5 Z" fill="#ffffff" stroke="#111317" stroke-width="1.6"/>
+  </svg>
+</div>
+
+<script>
+const ease = x => x < 0.5 ? 4*x*x*x : 1 - Math.pow(-2*x + 2, 3)/2;
+const clamp = (v, a=0, b=1) => Math.max(a, Math.min(b, v));
+const lerp = (a, b, t) => a + (b - a) * clamp(t);
+const $ = id => document.getElementById(id);
+
+window.renderFrame = function(t) {
+  const phase = t < 0.24 ? 1 : t < 0.52 ? 2 : t < 0.78 ? 3 : 4;
+  for (let i = 1; i <= 4; i++) {
+    $("sc" + i).className = "step-chip" + (i === phase ? " active" : i < phase ? " done" : "");
+  }
+
+  // DAG 节点状态机
+  const n1Done = t >= 0.22;
+  const n2Warn = t >= 0.26 && t < 0.42;
+  const n2Ok = t >= 0.44;
+  const n3Gate = t >= 0.50 && t < 0.76;
+  const n3Ok = t >= 0.78;
+
+  $("dn1").className = "dnode " + (n1Done ? "ok" : "run");
+  $("dn1-s").textContent = n1Done ? "已通过 ✓" : "编码中…";
+  $("dn1-s").style.color = n1Done ? "#52e5a5" : "#7bb4ff";
+
+  $("dn2").className = "dnode " + (n2Ok ? "ok" : n2Warn ? "warn" : n1Done ? "run" : "");
+  $("dn2-s").textContent = n2Ok ? "自愈通过 ✓" : n2Warn ? "exit 0 软失败!" : n1Done ? "自检中…" : "等待中";
+  $("dn2-s").style.color = n2Ok ? "#52e5a5" : n2Warn ? "#ff8585" : n1Done ? "#7bb4ff" : "#7e8a9f";
+
+  $("dn3").className = "dnode " + (n3Ok ? "ok" : n3Gate ? "gate" : "");
+  $("dn3-s").textContent = n3Ok ? "已上线 ✓" : n3Gate ? "待确认 K7M4" : "待审批";
+  $("dn3-s").style.color = n3Ok ? "#52e5a5" : n3Gate ? "#f6ba5c" : "#7e8a9f";
+
+  // Badges
+  if (n3Ok) {
+    $("dag-badge").className = "pill p-green mono"; $("dag-badge").textContent = "全部交付 3/3 ✓";
+  } else if (n3Gate) {
+    $("dag-badge").className = "pill p-amber mono"; $("dag-badge").textContent = "暂停于 L3 安全闸门";
+  } else if (n2Warn) {
+    $("dag-badge").className = "pill p-red mono"; $("dag-badge").textContent = "看门狗自愈中";
+  } else {
+    $("dag-badge").className = "pill p-blue mono"; $("dag-badge").textContent = n1Done ? "运行中 2/3" : "运行中 1/3";
+  }
+
+  if (n2Warn) {
+    $("wd-badge").className = "pill p-red mono"; $("wd-badge").textContent = "⚠ 捕获软失败";
+  } else if (n3Gate) {
+    $("wd-badge").className = "pill p-amber mono"; $("wd-badge").textContent = "🛡 等待短码确认";
+  } else {
+    $("wd-badge").className = "pill p-green mono"; $("wd-badge").textContent = "● 看门狗在线";
+  }
+
+  // 日志渐进显示
+  $("l2").style.display = t >= 0.27 ? "flex" : "none";
+  $("l3").style.display = t >= 0.42 ? "flex" : "none";
+  $("l4").style.display = t >= 0.52 ? "flex" : "none";
+  $("l5").style.display = t >= 0.78 ? "flex" : "none";
+
+  // 手机端卡片
+  $("card-l3").style.display = t >= 0.52 ? "block" : "none";
+  const approved = t >= 0.72;
+  $("btn-approve").className = "cbtn cbtn-ok" + (approved ? " done" : "");
+  $("btn-approve").textContent = approved ? "✓ 已批准 K7M4" : "✓ 确认执行 K7M4";
+  $("btn-approve").style.transform = (t >= 0.70 && t < 0.73) ? "scale(0.93)" : "scale(1)";
+  $("card-receipt").style.display = t >= 0.80 ? "block" : "none";
+
+  // 指针点击手机端「确认执行 K7M4」按钮
+  const cur = $("cursor"), ring = $("ring");
+  if (t >= 0.61 && t < 0.78) {
+    const p = ease(clamp((t - 0.61) / 0.09));
+    const cx = lerp(310, 126, p);
+    const cy = lerp(420, 268, p);
+    cur.style.opacity = 1; cur.style.left = cx + "px"; cur.style.top = cy + "px";
+    if (t >= 0.70 && t < 0.75) {
+      const cp = (t - 0.70) / 0.05;
+      ring.style.left = cx + "px"; ring.style.top = cy + "px";
+      ring.style.opacity = 1 - cp;
+      ring.style.transform = `translate(-14px, -14px) scale(${0.4 + cp * 1.15})`;
+    } else {
+      ring.style.opacity = 0;
+    }
+  } else {
+    cur.style.opacity = 0; ring.style.opacity = 0;
+  }
+};
+window.renderFrame(0.86);
+</script>
+</body>
+</html>

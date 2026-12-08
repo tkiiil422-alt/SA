@@ -1,0 +1,383 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 960px; height: 560px; overflow: hidden;
+    background: #111317; color: #edf0f5;
+    font-family: "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Segoe UI", sans-serif;
+    font-size: 13px; -webkit-font-smoothing: antialiased;
+  }
+  .mono { font-family: "Cascadia Code", "Consolas", "JetBrains Mono", monospace; }
+  .app { display: flex; flex-direction: column; width: 960px; height: 560px; background: #111317; border: 1px solid #262c38; position: relative; }
+
+  .topbar {
+    height: 44px; background: #141820; border-bottom: 1px solid #242a36;
+    display: flex; align-items: center; justify-content: space-between; padding: 0 16px;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .dots { display: flex; gap: 6px; }
+  .dots i { width: 10px; height: 10px; border-radius: 50%; display: block; }
+  .logo-badge { font-size: 12px; font-weight: 800; color: #edf0f5; padding: 3px 9px; border-radius: 6px; background: #1f2634; border: 1px solid #323c4f; }
+  .logo-badge b { color: #34c782; }
+  .route-pill { font-size: 11.5px; color: #8c98ad; background: #1a1f29; padding: 3px 9px; border-radius: 6px; border: 1px solid #262d3b; }
+  .steps-nav { display: flex; gap: 6px; }
+  .step-chip { font-size: 11.5px; padding: 4px 10px; border-radius: 999px; color: #7e899e; background: #191e28; border: 1px solid #262d3a; font-weight: 600; }
+  .step-chip.active { color: #fff; background: #173529; border-color: #34c782; }
+  .step-chip.done { color: #6ba2ff; background: #17243d; border-color: #355896; }
+
+  .page { flex: 1; padding: 14px 18px; display: flex; flex-direction: column; gap: 12px; background: #16191f; }
+  .hub-head { display: flex; align-items: center; justify-content: space-between; }
+  .hub-head h1 { font-size: 17px; font-weight: 800; color: #f2f5fa; }
+  .hub-head p { font-size: 12px; color: #8c98ad; margin-top: 2px; }
+  .hub-tabs { display: flex; gap: 6px; }
+  .htab {
+    padding: 6px 12px; border-radius: 8px; font-size: 12px; font-weight: 700;
+    background: #1c212b; border: 1px solid #2b3242; color: #96a3ba;
+  }
+  .htab.active { background: #213457; border-color: #4c8dff; color: #ffffff; }
+
+  /* 视图 1：四象限全能预设 */
+  .quad-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 11px; }
+  .qcard {
+    background: #1c2028; border: 1px solid #2a3140; border-radius: 12px; padding: 13px;
+    display: flex; flex-direction: column; gap: 7px; position: relative;
+  }
+  .qcard.hl { border-color: #4c8dff; background: #202838; }
+  .qtag {
+    display: inline-flex; align-items: center; gap: 6px; font-size: 11px; font-weight: 800;
+    padding: 3px 8px; border-radius: 6px; width: fit-content;
+  }
+  .qcard h3 { font-size: 14px; font-weight: 800; color: #edf0f5; }
+  .qcard p { font-size: 11.5px; color: #97a3b8; line-height: 1.48; flex: 1; }
+  .qfoot { display: flex; align-items: center; justify-content: space-between; padding-top: 6px; border-top: 1px solid #262d3a; font-size: 11px; color: #8995ab; }
+  .qbtn { padding: 3px 9px; border-radius: 6px; background: #253657; color: #9cc4ff; font-weight: 700; font-size: 11px; }
+
+  /* 下方已加载插件网格 */
+  .plug-sec-hd { display: flex; align-items: center; justify-content: space-between; margin-top: 2px; }
+  .plug-sec-hd h2 { font-size: 13.5px; font-weight: 700; color: #dce4f2; }
+  .plug-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+  .pcard {
+    background: #1a1e26; border: 1px solid #282f3d; border-radius: 10px; padding: 10px 12px;
+    display: flex; flex-direction: column; gap: 5px;
+  }
+  .pcard.new-plug { border-color: #34c782; background: #142720; }
+  .pcard-top { display: flex; align-items: center; justify-content: space-between; }
+  .pcard-top b { font-size: 12.5px; color: #eef3fb; }
+  .pbadge { font-size: 10.5px; padding: 2px 7px; border-radius: 99px; font-weight: 700; white-space: nowrap; flex-shrink: 0; }
+  .pb-on { background: #153026; color: #52e5a5; }
+  .pb-custom { background: #1e2d48; color: #86b7ff; }
+  .pcard p { font-size: 11.2px; color: #8d99af; line-height: 1.4; }
+  .switch {
+    width: 30px; height: 16px; border-radius: 99px; background: #2ac27e; position: relative;
+  }
+  .switch::after { content: ""; position: absolute; right: 2px; top: 2px; width: 12px; height: 12px; border-radius: 50%; background: #fff; }
+
+  /* 视图 2：零代码自定义插件工作室 */
+  .studio { display: grid; grid-template-columns: 1.15fr 0.85fr; gap: 14px; flex: 1; min-height: 0; }
+  .panel {
+    background: #1b1f28; border: 1px solid #2a3140; border-radius: 12px; padding: 13px;
+    display: flex; flex-direction: column; gap: 9px;
+  }
+  .panel h3 { font-size: 13.5px; font-weight: 800; color: #edf0f5; display: flex; align-items: center; justify-content: space-between; }
+  .field-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .field label { display: block; font-size: 11px; color: #8c98ad; margin-bottom: 4px; font-weight: 600; }
+  .input-box {
+    background: #12151c; border: 1px solid #2c3445; border-radius: 7px; padding: 6px 9px;
+    font-size: 12px; color: #edf0f5; min-height: 30px; display: flex; align-items: center;
+  }
+  .input-box.focus { border-color: #4c8dff; background: #141a26; }
+  .kind-pills { display: flex; gap: 6px; }
+  .kp {
+    flex: 1; text-align: center; padding: 6px 4px; border-radius: 7px; font-size: 11.5px; font-weight: 700;
+    background: #141821; border: 1px solid #2a3140; color: #8c98ad;
+  }
+  .kp.active { background: #1c2f50; border-color: #4c8dff; color: #ffffff; }
+  .sec-note {
+    font-size: 11px; color: #7ee8b9; background: #12251e; border: 1px solid #255844;
+    border-radius: 7px; padding: 6px 9px; line-height: 1.45;
+  }
+  .btn-row { display: flex; gap: 8px; margin-top: auto; }
+  .btn-main {
+    flex: 1; text-align: center; padding: 8px 12px; border-radius: 8px; font-size: 12px; font-weight: 800;
+    background: #4c8dff; color: #ffffff;
+  }
+  .btn-sub {
+    padding: 8px 12px; border-radius: 8px; font-size: 12px; font-weight: 700;
+    background: #173328; border: 1px solid #34c782; color: #6ef0b4;
+  }
+  .code-out {
+    flex: 1; background: #0e1117; border: 1px solid #252c3a; border-radius: 9px; padding: 10px;
+    font-size: 11.2px; line-height: 1.55; color: #cbd5e7; overflow: hidden; white-space: pre-wrap;
+  }
+  .k { color: #7bb4ff; }
+  .s { color: #7ae8b7; }
+  .redact { color: #f6b355; background: #302414; padding: 0 4px; border-radius: 3px; font-weight: 700; }
+
+  .toast {
+    position: absolute; top: 54px; right: 20px; z-index: 20;
+    background: #142c22; border: 1px solid #34c782; color: #b5f8da;
+    padding: 8px 13px; border-radius: 9px; font-size: 12px; font-weight: 700; opacity: 0;
+  }
+  .cursor { position: absolute; z-index: 30; pointer-events: none; width: 20px; height: 20px; opacity: 0; }
+  .click-ring {
+    position: absolute; z-index: 29; pointer-events: none; width: 26px; height: 26px;
+    border-radius: 50%; border: 2px solid #34c782; opacity: 0; transform: translate(-13px, -13px) scale(0.3);
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <div class="topbar">
+    <div class="brand">
+      <div class="dots"><i style="background:#eb5757"></i><i style="background:#e6a23c"></i><i style="background:#2ac27e"></i></div>
+      <span class="logo-badge"><b>SuperAgent</b> 3.0</span>
+      <span class="route-pill mono" id="route-txt">#/hub</span>
+    </div>
+    <div class="steps-nav">
+      <span class="step-chip" id="sc1">① 四象限开箱预设</span>
+      <span class="step-chip" id="sc2">② 零代码声明插件</span>
+      <span class="step-chip" id="sc3">③ 零重启热启用</span>
+      <span class="step-chip" id="sc4">④ 在线试跑脱敏</span>
+    </div>
+  </div>
+
+  <div class="page">
+    <div class="hub-head">
+      <div>
+        <h1>全能能力与插件中心</h1>
+        <p>办公、编程、规划、设计四象限一键开箱；「万物皆插件」支持声明式扩展零重启热生效</p>
+      </div>
+      <div class="hub-tabs">
+        <span class="htab active" id="ht-presets">四象限预设</span>
+        <span class="htab" id="ht-dev">零代码插件工作室</span>
+        <span class="htab" id="ht-list">已启用插件 (<span id="plug-cnt">12</span>)</span>
+      </div>
+    </div>
+
+    <!-- 视图 A：四象限预设 + 内置插件热插拔 -->
+    <div id="view-presets" style="display:flex;flex-direction:column;gap:12px;flex:1">
+      <div class="quad-grid">
+        <div class="qcard" id="q1">
+          <span class="qtag" style="background:#302514;color:#f2b655">📄 办公文档</span>
+          <h3>办公与文档全能助手</h3>
+          <p>周报、会议纪要、数据对账与立项提案一键成稿并产出可下载文件。</p>
+          <div class="qfoot"><span>Pi 容器</span><span class="qbtn">一键派单 →</span></div>
+        </div>
+        <div class="qcard" id="q2">
+          <span class="qtag" style="background:#332116;color:#f09c69">⌨ 编程工程</span>
+          <h3>全栈编程工程师</h3>
+          <p>跨模块架构开发与安全重构，Worktree 隔离分支交付 Diff 与单测。</p>
+          <div class="qfoot"><span>Claude Code</span><span class="qbtn">一键派单 →</span></div>
+        </div>
+        <div class="qcard" id="q3">
+          <span class="qtag" style="background:#192845;color:#7db3ff">◈ 方案规划</span>
+          <h3>架构与方案规划师</h3>
+          <p>PRD 规格书、架构评审、竞品矩阵与分阶段 Roadmap 自动生成。</p>
+          <div class="qfoot"><span>Claude + DAG</span><span class="qbtn">一键派单 →</span></div>
+        </div>
+        <div class="qcard" id="q4">
+          <span class="qtag" style="background:#142d22;color:#52e5a5">✦ 界面设计</span>
+          <h3>全端 UI 交互设计师</h3>
+          <p>兼容 PC 宽屏与手机竖屏 390px 零溢出，44px 触控热区标准审查。</p>
+          <div class="qfoot"><span>Claude + 预览</span><span class="qbtn">一键派单 →</span></div>
+        </div>
+      </div>
+
+      <div class="plug-sec-hd">
+        <h2>全栈热插拔插件（停用即同步卸载路由、工具与导航）</h2>
+        <span class="mono" style="font-size:11.5px;color:#34c782">12 内置套件 + 无限自定义声明式插件</span>
+      </div>
+      <div class="plug-grid">
+        <div class="pcard"><div class="pcard-top"><b>office-suite · 办公套件</b><div class="switch"></div></div><p>周报/纪要/对账/提案标准模版与 0 Token 数据校验脚本</p></div>
+        <div class="pcard"><div class="pcard-top"><b>coding-suite · 编程套件</b><div class="switch"></div></div><p>PR Diff 审查、安全重构、性能排查与防回归工程规范</p></div>
+        <div class="pcard"><div class="pcard-top"><b>engineering-factory</b><div class="switch"></div></div><p>Git Worktree 并发工厂、行级批注返工与双引擎 browser_verify</p></div>
+        <div class="pcard"><div class="pcard-top"><b>missions · DAG 编排</b><div class="switch"></div></div><p>30 节点可视化依赖图、幂等审批与崩溃零重派恢复</p></div>
+        <div class="pcard"><div class="pcard-top"><b>memory-skills · 记忆进化</b><div class="switch"></div></div><p>5 路无截断长期记忆、0 Token 偏好学习与技能 A/B 零退化</p></div>
+        <div class="pcard"><div class="pcard-top"><b>pentest · AppSec 攻防</b><div class="switch"></div></div><p>6+6 攻防剧本、12 条源码快扫；停用即刻 404 隔离路由</p></div>
+      </div>
+    </div>
+
+    <!-- 视图 B：零代码自定义插件工作室 -->
+    <div id="view-studio" class="studio" style="display:none">
+      <div class="panel">
+        <h3>
+          <span>声明式插件配置（表单 / JSON 双模同步）</span>
+          <span class="pbadge pb-custom">无需重启服务</span>
+        </h3>
+        <div class="field-row">
+          <div class="field"><label>插件 ID</label><div class="input-box mono" id="f-id"></div></div>
+          <div class="field"><label>插件名称</label><div class="input-box" id="f-name"></div></div>
+        </div>
+        <div class="field">
+          <label>动作执行器类型（强制安全隔离）</label>
+          <div class="kind-pills">
+            <span class="kp active">🌐 HTTP REST 接口</span>
+            <span class="kp">⌘ 安全 CLI (shell:false)</span>
+            <span class="kp">📝 领域 SOP 模板</span>
+          </div>
+        </div>
+        <div class="field">
+          <label>接口地址模板（自动 URL 编码插值）</label>
+          <div class="input-box mono" id="f-url"></div>
+        </div>
+        <div class="sec-note">
+          <b>🛡 内置安全护栏：</b>仅放行 http/https；CLI 强制 <code class="mono">shell:false</code> + <code class="mono">buildSafeCliEnv()</code> 剥除密钥；响应自动走 8 层递归脱敏。
+        </div>
+        <div class="btn-row">
+          <span class="btn-main" id="btn-install">⚡ 保存并零重启热启用</span>
+          <span class="btn-sub" id="btn-test" style="opacity:0.45">▶ 在线试跑</span>
+        </div>
+      </div>
+
+      <div class="panel">
+        <h3>
+          <span id="r-title">实时 Manifest 预览</span>
+          <span class="pbadge pb-on" id="r-badge" style="display:none">HTTP 200 · 42ms</span>
+        </h3>
+        <div class="code-out mono" id="r-code"></div>
+        <div class="pcard new-plug" id="live-installed" style="display:none">
+          <div class="pcard-top">
+            <b>custom-kpi-query</b>
+            <span class="pbadge pb-on">自定义 · 已热启用 ✓</span>
+          </div>
+          <p>已挂载至总控 <code class="mono">platform_query(kpi_lookup)</code> 并持久化落盘。</p>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast"></div>
+  <div class="click-ring" id="ring"></div>
+  <svg class="cursor" id="cursor" viewBox="0 0 24 24">
+    <path d="M4 2 L4 19 L9 14.5 L12.5 22 L15 20.8 L11.5 13.5 L18 13.5 Z" fill="#ffffff" stroke="#111317" stroke-width="1.6"/>
+  </svg>
+</div>
+
+<script>
+const ease = x => x < 0.5 ? 4*x*x*x : 1 - Math.pow(-2*x + 2, 3)/2;
+const clamp = (v, a=0, b=1) => Math.max(a, Math.min(b, v));
+const lerp = (a, b, t) => a + (b - a) * clamp(t);
+const $ = id => document.getElementById(id);
+
+const idStr = "custom-kpi-query";
+const nameStr = "团队指标实时查询";
+const urlStr = "https://api.internal/kpi?team={{team}}";
+
+const manifestHtml = `{
+  <span class="k">"id"</span>: <span class="s">"custom-kpi-query"</span>,
+  <span class="k">"category"</span>: <span class="s">"integration"</span>,
+  <span class="k">"actions"</span>: [{
+    <span class="k">"name"</span>: <span class="s">"kpi_lookup"</span>,
+    <span class="k">"risk"</span>: <span class="s">"read"</span>,
+    <span class="k">"kind"</span>: <span class="s">"http"</span>,
+    <span class="k">"http"</span>: {
+      <span class="k">"method"</span>: <span class="s">"GET"</span>,
+      <span class="k">"url"</span>: <span class="s">"https://api.internal/kpi?team={{team}}"</span>
+    }
+  }]
+}`;
+
+const testResHtml = `// 在线试跑 POST /api/plugins/custom/custom-kpi-query/test
+// 参数: { "actionName": "kpi_lookup", "args": { "team": "核心平台组" } }
+{
+  <span class="k">"ok"</span>: true,
+  <span class="k">"status"</span>: 200,
+  <span class="k">"durationMs"</span>: 42,
+  <span class="k">"data"</span>: {
+    <span class="k">"team"</span>: <span class="s">"核心平台组"</span>,
+    <span class="k">"passRate"</span>: <span class="s">"99.9%"</span>,
+    <span class="k">"apiKey"</span>: <span class="redact">"***REDACTED***"</span>
+  }
+}`;
+
+window.renderFrame = function(t) {
+  const phase = t < 0.28 ? 1 : t < 0.56 ? 2 : t < 0.74 ? 3 : 4;
+  for (let i = 1; i <= 4; i++) {
+    $("sc" + i).className = "step-chip" + (i === phase ? " active" : i < phase ? " done" : "");
+  }
+
+  // Beat 1: 四象限轮巡高亮
+  const inStudio = t >= 0.28;
+  $("view-presets").style.display = inStudio ? "none" : "flex";
+  $("view-studio").style.display = inStudio ? "grid" : "none";
+  $("ht-presets").className = "htab" + (!inStudio ? " active" : "");
+  $("ht-dev").className = "htab" + (inStudio ? " active" : "");
+  $("route-txt").textContent = inStudio ? "#/hub?tab=develop" : "#/hub";
+
+  const hlIdx = t < 0.07 ? 1 : t < 0.14 ? 2 : t < 0.21 ? 3 : 4;
+  for (let i = 1; i <= 4; i++) $("q" + i).className = "qcard" + (i === hlIdx ? " hl" : "");
+
+  // Beat 2: 表单逐字填充
+  const p1 = clamp((t - 0.30) / 0.08);
+  const p2 = clamp((t - 0.38) / 0.07);
+  const p3 = clamp((t - 0.45) / 0.09);
+  $("f-id").textContent = idStr.slice(0, Math.ceil(idStr.length * p1));
+  $("f-name").textContent = nameStr.slice(0, Math.ceil(nameStr.length * p2));
+  $("f-url").textContent = urlStr.slice(0, Math.ceil(urlStr.length * p3));
+  $("f-id").className = "input-box mono" + (t >= 0.30 && t < 0.38 ? " focus" : "");
+  $("f-name").className = "input-box" + (t >= 0.38 && t < 0.45 ? " focus" : "");
+  $("f-url").className = "input-box mono" + (t >= 0.45 && t < 0.55 ? " focus" : "");
+
+  // Beat 3: 点击热启用
+  const installed = t >= 0.62;
+  $("plug-cnt").textContent = installed ? "13" : "12";
+  $("btn-install").style.transform = (t >= 0.60 && t < 0.63) ? "scale(0.95)" : "scale(1)";
+  $("btn-install").textContent = installed ? "✓ 已热加载生效（更新配置）" : "⚡ 保存并零重启热启用";
+  $("btn-test").style.opacity = installed ? "1" : "0.45";
+  $("btn-test").style.transform = (t >= 0.77 && t < 0.80) ? "scale(0.94)" : "scale(1)";
+  $("live-installed").style.display = installed ? "flex" : "none";
+
+  // Beat 4: 点击在线试跑展示脱敏返回
+  const tested = t >= 0.79;
+  $("r-title").textContent = tested ? "在线试跑结果（自动 8 层脱敏）" : "实时 Manifest 预览";
+  $("r-badge").style.display = tested ? "inline-block" : "none";
+  $("r-code").innerHTML = tested ? testResHtml : manifestHtml;
+
+  // Toast
+  let toastTxt = "", toastOp = 0;
+  if (t >= 0.62 && t < 0.74) {
+    toastTxt = "✓ 自定义插件 custom-kpi-query 已热加载生效（无需重启服务）";
+    toastOp = t < 0.65 ? (t - 0.62)/0.03 : t > 0.71 ? (0.74 - t)/0.03 : 1;
+  } else if (t >= 0.80 && t < 0.96) {
+    toastTxt = "✓ 试跑通过 (42ms) · 敏感字段 apiKey 已自动脱敏";
+    toastOp = t < 0.83 ? (t - 0.80)/0.03 : t > 0.93 ? (0.96 - t)/0.03 : 1;
+  }
+  $("toast").textContent = toastTxt;
+  $("toast").style.opacity = clamp(toastOp);
+
+  // 鼠标指针
+  const cur = $("cursor"), ring = $("ring");
+  let cx = 500, cy = 300, show = false, cp = 0;
+  if (t >= 0.22 && t < 0.30) {
+    show = true;
+    const p = ease(clamp((t - 0.22) / 0.05));
+    cx = lerp(520, 740, p); cy = lerp(240, 76, p);
+    if (t >= 0.26 && t < 0.295) cp = (t - 0.26)/0.035;
+  } else if (t >= 0.55 && t < 0.66) {
+    show = true;
+    const p = ease(clamp((t - 0.55) / 0.05));
+    cx = lerp(320, 210, p); cy = lerp(340, 505, p);
+    if (t >= 0.60 && t < 0.64) cp = (t - 0.60)/0.04;
+  } else if (t >= 0.71 && t < 0.83) {
+    show = true;
+    const p = ease(clamp((t - 0.71) / 0.06));
+    cx = lerp(210, 468, p); cy = lerp(505, 505, p);
+    if (t >= 0.77 && t < 0.81) cp = (t - 0.77)/0.04;
+  }
+  cur.style.opacity = show ? 1 : 0;
+  cur.style.left = cx + "px"; cur.style.top = cy + "px";
+  if (cp > 0 && cp < 1) {
+    ring.style.left = cx + "px"; ring.style.top = cy + "px";
+    ring.style.opacity = 1 - cp;
+    ring.style.transform = `translate(-13px, -13px) scale(${0.4 + cp * 1.1})`;
+  } else {
+    ring.style.opacity = 0;
+  }
+};
+window.renderFrame(0.86);
+</script>
+</body>
+</html>
