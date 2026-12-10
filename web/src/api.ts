@@ -180,3 +180,29 @@ export async function uploadProject(file: File, name: string, onProgress: (done:
   const done = await post(`api/uploads/${encodeURIComponent(id)}/finish`, name.trim() ? { projectName: name.trim() } : {})
   return done.projectId as string
 }
+
+/**
+ * 工作台单文件/图片原始二进制直传（最大 25 MB）：
+ * - 传入 `ticketId` 时直接落盘至 `<ticketWorkspace>/uploads/`；
+ * - 未传 `ticketId`（新建对话草稿）时落盘至服务端暂存区，随 `POST api/tickets` 的 `attachmentStageIds` 自动物化进工作区。
+ */
+export async function uploadWorkbenchAttachment(
+  file: File,
+  ticketId?: string,
+): Promise<import('../../src/shared/api-types.ts').WorkbenchAttachmentUploadResponse> {
+  const params = new URLSearchParams()
+  params.set('name', file.name || (file.type.startsWith('image/') ? 'screenshot.png' : 'attachment.bin'))
+  if (file.type) params.set('mime', file.type)
+  if (ticketId) params.set('ticketId', ticketId)
+  const r = await fetch(API(`api/workbench/attachments?${params.toString()}`), {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: {
+      'content-type': 'application/octet-stream',
+      'x-sa-request': '1',
+    },
+    body: file,
+  })
+  if (!r.ok) return fail(r)
+  return (await r.json()) as import('../../src/shared/api-types.ts').WorkbenchAttachmentUploadResponse
+}

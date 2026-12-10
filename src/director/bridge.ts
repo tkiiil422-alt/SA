@@ -65,6 +65,7 @@ export type PlatformNoticeEvent =
     kind: 'mission.waiting_approval'
     missionId: string
     missionTitle: string
+    sessionId?: string | null
     nodeKey: string
     nodeTitle: string
     planVersion: number
@@ -75,6 +76,7 @@ export type PlatformNoticeEvent =
     kind: 'mission.failed'
     missionId: string
     missionTitle: string
+    sessionId?: string | null
     failedNodes: { key: string; title: string; error?: string }[]
     summary: string
   }
@@ -226,11 +228,15 @@ export class DirectorBridge {
     const healIncident = this.toHealIncident(event)
     let autoHealAttempted = false
     let healExhaustedAttempts = 0
+    let healHandledResult: { attempts: number; reply?: string } | undefined
+    let healResolvedHandled = false
+    let pushedToIm = false
 
     for (const target of targets) {
       if (ticketId) {
         store.updateSession(target.session.id, { focusTicketId: ticketId })
       }
+      const isImPush = target.push && (target.session.channel === 'wechat' || target.session.channel === 'feishu' || target.session.channel === 'qq')
 
       // A. 自愈成功闭环汇报（仅主目标执行一次，防止多通道重复写记忆和调用模型）
       if (shouldReportHealResolved && !autoHealAttempted && healKeyForTicket && priorHeal && ticketId) {
@@ -245,7 +251,11 @@ export class DirectorBridge {
           noticeText: message,
           pushReply: target.push,
         })
-        if (handled) continue
+        if (handled) {
+          healResolvedHandled = true
+          if (isImPush) pushedToIm = true
+          continue
+        }
       }
 
       // B. 故障/卡死/阻塞主动自愈（仅主目标执行一次修复动作）
@@ -261,7 +271,11 @@ export class DirectorBridge {
           ...(healIncident.question ? { question: healIncident.question } : {}),
           pushReply: target.push,
         })
-        if (healRes.handled) continue
+        if (healRes.handled) {
+          healHandledResult = { attempts: healRes.attempts, ...(healRes.reply ? { reply: healRes.reply } : {}) }
+          if (isImPush) pushedToIm = true
+          continue
+        }
         if (healRes.exhausted) healExhaustedAttempts = healRes.attempts
       }
 
@@ -284,14 +298,21 @@ export class DirectorBridge {
           inferredFromChat,
           pushReply: target.push,
         })
-        if (handled) continue
+        if (handled) {
+          if (isImPush) pushedToIm = true
+          continue
+        }
       }
 
-      // D. 常规通知或自愈超限升级：写入会话记忆并按通道能力推送（飞书优先交互按钮卡片）
-      this.deps.director.recordEventInSession(target.session.id, message, {
-        eventKind: event.kind,
-        ...(ticketId ? { ticketId } : {}),
-      })
+      // D. 常规通知或自愈超限升级：瞬态进度播报（milestone.progress）仅作实时通道推送，不写入会话记忆污染上下文
+      const isTransientProgress = event.kind === 'milestone.progress'
+      if (!isTransientProgress) {
+        this.deps.director.recordEventInSession(target.session.id, message, {
+          eventKind: event.kind,
+          ...(ticketId ? { ticketId } : {}),
+          ...(event.kind === 'host.alert' ? { alertKey: event.alertKey } : {}),
+        })
+      }
       if (!target.push) continue
       if (target.session.channel !== 'wechat' && target.session.channel !== 'feishu' && target.session.channel !== 'qq') continue
       const channel = target.session.channel as PushChannel
@@ -314,6 +335,7 @@ export class DirectorBridge {
         } else {
           await this.send(channel, target.session.userId, message)
         }
+        pushedToIm = true
         try {
           this.deps.events.add({
             kind: 'director.proactive',
@@ -324,8 +346,78 @@ export class DirectorBridge {
           })
         } catch { /* best effort */ }
       } catch (error) {
-        store.addUndelivered(target.session, message)
+        // 瞬态进度播报推送失败时不压入离线补报队列，避免过时进度刷屏和上下文雪球
+        if (!isTransientProgress) {
+          store.addUndelivered(target.session, message)
+        }
         this.deps.onError?.(error)
+      }
+    }
+
+    // E. 网页端发起的任务若发生失败/阻塞/卡死/自愈完成且尚未向任何 IM 通道推送：
+    //    仅做实时 IM 告警提醒（不写入微信/QQ/飞书会话消息库，零污染 IM 上下文）
+    if (!pushedToIm && opts.director.notifyScope !== 'off' && channels.length > 0 && (healIncident || healResolvedHandled)) {
+      const mirrorText = healResolvedHandled
+        ? `✅ 网页端异常任务已自愈完成：${event.kind === 'ticket.ended' ? event.title : ticketId ?? ''}\n${message.slice(0, 600)}`
+        : healHandledResult && healIncident
+          ? [
+              `⚠️ 网页端任务出现异常，SA助手已自动介入排障（第 ${healHandledResult.attempts} 轮）：${healIncident.title}`,
+              (healHandledResult.reply || healIncident.summary).slice(0, 500),
+              '（详细排障记录保存在控制台网页会话，本提醒不占用聊天上下文）',
+            ].join('\n')
+          : `⚠️ 网页端任务异常提醒：\n${message}`
+      await this.pushFailureMirrorToIm(event, mirrorText, channels, opts, healExhaustedAttempts, !healHandledResult && !healResolvedHandled)
+    }
+  }
+
+  /** 将网页端任务的异常/自愈结果仅推送给在线 IM 操作员（不落库、不进离线补报，零污染 IM 上下文）。 */
+  private async pushFailureMirrorToIm(
+    event: PlatformNoticeEvent,
+    text: string,
+    channels: readonly PushChannel[],
+    opts: ReturnType<OptionsStore['get']>,
+    healExhaustedAttempts: number,
+    allowInteractiveCard: boolean,
+  ): Promise<void> {
+    const ticketId = 'ticketId' in event ? event.ticketId : undefined
+    for (const channel of channels) {
+      const users = channel === 'wechat'
+        ? this.wechatRecipientUsers()
+        : channel === 'feishu'
+          ? this.feishuRecipientUsers()
+          : this.qqRecipientUsers()
+      for (const userId of users) {
+        try {
+          const card = allowInteractiveCard && channel === 'feishu' && opts.director.feishuInteractiveCards !== false
+            ? this.buildInteractiveCardForEvent(event, text, healExhaustedAttempts)
+            : undefined
+          const qqPayload = allowInteractiveCard && channel === 'qq' && opts.qq?.interactiveButtons !== false
+            ? this.buildQqPayloadForEvent(event, text, healExhaustedAttempts)
+            : undefined
+          if (card && this.deps.sendFeishuCard) {
+            await this.deps.sendFeishuCard({ to: userId, card, fallbackText: text })
+          } else if (qqPayload && this.deps.sendQq) {
+            const qqTarget = parseQqTarget(userId)
+            await this.deps.sendQq({
+              to: qqTarget.to,
+              chatType: qqTarget.chatType,
+              ...qqPayload,
+            })
+          } else {
+            await this.send(channel, userId, text)
+          }
+          try {
+            this.deps.events.add({
+              kind: 'director.proactive',
+              level: 'info',
+              ...(ticketId ? { ticketId } : {}),
+              text: `SA助手同步向${PUSH_LABEL[channel]}推送网页任务异常提醒（${event.kind}）`,
+              data: { userId, kind: event.kind, channel, webFailureMirror: true },
+            })
+          } catch { /* best effort */ }
+        } catch (error) {
+          this.deps.onError?.(error)
+        }
       }
     }
   }
@@ -617,7 +709,16 @@ export class DirectorBridge {
       }
     }
 
-    // 若设为全平台汇报（all），补充各通道默认主人会话
+    // DAG 计划自带归属会话时，精准路由到原发起会话，绝不跨通道广播污染其他会话
+    if ((event.kind === 'mission.waiting_approval' || event.kind === 'mission.failed') && event.sessionId) {
+      const ownerSession = store.getSession(event.sessionId)
+      if (ownerSession && !map.has(ownerSession.id)) {
+        const canPush = (channels as readonly string[]).includes(ownerSession.channel) && scope !== 'off'
+        map.set(ownerSession.id, { session: ownerSession, push: canPush })
+      }
+    }
+
+    // 若设为全平台汇报（all），补充各通道默认主人会话（但已有精准归属会话时不再跨通道扩散）
     if (scope === 'all' && map.size === 0) {
       for (const channel of channels) {
         const users = channel === 'wechat'
@@ -638,12 +739,11 @@ export class DirectorBridge {
       }
     }
 
-    // 即使 scope === 'off'，若有已存在会话也写入记忆（不推送）以便用户主动询问时知情
-    if (scope === 'off' && map.size === 0) {
-      for (const channel of channels) {
-        for (const session of store.listSessions(channel)) {
-          map.set(session.id, { session, push: false })
-        }
+    // scope === 'off' 时仅保留已显式关联工单/计划/续接的会话，不再向所有无关通道会话广撒网写入噪声事件
+    if (scope === 'off' && map.size === 0 && event.kind !== 'milestone.progress' && event.kind !== 'host.alert') {
+      for (const link of allLinks) {
+        const session = store.getSession(link.sessionId)
+        if (session) map.set(session.id, { session, push: false })
       }
     }
 

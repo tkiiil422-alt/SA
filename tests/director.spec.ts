@@ -18,10 +18,13 @@ import {
   computeDirectorContextBudget,
   estimateTextTokens,
   findSafeCompactCutIndex,
+  isContextCollapseReply,
+  isNonChatModelId,
+  isSilentScheduleReply,
   trimConversationToBudget,
   utf8Bytes,
 } from '../src/director/service.ts'
-import { DirectorStore } from '../src/director/store.ts'
+import { DirectorStore, stripMissedNoticePrefix } from '../src/director/store.ts'
 import { EventLog } from '../src/ledger/events.ts'
 import { Ledger } from '../src/ledger/ledger.ts'
 import { createSchedulerPlugin } from '../src/scheduler/plugin.ts'
@@ -1653,22 +1656,23 @@ describe('director service, tools, high-risk confirmation & wechat bridge', () =
       expect(ms).toBeLessThanOrEqual(Math.round(15_000 * 1.15))
     })
 
-    it('computeDirectorContextBudget aligns to 80% of 1M/131k models by default and enforces manual caps & 95% ceiling', () => {
+    it('computeDirectorContextBudget auto-caps 1M models to 200k safe window by default and honors explicit manual caps up to 95% ceiling', () => {
       const budget1M = computeDirectorContextBudget(
         { contextWindow: 1_000_000, maxTokens: 131_072 },
         { contextWindowPercent: 80, maxContextTokens: 0, maxOutputTokens: 0 },
       )
       expect(budget1M.modelContextWindow).toBe(1_000_000)
       expect(budget1M.contextWindowPercent).toBe(80)
-      expect(budget1M.effectiveContextTokens).toBe(800_000)
+      // 自动模式在 1M 声明窗口下默认软封顶至 200K，防止长对话撞击中转网关截断线并保持高注意力
+      expect(budget1M.effectiveContextTokens).toBe(200_000)
       expect(budget1M.effectiveOutputTokens).toBe(104_857)
-      expect(budget1M.maxHistoryMessages).toBe(600)
-      expect(budget1M.toolOutputLiveChars).toBe(96_000)
-      expect(budget1M.toolOutputHistoryChars).toBe(32_000)
-      expect(budget1M.compactTriggerTokens).toBe(680_000)
-      expect(budget1M.compactKeepTokens).toBe(320_000)
-      expect(budget1M.summaryMaxChars).toBe(8_000)
-      expect(budget1M.summaryMaxTokens).toBe(4_000)
+      expect(budget1M.maxHistoryMessages).toBe(120)
+      expect(budget1M.toolOutputLiveChars).toBe(40_000)
+      expect(budget1M.toolOutputHistoryChars).toBe(4_000)
+      expect(budget1M.compactTriggerTokens).toBe(130_000)
+      expect(budget1M.compactKeepTokens).toBe(50_000)
+      expect(budget1M.summaryMaxChars).toBe(4_000)
+      expect(budget1M.summaryMaxTokens).toBe(2_000)
 
       const budget64k = computeDirectorContextBudget(
         { contextWindow: 64_000, maxTokens: 4_096 },
@@ -1687,10 +1691,10 @@ describe('director service, tools, high-risk confirmation & wechat bridge', () =
       expect(estimateTextTokens('你好ab')).toBe(3)
     })
 
-    it('buildConversationWindow trims by token budget without splitting assistant(toolCalls) and tool pairs', () => {
+    it('buildConversationWindow trims by token budget without splitting assistant(toolCalls) and tool pairs, and ages old tool outputs', () => {
       const base = { sessionId: 's_tok', archived: false, createdAt: '2026-11-24T00:00:00.000Z' }
       const messages = [
-        { ...base, id: 1, role: 'user' as const, content: '早期问题' },
+        { ...base, id: 1, role: 'user' as const, content: `早期问题_${'早'.repeat(3_500)}` },
         { ...base, id: 2, role: 'assistant' as const, content: '', toolCalls: [{ id: 'old_tc', name: 'platform_query', arguments: {} }] },
         { ...base, id: 3, role: 'tool' as const, toolCallId: 'old_tc', toolName: 'platform_query', content: '甲'.repeat(15_000) },
         { ...base, id: 4, role: 'user' as const, content: '最近问题1' },
@@ -1699,13 +1703,21 @@ describe('director service, tools, high-risk confirmation & wechat bridge', () =
         { ...base, id: 7, role: 'user' as const, content: '最新追问' },
       ]
 
-      // 预算足够容纳 最近问题1 + new_tc/tool(不超 10_000 截断) + 最新追问，但放不下早期 15k 的 old_tc 组
+      // 预算足够容纳 最近问题1 + new_tc/tool(不超 10_000 截断) + 最新追问，但放不下早期组（且不会把 old_tc 拆散成孤儿）
       const win = buildConversationWindow(messages, { maxItems: 50, maxTokens: 8_000, maxToolOutputChars: 10_000 })
       expect(win[0]?.role).toBe('user')
       expect(win[0]?.content).toBe('最近问题1')
       expect(win.map(m => m.role)).toEqual(['user', 'assistant', 'tool', 'user'])
       const toolMsg = win[2]!
       expect(toolMsg.role === 'tool' ? toolMsg.content.length : 0).toBe(6_000)
+
+      // 预算充足时：早期轮次（超过最近 2 轮）的超大工具输出会被按近因衰减至 <= 1600 字，而最近轮次保持完整
+      const wideWin = buildConversationWindow(messages, { maxItems: 50, maxTokens: 50_000, maxToolOutputChars: 10_000 })
+      const oldTool = wideWin.find(m => m.role === 'tool' && m.toolCallId === 'old_tc')
+      const newTool = wideWin.find(m => m.role === 'tool' && m.toolCallId === 'new_tc')
+      expect(oldTool?.content.length).toBeLessThanOrEqual(1_600)
+      expect(oldTool?.content).toContain('历史工具输出已省略')
+      expect(newTool?.content.length).toBe(6_000)
     })
 
     it('forwards dynamic effectiveOutputTokens and expanded tool output cap to callTool and /api/director/status', async () => {
@@ -1783,7 +1795,7 @@ describe('director service, tools, high-risk confirmation & wechat bridge', () =
       const st = service.status()
       expect(st.modelContextWindow).toBe(1_000_000)
       expect(st.contextWindowPercent).toBe(80)
-      expect(st.effectiveContextTokens).toBe(800_000)
+      expect(st.effectiveContextTokens).toBe(200_000)
       expect(st.effectiveOutputTokens).toBe(104_857)
       service.close()
     })
@@ -1828,22 +1840,30 @@ describe('director service, tools, high-risk confirmation & wechat bridge', () =
       expect(exhausted.error).toContain('failed to construct executor')
     })
 
-    it('computeDirectorContextBudget respects maxPromptKb ceiling and leaves unlimited behavior unchanged', () => {
+    it('computeDirectorContextBudget respects maxPromptKb ceiling and applies safe auto caps when unlimited', () => {
       const unlimited = computeDirectorContextBudget(
         { contextWindow: 1_048_576, maxTokens: 65_536 },
         { contextWindowPercent: 80, maxContextTokens: 0, maxOutputTokens: 0 },
       )
       expect(unlimited.maxPromptBytes).toBe(0)
-      expect(unlimited.toolOutputLiveChars).toBe(100_663)
-      expect(unlimited.toolOutputHistoryChars).toBe(32_000)
+      expect(unlimited.toolOutputLiveChars).toBe(40_000)
+      expect(unlimited.toolOutputHistoryChars).toBe(4_000)
 
       const limited = computeDirectorContextBudget(
         { contextWindow: 1_048_576, maxTokens: 65_536, maxPromptKb: 160 },
         { contextWindowPercent: 80, maxContextTokens: 0, maxOutputTokens: 0 },
       )
       expect(limited.maxPromptBytes).toBe(163_840)
-      expect(limited.toolOutputLiveChars).toBe(40_960)
-      expect(limited.toolOutputHistoryChars).toBe(6_553)
+      expect(limited.toolOutputLiveChars).toBe(40_000)
+      expect(limited.toolOutputHistoryChars).toBe(4_000)
+
+      const tight = computeDirectorContextBudget(
+        { contextWindow: 1_048_576, maxTokens: 65_536, maxPromptKb: 80 },
+        { contextWindowPercent: 80, maxContextTokens: 0, maxOutputTokens: 0 },
+      )
+      expect(tight.maxPromptBytes).toBe(81_920)
+      expect(tight.toolOutputLiveChars).toBe(20_480)
+      expect(tight.toolOutputHistoryChars).toBe(3_276)
     })
 
     it('buildConversationWindow trims oldest groups by UTF-8 maxBytes and strips disguised upstream error replies', () => {
@@ -2066,14 +2086,14 @@ describe('director service, tools, high-risk confirmation & wechat bridge', () =
     expect(sessions).toHaveLength(1)
     const detail = director.getSessionDetail(sessions[0]!.id)!
     expect(detail.contextUsage).toBeDefined()
-    expect(detail.contextUsage!.effectiveContextTokens).toBe(800_000)
+    expect(detail.contextUsage!.effectiveContextTokens).toBe(200_000)
     expect(detail.contextUsage!.lastPromptTokens).toBe(12345)
     expect(detail.contextUsage!.usedTokens).toBeGreaterThan(0)
     expect(detail.contextUsage!.activeMessageCount).toBeGreaterThanOrEqual(2)
 
     const statusRes = await director.chat({ channel: 'qq', userId: 'qq_u1', text: '/状态' })
     expect(statusRes.reply).toContain('当前上下文')
-    expect(statusRes.reply).toContain('800k')
+    expect(statusRes.reply).toContain('200k')
 
     // 3. 点击 QQ 按钮交互（choice 按钮）直接触发下一轮对话；非白名单拒绝
     const denied = await director.handleQqInteraction({
@@ -2644,7 +2664,8 @@ describe('director service, tools, high-risk confirmation & wechat bridge', () =
     const msgs = env.store.recentMessages(sess.id, 20)
     expect(msgs.some(m => m.role === 'tool' && m.toolCallId === 'tc_hang_1')).toBe(true)
 
-    // 验证真实 HTTP /api/director/chat/stream：首包输出 : ok，客户端提前 abort 时通过 res.on('close') 中止后端推理
+    // 验证真实 HTTP /api/director/chat/stream：首包输出 : ok；
+    // 客户端切页/刷新断开连接时不得误中止后台推理，切回后仍保持 busy 且可继续；仅显式调用 POST /sessions/:id/abort 才中止后端推理
     phase = 'hung_model'
     const auth = new AdminAuth({ stateDir: env.dir })
     auth.init()
@@ -2665,7 +2686,7 @@ describe('director service, tools, high-risk confirmation & wechat bridge', () =
       const resp = await fetch(`http://127.0.0.1:${port}/api/director/chat/stream`, {
         method: 'POST',
         headers: { authorization: 'Bearer tok-sse', 'content-type': 'application/json' },
-        body: JSON.stringify({ text: '测试流式断连', channel: 'web', userId: 'web_u1' }),
+        body: JSON.stringify({ text: '测试切页断开不误中止', channel: 'web', userId: 'web_u1' }),
         signal: ctl.signal,
       })
       expect(resp.status).toBe(200)
@@ -2673,12 +2694,24 @@ describe('director service, tools, high-risk confirmation & wechat bridge', () =
       const firstChunk = new TextDecoder().decode((await reader.read()).value)
       expect(firstChunk).toContain(': ok')
       await sseStarted
+      // 模拟用户切换其它页面导致浏览器中断 SSE 连接：后端不得误杀，必须继续在后台保持 busy
       ctl.abort()
+      await new Promise(r => setTimeout(r, 80))
+      expect(sseSignal?.aborted).toBe(false)
+      expect(director.getSessionDetail(sess.id)?.busy).toBe(true)
+
+      // 只有用户显式点击「停止」调用 POST /api/director/sessions/:id/abort 时才中止后台推理
+      const abortResp = await fetch(`http://127.0.0.1:${port}/api/director/sessions/${encodeURIComponent(sess.id)}/abort`, {
+        method: 'POST',
+        headers: { authorization: 'Bearer tok-sse', 'content-type': 'application/json' },
+        body: '{}',
+      })
+      expect(abortResp.status).toBe(200)
       await new Promise(r => setTimeout(r, 80))
       expect(sseSignal?.aborted).toBe(true)
       expect(director.getSessionDetail(sess.id)?.busy).toBe(false)
 
-      // 断连清理完毕后下一轮恢复正常
+      // 显式中止清理完毕后下一轮恢复正常
       phase = 'normal'
       const nextTurn = await director.chat({ channel: 'web', userId: 'web_u1', text: '再试一次' })
       expect(nextTurn.reply).toBe('恢复可用')
@@ -2686,5 +2719,239 @@ describe('director service, tools, high-risk confirmation & wechat bridge', () =
       await new Promise<void>(resolve => srv.close(() => resolve()))
       director.close()
     }
+  })
+
+  it('recovers from context-collapse greeting loops, skips non-chat fallback models, filters noisy events & interleaved tools, serializes autoTrigger/deferred events, prevents missed-notice snowballing, supports /压缩 and scopes mission approvals', async () => {
+    // 1. 识别非对话/媒体生成模型与退化复读/静默巡检
+    expect(isNonChatModelId('gemini-music')).toBe(true)
+    expect(isNonChatModelId('veo-3-video')).toBe(true)
+    expect(isNonChatModelId('text-embedding-3-large')).toBe(true)
+    expect(isNonChatModelId('gemini-4-neon-task')).toBe(false)
+    expect(isContextCollapseReply({
+      reply: 'Hi! How can I help you today?',
+      userText: '帮我查一下生产服务为什么 502',
+      step: 0,
+      toolsUsedCount: 0,
+      sentBytes: 40_000,
+      messageCount: 12,
+    })).toBe(true)
+    expect(isContextCollapseReply({
+      reply: 'Hi! How can I help you today?',
+      userText: '你好',
+      step: 0,
+      toolsUsedCount: 0,
+      sentBytes: 40_000,
+      messageCount: 12,
+    })).toBe(false)
+    expect(isSilentScheduleReply('巡检结论：一切正常，未触发告警，保持静默不打扰主人。')).toBe(true)
+    expect(isSilentScheduleReply('【异常告警】生产数据库磁盘已达 96%，请立即处理。')).toBe(false)
+    expect(stripMissedNoticePrefix('【离线期间补报】\n1. 旧告警\n\n---\n\n真正回复内容')).toBe('真正回复内容')
+
+    // 2. buildConversationWindow 过滤 milestone/退化回复、去重告警、合并连续事件、并容忍历史夹塞在 tool_use 与 tool_result 之间的 event
+    const base = { sessionId: 's_clean', archived: false, createdAt: '2026-12-09T08:00:00.000Z' }
+    const dirtyMsgs = [
+      { ...base, id: 1, role: 'user' as const, content: '开始巡检' },
+      { ...base, id: 2, role: 'assistant' as const, content: '', toolCalls: [{ id: 'tc_interleaved', name: 'platform_query', arguments: {} }] },
+      { ...base, id: 3, role: 'event' as const, content: '代理节点异常（旧）', meta: { eventKind: 'host.alert', alertKey: 'proxy_unhealthy' } },
+      { ...base, id: 4, role: 'tool' as const, toolCallId: 'tc_interleaved', toolName: 'platform_query', content: '{"ok":true}' },
+      { ...base, id: 5, role: 'event' as const, content: '里程碑中间态：完成 1/3', meta: { eventKind: 'milestone.progress' } },
+      { ...base, id: 6, role: 'event' as const, content: '工单卡住提醒', meta: { eventKind: 'ticket.stalled', ticketId: 't_done_1' } },
+      { ...base, id: 7, role: 'event' as const, content: '工单 t_done_1 已完成', meta: { eventKind: 'ticket.ended', ticketId: 't_done_1' } },
+      { ...base, id: 8, role: 'event' as const, content: '代理节点异常（最新）', meta: { eventKind: 'host.alert', alertKey: 'proxy_unhealthy' } },
+      { ...base, id: 9, role: 'assistant' as const, content: 'Hi! How can I help you today?' },
+      { ...base, id: 10, role: 'assistant' as const, content: '【离线期间补报】\n1. 旧通知\n\n---\n\n真正的正常回答' },
+      { ...base, id: 11, role: 'user' as const, content: '继续下一步' },
+    ]
+    const cleanWin = buildConversationWindow(dirtyMsgs, { maxItems: 50, maxTokens: 50_000 })
+    // 夹塞的 event 不应把 tool_use/tool_result 拆散丢弃
+    expect(cleanWin.some(m => m.role === 'tool' && m.toolCallId === 'tc_interleaved')).toBe(true)
+    // milestone.progress、旧 proxy_unhealthy、已结束工单的 ticket.stalled、英文问候退化回复均应被剔除
+    const joined = cleanWin.map(m => m.content).join('\n')
+    expect(joined).not.toContain('里程碑中间态')
+    expect(joined).not.toContain('代理节点异常（旧）')
+    expect(joined).not.toContain('工单卡住提醒')
+    expect(joined).not.toContain('Hi! How can I help you today?')
+    expect(joined).not.toContain('【离线期间补报】')
+    expect(joined).toContain('代理节点异常（最新）')
+    expect(joined).toContain('工单 t_done_1 已完成')
+    expect(joined).toContain('真正的正常回答')
+
+    // 3. 退化回复自动缩窗自救 + 触发压缩 + 非对话模型(gemini-music)降级过滤 + 补报防雪球 + 并发/事件延迟落库 + /压缩
+    const env = setup()
+    const baseModels = env.options.get().models
+    const p0 = baseModels.providers[0]!
+    const m0 = p0.models[0]!
+    env.options.update('models', {
+      ...baseModels,
+      providers: [{
+        ...p0,
+        id: 'gw',
+        enabled: true,
+        models: [
+          { ...m0, id: 'primary-chat', contextWindow: 1_000_000, maxTokens: 32_768, autoPick: true },
+          { ...m0, id: 'gemini-music', contextWindow: 128_000, maxTokens: 8_192, autoPick: true },
+          { ...m0, id: 'backup-chat', contextWindow: 200_000, maxTokens: 16_384, autoPick: true },
+        ],
+      }],
+      routing: {
+        ...baseModels.routing,
+        worker: { provider: 'gw', model: 'primary-chat' },
+        assessor: { ...baseModels.routing.assessor, provider: 'gw', model: 'primary-chat' },
+      },
+    })
+    env.options.update('director', {
+      ...env.options.get().director,
+      model: { provider: 'gw', model: 'primary-chat' },
+    })
+
+    let collapseAttempt = 0
+    const seenFallbackModels: string[] = []
+    let simulateTimeoutFallback = false
+    let holdFirstTurn = false
+    const turnGate: { release?: () => void; entered?: () => void } = {}
+    const firstTurnEnteredP = new Promise<void>(r => { turnGate.entered = r })
+    const callOrder: string[] = []
+
+    const director = new DirectorService({
+      host: env.fake.host,
+      options: env.options,
+      ledger: env.ledger,
+      events: env.events,
+      store: env.store,
+      redact: env.redact,
+      callPlain: async () => ({ ok: true, status: 200, latencyMs: 5, text: '已压缩的早期关键进展摘要。' }),
+      callTool: async (_target, req) => {
+        if (simulateTimeoutFallback) {
+          seenFallbackModels.push(req.model)
+          if (req.model === 'primary-chat') {
+            return { ok: false, status: 504, latencyMs: 5, text: '', toolCalls: [], error: '504 Gateway Timeout' }
+          }
+          return { ok: true, status: 200, latencyMs: 5, text: `由 ${req.model} 接管成功`, toolCalls: [] }
+        }
+        if (holdFirstTurn) {
+          holdFirstTurn = false
+          callOrder.push('turn1:start')
+          turnGate.entered?.()
+          await new Promise<void>(r => { turnGate.release = r })
+          callOrder.push('turn1:end')
+          return { ok: true, status: 200, latencyMs: 5, text: '第一轮正常收口', toolCalls: [] }
+        }
+        if (req.messages[req.messages.length - 1]?.content?.includes('auto_followup_check')) {
+          callOrder.push('turn2:auto')
+          return { ok: true, status: 200, latencyMs: 5, text: '自动续接已串行完成', toolCalls: [] }
+        }
+        collapseAttempt += 1
+        // 首两次在重上下文下模拟网关静默截断导致的英文问候复读，缩窗后恢复正常
+        if (collapseAttempt === 1 && req.messages.length > 6) {
+          return { ok: true, status: 200, latencyMs: 5, text: 'Hi! How can I help you today?', toolCalls: [] }
+        }
+        return { ok: true, status: 200, latencyMs: 5, text: `缩窗自救成功(messages=${req.messages.length})`, toolCalls: [] }
+      },
+    })
+
+    // 预填充重上下文（超过 8 条消息与 24KB）
+    const sess = env.store.getOrCreateSession('web', 'collapse_u')
+    for (let i = 0; i < 10; i += 1) {
+      env.store.addMessage({ sessionId: sess.id, role: 'user', content: `历史问题 #${i}：${'内容'.repeat(1_200)}` })
+      env.store.addMessage({ sessionId: sess.id, role: 'assistant', content: `历史回复 #${i}：已处理完毕。` })
+    }
+    // 写入含嵌套【离线期间补报】的未送达通知，校验去重与防雪球
+    env.store.addUndelivered(sess, '【离线期间补报】\n1. 旧通知\n\n---\n\n真正告警A')
+    env.store.addUndelivered(sess, '真正告警A') // 重复项应被去重
+
+    const collapseRes = await director.chat({ channel: 'web', userId: 'collapse_u', text: '帮我分析当前故障根因' })
+    expect(collapseAttempt).toBeGreaterThanOrEqual(2)
+    expect(collapseRes.reply).toContain('缩窗自救成功')
+    expect(collapseRes.reply).toContain('【离线期间补报')
+    // 落库到 director_messages 的助手回复必须是干净正文，不得夹带【离线期间补报】前缀
+    const storedAfter = env.store.recentMessages(sess.id, 10)
+    const lastAssistant = [...storedAfter].reverse().find(m => m.role === 'assistant')
+    expect(lastAssistant?.content).toContain('缩窗自救成功')
+    expect(lastAssistant?.content).not.toContain('【离线期间补报')
+
+    // /压缩 快捷口令与 compactSession 接口
+    const compactCmd = await director.chat({ channel: 'web', userId: 'collapse_u', text: '/压缩' })
+    expect(compactCmd.reply).toMatch(/压缩|较少/)
+    const compactRes = await director.compactSession(sess.id, { force: true })
+    expect(compactRes.ok).toBe(true)
+
+    // 故障降级必须跳过 gemini-music，选择 backup-chat
+    simulateTimeoutFallback = true
+    const fbRes = await director.chat({ channel: 'web', userId: 'fallback_u', text: '测试降级' })
+    expect(fbRes.reply).toContain('backup-chat')
+    expect(seenFallbackModels).not.toContain('gemini-music')
+    simulateTimeoutFallback = false
+
+    // 同会话活跃轮次期间：recordEventInSession 应延迟落库、autoTrigger 应串行等待而非并发踩踏
+    const serialSess = env.store.getOrCreateSession('web', 'serial_u')
+    holdFirstTurn = true
+    const p1 = director.chat({ channel: 'web', userId: 'serial_u', text: '长耗时对话' })
+    await firstTurnEnteredP
+    // 轮次进行中注入后台事件（应暂存，不打断当前消息序列）
+    director.recordEventInSession(serialSess.id, '后台告警：磁盘 85%', { eventKind: 'host.alert', alertKey: 'disk_85' })
+    expect(env.store.recentMessages(serialSess.id, 20).some(m => m.role === 'event')).toBe(false)
+    // 同会话发起 autoTrigger（应排队等待 p1 结束）
+    const p2 = director.chat({
+      channel: 'web',
+      userId: 'serial_u',
+      text: 'auto_followup_check',
+      autoTrigger: { eventKind: 'schedule', targetId: 'sch_1' },
+    })
+    await new Promise(r => setTimeout(r, 30))
+    expect(callOrder).toEqual(['turn1:start'])
+    turnGate.release?.()
+    const [r1, r2] = await Promise.all([p1, p2])
+    expect(r1.reply).toBe('第一轮正常收口')
+    expect(r2.reply).toBe('自动续接已串行完成')
+    expect(callOrder).toEqual(['turn1:start', 'turn1:end', 'turn2:auto'])
+    // 轮次结束后延迟事件已落库，且位于第一轮回复之后
+    const serialMsgs = env.store.recentMessages(serialSess.id, 20)
+    const idxReply1 = serialMsgs.findIndex(m => m.role === 'assistant' && m.content === '第一轮正常收口')
+    const idxDeferredEvent = serialMsgs.findIndex(m => m.role === 'event' && m.content.includes('磁盘 85%'))
+    expect(idxReply1).toBeGreaterThanOrEqual(0)
+    expect(idxDeferredEvent).toBeGreaterThan(idxReply1)
+
+    // 4. DirectorBridge：mission.waiting_approval 仅投递给归属 sessionId，且 milestone.progress 不写入任何会话历史
+    const wechatSess = env.store.getOrCreateSession('wechat', 'wx_owner_1')
+    const qqSess = env.store.getOrCreateSession('qq', 'qq_owner_1')
+    const sentWx: string[] = []
+    const sentQq: string[] = []
+    const bridge = new DirectorBridge({
+      director,
+      options: env.options,
+      host: env.fake.host,
+      events: env.events,
+      sendWechat: async input => { sentWx.push(input.text) },
+      sendQq: async input => { sentQq.push(input.text) },
+      qqRecipients: () => ['qq_owner_1'],
+    })
+    // 推送 milestone.progress（仅 IM 推送，不落盘 director_messages 也不进 undelivered）
+    await bridge.notify({
+      kind: 'milestone.progress',
+      ticketId: 't_alpha',
+      title: '演示工单',
+      elapsedMinutes: 5,
+      stage: '开发中',
+      lastStep: '中间里程碑进展 50%',
+    })
+    // 推送归属微信会话的 mission.waiting_approval（只能进微信会话，绝不串台进 QQ 会话）
+    await bridge.notify({
+      kind: 'mission.waiting_approval',
+      missionId: 'ms_wx_1',
+      missionTitle: '微信专属 DAG',
+      nodeKey: 'deploy',
+      nodeTitle: '部署审批',
+      sessionId: wechatSess.id,
+      planVersion: 1,
+    })
+    const wxMsgs = env.store.recentMessages(wechatSess.id, 20)
+    const qqMsgs = env.store.recentMessages(qqSess.id, 20)
+    expect(wxMsgs.some(m => m.content.includes('中间里程碑进展 50%'))).toBe(false)
+    expect(qqMsgs.some(m => m.content.includes('中间里程碑进展 50%'))).toBe(false)
+    expect(wxMsgs.some(m => m.content.includes('微信专属 DAG'))).toBe(true)
+    expect(qqMsgs.some(m => m.content.includes('微信专属 DAG'))).toBe(false)
+    expect(sentQq.some(t => t.includes('微信专属 DAG'))).toBe(false)
+
+    director.close()
   })
 })

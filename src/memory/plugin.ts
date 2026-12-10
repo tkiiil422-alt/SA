@@ -470,11 +470,32 @@ export function createMemoryAndSkillsPlugin(deps: MemoryPluginDeps): SubsystemPl
       skill_list: args => {
         const q = str(args.q) || undefined
         const rawScope = args.scope
-        return skills.list({
+        const includeContent = args.includeContent === true
+        const res = skills.list({
           ...(rawScope === 'director' || rawScope === 'worker' || rawScope === 'both' ? { scope: rawScope } : {}),
           ...(q ? { q } : {}),
           limit: Math.max(1, Math.min(100, Number(args.limit) || 50)),
         })
+        if (includeContent) return res
+        // 默认只返回紧凑元信息索引，避免把几十个技能的 100KB+ Markdown 全文一次性灌入对话上下文
+        return {
+          total: res.total,
+          hint: '默认仅返回技能摘要索引；查看单个技能完整 SOP 请调用 skill_get({slug}) 或传 includeContent:true。',
+          items: res.items.map(sk => ({
+            id: sk.id,
+            slug: sk.slug,
+            name: sk.name,
+            description: sk.description,
+            scope: sk.scope,
+            enabled: sk.enabled,
+            triggers: sk.triggers,
+            tags: sk.tags,
+            enabledTools: sk.enabledTools,
+            useCount: sk.useCount,
+            contentChars: sk.content.length,
+            updatedAt: sk.updatedAt,
+          })),
+        }
       },
       skill_search: args => {
         const query = str(args.query) || str(args.q)

@@ -18,8 +18,14 @@ import {
   clampPetPosition,
   computePopoverLayout,
   derivePetAction,
+  derivePetStatus,
+  detectMagneticPerch,
+  diffBoardEvents,
+  createBoardDiffMemory,
+  findEscapePosition,
   getRoamProfile,
   pickNextWanderTarget,
+  resolvePageContext,
 } from '../src/components/GhosynPet'
 import { GhosynLogo, GhosynMark, Logo } from '../src/icons'
 import { LiveContext, type Live } from '../src/useLive'
@@ -540,5 +546,238 @@ describe('Ghosyn 品牌视觉与 GhosynPet 状态小宠物', () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+
+  it('修复状态机 3 处缺陷（auth.generated 不锁死告警 / ticket.blocked 归待人工 / 失败工单不误庆祝）并映射细分工具与 SA 思考子态', () => {
+    // 1. auth.generated 非阻塞 warn 不应误判为系统告警
+    const stAuth = derivePetStatus(makeBoard({
+      alerts: [{ level: 'warn', code: 'auth.generated', text: '仍在使用默认密码' }],
+    }))
+    expect(stAuth.state).toBe('idle')
+
+    // 2. ticket.blocked 应进入 needs_person 而非 alert
+    const stBlocked = derivePetStatus(makeBoard({
+      alerts: [{ level: 'warn', code: 'ticket.blocked', text: '工单等待人工确认' }],
+    }))
+    expect(stBlocked.state).toBe('needs_person')
+
+    // 3. SA 助手后台思考时即使无工单也在 running + director_thinking
+    const stDir = derivePetStatus(makeBoard({
+      director: {
+        busyCount: 1,
+        busySessions: [{ sessionId: 'ds_1', title: '深度分析', channel: 'web', startedAt: '2026-12-08T12:00:00Z' }],
+        pendingFollowups: 0,
+      },
+    }))
+    expect(stDir.state).toBe('running')
+    expect(stDir.substate).toBe('director_thinking')
+
+    // 4. 运行中工具映射正确子态（bash -> tool_term / edit_file -> tool_edit / subagent -> tool_agent）
+    const stTerm = derivePetStatus(makeBoard({
+      tickets: { open: 1, running: 1, needsPerson: 0, endedToday: 0 },
+      runningSteps: [{ id: 't1', summary: '执行构建', kind: 'tool', at: '2026-12-08T12:00:00Z', runnerId: 'codex', tool: 'bash' }],
+    }))
+    expect(stTerm.substate).toBe('tool_term')
+
+    const stAgent = derivePetStatus(makeBoard({
+      tickets: { open: 1, running: 1, needsPerson: 0, endedToday: 0 },
+      runningSteps: [{ id: 't2', summary: '派发子代理', kind: 'tool', at: '2026-12-08T12:00:00Z', runnerId: 'claude-code', tool: 'subagent' }],
+    }))
+    expect(stAgent.substate).toBe('tool_agent')
+
+    // 5. diffBoardEvents：失败工单绝不误庆祝，成功工单才庆祝
+    const pageCtx = resolvePageContext({ hash: '#/workbench', routeKey: 'workbench' })
+    const b0 = makeBoard({ ended: [] })
+    const mem0 = createBoardDiffMemory(b0, derivePetStatus(b0))
+
+    const bFail = makeBoard({
+      ended: [{ id: 't_fail', title: '失败任务', status: 'ended', outcome: 'failed', updatedAt: '2026-12-08T12:01:00Z', costUsd: 0.1 }],
+      tickets: { open: 0, running: 0, needsPerson: 0, endedToday: 3 },
+    })
+    const failRes = diffBoardEvents(mem0, bFail, derivePetStatus(bFail), pageCtx)
+    expect(failRes.diff.celebrate).toBe(false)
+    expect(failRes.diff.bubbles[0]?.tone).toBe('error')
+    expect(failRes.diff.bubbles[0]?.text).toContain('执行失败')
+
+    const bOk = makeBoard({
+      ended: [
+        ...bFail.ended,
+        { id: 't_ok', title: '成功发布', status: 'ended', outcome: 'completed', updatedAt: '2026-12-08T12:02:00Z', costUsd: 0.2 },
+      ],
+      tickets: { open: 0, running: 0, needsPerson: 0, endedToday: 4 },
+    })
+    const okRes = diffBoardEvents(failRes.next, bOk, derivePetStatus(bOk), pageCtx)
+    expect(okRes.diff.celebrate).toBe(true)
+    expect(okRes.diff.bubbles[0]?.tone).toBe('success')
+    expect(okRes.diff.bubbles[0]?.actionLabel).toBe('看结果')
+  })
+
+  it('4-Tab 随身工作舱支持原地审批（SA高危/DAG/未入库密钥安全录入/工单回复）、工位改向与系统脉搏重置', async () => {
+    const calls: Array<{ url: string; method: string; body?: unknown }> = []
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      const method = init?.method || 'GET'
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined
+      calls.push({ url, method, body })
+      return new Response(JSON.stringify({ ok: true, items: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    }) as typeof fetch
+
+    const richBoard = makeBoard({
+      tickets: { open: 2, running: 1, needsPerson: 1, endedToday: 1 },
+      slots: { used: 1, max: 3 },
+      host: { load1: 0.85, cpuCount: 4, memUsedPct: 62, diskFreeGb: 42.5 },
+      usage: { todayUsd: 1.25, dailyBudgetUsd: 5, budgetEnabled: true, budgetUsedPct: 0.25 },
+      open: [
+        { id: 't_run', title: '重构接口', status: 'open', needsPerson: false, updatedAt: '2026-12-08T12:00:00Z', costUsd: 0.35, runnerId: 'claude-code' },
+        { id: 't_need', title: '等待确认', status: 'open', needsPerson: true, question: '是否允许覆盖配置？', updatedAt: '2026-12-08T12:00:00Z', costUsd: 0.1 },
+      ],
+      runningSteps: [
+        { id: 't_run', summary: '运行单测', kind: 'tool', at: '2026-12-08T12:00:00Z', runnerId: 'claude-code', tool: 'bash' },
+      ],
+      approvals: {
+        total: 4,
+        directorActions: [{ id: 'act_1', sessionId: 'ds_1', toolName: 'host_exec', summary: '重启构建服务', expiresAt: '2099-01-01T00:00:00Z' }],
+        missionNodes: [{ missionId: 'm_1', missionTitle: '版本发布', nodeKey: 'n_deploy', nodeTitle: '灰度放行', planVersion: 2 }],
+        secretRequests: [
+          { id: 'sec_ok', ticketId: 't_run', ticketTitle: '重构接口', name: 'GITHUB_TOKEN', why: '推送分支', existsInVault: true },
+          { id: 'sec_missing', ticketId: 't_run', ticketTitle: '重构接口', name: 'NEW_API_KEY', why: '未入库密钥', existsInVault: false },
+        ],
+      },
+      modelHealth: { openCircuits: [{ ref: 'p1/gpt-x', lastError: '502' }], halfOpenCount: 0, degradedCount: 1 },
+      schedules: {
+        enabledCount: 2,
+        errorCount: 1,
+        nextRun: { id: 'sc_1', name: '每日巡检', nextRunAt: '2026-12-08T18:00:00Z' },
+        recentErrors: [{ id: 'sc_err', name: '日志备份', lastSummary: 'disk busy' }],
+      },
+    })
+
+    const { container } = renderPetWithBoard(richBoard, { hash: '#/workbench/t_run', routeKey: 'workbench' })
+    const orb = container.querySelector('.ghosyn-pet__orb') as HTMLButtonElement
+    dispatchPointer(orb, 'pointerdown', 100, 100)
+    dispatchPointer(window, 'pointerup', 100, 100)
+
+    // 有待审批项，单击默认自动落在「待办」Tab
+    expect(screen.getByRole('tab', { name: /待办/ }).getAttribute('aria-selected')).toBe('true')
+
+    // 1. 批准 SA 高危操作
+    fireEvent.click(screen.getByRole('button', { name: '批准执行' }))
+    await waitFor(() => expect(calls.some(c => c.url === 'api/director/actions/act_1/decide' && (c.body as any)?.decision === 'approve')).toBe(true))
+
+    // 2. 批准 DAG 放行
+    fireEvent.click(screen.getByRole('button', { name: '批准放行' }))
+    await waitFor(() => expect(calls.some(c => c.url === 'api/missions/m_1/nodes/n_deploy/approve')).toBe(true))
+
+    // 3. 已入库密钥直接授权
+    fireEvent.click(screen.getByRole('button', { name: '批准授权' }))
+    await waitFor(() => expect(calls.some(c => c.url === 'api/secrets/requests/sec_ok' && (c.body as any)?.decision === 'grant')).toBe(true))
+
+    // 4. 未入库密钥必须先安全录入再授权（先 POST api/secrets，再 POST api/secrets/requests/sec_missing）
+    fireEvent.click(screen.getByRole('button', { name: '录入并授权' }))
+    const secInput = screen.getByLabelText('输入密钥 NEW_API_KEY') as HTMLInputElement
+    expect(secInput.type).toBe('password')
+    fireEvent.change(secInput, { target: { value: 'sk-secret-value-123' } })
+    fireEvent.click(screen.getByRole('button', { name: '保存并授权' }))
+    await waitFor(() => {
+      const createIdx = calls.findIndex(c => c.url === 'api/secrets' && (c.body as any)?.name === 'NEW_API_KEY')
+      const grantIdx = calls.findIndex(c => c.url === 'api/secrets/requests/sec_missing' && (c.body as any)?.decision === 'grant')
+      expect(createIdx).toBeGreaterThanOrEqual(0)
+      expect(grantIdx).toBeGreaterThan(createIdx)
+    })
+
+    // 5. 阻塞工单原地回复
+    const replyInput = screen.getByLabelText('回复工单 等待确认')
+    fireEvent.change(replyInput, { target: { value: '同意覆盖' } })
+    fireEvent.click(screen.getByRole('button', { name: '发送回复' }))
+    await waitFor(() => expect(calls.some(c => c.url === 'api/tickets/t_need/reply' && (c.body as any)?.text === '同意覆盖')).toBe(true))
+
+    // 6. 切到「工位」Tab 发送实时改向（steer）
+    fireEvent.click(screen.getByRole('tab', { name: /工位/ }))
+    fireEvent.click(screen.getByRole('button', { name: '实时改向' }))
+    const steerInput = screen.getByLabelText('给工单 重构接口 发送指令')
+    fireEvent.change(steerInput, { target: { value: '优先修复鉴权测试' } })
+    fireEvent.click(screen.getByRole('button', { name: '发送指令' }))
+    await waitFor(() => expect(calls.some(c => c.url === 'api/workbench/tickets/t_run/steer' && (c.body as any)?.mode === 'steer')).toBe(true))
+
+    // 7. 切到「脉搏」Tab 验证主机指标、一键重置熔断与重跑出错巡检
+    fireEvent.click(screen.getByRole('tab', { name: /脉搏/ }))
+    expect(container.textContent).toContain('62%')
+    expect(container.textContent).toContain('42.5 GB')
+    fireEvent.click(screen.getByRole('button', { name: '重置' }))
+    await waitFor(() => expect(calls.some(c => c.url === 'api/models/health/reset' && (c.body as any)?.ref === 'p1/gpt-x')).toBe(true))
+    fireEvent.click(screen.getByRole('button', { name: '重跑' }))
+    await waitFor(() => expect(calls.some(c => c.url === 'api/schedules/sc_err/run')).toBe(true))
+  })
+
+  it('随身「问 SA」支持携带页面上下文、Ctrl+Shift+G 直达、拖拽文本喂食与 DOM 避让/贴边栖息', async () => {
+    const encoder = new TextEncoder()
+    let capturedChatBody: Record<string, any> | null = null
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.startsWith('api/director/sessions')) {
+        return new Response(JSON.stringify({ items: [{ id: 'ds_main', userId: 'console', channel: 'web' }] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (url === 'api/director/chat/stream') {
+        capturedChatBody = JSON.parse(String(init?.body || '{}'))
+        const ssePayload = [
+          `data: ${JSON.stringify({ type: 'start', sessionId: 'ds_main' })}\n\n`,
+          `data: ${JSON.stringify({ type: 'done', result: { reply: '已收到工作台工单上下文并分析完毕。', session: { id: 'ds_main' } } })}\n\n`,
+        ].join('')
+        const stream = new ReadableStream({
+          start(controller) {
+            controller.enqueue(encoder.encode(ssePayload))
+            controller.close()
+          },
+        })
+        return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } })
+    }) as typeof fetch
+
+    // 1. 纯函数校验 DOM 禁区避让与贴边停栖检测
+    const noGo = [{ left: 1000, top: 650, right: 1280, bottom: 800 }]
+    const escaped = findEscapePosition(1180, 720, 1280, 800, false, noGo)
+    expect(escaped).not.toBeNull()
+    expect(escaped!.y).toBeLessThan(650)
+    expect(detectMagneticPerch(10, 1280, false)).toBe('left')
+    expect(detectMagneticPerch(1212, 1280, false)).toBe('right')
+    expect(detectMagneticPerch(600, 1280, false)).toBe('none')
+
+    // 2. Ctrl+Shift+G 在非输入态直达「问 SA」并透传当前页面聚焦工单上下文
+    const { container } = renderPetWithBoard(makeBoard(), { hash: '#/workbench/t_ctx_42', routeKey: 'workbench' })
+    fireEvent.keyDown(window, { key: 'G', ctrlKey: true, shiftKey: true })
+    await waitFor(() => expect(screen.getByRole('tab', { name: '问 SA' }).getAttribute('aria-selected')).toBe('true'))
+    expect(container.textContent).toContain('多引擎工作台 (#ctx_42)')
+
+    const askInput = screen.getByLabelText('向 SA 助手快问')
+    fireEvent.change(askInput, { target: { value: '帮我查这个工单的报错' } })
+    fireEvent.click(screen.getByRole('button', { name: '发送' }))
+
+    await waitFor(() => expect(container.textContent).toContain('已收到工作台工单上下文并分析完毕。'))
+    expect(capturedChatBody?.context).toEqual({
+      focusTicketId: 't_ctx_42',
+      pageRoute: 'workbench',
+      pageLabel: '多引擎工作台 (#ctx_42)',
+    })
+
+    // 3. 拖拽文本直接喂食给小宠物，自动切至「问 SA」并回填输入框
+    const orb = container.querySelector('.ghosyn-pet__orb') as HTMLButtonElement
+    fireEvent.drop(orb, {
+      dataTransfer: {
+        types: ['text/plain'],
+        getData: () => 'TypeError: Cannot read properties of undefined',
+      },
+    })
+    await waitFor(() => {
+      const inp = screen.getByLabelText('向 SA 助手快问') as HTMLInputElement
+      expect(inp.value).toContain('TypeError: Cannot read properties of undefined')
+    })
   })
 })

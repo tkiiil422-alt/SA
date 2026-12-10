@@ -255,7 +255,7 @@ select, button, input, textarea { font: inherit; color: inherit; }
 .btn--primary:disabled { opacity: .4; cursor: default; }
 
 .btn,
-main :where(button:not(.primary,.btn--primary,[aria-pressed],.ghost,.btn--ghost,.row,.addbtn,.menu__item,.dir-sessbtn,.dir-newbtn,.dir-chip,.dir-choice,.dir-send,.dir-starter,.dir-copy,.dir-jump,.dir-mstrip__btn,.dir-chancard,.dir-sessrow,.lp__linkbtn,.cmd-theme,.cmd-row,.aside__item,.aside__tool,.aside__newbtn,.aside__kbtn,.aside__collapse,.theme-pop__opt,.wb-card,.wb-pill,.wb-chip,.wb-modebtn,.wb-toolhead,.wb-mpick,.wb-tabbtn,.wb-tpl,.hub-tab,.dag-list__item,.dag-node,.df-mode-opt,.pt-subtabs button,.pt-view-toggle button,.pt-task-strip button,.dir-att__rm,.mtabbar__item,.wb-sendcircle,.wb-stopbtn,.wb-clearbtn,.wb-copybtn,.wb-trace__head,.wb-trow__btn,.wb-difflink,.wb-starter,.wb-engselect,.wb-thinkbtn,.wb-inspclose,.wb-diritem__nav,.wb-card__actbtn,.wb-mhud__btn,.wb-cfgpill,.dir-tl-row,.dir-slashitem,.dir-ctxchip__x,.dir-track__head,.dir-dirrow)) {
+main :where(button:not(.primary,.btn--primary,[aria-pressed],.ghost,.btn--ghost,.row,.addbtn,.menu__item,.dir-sessbtn,.dir-newbtn,.dir-chip,.dir-choice,.dir-send,.dir-starter,.dir-copy,.dir-jump,.dir-mstrip__btn,.dir-chancard,.dir-sessrow,.lp__linkbtn,.cmd-theme,.cmd-row,.aside__item,.aside__tool,.aside__newbtn,.aside__kbtn,.aside__collapse,.theme-pop__opt,.wb-card,.wb-pill,.wb-chip,.wb-modebtn,.wb-toolhead,.wb-mpick,.wb-tabbtn,.wb-tpl,.hub-tab,.dag-list__item,.dag-node,.df-mode-opt,.pt-subtabs button,.pt-view-toggle button,.pt-task-strip button,.dir-att__rm,.mtabbar__item,.wb-sendcircle,.wb-stopbtn,.wb-clearbtn,.wb-copybtn,.wb-trace__head,.wb-trow__btn,.wb-difflink,.wb-starter,.wb-engselect,.wb-thinkbtn,.wb-inspclose,.wb-diritem__nav,.wb-card__actbtn,.wb-mhud__btn,.wb-cfgpill,.wb-histbar__btn,.wb-histturn,.wb-histfold,.dir-tl-row,.dir-slashitem,.dir-ctxchip__x,.dir-track__head,.dir-dirrow)) {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -274,7 +274,7 @@ main :where(button:not(.primary,.btn--primary,[aria-pressed],.ghost,.btn--ghost,
   transition: border-color .15s, background .15s, color .15s;
 }
 .btn:hover:not(:disabled),
-main :where(button:not(.primary,.btn--primary,[aria-pressed],.ghost,.btn--ghost,.row,.addbtn,.menu__item,.dir-sessbtn,.dir-newbtn,.dir-chip,.dir-choice,.dir-send,.dir-starter,.dir-copy,.dir-jump,.dir-mstrip__btn,.dir-chancard,.dir-sessrow,.lp__linkbtn,.cmd-theme,.cmd-row,.aside__item,.aside__tool,.aside__newbtn,.aside__kbtn,.aside__collapse,.theme-pop__opt,.wb-card,.wb-pill,.wb-chip,.wb-modebtn,.wb-toolhead,.wb-mpick,.wb-tabbtn,.wb-tpl,.hub-tab,.dag-list__item,.dag-node,.df-mode-opt,.pt-subtabs button,.pt-view-toggle button,.pt-task-strip button,.dir-att__rm,.mtabbar__item,.wb-sendcircle,.wb-stopbtn,.wb-clearbtn,.wb-copybtn,.wb-trace__head,.wb-trow__btn,.wb-difflink,.wb-starter,.wb-engselect,.wb-thinkbtn,.wb-inspclose,.wb-diritem__nav,.wb-card__actbtn,.wb-mhud__btn,.wb-cfgpill,.dir-tl-row,.dir-slashitem,.dir-ctxchip__x,.dir-track__head,.dir-dirrow)):hover:not(:disabled) {
+main :where(button:not(.primary,.btn--primary,[aria-pressed],.ghost,.btn--ghost,.row,.addbtn,.menu__item,.dir-sessbtn,.dir-newbtn,.dir-chip,.dir-choice,.dir-send,.dir-starter,.dir-copy,.dir-jump,.dir-mstrip__btn,.dir-chancard,.dir-sessrow,.lp__linkbtn,.cmd-theme,.cmd-row,.aside__item,.aside__tool,.aside__newbtn,.aside__kbtn,.aside__collapse,.theme-pop__opt,.wb-card,.wb-pill,.wb-chip,.wb-modebtn,.wb-toolhead,.wb-mpick,.wb-tabbtn,.wb-tpl,.hub-tab,.dag-list__item,.dag-node,.df-mode-opt,.pt-subtabs button,.pt-view-toggle button,.pt-task-strip button,.dir-att__rm,.mtabbar__item,.wb-sendcircle,.wb-stopbtn,.wb-clearbtn,.wb-copybtn,.wb-trace__head,.wb-trow__btn,.wb-difflink,.wb-starter,.wb-engselect,.wb-thinkbtn,.wb-inspclose,.wb-diritem__nav,.wb-card__actbtn,.wb-mhud__btn,.wb-cfgpill,.wb-histbar__btn,.wb-histturn,.wb-histfold,.dir-tl-row,.dir-slashitem,.dir-ctxchip__x,.dir-track__head,.dir-dirrow)):hover:not(:disabled) {
   background: var(--elev);
   border-color: var(--mute);
   color: var(--ink);
@@ -1735,6 +1735,7 @@ main.login {
 
 .dir-atts { display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 10px 4px; border-bottom: 1px solid var(--line); }
 .dir-att { display: inline-flex; align-items: center; gap: 6px; padding: 4px 8px; border-radius: 8px; background: var(--sunk); border: 1px solid var(--line); font-size: .75rem; max-width: 240px; }
+.dir-att__thumb { width: 22px; height: 22px; border-radius: 5px; object-fit: cover; flex: none; border: 1px solid var(--line2); }
 .dir-att__name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink); }
 .dir-att__rm { border: 0; background: transparent; color: var(--mute); cursor: pointer; font-size: 1rem; line-height: 1; padding: 0 3px; }
 .dir-att__rm:hover { color: var(--bad); }
@@ -1969,19 +1970,18 @@ main.login {
   cursor: pointer;
   padding: 2px;
 }
-.wb-filters { display: flex; align-items: center; gap: 5px; overflow-x: auto; max-width: 100%; scrollbar-width: none; }
-.wb-filters::-webkit-scrollbar { display: none; }
+.wb-filters { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; max-width: 100%; }
 .wb-pill {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  min-height: 27px;
-  padding: 0 9px;
+  gap: 4px;
+  min-height: 25px;
+  padding: 0 8px;
   border-radius: 999px;
   border: 1px solid var(--line);
   background: var(--sunk);
   color: var(--ink2);
-  font-size: .74rem;
+  font-size: .73rem;
   font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
@@ -2119,6 +2119,9 @@ main.login {
 .wb-dirbrowser { display: flex; flex-direction: column; gap: 10px; }
 .wb-dirbar { display: flex; gap: 6px; align-items: center; }
 .wb-dirbar input { flex: 1; min-width: 0; min-height: 34px; padding: 4px 10px; border-radius: 8px; border: 1px solid var(--line2); background: var(--sunk); color: var(--ink); font-size: .82rem; }
+.wb-dircreate { display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; border-radius: 9px; background: var(--sunk); border: 1px solid var(--accent-border); }
+.wb-dircreate__row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.wb-dircreate__row input { flex: 1 1 160px; min-width: 0; min-height: 32px; padding: 4px 10px; border-radius: 7px; border: 1px solid var(--line2); background: var(--surface); color: var(--ink); font-size: .82rem; }
 .wb-dirpresets { display: flex; flex-wrap: wrap; gap: 6px; }
 .wb-direrr { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px; border-radius: 8px; background: var(--bad-bg); border: 1px solid color-mix(in srgb, var(--bad) 40%, var(--line)); font-size: .82rem; }
 .wb-dircurrent { padding: 6px 10px; border-radius: 8px; background: var(--sunk); border: 1px solid var(--line); font-size: .78rem; word-break: break-all; }
@@ -2216,6 +2219,114 @@ main.login {
 .wb-aihead .wb-copybtn { margin-left: auto; }
 .wb-livechip { display: inline-flex; align-items: center; gap: 5px; color: var(--run); font-weight: 600; font-size: .74rem; }
 .wb-assistant { width: 100%; font-size: .94rem; }
+
+/* 工作台长对话历史折叠与按需加载条 */
+.wb-histbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  border: 1px dashed var(--line2);
+  background: var(--sunk);
+  font-size: .76rem;
+  color: var(--ink2);
+}
+.wb-histbar__info { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-width: 0; }
+.wb-histbar__meta { color: var(--mute); }
+.wb-histbar__btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line2);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: .74rem;
+  font-weight: 500;
+  cursor: pointer;
+}
+.wb-histbar__btn:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+.wb-histbar__btn.is-primary { background: var(--accent-soft); border-color: var(--accent-border); color: var(--accent); font-weight: 600; }
+.wb-histbar__btn:disabled { opacity: .5; cursor: default; }
+
+.wb-turngroup { display: flex; flex-direction: column; gap: 14px; }
+.wb-turngroup.is-history-open {
+  padding: 10px 12px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--sunk) 55%, transparent);
+}
+.wb-histturn {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--ink);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color .15s, background .15s;
+}
+.wb-histturn:hover { border-color: var(--accent-border); background: var(--elev); }
+.wb-histturn.is-error { border-color: color-mix(in srgb, var(--bad) 45%, var(--line)); }
+.wb-histturn__idx {
+  flex: none;
+  font-size: .71rem;
+  font-weight: 600;
+  color: var(--mute);
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: var(--sunk);
+  border: 1px solid var(--line);
+}
+.wb-histturn__main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.wb-histturn__user {
+  font-size: .82rem;
+  font-weight: 600;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.wb-histturn__reply {
+  font-size: .75rem;
+  color: var(--mute);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.wb-histturn__meta { flex: none; display: inline-flex; align-items: center; gap: 6px; font-size: .71rem; color: var(--mute); }
+.wb-histturn__badge {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--sunk);
+  border: 1px solid var(--line);
+  color: var(--ink2);
+}
+.wb-histturn__badge.is-err { color: var(--bad); border-color: color-mix(in srgb, var(--bad) 45%, var(--line)); }
+.wb-histturn__chev { color: var(--accent); font-weight: 600; }
+.wb-histfold {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--mute);
+  font-size: .72rem;
+  cursor: pointer;
+}
+.wb-histfold:hover { color: var(--ink); border-color: var(--line2); }
+.wb-histturn__loadmore { display: flex; justify-content: center; padding-top: 2px; }
 
 /* ORCA 可折叠执行过程轨 */
 .wb-trace {
@@ -2432,8 +2543,7 @@ main.login {
 .wb-modeseg { display: inline-flex; padding: 2px; border-radius: 8px; background: var(--surface); border: 1px solid var(--line); }
 .wb-modebtn { border: 0; background: transparent; color: var(--mute); padding: 3px 10px; border-radius: 6px; font-size: .75rem; font-weight: 500; cursor: pointer; }
 .wb-modebtn[aria-pressed="true"] { background: var(--elev); color: var(--ink); font-weight: 600; }
-.wb-quickchips { display: flex; gap: 5px; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; max-width: 100%; }
-.wb-quickchips::-webkit-scrollbar { display: none; }
+.wb-quickchips { display: flex; gap: 5px; flex-wrap: wrap; max-width: 100%; }
 .wb-composebox__left, .wb-composebox__right { display: inline-flex; align-items: center; gap: 6px; }
 .wb-stopbtn {
   min-height: 32px;
@@ -3446,6 +3556,12 @@ a.pt-card:hover { border-color: var(--line2); background: var(--elev); color: in
     overscroll-behavior: contain;
     touch-action: pan-x pan-y;
   }
+  .wb-filters, .wb-quickchips {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .wb-filters::-webkit-scrollbar, .wb-quickchips::-webkit-scrollbar { display: none; }
 
   .app-shell.is-subpage .app-main { padding: 14px 12px 0; }
   .app-subpage { padding-bottom: 24px; }

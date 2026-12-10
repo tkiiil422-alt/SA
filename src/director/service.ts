@@ -18,7 +18,7 @@ import { callToolModel, type AgentMessage, type DirectorAttachment, type ToolCal
 import { buildDirectorSystemPrompt } from './prompt.ts'
 import { routeTask } from './router.ts'
 import { redactPendingAction, redactToolCallArgs } from './settings-patch.ts'
-import { DirectorStore, type DirectorChannel, type DirectorFollowup, type DirectorMessage, type DirectorSession, type FollowupTriggerKind, type PendingAction, type SessionListItem } from './store.ts'
+import { DirectorStore, stripMissedNoticePrefix, type DirectorChannel, type DirectorFollowup, type DirectorMessage, type DirectorSession, type FollowupTriggerKind, type PendingAction, type SessionListItem } from './store.ts'
 import { DirectorToolExecutor, type DirectorToolsDeps, type ToolRunResult } from './tools.ts'
 import type { DirectorProgressEvent, MemoryContextStats, RunnerPermissionMode, ThinkingLevel } from '../shared/api-types.ts'
 import { normalizePermissionMode } from '../executor/cli-compat.ts'
@@ -106,6 +106,10 @@ export interface DirectorChatContext {
   permissionMode?: RunnerPermissionMode | null
   strategy?: 'auto' | 'plan_first' | 'council_first'
   requireVerify?: boolean
+  /** 随身工作舱透传的当前聚焦工单 ID 与页面路由上下文（不污染正文）。 */
+  focusTicketId?: string
+  pageRoute?: string
+  pageLabel?: string
 }
 
 export interface DirectorChatInput {
@@ -124,8 +128,8 @@ export interface DirectorChatInput {
   wechatMeta?: { chatId: string; messageId: string }
   /** 从控制台向微信/飞书会话发消息时，是否同步把 SA助手回复推送到该通道。 */
   deliverToWechat?: boolean
-  /** 内部使用：由任务/会商完成、故障自愈或闭环汇报事件自动唤醒 SA助手。 */
-  autoTrigger?: { eventKind: FollowupTriggerKind | 'auto_heal' | 'heal_resolved' | 'turn_resume'; targetId: string; followupIds?: string[]; resumeDepth?: number }
+  /** 内部使用：由任务/会商完成、故障自愈、定时巡检、DAG 节点或闭环汇报事件自动唤醒 SA助手。 */
+  autoTrigger?: { eventKind: FollowupTriggerKind | 'auto_heal' | 'heal_resolved' | 'turn_resume' | 'schedule' | 'mission_node'; targetId: string; followupIds?: string[]; resumeDepth?: number }
   /** 实时流式思考与工具调用进度回调（供 SSE `/api/director/chat/stream` 消费）。 */
   onProgress?: (ev: DirectorProgressEvent) => void
   /** 客户端断开或点击停止时触发中止。 */
@@ -218,7 +222,87 @@ export interface DirectorContextBudget {
 }
 
 /** 识别上游中转网关达到字节上限后静默截断末尾消息时模型的典型反馈。 */
-const UPSTREAM_TAIL_TRUNCATED_RE = /(?:上下文|对话|消息|输入).{0,12}(?:末尾|尾部).{0,8}被截断|(?:末尾|尾部)被截断.{0,16}\d+\s*(?:字节|bytes)|truncated\s+(?:at\s+the\s+end|tail|\d[\d,]*\s*bytes)/i
+const UPSTREAM_TAIL_TRUNCATED_RE = /(?:上下文|对话|消息|输入).{0,12}(?:末尾|尾部).{0,8}被截断|(?:末尾|尾部)被截断.{0,16}\d+\s*(?:字节|bytes)|truncated\s+(?:at\s+the\s+end|tail|\d[\d,]*\s*bytes)|your\s+message\s+(?:came\s+through|appears\s+to\s+be|is)\s+empty/i
+
+/** 识别上游长上下文退化/截断尾部后吐出的典型英文空洞问候复读。 */
+const DEGENERATED_GREETING_RE = /^(?:(?:hi|hey|hello|good\s+(?:morning|afternoon|evening))[!.,\s]*)?(?:how\s+(?:can|may)\s+i\s+(?:help|assist)\s+you(?:\s+today)?|what\s+can\s+i\s+help\s+you\s+with(?:\s+today)?)[!?.]*$/i
+
+/** 判断用户本轮输入本身是否为简单寒暄（若是则允许简短问候回复，不误判退化）。 */
+const USER_SIMPLE_GREETING_RE = /^(?:hi|hey|hello|yo|你好|您好|在吗|哈喽|早|早安|晚安|嗨)[!！?？.,。\s]*$/i
+
+/** 识别非对话/媒体生成类模型（如 music / video / tts / embedding），防止故障降级时误选导致 403/400。 */
+export function isNonChatModelId(modelId: string): boolean {
+  const id = modelId.trim().toLowerCase()
+  if (!id) return true
+  return /(?:^|[-_/:.])(?:music|video|audio|tts|whisper|embed|embedding|embeddings|rerank|reranker|imagen|dall-?e|veo|lyria|moderation|transcribe)(?:$|[-_/:.])/.test(id)
+}
+
+/** 检测本轮回复是否疑似长上下文撞墙/尾部静默截断导致的退化复读或空文本。 */
+export function isContextCollapseReply(input: {
+  reply: string
+  userText: string
+  step: number
+  toolsUsedCount: number
+  sentBytes: number
+  messageCount: number
+}): boolean {
+  if (input.step !== 0 || input.toolsUsedCount > 0) return false
+  const trimmed = input.reply.trim()
+  if (UPSTREAM_TAIL_TRUNCATED_RE.test(trimmed)) {
+    return input.messageCount > 2 && input.sentBytes > 16_384
+  }
+  const hasHeavyContext = input.sentBytes > 24_000 || input.messageCount > 8
+  if (!hasHeavyContext) return false
+  if (!trimmed) return true
+  if (DEGENERATED_GREETING_RE.test(trimmed) && !USER_SIMPLE_GREETING_RE.test(input.userText.trim())) {
+    return true
+  }
+  return false
+}
+
+/** 判断历史落库的助手回复是否属于无效的退化复读/中断占位，构造窗口时自动剔除避免污染后续上下文。 */
+function isNoisyDegeneratedHistoryReply(content: string): boolean {
+  const t = content.trim()
+  if (!t) return true
+  if (DEGENERATED_GREETING_RE.test(t)) return true
+  if (UPSTREAM_TAIL_TRUNCATED_RE.test(t) && t.length < 180) return true
+  if (t === '已完成检查，但模型未返回文字说明，请补充告诉我你最关注哪部分。') return true
+  if (t === '已按你的操作中止本轮推理。') return true
+  return false
+}
+
+/** 识别定时巡检输出中的「一切正常 / 保持静默不打扰主人」结论，用于避免静默巡检推送打扰与主会话污染。 */
+export function isSilentScheduleReply(reply: string): boolean {
+  const t = reply.trim()
+  if (!t) return true
+  if (isNoisyDegeneratedHistoryReply(t)) return true
+  return /(?:保持静默|不打扰主人|无需发送.{0,8}(?:通知|告警|推送|消息)|未触发告警.{0,12}(?:无需|保持静默)|巡检结论[：:].{0,24}(?:一切正常|暂无新动态|无异常|无未处理告警))/.test(t)
+}
+
+/** 自动模式下单会话默认活跃上下文软上限（避免 1M 声明窗口把多轮上下文撑到 300K+ 触发退化与慢响应；手动配置 maxContextTokens 时仍尊重用户设定）。 */
+const DEFAULT_AUTO_CONTEXT_CAP_TOKENS = 200_000
+/** 当服务商未显式配置 maxPromptKb 时，默认启用的安全请求体字节护栏（512 KB，远低于常见 ~900KB–1MB 网关截断线）。 */
+const DEFAULT_SAFE_PROMPT_BYTES = 512 * 1024
+
+/** 计算当前轮次生效的请求体字节上限：优先服务商 maxPromptKb；若用户手动放开了 maxContextTokens，则同步按比例放宽字节护栏。 */
+function resolveRuntimePromptByteCeiling(
+  ctxBudget: DirectorContextBudget,
+  directorOpts: { maxContextTokens?: number },
+): number {
+  if (ctxBudget.maxPromptBytes > 0) return ctxBudget.maxPromptBytes
+  if ((directorOpts.maxContextTokens ?? 0) > 0) {
+    return Math.max(DEFAULT_SAFE_PROMPT_BYTES, Math.floor(ctxBudget.effectiveContextTokens * 3))
+  }
+  return DEFAULT_SAFE_PROMPT_BYTES
+}
+/** 历史上下文中最多保留的后台事件条数（高信号去重后）。 */
+const MAX_CONTEXT_BACKGROUND_EVENTS = 8
+/** 历史后台事件单条最大字符数。 */
+const MAX_CONTEXT_EVENT_CHARS = 600
+/** 最近 N 个用户轮次保留较完整的工具输出，更早轮次衰减到更紧凑摘要。 */
+const RECENT_FULL_TOOL_TURNS = 2
+/** 较早历史轮次中单条工具输出的衰减上限（字符数）。 */
+const AGED_TOOL_OUTPUT_MAX_CHARS = 1_500
 
 /** 计算文本的 UTF-8 字节长度。 */
 export function utf8Bytes(text: string): number {
@@ -251,7 +335,7 @@ export function estimateTextTokens(text: string): number {
   return Math.ceil(cjk + nonCjk * 0.35)
 }
 
-/** 按当前模型上下文与 SA助手配置计算有效上下文预算，默认按模型上下文的 80%（缩小 20%）对齐。 */
+/** 按当前模型上下文与 SA助手配置计算有效上下文预算；未显式设置 maxContextTokens 时自动封顶在安全甜点区（默认 ≤200K）避免 1M 模型长对话退化。 */
 export function computeDirectorContextBudget(
   model: { contextWindow: number; maxTokens: number; maxPromptKb?: number },
   cfg: Pick<DirectorOptions, 'contextWindowPercent' | 'maxContextTokens' | 'maxOutputTokens'>,
@@ -263,7 +347,7 @@ export function computeDirectorContextBudget(
 
   const effectiveContextTokens = (cfg.maxContextTokens ?? 0) > 0
     ? Math.max(4_096, Math.min(cfg.maxContextTokens!, Math.floor(modelContextWindow * 0.95)))
-    : Math.max(4_096, Math.floor(modelContextWindow * ratio))
+    : Math.max(4_096, Math.min(DEFAULT_AUTO_CONTEXT_CAP_TOKENS, Math.floor(modelContextWindow * ratio)))
 
   const headroom = Math.max(4_096, modelContextWindow - effectiveContextTokens)
   const autoOutput = Math.min(modelMaxTokens, Math.max(1_024, Math.floor(modelMaxTokens * ratio)))
@@ -273,16 +357,16 @@ export function computeDirectorContextBudget(
   const effectiveOutputTokens = Math.min(modelMaxTokens, Math.max(1_024, Math.min(requestedOutput, headroom)))
 
   const maxPromptBytes = (model.maxPromptKb ?? 0) > 0 ? Math.floor(model.maxPromptKb! * 1024) : 0
-  const maxHistoryMessages = Math.max(36, Math.min(600, Math.floor(effectiveContextTokens / 1_000)))
-  let toolOutputLiveChars = Math.max(12_000, Math.min(120_000, Math.floor(effectiveContextTokens * 0.12)))
-  let toolOutputHistoryChars = Math.max(2_400, Math.min(32_000, Math.floor(effectiveContextTokens * 0.04)))
+  const maxHistoryMessages = Math.max(36, Math.min(120, Math.floor(effectiveContextTokens / 1_500)))
+  let toolOutputLiveChars = Math.max(12_000, Math.min(48_000, Math.floor(effectiveContextTokens * 0.2)))
+  let toolOutputHistoryChars = Math.max(1_600, Math.min(4_000, Math.floor(effectiveContextTokens * 0.02)))
   if (maxPromptBytes > 0) {
     toolOutputLiveChars = Math.max(4_000, Math.min(toolOutputLiveChars, Math.floor(maxPromptBytes * 0.25)))
     toolOutputHistoryChars = Math.max(1_200, Math.min(toolOutputHistoryChars, Math.floor(maxPromptBytes * 0.04)))
   }
-  const compactTriggerTokens = Math.max(8_000, Math.floor(effectiveContextTokens * 0.85))
-  const compactKeepTokens = Math.max(4_000, Math.floor(effectiveContextTokens * 0.40))
-  const summaryMaxChars = Math.max(1_500, Math.min(8_000, Math.floor(effectiveContextTokens * 0.01)))
+  const compactTriggerTokens = Math.max(8_000, Math.floor(effectiveContextTokens * 0.65))
+  const compactKeepTokens = Math.max(4_000, Math.floor(effectiveContextTokens * 0.25))
+  const summaryMaxChars = Math.max(1_500, Math.min(4_500, Math.floor(effectiveContextTokens * 0.02)))
   const summaryMaxTokens = Math.min(modelMaxTokens, Math.min(4_096, Math.max(600, Math.ceil(summaryMaxChars / 2))))
 
   return {
@@ -347,6 +431,7 @@ const STATUS_RE = /^\/(?:状态|status)$/i
 const PLANS_RE = /^\/(?:计划|dag|missions?)$/i
 const HELP_RE = /^\/(?:帮助|help|\?)$/i
 const RESET_RE = /^\/(?:新对话|重置|清空|reset|new)$/i
+const COMPACT_RE = /^\/(?:压缩|精简|compact)$/i
 const STOP_RE = /^\/(?:停止|中断|打断|stop|abort)$/i
 const DIRECT_RE = /^\/(?:直通|直接派单|task)\s+([\s\S]+)$/i
 /** 保留 `/总控` 作为 `/SA`、`/助手` 的向后兼容斜杠命令别名。 */
@@ -389,10 +474,11 @@ function normalizePollOutput(text: string): string {
 const HALLUCINATION_RE = /工具未挂载|未挂载.{0,24}(?:工具|host_ops|platform_query|subsystem_action|dispatch_ticket)|unknown\s+tool|manage_task/i
 
 /** 计算不会拆散 `assistant(toolCalls)` 与配对 `tool` 消息的安全压缩切分下标（未找到则返回 -1）。 */
-export function findSafeCompactCutIndex(active: readonly DirectorMessage[], keepTail: number): number {
+export function findSafeCompactCutIndex(active: readonly DirectorMessage[], keepTail: number, minCut = 4): number {
   let cutIndex = active.length - keepTail
-  if (cutIndex <= 4) return -1
-  while (cutIndex > 4) {
+  const floor = Math.max(1, minCut)
+  if (cutIndex <= floor) return -1
+  while (cutIndex > floor) {
     const cur = active[cutIndex]!
     const prev = active[cutIndex - 1]!
     const safeStart = cur.role === 'user' || cur.role === 'event'
@@ -476,12 +562,40 @@ function formatContextConstraintPrefix(rawContext: unknown): string {
   return `[结构化会话上下文]\n- ${hints.join('\n- ')}`
 }
 
+function clipHistoricalToolOutput(content: string, maxChars: number): string {
+  if (content.length <= maxChars) return content
+  const headLen = Math.max(200, Math.floor(maxChars * 0.7))
+  const tailLen = Math.max(120, maxChars - headLen - 28)
+  if (headLen + tailLen + 28 >= content.length) return content.slice(0, maxChars)
+  return `${content.slice(0, headLen)}\n…（历史工具输出已省略 ${content.length - headLen - tailLen} 字）…\n${content.slice(-tailLen)}`
+}
+
+function isBackgroundPassiveEvent(msg: DirectorMessage): boolean {
+  return msg.role === 'event' && msg.meta?.autoTrigger !== true
+}
+
+function eventDedupeKey(msg: DirectorMessage): string | undefined {
+  if (!isBackgroundPassiveEvent(msg)) return undefined
+  const kind = typeof msg.meta?.eventKind === 'string' ? msg.meta.eventKind : ''
+  if (!kind) return undefined
+  if (kind === 'host.alert') {
+    const alertKey = typeof msg.meta?.alertKey === 'string' && msg.meta.alertKey
+      ? msg.meta.alertKey
+      : msg.content.split(/\r?\n/)[0]?.slice(0, 48) ?? 'host.alert'
+    return `host.alert:${alertKey}`
+  }
+  const ticketId = typeof msg.meta?.ticketId === 'string' ? msg.meta.ticketId : ''
+  if (ticketId) return `${kind}:${ticketId}`
+  return undefined
+}
+
 /**
  * 将数据库中的活跃消息整理成合法、可缓存的 AgentMessage 列表：
- * - `event` 消息转成带标签的 `user` 提示；
+ * - 自动过滤瞬态进度播报（`milestone.progress` / `ephemeral`）、去重同类重复告警与过期旧状态，并合并相邻后台通知块；
  * - 若用户消息附带 `meta.context`，仅在发往模型的消息中附带结构化上下文（保持 `DirectorMessage.content` 纯净，且兼容历史 `[需求上下文约束]`）；
  * - 确保第一条必须是 `user`，绝不以孤立的 `tool` 或 `assistant` 开头；
- * - 确保每条带 `toolCalls` 的 `assistant` 后都有配对的 `tool` 结果，否则丢弃不完整片段避免上游 400。
+ * - 容错处理历史上可能夹在 `assistant(toolCalls)` 与 `tool` 之间的插队 `event`，确保工具配对完整不丢失；
+ * - 对较早轮次的历史工具输出按新旧衰减裁剪，同时剔除历史退化复读/伪装报错回复。
  */
 export function buildConversationWindow(
   messages: readonly DirectorMessage[],
@@ -499,14 +613,77 @@ export function buildConversationWindow(
       : (maxItemsOrOpts.maxToolOutputChars ?? MAX_TOOL_OUTPUT_IN_HISTORY),
   )
 
-  const tail = messages.length > maxItems ? messages.slice(-maxItems) : [...messages]
+  // 1. 预过滤噪声与重复后台事件（瞬态里程碑不进上下文；同 alertKey/同工单旧事件只留最新一条；工单已结束则丢弃旧告警）
+  const endedTickets = new Set<string>()
+  const latestEventIdByKey = new Map<string, number>()
+  const passiveEventIds: number[] = []
+  for (const m of messages) {
+    if (!isBackgroundPassiveEvent(m)) continue
+    const kind = typeof m.meta?.eventKind === 'string' ? m.meta.eventKind : ''
+    const ticketId = typeof m.meta?.ticketId === 'string' ? m.meta.ticketId : ''
+    if (kind === 'ticket.ended' && ticketId) endedTickets.add(ticketId)
+  }
+  for (const m of messages) {
+    if (!isBackgroundPassiveEvent(m)) continue
+    if (m.meta?.ephemeral === true) continue
+    const kind = typeof m.meta?.eventKind === 'string' ? m.meta.eventKind : ''
+    if (kind === 'milestone.progress') continue
+    const ticketId = typeof m.meta?.ticketId === 'string' ? m.meta.ticketId : ''
+    if (ticketId && endedTickets.has(ticketId) && (kind === 'ticket.stalled' || kind === 'ticket.attention')) {
+      continue
+    }
+    const key = eventDedupeKey(m)
+    if (key) latestEventIdByKey.set(key, m.id)
+    passiveEventIds.push(m.id)
+  }
+  const keptPassiveSet = new Set<number>()
+  for (let idx = passiveEventIds.length - 1; idx >= 0 && keptPassiveSet.size < MAX_CONTEXT_BACKGROUND_EVENTS; idx -= 1) {
+    const id = passiveEventIds[idx]!
+    const msg = messages.find(x => x.id === id)
+    if (!msg) continue
+    const key = eventDedupeKey(msg)
+    if (key && latestEventIdByKey.get(key) !== id) continue
+    keptPassiveSet.add(id)
+  }
+
+  const cleanedSource = messages.filter(m => {
+    if (!isBackgroundPassiveEvent(m)) return true
+    return keptPassiveSet.has(m.id)
+  })
+
+  const tail = cleanedSource.length > maxItems ? cleanedSource.slice(-maxItems) : [...cleanedSource]
   // 跳过开头的非 user/event 消息，确保首条不是悬空的 tool 或 assistant
   let start = 0
   while (start < tail.length && tail[start]!.role !== 'user' && tail[start]!.role !== 'event') {
     start += 1
   }
   const sliced = tail.slice(start)
-  const groups: AgentMessage[][] = []
+
+  // 计算每个下标属于第几个用户/自动唤醒轮次，用于对较早轮次的历史工具输出做新旧衰减
+  let totalTurns = 0
+  const turnIndexAt: number[] = new Array(sliced.length).fill(0)
+  for (let i = 0; i < sliced.length; i += 1) {
+    const m = sliced[i]!
+    if (m.role === 'user' || (m.role === 'event' && m.meta?.autoTrigger === true)) {
+      totalTurns += 1
+    }
+    turnIndexAt[i] = totalTurns
+  }
+  const recentTurnThreshold = Math.max(1, totalTurns - RECENT_FULL_TOOL_TURNS + 1)
+
+  const groups: Array<{ msgs: AgentMessage[]; isPassiveEvent?: boolean }> = []
+
+  const pushPassiveEvent = (content: string): void => {
+    const clipped = content.length > MAX_CONTEXT_EVENT_CHARS
+      ? `${content.slice(0, MAX_CONTEXT_EVENT_CHARS - 1)}…`
+      : content
+    const prev = groups[groups.length - 1]
+    if (prev?.isPassiveEvent && prev.msgs.length === 1 && prev.msgs[0]!.role === 'user') {
+      prev.msgs[0] = { role: 'user', content: `${prev.msgs[0]!.content}\n\n---\n\n${clipped}` }
+      return
+    }
+    groups.push({ isPassiveEvent: true, msgs: [{ role: 'user', content: `[平台后台事件通知]\n${clipped}` }] })
+  }
 
   for (let i = 0; i < sliced.length; i += 1) {
     const msg = sliced[i]!
@@ -515,47 +692,65 @@ export function buildConversationWindow(
       const content = ctxPrefix && !msg.content.startsWith('[需求上下文约束]')
         ? `${ctxPrefix}\n\n${msg.content}`
         : msg.content
-      groups.push([{ role: 'user', content }])
+      groups.push({ msgs: [{ role: 'user', content }] })
     } else if (msg.role === 'event') {
-      groups.push([{ role: 'user', content: `[平台后台事件通知]\n${msg.content}` }])
+      if (isBackgroundPassiveEvent(msg)) {
+        pushPassiveEvent(msg.content)
+      } else {
+        groups.push({ msgs: [{ role: 'user', content: `[平台后台事件通知]\n${msg.content}` }] })
+      }
     } else if (msg.role === 'assistant') {
       if (msg.toolCalls && msg.toolCalls.length > 0) {
-        // 收集紧随其后的匹配 tool 结果，确保配对组原子裁剪不拆散
+        // 收集紧随其后的匹配 tool 结果；兼容历史上可能夹在中间的后台 event（将其挪到工具对之后，防止撕裂配对）
         const expected = new Set(msg.toolCalls.map(tc => tc.id))
         const results: AgentMessage[] = []
+        const interleavedEvents: string[] = []
+        const isRecentTurn = (turnIndexAt[i] ?? totalTurns) >= recentTurnThreshold
+        const toolCap = isRecentTurn ? maxToolOutputChars : Math.min(maxToolOutputChars, AGED_TOOL_OUTPUT_MAX_CHARS)
         let j = i + 1
-        while (j < sliced.length && sliced[j]!.role === 'tool') {
-          const t = sliced[j]!
-          if (t.toolCallId && expected.has(t.toolCallId)) {
-            results.push({
-              role: 'tool',
-              toolCallId: t.toolCallId,
-              name: t.toolName || 'tool',
-              content: t.content.length > maxToolOutputChars
-                ? `${t.content.slice(0, maxToolOutputChars)}…（历史工具输出已省略）`
-                : t.content,
-            })
-            expected.delete(t.toolCallId)
+        while (j < sliced.length) {
+          const cand = sliced[j]!
+          if (cand.role === 'tool') {
+            if (cand.toolCallId && expected.has(cand.toolCallId)) {
+              results.push({
+                role: 'tool',
+                toolCallId: cand.toolCallId,
+                name: cand.toolName || 'tool',
+                content: clipHistoricalToolOutput(cand.content, toolCap),
+              })
+              expected.delete(cand.toolCallId)
+            }
+            j += 1
+            continue
           }
-          j += 1
+          if (expected.size > 0 && isBackgroundPassiveEvent(cand)) {
+            interleavedEvents.push(cand.content)
+            j += 1
+            continue
+          }
+          break
         }
         if (expected.size === 0) {
-          groups.push([{ role: 'assistant', content: msg.content, toolCalls: msg.toolCalls }, ...results])
-        } else if (msg.content.trim() && !detectDisguisedUpstreamError(msg.content)) {
-          groups.push([{ role: 'assistant', content: msg.content }])
+          groups.push({ msgs: [{ role: 'assistant', content: msg.content, toolCalls: msg.toolCalls }, ...results] })
+        } else if (msg.content.trim() && !detectDisguisedUpstreamError(msg.content) && !isNoisyDegeneratedHistoryReply(msg.content)) {
+          groups.push({ msgs: [{ role: 'assistant', content: msg.content }] })
+        }
+        for (const evText of interleavedEvents) {
+          pushPassiveEvent(evText)
         }
         i = j - 1
-      } else if (!detectDisguisedUpstreamError(msg.content)) {
-        groups.push([{ role: 'assistant', content: msg.content }])
+      } else if (!detectDisguisedUpstreamError(msg.content) && !isNoisyDegeneratedHistoryReply(msg.content)) {
+        groups.push({ msgs: [{ role: 'assistant', content: stripMissedNoticePrefix(msg.content) || msg.content }] })
       }
     }
     // 悬空的 tool 消息自然跳过
   }
 
+  const msgGroups = groups.map(g => g.msgs)
   const hasTokenCap = maxTokens !== undefined && maxTokens > 0
   const hasByteCap = maxBytes !== undefined && maxBytes > 0
-  if ((!hasTokenCap && !hasByteCap) || groups.length === 0) {
-    return groups.flat()
+  if ((!hasTokenCap && !hasByteCap) || msgGroups.length === 0) {
+    return msgGroups.flat()
   }
 
   const groupTokens = (g: readonly AgentMessage[]): number => g.reduce((acc, m) => (
@@ -566,8 +761,8 @@ export function buildConversationWindow(
   const selected: AgentMessage[][] = []
   let usedTokens = 0
   let usedBytes = 0
-  for (let i = groups.length - 1; i >= 0; i -= 1) {
-    const g = groups[i]!
+  for (let i = msgGroups.length - 1; i >= 0; i -= 1) {
+    const g = msgGroups[i]!
     const gt = groupTokens(g)
     const gb = groupBytes(g)
     if (
@@ -828,15 +1023,18 @@ export class DirectorService {
   private readonly doNow: () => Date
   private readonly debounceMap = new Map<string, PendingInboundBatch>()
   private readonly userQueues = new Map<string, Promise<void>>()
-  private readonly activeTurns = new Map<string, { startedAt: number; capMs: number }>()
+  private readonly activeTurns = new Map<string, { token: number; startedAt: number; capMs: number; done: Promise<void>; resolveDone: () => void }>()
+  private readonly turnStateListeners = new Set<() => void>()
   private readonly activeControllers = new Map<string, AbortController>()
   private readonly turnStreams = new Map<string, TurnStreamState>()
+  private readonly deferredEvents = new Map<string, Array<{ text: string; meta?: Record<string, unknown> }>>()
   private readonly compacting = new Set<string>()
   private readonly cardActionLocks = new Set<string>()
   private readonly decidingActions = new Set<string>()
   private readonly qqAckSentAt = new Map<string, number>()
   private readonly resumeTimers = new Map<string, ReturnType<typeof setTimeout>>()
   private readonly recentAutoIntents = new Map<string, { sessionId: string; content: string; at: number }>()
+  private turnSeq = 0
   private lastMemoryCompactAt = 0
   private closed = false
 
@@ -868,6 +1066,46 @@ export class DirectorService {
     this.turnStreams.clear()
     for (const ctl of this.activeControllers.values()) ctl.abort(new Error('service_closed'))
     this.activeControllers.clear()
+    for (const info of this.activeTurns.values()) info.resolveDone()
+    this.activeTurns.clear()
+    this.turnStateListeners.clear()
+    this.deferredEvents.clear()
+  }
+
+  /** 订阅 SA 助手后台推理启停事件（供 `/api/live/stream` 实时同步小宠物思考状态）。 */
+  onTurnStateChange(listener: () => void): () => void {
+    this.turnStateListeners.add(listener)
+    return () => { this.turnStateListeners.delete(listener) }
+  }
+
+  private notifyTurnStateChange(): void {
+    for (const fn of this.turnStateListeners) {
+      try { fn() } catch { /* ignore */ }
+    }
+  }
+
+  /** O(1) 返回当前后台推理中的 SA 助手会话摘要与待触发续接总数（供实时看板与悬浮宠物消费）。 */
+  activeTurnSummary(): {
+    busyCount: number
+    busySessions: Array<{ sessionId: string; title: string; channel: string; startedAt: string }>
+    pendingFollowups: number
+  } {
+    const busySessions: Array<{ sessionId: string; title: string; channel: string; startedAt: string }> = []
+    for (const [sid, info] of this.activeTurns.entries()) {
+      const sess = this.store.getSession(sid)
+      busySessions.push({
+        sessionId: sid,
+        title: sess?.title || sess?.userId || sid.slice(0, 14),
+        channel: sess?.channel || 'web',
+        startedAt: new Date(info.startedAt).toISOString(),
+      })
+    }
+    const pendingFollowups = this.store.listFollowups(undefined, true).length
+    return {
+      busyCount: busySessions.length,
+      busySessions,
+      pendingFollowups,
+    }
   }
 
   /**
@@ -904,7 +1142,7 @@ export class DirectorService {
     // 快捷口令不等待防抖，立刻响应
     const normalizedCmd = SA_ALIAS_CMD_RE.exec(text)?.[1]?.trim() ?? text
     const immediate = STATUS_RE.test(normalizedCmd) || PLANS_RE.test(normalizedCmd) || HELP_RE.test(normalizedCmd)
-      || SA_ALIAS_SOLO_RE.test(text) || RESET_RE.test(normalizedCmd) || STOP_RE.test(normalizedCmd)
+      || SA_ALIAS_SOLO_RE.test(text) || RESET_RE.test(normalizedCmd) || COMPACT_RE.test(normalizedCmd) || STOP_RE.test(normalizedCmd)
       || DIRECT_RE.test(normalizedCmd) || CONFIRM_RE.test(normalizedCmd) || CANCEL_RE.test(normalizedCmd)
       || cfg.debounceMs <= 0
 
@@ -948,6 +1186,28 @@ export class DirectorService {
     return (channel === 'wechat' && Boolean(this.deps.sendWechat))
       || (channel === 'feishu' && Boolean(this.deps.sendFeishu))
       || (channel === 'qq' && Boolean(this.deps.sendQq))
+  }
+
+  /** 向指定 IM 通道投递一条消息（供定时巡检告警推送等跨模块复用，失败时可选写入离线补报队列）。 */
+  async deliverChannelMessage(
+    channel: DirectorChannel,
+    userId: string,
+    text: string,
+    opts?: { queueUndeliveredOnFailure?: boolean; session?: Pick<DirectorSession, 'id' | 'channel' | 'userId'> },
+  ): Promise<{ delivered: boolean; error?: string }> {
+    const clean = text.trim()
+    if (!clean || !this.canDeliver(channel)) return { delivered: false }
+    try {
+      await this.deliverTo(channel, userId, clean)
+      return { delivered: true }
+    } catch (err) {
+      const msg = this.deps.redact(err instanceof Error ? err.message : String(err))
+      if (opts?.queueUndeliveredOnFailure && opts.session) {
+        this.store.addUndelivered(opts.session, clean)
+      }
+      this.deps.onError?.(err)
+      return { delivered: false, error: msg }
+    }
   }
 
   /** 把一段文字（或在飞书/QQ端升级为可点击按钮消息）发到指定通道的用户。 */
@@ -1070,7 +1330,7 @@ export class DirectorService {
     const wasBusy = this.userQueues.has(queueKey)
     const normalizedCmd = SA_ALIAS_CMD_RE.exec(combinedText)?.[1]?.trim() ?? combinedText
     const isInstantShortcut = STATUS_RE.test(normalizedCmd) || PLANS_RE.test(normalizedCmd) || HELP_RE.test(normalizedCmd)
-      || SA_ALIAS_SOLO_RE.test(combinedText) || RESET_RE.test(normalizedCmd) || STOP_RE.test(normalizedCmd)
+      || SA_ALIAS_SOLO_RE.test(combinedText) || RESET_RE.test(normalizedCmd) || COMPACT_RE.test(normalizedCmd) || STOP_RE.test(normalizedCmd)
       || CONFIRM_RE.test(normalizedCmd) || CANCEL_RE.test(normalizedCmd)
     const qqAckDelayMs = this.deps.qqWorkingAckMs ?? QQ_WORKING_ACK_DEFAULT_MS
 
@@ -1109,8 +1369,8 @@ export class DirectorService {
       return
     }
 
-    // 队列忙碌时发送 /新对话 或 /重置，先立刻中止当前推理，让重置马上落盘
-    if (wasBusy && RESET_RE.test(normalizedCmd)) {
+    // 队列忙碌时发送 /新对话、/重置 或 /压缩，先立刻中止当前推理，让清理/压缩马上落盘
+    if (wasBusy && (RESET_RE.test(normalizedCmd) || COMPACT_RE.test(normalizedCmd))) {
       const session = this.store.getOrCreateSession(channel, userId)
       this.abortSession(session.id)
     }
@@ -1297,8 +1557,17 @@ export class DirectorService {
       this.abortSession(session.id)
       this.store.resetSession(session.id, true)
       const reply = `${missedPrefix}已清空当前短期对话上下文，我们可以重新开始。历史记录仍保留在控制台审计中。`
-      this.store.addMessage({ sessionId: session.id, role: 'assistant', content: reply, meta: { shortcut: 'reset' } })
+      this.store.addMessage({ sessionId: session.id, role: 'assistant', content: '已清空当前短期对话上下文，我们可以重新开始。历史记录仍保留在控制台审计中。', meta: { shortcut: 'reset' } })
       return finish({ sessionId: session.id, reply, toolsUsed: [], pendingActions: this.store.listPendingActions(session.id, true), shortcut: 'reset' })
+    }
+
+    if (!input.autoTrigger && COMPACT_RE.test(text)) {
+      const compacted = await this.compactSession(session.id, { force: true })
+      const body = compacted.message
+      const reply = `${missedPrefix}${body}`
+      this.store.addMessage({ sessionId: session.id, role: 'user', content: rawText, meta: { shortcut: 'compact' } })
+      this.store.addMessage({ sessionId: session.id, role: 'assistant', content: body, meta: { shortcut: 'compact', archived: compacted.archived } })
+      return finish({ sessionId: session.id, reply, toolsUsed: [], pendingActions: this.store.listPendingActions(session.id, true), shortcut: 'compact' })
     }
 
     const directMatch = !input.autoTrigger ? DIRECT_RE.exec(text) : null
@@ -1362,8 +1631,24 @@ export class DirectorService {
       }
     }
 
-    // 3. 单会话防并发叠加保护：Web 端重复点击或网络重连撞上仍在运行的旧轮次时，不双写历史，提示用户等待或点击停止
-    if (!input.autoTrigger && this.activeTurns.has(session.id)) {
+    // 3. 单会话防并发叠加保护：
+    // - 后台自动唤醒（autoTrigger）若撞上正在运行的轮次（例如 Web 端或定时任务），等待前序轮次完全落盘后再顺序执行，严禁并发插队撕裂工具对与流状态；
+    // - 手动对话撞上仍在运行的旧轮次时，不双写历史，提示用户等待或点击停止。
+    if (input.autoTrigger) {
+      let waitRounds = 0
+      while (this.activeTurns.has(session.id) && !this.closed && waitRounds < 20) {
+        waitRounds += 1
+        await this.activeTurns.get(session.id)?.done
+      }
+      if (this.closed) {
+        return finish({
+          sessionId: session.id,
+          reply: '',
+          toolsUsed: [],
+          pendingActions: this.store.listPendingActions(session.id, true),
+        })
+      }
+    } else if (this.activeTurns.has(session.id)) {
       return finish({
         sessionId: session.id,
         reply: `${missedPrefix}⏳ 当前对话上一轮推理仍在执行中。如需立即打断请点击「停止」或发送 \`/停止\` 后再发新消息。`,
@@ -1439,6 +1724,9 @@ export class DirectorService {
         content: text,
         ...(Object.keys(userMeta).length > 0 ? { meta: userMeta } : {}),
       })
+      if (rawContext?.focusTicketId && rawContext.focusTicketId.trim()) {
+        this.store.updateSession(session.id, { focusTicketId: rawContext.focusTicketId.trim() })
+      }
       if (rawContext || input.thinkingLevel !== undefined) {
         this.store.mergeSessionContextPreferences(session.id, {
           ...(rawContext?.projectId !== undefined ? { projectId: rawContext.projectId } : {}),
@@ -1557,6 +1845,8 @@ export class DirectorService {
           ...(structuredContext.permissionMode ? { permissionMode: structuredContext.permissionMode } : {}),
           ...(structuredContext.strategy ? { strategy: structuredContext.strategy } : {}),
           ...(structuredContext.requireVerify !== undefined ? { requireVerify: structuredContext.requireVerify } : {}),
+          ...(structuredContext.pageRoute ? { pageRoute: structuredContext.pageRoute } : {}),
+          ...(structuredContext.pageLabel ? { pageLabel: structuredContext.pageLabel } : {}),
         },
       } : {}),
       ...(liveSnapshot ? { liveSnapshot } : {}),
@@ -1572,14 +1862,13 @@ export class DirectorService {
     const systemTokens = estimateTextTokens(systemPrompt) + estimateTextTokens(toolDefsJson)
     const historyTokenBudget = Math.max(2_048, ctxBudget.effectiveContextTokens - systemTokens)
     const fixedPromptBytes = utf8Bytes(systemPrompt) + utf8Bytes(toolDefsJson) + 4_096
-    let runtimeByteBudget = ctxBudget.maxPromptBytes > 0
-      ? Math.max(8_192, ctxBudget.maxPromptBytes - fixedPromptBytes)
-      : undefined
-    const active = this.store.activeMessages(session.id, ctxBudget.maxHistoryMessages + 24)
+    const effectivePromptByteCeiling = resolveRuntimePromptByteCeiling(ctxBudget, cfg)
+    let runtimeByteBudget: number | undefined = Math.max(8_192, effectivePromptByteCeiling - fixedPromptBytes)
+    const active = this.store.activeMessages(session.id, ctxBudget.maxHistoryMessages + 40)
     const conversation = buildConversationWindow(active, {
       maxItems: ctxBudget.maxHistoryMessages,
       maxTokens: historyTokenBudget,
-      ...(runtimeByteBudget ? { maxBytes: runtimeByteBudget } : {}),
+      maxBytes: runtimeByteBudget,
       maxToolOutputChars: ctxBudget.toolOutputHistoryChars,
     })
     if (incomingAttachments.length > 0) {
@@ -1609,7 +1898,8 @@ export class DirectorService {
     const maxSteps = Math.max(1, Math.min(50, cfg.maxToolSteps))
     const sessionKey = `director-${input.channel}-${input.userId}`
     const triedModels = new Set<string>([activeModel.ref])
-    let autoShrunkForTruncation = false
+    let shrinkRetries = 0
+    let needsForcedCompact = false
     let startEmitted = false
     let lastPromptTokens: number | undefined
     let finalReply = ''
@@ -1633,9 +1923,15 @@ export class DirectorService {
       if (input.signal.aborted) turnAbort.abort(input.signal.reason)
       else input.signal.addEventListener('abort', onInputAbort, { once: true })
     }
-    this.activeTurns.set(session.id, { startedAt: turnStartedAt, capMs: turnHardCapMs })
+    const turnToken = ++this.turnSeq
+    let resolveTurnDone!: () => void
+    const turnDone = new Promise<void>(resolve => {
+      resolveTurnDone = resolve
+    })
+    this.activeTurns.set(session.id, { token: turnToken, startedAt: turnStartedAt, capMs: turnHardCapMs, done: turnDone, resolveDone: resolveTurnDone })
     this.activeControllers.set(session.id, turnAbort)
     this.beginTurnStream(session.id)
+    this.notifyTurnStateChange()
     try {
       for (let step = 0; step <= maxSteps; step += 1) {
         if (turnAbort.signal.aborted) {
@@ -1827,36 +2123,46 @@ export class DirectorService {
           if (pt > 0) lastPromptTokens = pt
         }
 
-        // 若模型未发起工具调用，先检查是否遭遇上游网关末尾静默截断，必要时自动缩窗重发；否则收口输出最终回复
+        // 若模型未发起工具调用，先检查是否遭遇上游网关末尾静默截断或长上下文退化（复读英文问候/200空正文），必要时自动逐级缩窗重发；否则收口输出最终回复
         if (result.toolCalls.length === 0) {
           finalReply = result.text.trim()
           const sentBytes = callMessages.reduce((sum, m) => sum + agentMessageBytes(m), 0)
           if (
-            step === 0
-            && !autoShrunkForTruncation
-            && callMessages.length > 2
-            && sentBytes > 65_536
-            && UPSTREAM_TAIL_TRUNCATED_RE.test(finalReply)
-          ) {
-            autoShrunkForTruncation = true
-            const shrunkBudget = Math.max(32_768, Math.floor(sentBytes * 0.45))
-            runtimeByteBudget = runtimeByteBudget ? Math.min(runtimeByteBudget, shrunkBudget) : shrunkBudget
-            const shrunk = trimConversationToBudget(conversation, runtimeByteBudget)
-            conversation.splice(0, conversation.length, ...shrunk)
-            this.logEvent('director.upstream_truncation_detected', 'warn', `检测到上游网关疑似截断末尾上下文，已自动缩窗至 ${Math.round(runtimeByteBudget / 1024)}KB 并重试`, {
-              sessionId: session.id,
-              model: activeModel.ref,
+            shrinkRetries < 2
+            && isContextCollapseReply({
+              reply: finalReply,
+              userText: text,
+              step,
+              toolsUsedCount: toolsUsed.length,
               sentBytes,
-              shrunkBudget,
-              keptMessages: conversation.length,
+              messageCount: callMessages.length,
             })
-            emitProgress({
-              type: 'thinking',
-              step: step + 1,
-              message: '检测到上游网关截断历史上下文，正在自动精简历史后重试…',
-            })
-            step -= 1
-            continue
+          ) {
+            shrinkRetries += 1
+            needsForcedCompact = true
+            const targetBudget = shrinkRetries === 1
+              ? Math.max(24_576, Math.min(163_840, Math.floor(sentBytes * 0.42)))
+              : Math.max(12_288, Math.min(49_152, Math.floor(sentBytes * 0.30)))
+            runtimeByteBudget = runtimeByteBudget ? Math.min(runtimeByteBudget, targetBudget) : targetBudget
+            const shrunk = trimConversationToBudget(conversation, runtimeByteBudget)
+            if (shrunk.length < conversation.length || shrunk.reduce((s, m) => s + agentMessageBytes(m), 0) < sentBytes) {
+              conversation.splice(0, conversation.length, ...shrunk)
+              this.logEvent('director.upstream_truncation_detected', 'warn', `检测到上游疑似上下文截断或退化复读，已自动缩窗至 ${Math.round(runtimeByteBudget / 1024)}KB 并重试（第 ${shrinkRetries}/2 次）`, {
+                sessionId: session.id,
+                model: activeModel.ref,
+                sentBytes,
+                targetBudget,
+                keptMessages: conversation.length,
+                replyPreview: finalReply.slice(0, 80),
+              })
+              emitProgress({
+                type: 'thinking',
+                step: step + 1,
+                message: '检测到长上下文退化或上游截断，正在自动精简历史后重试…',
+              })
+              step -= 1
+              continue
+            }
           }
           if (toolsUsed.length > 0 && HALLUCINATION_RE.test(finalReply)) {
             this.logEvent('director.reply_sanitized', 'warn', '拦截 SA助手收口幻觉回复（工具未挂载/manage_task）并已改写为真实汇总', {
@@ -2069,11 +2375,13 @@ export class DirectorService {
       }
 
       const cleanTurnThought = turnThought.trim() ? this.deps.redact(turnThought.trim()).slice(0, 16_000) : ''
-      const safeReply = `${missedPrefix}${this.deps.redact(finalReply)}`
+      const cleanReply = this.deps.redact(finalReply)
+      const safeReply = `${missedPrefix}${cleanReply}`
+      // 落库仅保留纯净本轮回复（不把【离线期间补报】拼进持久对话历史，彻底杜绝历史污染与递归套娃）
       this.store.addMessage({
         sessionId: session.id,
         role: 'assistant',
-        content: safeReply,
+        content: cleanReply,
         meta: {
           model: activeModel.ref,
           toolsCount: toolsUsed.length,
@@ -2120,9 +2428,19 @@ export class DirectorService {
       }
       if (input.signal) input.signal.removeEventListener('abort', onInputAbort)
       if (this.activeControllers.get(session.id) === turnAbort) this.activeControllers.delete(session.id)
-      this.activeTurns.delete(session.id)
+      const curActive = this.activeTurns.get(session.id)
+      if (curActive?.token === turnToken) {
+        this.activeTurns.delete(session.id)
+        this.notifyTurnStateChange()
+      }
+      resolveTurnDone()
+      // 释放活跃锁后再顺序冲刷本轮期间暂存的后台事件，确保永不在 assistant(toolCalls) 与 tool 之间插队
+      this.flushDeferredEvents(session.id)
       // 在本轮完全结束并落库后再触发异步滚动压缩，避免压缩切分撕裂活跃工具对
-      this.maybeCompactAsync(session.id)
+      this.maybeCompactAsync(session.id, {
+        ...(needsForcedCompact ? { force: true } : {}),
+        ...(lastPromptTokens ? { lastPromptTokens } : {}),
+      })
     }
   }
 
@@ -2307,9 +2625,42 @@ export class DirectorService {
     }
   }
 
-  /** 将后台事件注入指定会话上下文，供后续对话连贯理解。 */
+  /** 将后台事件注入指定会话上下文；若会话正处于活跃工具轮次中则暂存至轮次结束后落盘，避免插队撕裂工具调用配对。 */
   recordEventInSession(sessionId: string, text: string, meta?: Record<string, unknown>): void {
-    this.store.addMessage({ sessionId, role: 'event', content: this.deps.redact(text), ...(meta ? { meta } : {}) })
+    const cleanText = this.deps.redact(text)
+    if (this.activeTurns.has(sessionId)) {
+      const q = this.deferredEvents.get(sessionId) ?? []
+      if (q.length < 24) {
+        q.push({ text: cleanText, ...(meta ? { meta } : {}) })
+        this.deferredEvents.set(sessionId, q)
+      }
+      return
+    }
+    this.writeEventToStore(sessionId, cleanText, meta)
+  }
+
+  private writeEventToStore(sessionId: string, redactedText: string, meta?: Record<string, unknown>): void {
+    const eventKind = typeof meta?.eventKind === 'string' ? meta.eventKind : undefined
+    const alertKey = typeof meta?.alertKey === 'string' ? meta.alertKey : undefined
+    const ticketId = typeof meta?.ticketId === 'string' ? meta.ticketId : undefined
+    if (eventKind && meta?.autoTrigger !== true) {
+      this.store.archiveSupersededEvents(sessionId, {
+        eventKind,
+        ...(alertKey ? { alertKey } : {}),
+        ...(ticketId ? { ticketId } : {}),
+      })
+    }
+    this.store.addMessage({ sessionId, role: 'event', content: redactedText, ...(meta ? { meta } : {}) })
+  }
+
+  private flushDeferredEvents(sessionId: string): void {
+    if (this.activeTurns.has(sessionId)) return
+    const q = this.deferredEvents.get(sessionId)
+    if (!q || q.length === 0) return
+    this.deferredEvents.delete(sessionId)
+    for (const item of q) {
+      this.writeEventToStore(sessionId, item.text, item.meta)
+    }
   }
 
   /**
@@ -3150,16 +3501,15 @@ export class DirectorService {
       compact: true,
     }))
     const systemTokens = estimateTextTokens(baseSystem) + estimateTextTokens(compactDefsJson) + 400
-    const active = this.store.activeMessages(session.id, ctxBudget.maxHistoryMessages + 24)
+    const active = this.store.activeMessages(session.id, ctxBudget.maxHistoryMessages + 40)
     const historyTokenBudget = Math.max(2_048, ctxBudget.effectiveContextTokens - systemTokens)
     const fixedPromptBytes = utf8Bytes(baseSystem) + utf8Bytes(compactDefsJson) + 4_096
-    const runtimeByteBudget = ctxBudget.maxPromptBytes > 0
-      ? Math.max(8_192, ctxBudget.maxPromptBytes - fixedPromptBytes)
-      : undefined
+    const effectivePromptByteCeiling = resolveRuntimePromptByteCeiling(ctxBudget, opts.director)
+    const runtimeByteBudget = Math.max(8_192, effectivePromptByteCeiling - fixedPromptBytes)
     const windowMsgs = buildConversationWindow(active, {
       maxItems: ctxBudget.maxHistoryMessages,
       maxTokens: historyTokenBudget,
-      ...(runtimeByteBudget ? { maxBytes: runtimeByteBudget } : {}),
+      maxBytes: runtimeByteBudget,
       maxToolOutputChars: ctxBudget.toolOutputHistoryChars,
     })
     let historyTokens = 0
@@ -3227,11 +3577,14 @@ export class DirectorService {
     for (const [sid, info] of [...this.activeTurns.entries()]) {
       if (nowMs - info.startedAt > info.capMs + 60_000) {
         this.activeTurns.delete(sid)
+        this.notifyTurnStateChange()
+        info.resolveDone()
         const ctl = this.activeControllers.get(sid)
         if (ctl) {
           this.activeControllers.delete(sid)
           ctl.abort(new Error('stale_turn_swept'))
         }
+        this.flushDeferredEvents(sid)
         this.endTurnStream(sid, {
           type: 'error',
           message: '当前轮次超出最长运行上限，已自动回收释放会话',
@@ -3613,6 +3966,7 @@ export class DirectorService {
       '• `/状态` — 查看工位、进行中任务、今日花费与主机资源',
       '• `/计划` — 查看多步骤 DAG 任务计划与待人工批准卡点',
       '• `/停止` — 立即中断当前卡住或进行中的 SA助手推理',
+      '• `/压缩` — 立即把较早对话压缩为摘要并瘦身当前上下文',
       '• `/新对话` — 清空短期上下文重新开始（保留审计日志）',
       '• `/确认 [短码]` / `/取消 [短码]` — 批准或放弃待确认高危操作',
       '• `/直通 <任务内容>` — 跳过 SA助手直接建单派发',
@@ -3783,6 +4137,7 @@ export class DirectorService {
       const workerRef = formatRef(opts.models.routing.worker)
       if (
         !excluded.has(workerRef)
+        && !isNonChatModelId(opts.models.routing.worker.model)
         && (!requireDiffProvider || opts.models.routing.worker.provider !== excludeProvider)
         && (!requireHealthy || isHealthy(workerRef))
       ) {
@@ -3793,6 +4148,7 @@ export class DirectorService {
         if (!provider.enabled) continue
         if (requireDiffProvider && provider.id === excludeProvider) continue
         for (const model of provider.models) {
+          if (isNonChatModelId(model.id)) continue
           const ref = formatRef({ provider: provider.id, model: model.id })
           if (excluded.has(ref)) continue
           if (requireHealthy && !isHealthy(ref)) continue
@@ -3857,13 +4213,138 @@ export class DirectorService {
     }
   }
 
-  private maybeCompactAsync(sessionId: string): void {
+  /** 手动或强制执行一次会话滚动摘要压缩，将较早活跃消息归档并保留精简上下文。 */
+  async compactSession(
+    sessionId: string,
+    opts: { force?: boolean; keepTailMessages?: number } = {},
+  ): Promise<{ ok: boolean; archived: number; remaining: number; message: string }> {
+    const curSession = this.store.getSession(sessionId)
+    if (!curSession) return { ok: false, archived: 0, remaining: 0, message: '找不到指定会话。' }
+    if (this.activeTurns.has(sessionId)) {
+      return { ok: false, archived: 0, remaining: 0, message: '当前会话正在推理中，请先等待完成或发送 `/停止` 后再压缩。' }
+    }
+    if (this.compacting.has(sessionId)) {
+      return { ok: false, archived: 0, remaining: 0, message: '当前会话正在压缩整理中，请稍候几秒再试。' }
+    }
+    const allOpts = this.deps.options.get()
+    const resolved = this.resolveModel(curSession)
+    const budgetModel = resolved
+      ? { contextWindow: resolved.contextWindow, maxTokens: resolved.maxTokens, maxPromptKb: resolved.maxPromptKb }
+      : { contextWindow: 128_000, maxTokens: 4_096, maxPromptKb: 0 }
+    const ctxBudget = computeDirectorContextBudget(budgetModel, allOpts.director)
+    const active = this.store.activeMessages(sessionId, Math.max(ctxBudget.maxHistoryMessages + 80, 600))
+    const keepTail = Math.max(2, Math.min(24, opts.keepTailMessages ?? (opts.force ? 6 : COMPACT_KEEP_TAIL)))
+    const cutIndex = findSafeCompactCutIndex(active, keepTail, opts.force ? 1 : 4)
+    if (cutIndex < 1) {
+      return {
+        ok: true,
+        archived: 0,
+        remaining: active.length,
+        message: `当前活跃上下文仅 ${active.length} 条消息，已经足够精简，无需压缩。`,
+      }
+    }
+
+    this.compacting.add(sessionId)
+    try {
+      const toArchive = active.slice(0, cutIndex)
+      const lastArchiveId = toArchive[toArchive.length - 1]!.id
+      const summarySaved = await this.summarizeAndArchive(sessionId, curSession, toArchive, lastArchiveId, resolved, ctxBudget, opts.force === true)
+      const remaining = this.store.activeMessages(sessionId, 600).length
+      const archived = Math.max(0, active.length - remaining)
+      this.logEvent('director.session_compacted', 'info', `已压缩会话 ${sessionId}：归档 ${archived} 条，保留 ${remaining} 条活跃消息`, {
+        sessionId,
+        archived,
+        remaining,
+        summaryUpdated: summarySaved,
+        manual: opts.force === true,
+      })
+      return {
+        ok: true,
+        archived,
+        remaining,
+        message: `✅ 上下文压缩完成：已归档 ${archived} 条早期消息${summarySaved ? '并更新长期摘要' : ''}，当前保留最近 ${remaining} 条活跃消息。`,
+      }
+    } finally {
+      this.compacting.delete(sessionId)
+    }
+  }
+
+  private async summarizeAndArchive(
+    sessionId: string,
+    curSession: DirectorSession,
+    toArchive: readonly DirectorMessage[],
+    lastArchiveId: number,
+    resolved: ReturnType<DirectorService['resolveModel']>,
+    ctxBudget: DirectorContextBudget,
+    archiveOnSummaryFailure: boolean,
+  ): Promise<boolean> {
+    const opts = this.deps.options.get()
+    const maxArchiveChars = ctxBudget.maxPromptBytes > 0
+      ? Math.min(24_000, Math.max(4_000, Math.floor(ctxBudget.maxPromptBytes * 0.28)))
+      : 24_000
+    const maxArchiveBytes = ctxBudget.maxPromptBytes > 0
+      ? Math.max(4_096, Math.floor(ctxBudget.maxPromptBytes * 0.55) - utf8Bytes(curSession.summary || '') - 4_096)
+      : 120_000
+    const lines: string[] = []
+    let usedChars = 0
+    let usedBytes = 0
+    for (const m of toArchive) {
+      if (m.role !== 'user' && m.role !== 'assistant' && m.role !== 'event') continue
+      if (m.role === 'event' && (m.meta?.ephemeral === true || m.meta?.eventKind === 'milestone.progress')) continue
+      if (m.role === 'assistant' && isNoisyDegeneratedHistoryReply(m.content)) continue
+      const cleanBody = m.role === 'assistant' ? stripMissedNoticePrefix(m.content) : m.content
+      if (!cleanBody.trim()) continue
+      const line = `${m.role === 'user' ? '用户' : m.role === 'event' ? '事件' : '助手'}：${cleanBody.slice(0, 600)}`
+      const lb = utf8Bytes(line) + 1
+      if (usedChars + line.length > maxArchiveChars || usedBytes + lb > maxArchiveBytes) break
+      lines.push(line)
+      usedChars += line.length + 1
+      usedBytes += lb
+    }
+    const transcript = lines.join('\n')
+    if (!transcript.trim()) {
+      // 待归档区间全是冗余工具/噪声消息时直接安全归档，不空耗模型
+      this.store.archiveMessages(sessionId, lastArchiveId)
+      return false
+    }
+    if (!resolved || !this.checkBudget().ok) {
+      if (archiveOnSummaryFailure) this.store.archiveMessages(sessionId, lastArchiveId)
+      return false
+    }
+    const prompt = [
+      curSession.summary ? `已有历史摘要：\n${curSession.summary}\n` : '',
+      `新增需归档对话：\n${transcript}`,
+    ].join('\n')
+
+    const targetPromptChars = Math.min(2_000, Math.max(500, Math.floor(ctxBudget.summaryMaxChars * 0.6)))
+    const maxRetries = Math.max(0, Math.min(6, opts.director.maxRetries ?? 5))
+    const timeoutMs = Math.min(90_000, 20_000 + maxRetries * 5_000)
+    const res = await this.doCallPlain(resolved.target, {
+      model: resolved.model,
+      system: `你是对话记忆压缩员。请把已有摘要和新增对话合并为不超过 ${targetPromptChars} 字的精炼中文要点：保留关键工单 ID、项目名、用户偏好、关键文件与技术决策、未完事项和关键结论，去掉寒暄、定时空跑巡检和重复告警。`,
+      user: prompt,
+      maxTokens: ctxBudget.summaryMaxTokens,
+    }, { timeoutMs, sessionId: `director-compact-${sessionId}`, maxRetries })
+    this.recordUsage(resolved.provider, resolved.model, res.status ?? 0, res.usage, res.latencyMs)
+    if (res.ok && res.text.trim() && !isNoisyDegeneratedHistoryReply(res.text) && !this.activeTurns.has(sessionId) && !this.closed) {
+      this.store.updateSession(sessionId, { summary: this.deps.redact(res.text.trim()).slice(0, ctxBudget.summaryMaxChars) })
+      this.store.archiveMessages(sessionId, lastArchiveId)
+      return true
+    }
+    if (archiveOnSummaryFailure && !this.activeTurns.has(sessionId) && !this.closed) {
+      this.store.archiveMessages(sessionId, lastArchiveId)
+    }
+    return false
+  }
+
+  private maybeCompactAsync(sessionId: string, optsArg: { force?: boolean; lastPromptTokens?: number } = {}): void {
     if (this.compacting.has(sessionId) || this.activeTurns.has(sessionId) || this.closed) return
     const opts = this.deps.options.get()
-    const resolved = this.resolveModel()
-    if (!resolved) return
+    const session = this.store.getSession(sessionId)
+    const resolved = this.resolveModel(session)
+    if (!resolved || !session) return
     const ctxBudget = computeDirectorContextBudget(resolved, opts.director)
-    const active = this.store.activeMessages(sessionId, ctxBudget.maxHistoryMessages + 40)
+    const active = this.store.activeMessages(sessionId, Math.max(ctxBudget.maxHistoryMessages + 40, 200))
     const msgTokens = active.map(m => (
       estimateTextTokens(m.content) + (m.toolCalls ? estimateTextTokens(JSON.stringify(m.toolCalls)) : 0) + 12
     ))
@@ -3872,28 +4353,30 @@ export class DirectorService {
     ))
     const totalTokens = msgTokens.reduce((sum, n) => sum + n, 0)
     const totalBytes = msgBytes.reduce((sum, n) => sum + n, 0)
-    const compactTriggerBytes = ctxBudget.maxPromptBytes > 0
-      ? Math.max(16_384, Math.floor(ctxBudget.maxPromptBytes * 0.75))
-      : 0
-    const compactKeepBytes = ctxBudget.maxPromptBytes > 0
-      ? Math.max(8_192, Math.floor(ctxBudget.maxPromptBytes * 0.35))
-      : 0
-    const triggerByCount = active.length >= Math.max(COMPACT_TRIGGER_MESSAGES, ctxBudget.maxHistoryMessages)
+    const byteCeiling = resolveRuntimePromptByteCeiling(ctxBudget, opts.director)
+    const compactTriggerBytes = Math.max(16_384, Math.floor(byteCeiling * 0.72))
+    const compactKeepBytes = Math.max(8_192, Math.floor(byteCeiling * 0.30))
+    const countThreshold = Math.max(COMPACT_TRIGGER_MESSAGES, Math.min(80, ctxBudget.maxHistoryMessages))
+    const triggerByCount = active.length >= countThreshold
     const triggerByTokens = totalTokens >= ctxBudget.compactTriggerTokens
-    const triggerByBytes = compactTriggerBytes > 0 && totalBytes >= compactTriggerBytes
-    if (!triggerByCount && !triggerByTokens && !triggerByBytes) return
+    const triggerByUpstreamTokens = typeof optsArg.lastPromptTokens === 'number'
+      && optsArg.lastPromptTokens >= ctxBudget.compactTriggerTokens
+    const triggerByBytes = totalBytes >= compactTriggerBytes
+    if (!optsArg.force && !triggerByCount && !triggerByTokens && !triggerByUpstreamTokens && !triggerByBytes) return
 
-    // 从尾部反向累加 Token/字节至保留上限（按字节触发且消息较少时允许保留最少 4 条以确保可切分）
+    // 从尾部反向累加 Token/字节至保留上限（按字节/强制触发且消息较少时允许保留最少 4 条以确保可切分）
     let keepTokens = 0
     let keepBytes = 0
     let keepTail = 0
-    const minKeepTail = triggerByBytes && !triggerByCount && !triggerByTokens ? 4 : COMPACT_KEEP_TAIL
+    const minKeepTail = (optsArg.force || triggerByBytes || triggerByUpstreamTokens) && !triggerByCount && !triggerByTokens
+      ? 4
+      : COMPACT_KEEP_TAIL
     for (let i = active.length - 1; i >= 0; i -= 1) {
       const mt = msgTokens[i]!
       const mb = msgBytes[i]!
       if (
         keepTail >= minKeepTail
-        && (keepTokens + mt > ctxBudget.compactKeepTokens || (compactKeepBytes > 0 && keepBytes + mb > compactKeepBytes))
+        && (keepTokens + mt > ctxBudget.compactKeepTokens || keepBytes + mb > compactKeepBytes)
       ) {
         break
       }
@@ -3901,8 +4384,8 @@ export class DirectorService {
       keepBytes += mb
       keepTail += 1
     }
-    const cutIndex = findSafeCompactCutIndex(active, keepTail)
-    if (cutIndex <= 4) return
+    const cutIndex = findSafeCompactCutIndex(active, keepTail, optsArg.force ? 1 : 4)
+    if (cutIndex < (optsArg.force ? 1 : 5)) return
     this.compacting.add(sessionId)
     void (async () => {
       try {
@@ -3910,46 +4393,7 @@ export class DirectorService {
         const lastArchiveId = toArchive[toArchive.length - 1]!.id
         const curSession = this.store.getSession(sessionId)
         if (!curSession) return
-        if (!this.checkBudget().ok) return
-
-        const maxArchiveChars = ctxBudget.maxPromptBytes > 0
-          ? Math.min(Math.max(8_000, Math.floor(ctxBudget.effectiveContextTokens * 0.5)), Math.max(4_000, Math.floor(ctxBudget.maxPromptBytes * 0.28)))
-          : Math.max(8_000, Math.floor(ctxBudget.effectiveContextTokens * 0.5))
-        const maxArchiveBytes = ctxBudget.maxPromptBytes > 0
-          ? Math.max(4_096, Math.floor(ctxBudget.maxPromptBytes * 0.55) - utf8Bytes(curSession.summary || '') - 4_096)
-          : Number.POSITIVE_INFINITY
-        const lines: string[] = []
-        let usedChars = 0
-        let usedBytes = 0
-        for (const m of toArchive) {
-          if (m.role !== 'user' && m.role !== 'assistant' && m.role !== 'event') continue
-          const line = `${m.role === 'user' ? '用户' : m.role === 'event' ? '事件' : '助手'}：${m.content.slice(0, 800)}`
-          const lb = utf8Bytes(line) + 1
-          if (usedChars + line.length > maxArchiveChars || usedBytes + lb > maxArchiveBytes) break
-          lines.push(line)
-          usedChars += line.length + 1
-          usedBytes += lb
-        }
-        const transcript = lines.join('\n')
-        const prompt = [
-          curSession.summary ? `已有历史摘要：\n${curSession.summary}\n` : '',
-          `新增需归档对话：\n${transcript}`,
-        ].join('\n')
-
-        const targetPromptChars = Math.min(2_000, Math.max(500, Math.floor(ctxBudget.summaryMaxChars * 0.6)))
-        const maxRetries = Math.max(0, Math.min(20, opts.director.maxRetries ?? 5))
-        const timeoutMs = Math.min(90_000, 20_000 + maxRetries * 5_000)
-        const res = await this.doCallPlain(resolved.target, {
-          model: resolved.model,
-          system: `你是对话记忆压缩员。请把已有摘要和新增对话合并为不超过 ${targetPromptChars} 字的精炼中文要点：保留关键工单 ID、项目名、用户偏好、关键文件与技术决策、未完事项和关键结论，去掉寒暄和重复内容。`,
-          user: prompt,
-          maxTokens: ctxBudget.summaryMaxTokens,
-        }, { timeoutMs, sessionId: `director-compact-${sessionId}`, maxRetries })
-        this.recordUsage(resolved.provider, resolved.model, res.status ?? 0, res.usage, res.latencyMs)
-        if (res.ok && res.text.trim() && !this.activeTurns.has(sessionId) && !this.closed) {
-          this.store.updateSession(sessionId, { summary: this.deps.redact(res.text.trim()).slice(0, ctxBudget.summaryMaxChars) })
-          this.store.archiveMessages(sessionId, lastArchiveId)
-        }
+        await this.summarizeAndArchive(sessionId, curSession, toArchive, lastArchiveId, resolved, ctxBudget, optsArg.force === true)
       } catch (error) {
         this.deps.onError?.(error)
       } finally {

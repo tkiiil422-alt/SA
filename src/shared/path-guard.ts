@@ -4,12 +4,12 @@
  * 供 `POST /api/tickets`、`POST /api/workbench/compare`、`GET /api/system/dirs`
  * 以及 SA助手 `platform_query(host_dirs)` / `dispatch_ticket` 共用，防止软链接逃逸与敏感目录挂载。
  */
-import { existsSync, readdirSync, realpathSync, statSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, join, parse, resolve, sep } from 'node:path'
 import type { HostDirItem, HostDirsResponse } from './api-types.ts'
 
-export type PathGuardErrorCode = 'invalid_path' | 'not_found' | 'not_directory' | 'forbidden'
+export type PathGuardErrorCode = 'invalid_path' | 'not_found' | 'not_directory' | 'forbidden' | 'exists'
 
 export interface PathGuardOptions {
   /** SuperAgent 状态目录（若未传则读取 `process.env.SA_STATE_DIR`）。 */
@@ -30,6 +30,10 @@ export type ValidateCustomDirResult =
 
 export type ListSafeSubdirsResult =
   | { ok: true; data: HostDirsResponse }
+  | { ok: false; code: PathGuardErrorCode; message: string }
+
+export type CreateSafeSubdirResult =
+  | { ok: true; created: HostDirItem }
   | { ok: false; code: PathGuardErrorCode; message: string }
 
 const POSIX_SENSITIVE_ROOTS = [
@@ -342,6 +346,83 @@ export function listSafeSubdirs(inputPath?: string, opts?: PathGuardOptions): Li
       ...(!mountCheck.ok ? { browseOnlyReason: `${mountCheck.message}（仅可向下浏览子目录）` } : {}),
       items,
       presets,
+    },
+  }
+}
+
+const INVALID_DIR_NAME_RE = /[<>:"/\\|?*\x00-\x1f]/
+
+/**
+ * 在已校验的安全父目录下新建一层子目录（供工作台与 SA 助手自定义目录选择器使用）。
+ *
+ * - 父目录允许处于浏览态（如 `$HOME` 或工作区根目录），但严禁越权进入系统敏感区或 `SA_STATE_DIR`；
+ * - 目录名严格限定为单级合法名称，拒绝路径穿越、隐藏凭据目录名与同名冲突；
+ * - 创建前预检目标路径的挂载安全性，确保新建目录可直接被选作自定义工作目录。
+ */
+export function createSafeSubdir(
+  parentPath: string,
+  dirName: string,
+  opts?: PathGuardOptions,
+): CreateSafeSubdirResult {
+  const cleanName = typeof dirName === 'string' ? dirName.trim() : ''
+  if (!cleanName || cleanName.length > 120) {
+    return { ok: false, code: 'invalid_path', message: '目录名不能为空，且不能超过 120 个字符。' }
+  }
+  if (cleanName === '.' || cleanName === '..' || INVALID_DIR_NAME_RE.test(cleanName)) {
+    return { ok: false, code: 'invalid_path', message: '目录名只能填写单级名称，不能包含 / \\ : * ? " < > | 或控制字符。' }
+  }
+  if (HIDDEN_SENSITIVE_NAMES.has(cleanName.toLowerCase()) || SENSITIVE_VAULT_FILE_RE.test(cleanName)) {
+    return { ok: false, code: 'forbidden', message: `禁止使用受保护的目录名（${cleanName}）。` }
+  }
+
+  const parentCheck = validateDirInternal(parentPath, opts, 'browse')
+  if (!parentCheck.ok) {
+    return parentCheck
+  }
+
+  const candidate = join(parentCheck.realPath, cleanName)
+  const blocked = checkBlockedPath(candidate, opts, 'mount')
+  if (blocked) {
+    return { ok: false, code: 'forbidden', message: blocked }
+  }
+
+  if (existsSync(candidate)) {
+    try {
+      const st = statSync(candidate)
+      return {
+        ok: false,
+        code: 'exists',
+        message: st.isDirectory() ? `目录「${cleanName}」已存在，请直接进入或换一个名称。` : `同名文件「${cleanName}」已存在，无法创建目录。`,
+      }
+    } catch {
+      return { ok: false, code: 'exists', message: `目标路径「${cleanName}」已存在。` }
+    }
+  }
+
+  try {
+    mkdirSync(candidate, { recursive: false })
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code
+    if (code === 'EEXIST') {
+      return { ok: false, code: 'exists', message: `目录「${cleanName}」已存在。` }
+    }
+    if (code === 'EACCES' || code === 'EPERM' || code === 'EROFS') {
+      return { ok: false, code: 'forbidden', message: `没有权限在「${parentCheck.realPath}」下创建目录。` }
+    }
+    return { ok: false, code: 'invalid_path', message: `创建目录失败：${error instanceof Error ? error.message : String(error)}` }
+  }
+
+  const verified = validateCustomDir(candidate, opts)
+  if (!verified.ok) {
+    return verified
+  }
+  return {
+    ok: true,
+    created: {
+      name: cleanName,
+      path: verified.realPath,
+      hasGit: false,
+      canSelect: true,
     },
   }
 }

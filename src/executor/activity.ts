@@ -63,6 +63,10 @@ export interface ActivityView {
   last: number
   /** When the newest entry was written, or undefined when nothing was recorded since the daemon started. */
   updatedAt?: string
+  /** 是否还有比当前返回窗口更早的历史步进可供按需加载。 */
+  hasMore?: boolean
+  /** 当前返回窗口中最早一条步进的 seq（供下一次 `before=` 翻页使用）。 */
+  oldestSeq?: number
 }
 
 const MAX_ENTRIES = 300
@@ -309,30 +313,36 @@ export class ActivityLog {
     } catch { /* history is best effort; the live log still works */ }
   }
 
+  private rowToEntry(r: Record<string, unknown>, markInterrupted = false): ActivityEntry {
+    let usage: ActivityEntry['usage'] | undefined
+    if (typeof r.usage_json === 'string' && r.usage_json) {
+      try { usage = JSON.parse(r.usage_json) as ActivityEntry['usage'] } catch { /* ignore */ }
+    }
+    return {
+      id: Number(r.id),
+      seq: Number(r.seq),
+      at: String(r.at),
+      kind: r.kind as ActivityKind,
+      ...(r.tool ? { tool: String(r.tool) } : {}),
+      summary: String(r.summary),
+      ...(r.detail ? { detail: String(r.detail) } : {}),
+      // A step that was still running when the daemon stopped will never finish.
+      status: markInterrupted && r.status === 'running' ? 'error' : (r.status as ActivityStatus),
+      ...(r.ms != null ? { ms: Number(r.ms) } : {}),
+      ...(r.model ? { model: String(r.model) } : {}),
+      ...(r.runner_id ? { runnerId: String(r.runner_id) } : {}),
+      ...(r.session_id ? { sessionId: String(r.session_id) } : {}),
+      ...(r.phase ? { phase: String(r.phase) as ActivityPhase } : {}),
+      ...(usage ? { usage } : {}),
+      ...(r.agents ? storedAgents(String(r.agents), markInterrupted && r.status === 'running') : {}),
+    }
+  }
+
   private load(ticketId: string): ActivityEntry[] {
     if (!this.db) return []
     try {
       const rows = this.db.prepare('SELECT * FROM activity_steps WHERE ticket_id = ? ORDER BY seq DESC LIMIT ?').all(ticketId, MAX_ENTRIES) as Array<Record<string, unknown>>
-      return rows.reverse().map(r => {
-        let usage: ActivityEntry['usage'] | undefined
-        if (typeof r.usage_json === 'string' && r.usage_json) {
-          try { usage = JSON.parse(r.usage_json) as ActivityEntry['usage'] } catch { /* ignore */ }
-        }
-        return {
-          id: Number(r.id), seq: Number(r.seq), at: String(r.at), kind: r.kind as ActivityKind,
-          ...(r.tool ? { tool: String(r.tool) } : {}), summary: String(r.summary),
-          ...(r.detail ? { detail: String(r.detail) } : {}),
-          // A step that was still running when the daemon stopped will never finish.
-          status: r.status === 'running' ? 'error' : (r.status as ActivityStatus),
-          ...(r.ms != null ? { ms: Number(r.ms) } : {}),
-          ...(r.model ? { model: String(r.model) } : {}),
-          ...(r.runner_id ? { runnerId: String(r.runner_id) } : {}),
-          ...(r.session_id ? { sessionId: String(r.session_id) } : {}),
-          ...(r.phase ? { phase: String(r.phase) as ActivityPhase } : {}),
-          ...(usage ? { usage } : {}),
-          ...(r.agents ? storedAgents(String(r.agents), r.status === 'running') : {}),
-        }
-      })
+      return rows.reverse().map(r => this.rowToEntry(r, true))
     } catch { return [] }
   }
 
@@ -656,20 +666,66 @@ export class ActivityLog {
     this.push(this.log(ticketId), { kind: 'goal', summary: oneLine(summary), ...(detail.trim() ? { detail: head(detail) } : {}), status })
   }
 
-  list(ticketId: string, after = 0, limit = 120): ActivityView {
+  list(ticketId: string, after = 0, limit = 120, before = 0): ActivityView {
     const log = this.logs.get(ticketId) ?? (this.db ? this.log(ticketId) : undefined)
-    if (!log) return { items: [], last: 0 }
-    const newer = log.entries.filter(entry => entry.seq > after)
-    const items = newer.slice(-Math.max(1, Math.min(MAX_ENTRIES, limit)))
+    if (!log) return { items: [], last: 0, hasMore: false }
+    const clampedLimit = Math.max(1, Math.min(MAX_ENTRIES, limit))
+    const lastSeq = log.entries.reduce((max, entry) => Math.max(max, entry.seq), 0)
     const lastEntry = log.entries[log.entries.length - 1]
     const termAt = this.terminalBuffers.get(ticketId)?.updatedAt
     const updatedAt = [lastEntry?.at, log.lastTouchAt, termAt]
       .filter((v): v is string => Boolean(v))
       .sort()
       .at(-1)
+
+    // 按需向前加载更早历史步进（支持跨出内存 300 条窗口直接查 SQLite 历史表）
+    if (before > 0) {
+      let items: ActivityEntry[] = []
+      let hasMore = false
+      if (this.db) {
+        try {
+          const rows = this.db.prepare('SELECT * FROM activity_steps WHERE ticket_id = ? AND seq < ? ORDER BY seq DESC LIMIT ?')
+            .all(ticketId, before, clampedLimit + 1) as Array<Record<string, unknown>>
+          hasMore = rows.length > clampedLimit
+          items = rows.slice(0, clampedLimit).reverse().map(r => this.rowToEntry(r, false))
+        } catch {
+          const older = log.entries.filter(entry => entry.seq < before)
+          hasMore = older.length > clampedLimit
+          items = older.slice(-clampedLimit).map(entry => ({ ...entry }))
+        }
+      } else {
+        const older = log.entries.filter(entry => entry.seq < before)
+        hasMore = older.length > clampedLimit
+        items = older.slice(-clampedLimit).map(entry => ({ ...entry }))
+      }
+      const oldestSeq = items[0]?.seq
+      return {
+        items,
+        last: lastSeq,
+        hasMore,
+        ...(oldestSeq !== undefined ? { oldestSeq } : {}),
+        ...(updatedAt ? { updatedAt } : {}),
+      }
+    }
+
+    const newer = log.entries.filter(entry => entry.seq > after)
+    const items = newer.slice(-clampedLimit)
+    const oldestSeq = items[0]?.seq
+    let hasMore = false
+    if (after === 0 && oldestSeq !== undefined) {
+      hasMore = log.entries.length > items.length
+      if (!hasMore && this.db) {
+        try {
+          const row = this.db.prepare('SELECT 1 FROM activity_steps WHERE ticket_id = ? AND seq < ? LIMIT 1').get(ticketId, oldestSeq)
+          hasMore = Boolean(row)
+        } catch { /* ignore */ }
+      }
+    }
     return {
       items: items.map(entry => ({ ...entry })),
-      last: log.entries.reduce((max, entry) => Math.max(max, entry.seq), 0),
+      last: lastSeq,
+      hasMore,
+      ...(oldestSeq !== undefined ? { oldestSeq } : {}),
       ...(updatedAt ? { updatedAt } : {}),
     }
   }

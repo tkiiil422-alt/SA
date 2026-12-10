@@ -33,10 +33,13 @@ export interface SchedulerServiceDeps {
     goal?: GoalSpec
   }) => Promise<{ ticketId?: string; triggerId: string }>
   runDirectorPrompt?: (input: {
+    scheduleId?: string
+    scheduleName?: string
     prompt: string
     channel: 'web' | 'wechat' | 'feishu' | 'qq'
     userId: string
     deliverToWechat: boolean
+    shareMainSession?: boolean
   }) => Promise<{ reply: string; sessionId: string }>
   notifyAlert?: (input: { title: string; text: string }) => Promise<void>
   fetchImpl?: typeof fetch
@@ -276,10 +279,13 @@ export class SchedulerService {
         const deliverToWechat = cfg.deliverToWechat !== false
         const contractBlock = contract ? `\n\n${this.deps.contracts!.formatForPrompt(contract)}` : ''
         const res = await this.deps.runDirectorPrompt({
+          scheduleId: schedule.id,
+          scheduleName: schedule.name,
           prompt: `[定时巡检：${schedule.name}${contract ? ` · 约定 v${contract.version}` : ''}]\n${str(cfg.prompt)}${contractBlock}`,
           channel,
           userId,
           deliverToWechat,
+          ...(cfg.shareMainSession === true ? { shareMainSession: true } : {}),
         })
         const summary = res.reply.replace(/\s+/g, ' ').slice(0, 260) || 'SA助手已完成本次巡检'
         try {
@@ -432,8 +438,10 @@ export class SchedulerService {
     if (onChangePrompt) {
       if (cfg.onChangeMode === 'director' && this.deps.runDirectorPrompt) {
         await this.deps.runDirectorPrompt({
+          scheduleId: schedule.id,
+          scheduleName: schedule.name,
           prompt: `[HTTP 监控触发：${schedule.name}]\n${detail}\n\n后续处理指令：${onChangePrompt}`,
-          channel: cfg.channel === 'wechat' || cfg.channel === 'feishu' ? cfg.channel : 'web',
+          channel: cfg.channel === 'wechat' || cfg.channel === 'feishu' || cfg.channel === 'qq' ? cfg.channel : 'web',
           userId: str(cfg.userId) || 'console',
           deliverToWechat: true,
         })

@@ -109,6 +109,9 @@ export interface SubsystemPlugin {
   /** 向 Worker 启动上下文（AGENTS.md）追加插件专属片段（如项目避坑经验与相关技能）。 */
   workerPromptSection?: (ctx: WorkerPromptInjectionContext) => string | undefined
 
+  /** 为控制台实时看板（`/api/live/stream` 与 `/api/overview`）提供极轻同步态势摘要，不得执行网络/磁盘慢 I/O。 */
+  boardSnapshot?: () => Record<string, unknown> | undefined
+
   /** 监听核心引擎领域事件（如 `ticket.ended` 自动复盘沉淀）。 */
   onDomainEvent?: (event: DomainEvent) => void
 

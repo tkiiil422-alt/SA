@@ -64,6 +64,18 @@ export function createRemoteNodesPlugin(remote: RemoteNodeService): SubsystemPlu
     start: () => remote.start(),
     stop: () => remote.stop(),
 
+    boardSnapshot: () => {
+      const nodes = remote.listNodes()
+      const jobs = remote.listJobs()
+      return {
+        remoteNodes: {
+          online: nodes.filter(n => n.status === 'online').length,
+          offline: nodes.filter(n => n.status !== 'online').length,
+          queuedJobs: jobs.filter(j => j.status === 'queued' || j.status === 'running' || j.status === 'claimed').length,
+        },
+      }
+    },
+
     handleRoute: async ctx => {
       const { req, res, method, route, sendJson, parseJsonBody, invalid, decodeSegment } = ctx
       if (!route.startsWith('/remote')) return false

@@ -98,6 +98,28 @@ export function CommandPalette({
         hint: '监控 Claude Code / Codex / Pi 并行任务与 Diff',
         action: () => pick('#/workbench'),
       })
+      out.push({
+        id: 'act-pet-copilot',
+        group: '快捷操作',
+        icon: 'director',
+        label: '展开 Ghosyn 随身工作舱（Ctrl+Shift+G）',
+        hint: '原地审批、改向或带着当前页上下文直连 SA 助手',
+        action: () => {
+          onClose()
+          window.dispatchEvent(new CustomEvent('ghosyn-pet-open', { detail: { tab: 'copilot' } }))
+        },
+      })
+      out.push({
+        id: 'act-pet-focus',
+        group: '快捷操作',
+        icon: 'bell',
+        label: '切换 Ghosyn 宠物专注免打扰模式',
+        hint: '专注期间静默闲聊气泡，仅保留紧急告警与待审批角标',
+        action: () => {
+          onClose()
+          window.dispatchEvent(new CustomEvent('ghosyn-pet-toggle-focus'))
+        },
+      })
     }
 
     if (remote) {

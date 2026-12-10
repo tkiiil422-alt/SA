@@ -42,6 +42,9 @@ export interface PromptContext {
     permissionMode?: RunnerPermissionMode
     strategy?: string
     requireVerify?: boolean
+    /** 随身工作舱透传的当前页面路由与名称（不污染用户消息正文）。 */
+    pageRoute?: string
+    pageLabel?: string
   }
   /** 由 Runtime 实时采集的低开销平台态势快照（活跃工单/就绪项目/进行中 DAG），免去首轮盲查。 */
   liveSnapshot?: string
@@ -118,6 +121,9 @@ export function buildDirectorSystemPrompt(ctx: PromptContext): string {
     `- 当前时间：${ctx.nowIso}`,
     `- 交互通道：${ctx.channel}`,
     ...(ctx.session.focusTicketId ? [`- 当前聚焦工单：${ctx.session.focusTicketId}`] : []),
+    ...(ctx.sessionContext?.pageLabel || ctx.sessionContext?.pageRoute
+      ? [`- 主人当前浏览页面：${ctx.sessionContext.pageLabel || ctx.sessionContext.pageRoute}${ctx.sessionContext.pageLabel && ctx.sessionContext.pageRoute ? `（${ctx.sessionContext.pageRoute}）` : ''}`]
+      : []),
     ...(prefProjectId ? [`- 会话关联项目：${prefProjectName ? `${prefProjectName} (${prefProjectId})` : prefProjectId}${prefProjectMode ? `（挂载模式：${prefProjectMode}）` : ''}`] : []),
     ...(prefCustomDir ? [`- 会话关联宿主机目录（customDir）：${prefCustomDir}`] : []),
     ...(prefRunner ? [`- 偏好执行引擎（preferredRunner）：${prefRunner}`] : []),

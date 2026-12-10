@@ -39,6 +39,7 @@ import { readProjectProfile } from './council/profile.ts'
 import { createAdminApi } from './admin/api.ts'
 import { createRuntimeAdminHost } from './admin/runtime-host.ts'
 import { createConsoleServer, registerBuiltinDescriptors } from './runtime/console-server.ts'
+import { materializeStagedAttachments } from './admin/workbench-attachments.ts'
 import { wireCorePlugins } from './runtime/plugin-wiring.ts'
 import { PluginRegistry } from './plugins/registry.ts'
 import type { MemoryStore } from './memory/store.ts'
@@ -310,6 +311,19 @@ export async function createRuntime(config: Config): Promise<Runtime> {
     const pendingSecrets = new Map<string, string[]>()
     /** 分叉承接的来源工单，按新工单的 trigger id 登记，直到它的会话真正开始（续接）为止。 */
     const pendingForks = new Map<string, string>()
+    /** 工作台新对话预上传的暂存附件，按 trigger id 登记，首次启动前物化进 `<workspace>/uploads/`。 */
+    const pendingWorkbenchAttachments = new Map<string, string[]>()
+    const materializePendingWorkbenchAttachments = (ticketId: string, triggerIds: readonly string[]): void => {
+      const stageIds: string[] = []
+      for (const tid of new Set(triggerIds)) {
+        const list = pendingWorkbenchAttachments.get(tid)
+        if (list && list.length > 0) stageIds.push(...list)
+      }
+      if (stageIds.length === 0) return
+      try {
+        materializeStagedAttachments(stateDir, stageIds, join(workspaceRoot, ticketId))
+      } catch { /* best effort */ }
+    }
     const optionsStore = new OptionsStore(join(stateDir, 'options.json'), defaults)
     // Projects live on the runtime database; construction also recovers an interrupted extraction and stale uploads.
     const projects = new ProjectService({
@@ -1953,7 +1967,9 @@ export async function createRuntime(config: Config): Promise<Runtime> {
           }
         }
         // Email attachments staged under state/inbox/<triggerId> reach the worker as <workspace>/inbox/.
-        copyEmailAttachments(ticket.id, [ticket.origin.triggerId, ...ticket.inputs.flatMap(item => item.kind === 'trigger' ? [item.triggerId] : [])])
+        const allTriggerIds = [ticket.origin.triggerId, ...ticket.inputs.flatMap(item => item.kind === 'trigger' ? [item.triggerId] : [])]
+        copyEmailAttachments(ticket.id, allTriggerIds)
+        materializePendingWorkbenchAttachments(ticket.id, allTriggerIds)
         // A project ticket gets `AGENTS.md` and (once) a copy of `tree/` as `<workspace>/project/` before the container
         // starts. The copy can take a minute on a 2 GB tree; the ticket view shows `project.preparing` meanwhile.
         // In `direct` mode nothing is copied: the library tree itself is mounted, after a snapshot of its current state.
@@ -2140,7 +2156,10 @@ export async function createRuntime(config: Config): Promise<Runtime> {
       afterCommit: fn => repo.afterCommit(fn),
       stateDir,
       workspaceRoot,
-      prepareProject: (ticketId, triggerIds) => projects.prepareWorkspace(ticketId, triggerIds),
+      prepareProject: async (ticketId, triggerIds) => {
+        materializePendingWorkbenchAttachments(ticketId, triggerIds)
+        return projects.prepareWorkspace(ticketId, triggerIds)
+      },
       getTrigger: id => repo.triggers.get(id),
       getTicket: id => repo.tickets.get(id),
       listOpenTickets: () => repo.tickets.open(),
@@ -2495,6 +2514,10 @@ export async function createRuntime(config: Config): Promise<Runtime> {
       if (opts.secrets && opts.secrets.length > 0) pendingSecrets.set(trigger.id, [...new Set(opts.secrets)])
       // 分叉承接旧工单的会话：同样按 trigger id 登记，首次启动时把旧会话复制过来并用 `--fork` 继承。
       if (opts.forkFrom) pendingForks.set(trigger.id, opts.forkFrom)
+      // 工作台新对话预上传暂存附件：先按 trigger id 登记，首次启动前物化进 `<workspace>/uploads/`。
+      if (opts.runner?.attachmentStageIds && opts.runner.attachmentStageIds.length > 0) {
+        pendingWorkbenchAttachments.set(trigger.id, [...new Set(opts.runner.attachmentStageIds)])
+      }
       // The project is keyed by trigger id for the same reason: the launch can happen before the ticket id is known.
       if (opts.projectId !== undefined) projects.setPending(trigger.id, opts.projectId, opts.projectMode ?? 'copy')
       // Collaboration is on unless switched off for this ticket; the launch reads the choice by trigger id.
@@ -2536,6 +2559,9 @@ export async function createRuntime(config: Config): Promise<Runtime> {
       if (result.ticketId === undefined) {
         pendingSecrets.delete(trigger.id)
         pendingForks.delete(trigger.id)
+        pendingWorkbenchAttachments.delete(trigger.id)
+      } else {
+        materializePendingWorkbenchAttachments(result.ticketId, [trigger.id])
       }
       if (opts.projectId !== undefined) {
         if (result.ticketId !== undefined) projects.bindTicket(result.ticketId, opts.projectId, opts.projectMode)

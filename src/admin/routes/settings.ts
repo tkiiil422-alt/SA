@@ -10,7 +10,7 @@ import { AdminError, type PolicyInput } from '../host.ts'
 import { decodeSegment, duplicates, invalid, issuesOf, parseJsonBody, sendJson, serveDownload } from '../http.ts'
 import { ExternalMcpServerSchema, OptionsError, OptionsSchema, OutboundWebhookTargetSchema, QqSchema, SshConnectionSchema as SshConnectionOptionSchema, findModel, formatRef } from '../options.ts'
 import { LIMITS } from '../../limits.ts'
-import { listSafeSubdirs } from '../../shared/path-guard.ts'
+import { createSafeSubdir, listSafeSubdirs } from '../../shared/path-guard.ts'
 import { keySecretName, looksLikeKey, scanHostKeys } from '../../ssh/connections.ts'
 import type { AdminRouteDeps, AdminRouteRequest } from './types.ts'
 
@@ -706,6 +706,36 @@ export async function handleSettingsAndSystemRoutes(deps: AdminRouteDeps, { req,
       return true
     }
     sendJson(res, 200, listed.data)
+    return true
+  }
+  if (route === '/system/dirs' && method === 'POST') {
+    const CreateDirSchema = z.object({
+      parent: z.string().trim().min(1, '请指定父目录路径').max(500, '父目录路径过长'),
+      name: z.string().trim().min(1, '请输入目录名称').max(120, '目录名称不能超过 120 个字符'),
+    }).strict()
+    const parsed = CreateDirSchema.safeParse(await parseJsonBody(req))
+    if (!parsed.success) { invalid(res, issuesOf(parsed.error)); return true }
+    const info = host.info()
+    const workspaceRoot = process.env.SA_WORKSPACE_ROOT?.trim() || join(process.env.HOME?.trim() || info.stateDir, 'superagent-workspaces')
+    const created = createSafeSubdir(parsed.data.parent, parsed.data.name, {
+      stateDir: info.stateDir,
+      workspaceRoot,
+      ...(process.env.HOME ? { homeDir: process.env.HOME } : {}),
+    })
+    if (!created.ok) {
+      const status = created.code === 'forbidden' ? 403 : created.code === 'exists' ? 409 : 400
+      sendJson(res, status, { error: created.code, message: created.message })
+      return true
+    }
+    try {
+      events.add({
+        kind: 'system.dir_created',
+        level: 'info',
+        text: `新建宿主机工作目录：${created.created.path}`,
+        data: { path: created.created.path },
+      })
+    } catch { /* best effort */ }
+    sendJson(res, 200, { ok: true, dir: created.created })
     return true
   }
   if (route === '/system/cleanup' && method === 'POST') {

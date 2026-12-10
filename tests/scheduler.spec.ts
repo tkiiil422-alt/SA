@@ -203,6 +203,62 @@ describe('SchedulerService execution modes', () => {
     expect(synced?.version).toBe(2)
     expect(synced?.amendmentReason).toContain('自动同步')
   })
+
+  it('passes scheduleId/scheduleName/shareMainSession metadata to director_prompt runner for session isolation', async () => {
+    const db = new DatabaseSync(':memory:')
+    const store = new SchedulerStore(db)
+    const events = new EventLog(db)
+    const received: Array<{
+      scheduleId?: string
+      scheduleName?: string
+      shareMainSession?: boolean
+      channel: string
+      userId: string
+      prompt: string
+    }> = []
+
+    const svc = new SchedulerService({
+      store,
+      events,
+      isPaused: () => false,
+      dispatchTicket: async () => ({ ticketId: 't_1', triggerId: 'tr_1' }),
+      runDirectorPrompt: async input => {
+        received.push({
+          scheduleId: input.scheduleId,
+          scheduleName: input.scheduleName,
+          shareMainSession: input.shareMainSession,
+          channel: input.channel,
+          userId: input.userId,
+          prompt: input.prompt,
+        })
+        return { reply: '巡检结论：一切正常，保持静默不打扰主人。', sessionId: `ds_sched_${input.scheduleId}` }
+      },
+    })
+
+    const sched = svc.create({
+      name: '每15分钟巡检PX',
+      triggerKind: 'interval',
+      intervalSec: 900,
+      actionKind: 'director_prompt',
+      actionConfig: {
+        prompt: '检查 PX 监控日志',
+        channel: 'qq',
+        userId: 'qq_owner_1',
+        deliverToChannel: true,
+      },
+    })
+
+    const run = await svc.runNow(sched.id)
+    expect(run.status).toBe('ok')
+    expect(received).toHaveLength(1)
+    expect(received[0]).toMatchObject({
+      scheduleId: sched.id,
+      scheduleName: '每15分钟巡检PX',
+      channel: 'qq',
+      userId: 'qq_owner_1',
+    })
+    expect(received[0]!.shareMainSession).not.toBe(true)
+  })
 })
 
 describe('Scheduler plugin HTTP API in Runtime', () => {

@@ -227,6 +227,23 @@ function parseToolCalls(raw: string): ToolCall[] | undefined {
   }
 }
 
+/** 剥离可能嵌套在文本顶部的「【离线期间补报 N 条】...---」前缀，防止多次推送失败时递归套娃膨胀。 */
+export function stripMissedNoticePrefix(text: string): string {
+  let cur = (text ?? '').trim()
+  let prev = ''
+  while (cur !== prev) {
+    prev = cur
+    cur = cur
+      .replace(/^【离线期间补报(?:\s*\d+\s*条[^】]*)?】\r?\n[\s\S]*?\r?\n\r?\n---\r?\n\r?\n/, '')
+      .replace(/^•\s*【离线期间补报(?:\s*\d+\s*条[^】]*)?】\r?\n/, '')
+      .trim()
+  }
+  return cur
+}
+
+const MAX_UNDELIVERED_PER_SESSION = 5
+const MAX_UNDELIVERED_ITEM_CHARS = 800
+
 export class DirectorStore {
   private readonly now: () => Date
 
@@ -548,6 +565,52 @@ export class DirectorStore {
     return rows.map(r => this.rowToMessage(r))
   }
 
+  /** 归档当前会话中同类/已过期的未归档后台事件（同 alertKey、或同一工单的旧进度/旧告警），避免上下文被重复通知刷屏。 */
+  archiveSupersededEvents(
+    sessionId: string,
+    opts: { eventKind?: string; alertKey?: string; ticketId?: string },
+  ): number {
+    const kind = opts.eventKind?.trim() || ''
+    const alertKey = opts.alertKey?.trim() || ''
+    const ticketId = opts.ticketId?.trim() || ''
+    if (!kind) return 0
+    const rows = this.db.prepare(
+      "SELECT id, meta_json FROM director_messages WHERE session_id = ? AND archived = 0 AND role = 'event' ORDER BY id ASC",
+    ).all(sessionId) as Array<{ id: number; meta_json?: string }>
+    if (rows.length === 0) return 0
+
+    const toArchive: number[] = []
+    for (const r of rows) {
+      const meta = parseJsonObject(String(r.meta_json ?? ''))
+      if (meta.autoTrigger === true) continue
+      const rowKind = typeof meta.eventKind === 'string' ? meta.eventKind : ''
+      const rowTicket = typeof meta.ticketId === 'string' ? meta.ticketId : ''
+      const rowAlert = typeof meta.alertKey === 'string' ? meta.alertKey : ''
+
+      if ((kind === 'host.alert' && rowKind === 'host.alert') || (kind === 'schedule.alert' && rowKind === 'schedule.alert')) {
+        if (!alertKey || !rowAlert || rowAlert === alertKey) toArchive.push(Number(r.id))
+      } else if (kind === 'milestone.progress' && rowKind === 'milestone.progress' && ticketId && rowTicket === ticketId) {
+        toArchive.push(Number(r.id))
+      } else if (kind === 'ticket.stalled' && rowKind === 'ticket.stalled' && ticketId && rowTicket === ticketId) {
+        toArchive.push(Number(r.id))
+      } else if (
+        kind === 'ticket.ended'
+        && ticketId
+        && rowTicket === ticketId
+        && (rowKind === 'milestone.progress' || rowKind === 'ticket.stalled' || rowKind === 'ticket.attention')
+      ) {
+        toArchive.push(Number(r.id))
+      }
+    }
+    if (toArchive.length === 0) return 0
+    const stmt = this.db.prepare('UPDATE director_messages SET archived = 1 WHERE session_id = ? AND id = ?')
+    let changed = 0
+    for (const id of toArchive) {
+      changed += Number(stmt.run(sessionId, id).changes ?? 0)
+    }
+    return changed
+  }
+
   /** 归档指定消息 ID 列表（用于滚动摘要压缩）或清空整个会话的活跃上下文（`/新对话`）。 */
   archiveMessages(sessionId: string, upToId?: number): number {
     const res = upToId !== undefined
@@ -754,10 +817,30 @@ export class DirectorStore {
   }
 
   addUndelivered(session: Pick<DirectorSession, 'id' | 'channel' | 'userId'>, text: string): void {
+    const cleaned = stripMissedNoticePrefix(text)
+    if (!cleaned) return
+    const clipped = cleaned.length > MAX_UNDELIVERED_ITEM_CHARS
+      ? `${cleaned.slice(0, MAX_UNDELIVERED_ITEM_CHARS - 1)}…`
+      : cleaned
+    // 去重：若同会话已存在相同正文（或前 160 字相同）的待补报项，跳过重复堆积
+    const existing = this.db.prepare(
+      'SELECT id, text FROM director_undelivered WHERE session_id = ? ORDER BY id DESC LIMIT 10',
+    ).all(session.id) as Array<{ id: number; text: string }>
+    const head = clipped.slice(0, 160)
+    if (existing.some(e => e.text === clipped || (head.length >= 40 && e.text.startsWith(head)))) {
+      return
+    }
     this.db.prepare(`
       INSERT INTO director_undelivered (session_id, channel, user_id, text, created_at)
       VALUES (?, ?, ?, ?, ?)
-    `).run(session.id, session.channel, session.userId, text, this.now().toISOString())
+    `).run(session.id, session.channel, session.userId, clipped, this.now().toISOString())
+    // 单会话最多保留最新 N 条离线补报，避免长离线后把回复撑爆
+    this.db.prepare(`
+      DELETE FROM director_undelivered
+      WHERE session_id = ? AND id NOT IN (
+        SELECT id FROM director_undelivered WHERE session_id = ? ORDER BY id DESC LIMIT ?
+      )
+    `).run(session.id, session.id, MAX_UNDELIVERED_PER_SESSION)
   }
 
   takeUndelivered(sessionId: string): UndeliveredNotice[] {

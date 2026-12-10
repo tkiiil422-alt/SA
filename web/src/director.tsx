@@ -96,6 +96,7 @@ interface SlashCommandItem {
 const SLASH_COMMANDS: SlashCommandItem[] = [
   { cmd: '/状态', desc: '查看 SA助手 运行配置、工位负载与在线通道状态', insert: '/状态', autoSend: true, aliases: ['/status'] },
   { cmd: '/计划', desc: '列出当前活跃或待审批的 DAG 任务计划', insert: '/计划', autoSend: true, aliases: ['/plan'] },
+  { cmd: '/压缩', desc: '整理并压缩当前对话上下文，释放 token 空间', insert: '/压缩', autoSend: true, aliases: ['/compact'] },
   { cmd: '/停止', desc: '立即中止当前正在进行中的推理或后台轮次', insert: '/停止', autoSend: false, action: 'stop', aliases: ['/stop'] },
   { cmd: '/新对话', desc: '开启新的 SA助手 对话（网页 / 飞书 / QQ）', insert: '/新对话', autoSend: false, action: 'new_chat', aliases: ['/new'] },
   { cmd: '/直通', desc: '跳过 SA助手 直接创建执行工单：/直通 <任务描述>', insert: '/直通 ', autoSend: false, aliases: ['/direct'] },
@@ -948,10 +949,15 @@ function HostDirBrowserModal({
   const [data, setData] = useState<HostDirsResponse | null>(null)
   const [loading, setLoading] = useState(true)
   const [err, setErr] = useState('')
+  const [creatingOpen, setCreatingOpen] = useState(false)
+  const [newDirName, setNewDirName] = useState('')
+  const [creating, setCreating] = useState(false)
+  const [createErr, setCreateErr] = useState('')
 
   const browse = useCallback(async (target?: string) => {
     setLoading(true)
     setErr('')
+    setCreateErr('')
     try {
       const qs = target ? `?path=${encodeURIComponent(target)}` : ''
       const res = await get<HostDirsResponse>(`api/system/dirs${qs}`)
@@ -964,6 +970,31 @@ function HostDirBrowserModal({
       setLoading(false)
     }
   }, [])
+
+  const submitCreateDir = useCallback(async (selectImmediately: boolean) => {
+    const parent = data?.current?.trim()
+    const clean = newDirName.trim()
+    if (!parent || !clean || creating) return
+    setCreating(true)
+    setCreateErr('')
+    try {
+      const res = await post<{ ok: true; dir: { name: string; path: string } }>('api/system/dirs', { parent, name: clean })
+      setNewDirName('')
+      setCreatingOpen(false)
+      if (selectImmediately) {
+        toast(`已新建并选用目录「${res.dir.name}」`)
+        onSelect(res.dir.path)
+        onClose()
+      } else {
+        toast(`已新建目录「${res.dir.name}」`)
+        await browse(res.dir.path)
+      }
+    } catch (e: any) {
+      setCreateErr(String(e?.message || e || '新建目录失败'))
+    } finally {
+      setCreating(false)
+    }
+  }, [data?.current, newDirName, creating, browse, onSelect, onClose])
 
   useEffect(() => {
     void browse(initialPath || undefined)
@@ -1007,7 +1038,53 @@ function HostDirBrowserModal({
           {data?.parent && (
             <button type="button" disabled={loading} onClick={() => void browse(data.parent!)}>上级</button>
           )}
+          <button
+            type="button"
+            disabled={loading || !data?.current || Boolean(err)}
+            onClick={() => { setCreatingOpen(v => !v); setCreateErr('') }}
+          >
+            + 新建目录
+          </button>
         </div>
+        {creatingOpen && data?.current && (
+          <div className="wb-dircreate">
+            <div className="wb-dircreate__row">
+              <input
+                className="mono"
+                value={newDirName}
+                onChange={e => { setNewDirName(e.target.value); setCreateErr('') }}
+                onKeyDown={e => { if (e.key === 'Enter') void submitCreateDir(false) }}
+                placeholder="输入新目录名称（如 my-app）…"
+                aria-label="新目录名称"
+                autoFocus
+                disabled={creating}
+              />
+              <button
+                type="button"
+                disabled={creating || !newDirName.trim()}
+                onClick={() => void submitCreateDir(false)}
+              >
+                {creating ? '创建中…' : '创建并进入'}
+              </button>
+              <button
+                type="button"
+                className="primary"
+                disabled={creating || !newDirName.trim()}
+                onClick={() => void submitCreateDir(true)}
+              >
+                创建并选用
+              </button>
+              <button
+                type="button"
+                disabled={creating}
+                onClick={() => { setCreatingOpen(false); setNewDirName(''); setCreateErr('') }}
+              >
+                取消
+              </button>
+            </div>
+            {createErr && <p className="warn" role="alert" style={{ margin: 0, fontSize: '.78rem' }}>{createErr}</p>}
+          </div>
+        )}
         {(err || localBlockedHint) && (
           <p className="warn" role="alert">{err || localBlockedHint}</p>
         )}
@@ -1673,6 +1750,8 @@ export function Director() {
   const { board } = useLive()
 
   const [selectedId, setSelectedId] = useState<string>('')
+  const selectedIdRef = useRef<string>('')
+  selectedIdRef.current = selectedId
   const [detailLimit, setDetailLimit] = useState(60)
   const [fullTools, setFullTools] = useState(false)
   const [detail, setDetail] = useState<SessionDetailState | null>(null)
@@ -1711,6 +1790,18 @@ export function Director() {
   useEffect(() => {
     const applyPending = (sid?: string) => {
       if (!sid) return
+      if (sid !== selectedIdRef.current) {
+        reconnectAbortRef.current?.abort()
+        reconnectAbortRef.current = null
+        reconnectSessionRef.current = ''
+        detailAbortRef.current?.abort()
+        detailAbortRef.current = null
+        detailSigRef.current = ''
+        setDetail(null)
+        setDetailErr('')
+        setLiveTurn(prev => (prev?.mode === 'reconnect' ? null : prev))
+        selectedIdRef.current = sid
+      }
       setSelectedId(sid)
       setMsgSearchOpen(false)
       setMsgSearch('')
@@ -1747,6 +1838,7 @@ export function Director() {
   const detailLimitRef = useRef(60)
   const fullToolsRef = useRef(false)
   const sendingRef = useRef(false)
+  const activeSendSessionRef = useRef<string>('')
   const streamTextRef = useRef('')
   const thoughtTextRef = useRef('')
   const stepsRef = useRef<TrackStep[]>([])
@@ -1837,17 +1929,21 @@ export function Director() {
       setFullTools(false)
       fullToolsRef.current = false
       detailSigRef.current = ''
+      setDetail(null)
+      selectedIdRef.current = next.id
       setSelectedId(next.id)
       return
     }
     if (selectedId && sessionsPoll.d && items.length === 0) {
       detailSigRef.current = ''
+      selectedIdRef.current = ''
       setSelectedId('')
       setDetail(null)
       return
     }
     if (!selectedId && items.length > 0) {
       const preferred = items.find(s => s.channel === 'web') ?? items.find(s => s.channel === 'feishu') ?? items[0]!
+      selectedIdRef.current = preferred.id
       setSelectedId(preferred.id)
     }
   }, [items, selectedId, sessionsPoll.d])
@@ -1865,6 +1961,8 @@ export function Director() {
     setRenamingId('')
   }, [selectedId])
 
+  const matchedDetail = detail && (!selectedId || detail.session.id === selectedId) ? detail : null
+
   const loadDetail = useCallback(async (sid: string, limit = detailLimitRef.current, force = false, useFullTools = fullToolsRef.current) => {
     if (!sid) {
       detailAbortRef.current?.abort()
@@ -1880,6 +1978,8 @@ export function Director() {
       const fullParam = useFullTools ? '&fullTools=1' : ''
       const res = await get<SessionDetailState>(`api/director/sessions/${encodeURIComponent(sid)}?limit=${limit}${fullParam}`, ctl.signal)
       if (ctl.signal.aborted) return
+      // 防止慢响应覆盖用户已切换到的新会话
+      if (selectedIdRef.current && selectedIdRef.current !== sid) return
       const nextSig = detailSignature(res, limit) + (useFullTools ? '|full' : '')
       if (force || nextSig !== detailSigRef.current) {
         detailSigRef.current = nextSig
@@ -1888,6 +1988,7 @@ export function Director() {
       setDetailErr(prev => (prev ? '' : prev))
     } catch (e: any) {
       if (e?.name === 'AbortError' || ctl.signal.aborted) return
+      if (selectedIdRef.current && selectedIdRef.current !== sid) return
       if (e?.status === 404) {
         detailSigRef.current = ''
         setDetail(null)
@@ -1908,8 +2009,14 @@ export function Director() {
     }
     detailLimitRef.current = detailLimit
     fullToolsRef.current = fullTools
+    // 发送进行中禁止额外拉取 detail，防止把刚落库的本轮 user 消息提前拉回与 liveTurn 乐观气泡叠成两条重复指令
+    if (sending) {
+      detailAbortRef.current?.abort()
+      detailAbortRef.current = null
+      return
+    }
     void loadDetail(selectedId, detailLimit, false, fullTools)
-    const intervalMs = detail?.busy && !sending ? 4000 : 8000
+    const intervalMs = matchedDetail?.busy ? 4000 : 8000
     const t = setInterval(() => {
       if (!document.hidden && !sendingRef.current) {
         void loadDetail(selectedId, detailLimitRef.current, false, fullToolsRef.current)
@@ -1920,12 +2027,12 @@ export function Director() {
       detailAbortRef.current?.abort()
       if (detailAbortRef.current) detailAbortRef.current = null
     }
-  }, [selectedId, detailLimit, fullTools, detail?.busy, sending, loadDetail])
+  }, [selectedId, detailLimit, fullTools, matchedDetail?.busy, sending, loadDetail])
 
   // 活跃流刷新重连：当检测到当前会话在后台运行中且未在本地发送流中，自动挂载 GET /api/director/sessions/:id/stream
   useEffect(() => {
     const sid = selectedId
-    const shouldReconnect = Boolean(sid && detail?.busy && !sending)
+    const shouldReconnect = Boolean(sid && matchedDetail?.busy && !sending)
     if (!shouldReconnect) {
       if (reconnectAbortRef.current) {
         reconnectAbortRef.current.abort()
@@ -1955,8 +2062,8 @@ export function Director() {
       mode: 'reconnect',
       sessionId: sid,
       userText: '',
-      createdAt: detail?.busySince || new Date().toISOString(),
-      startedAtMs: detail?.busySince ? Date.parse(detail.busySince) || Date.now() : Date.now(),
+      createdAt: matchedDetail?.busySince || new Date().toISOString(),
+      startedAtMs: matchedDetail?.busySince ? Date.parse(matchedDetail.busySince) || Date.now() : Date.now(),
       streamText: '',
       thoughtText: '',
       steps: [],
@@ -2054,7 +2161,9 @@ export function Director() {
         if (reconnectSessionRef.current === sid) reconnectSessionRef.current = ''
         if (!ctl.signal.aborted && !sendingRef.current) {
           setLiveTurn(prev => (prev?.mode === 'reconnect' && prev.sessionId === sid ? null : prev))
-          await loadDetail(sid, detailLimitRef.current, true, fullToolsRef.current)
+          if (selectedIdRef.current === sid) {
+            await loadDetail(sid, detailLimitRef.current, true, fullToolsRef.current)
+          }
           sessionsPoll.reload()
         }
       }
@@ -2065,7 +2174,7 @@ export function Director() {
       if (reconnectAbortRef.current === ctl) reconnectAbortRef.current = null
       if (reconnectSessionRef.current === sid) reconnectSessionRef.current = ''
     }
-  }, [selectedId, detail?.busy, detail?.busySince, sending, loadDetail, sessionsPoll.reload])
+  }, [selectedId, matchedDetail?.busy, matchedDetail?.busySince, sending, loadDetail, sessionsPoll.reload])
 
   useEffect(() => () => {
     abortRef.current?.abort()
@@ -2074,22 +2183,50 @@ export function Director() {
     if (streamRafRef.current !== null) cancelAnimationFrame(streamRafRef.current)
   }, [])
 
-  // 承接其他页转交的 SA助手 指令
+  // 承接其他页或 Ghosyn 随身工作舱转交的 SA助手 指令（同时支持首次挂载 sessionStorage 与同页 CustomEvent）
   useEffect(() => {
+    const consumeHandoff = (incoming?: string) => {
+      const clean = (incoming ?? '').trim()
+      if (!clean) return
+      setDraftSeed({ id: ++seedSeqRef.current, text: clean })
+      setFocusNonce(n => n + 1)
+    }
     try {
       const handoff = sessionStorage.getItem('sa-director-handoff')
       if (handoff && handoff.trim()) {
         sessionStorage.removeItem('sa-director-handoff')
-        setDraftSeed({ id: ++seedSeqRef.current, text: handoff })
+        consumeHandoff(handoff)
       }
     } catch { /* ignore */ }
+    const onHandoff = (ev: Event) => {
+      const payload = (ev as CustomEvent<{ text?: string }>).detail
+      if (payload?.text) {
+        try { sessionStorage.removeItem('sa-director-handoff') } catch { /* ignore */ }
+        consumeHandoff(payload.text)
+      }
+    }
+    window.addEventListener('sa-director-handoff', onHandoff)
+    return () => window.removeEventListener('sa-director-handoff', onHandoff)
   }, [])
 
-  const activeSession = (detail?.session?.id === selectedId ? detail.session : undefined) ?? items.find(s => s.id === selectedId) ?? detail?.session
-  const messages = detail?.messages ?? []
+  const activeSession = matchedDetail?.session ?? items.find(s => s.id === selectedId) ?? (!selectedId ? detail?.session : undefined)
+  const messages = matchedDetail?.messages ?? []
   const visibleMessages = useMemo(() => messages.filter(m => m.role !== 'tool'), [messages])
   const lastMsgId = visibleMessages.length > 0 ? visibleMessages[visibleMessages.length - 1]!.id : 0
-  const detailSessionId = detail?.session?.id ?? ''
+  const detailSessionId = matchedDetail?.session?.id ?? ''
+  const showLiveTurn = Boolean(liveTurn && (!selectedId || !liveTurn.sessionId || liveTurn.sessionId === selectedId))
+  const sendingCurrent = sending && (!liveTurn?.sessionId || !selectedId || liveTurn.sessionId === selectedId)
+  // 兜底去重：若 detail.messages 已包含刚落库的同一条用户消息，则隐藏 liveTurn 的乐观用户气泡，杜绝重复展示
+  const liveUserAlreadyPersisted = useMemo(() => {
+    if (!showLiveTurn || !liveTurn || liveTurn.mode !== 'send') return false
+    const last = visibleMessages[visibleMessages.length - 1]
+    if (!last || last.role !== 'user') return false
+    const createdMs = Date.parse(last.createdAt)
+    if (Number.isFinite(createdMs) && createdMs < liveTurn.startedAtMs - 15_000) return false
+    const persistedBody = parseUserMessageDisplay(last).body.trim()
+    const liveClean = liveTurn.userText.trim()
+    return Boolean(liveClean) && (persistedBody === liveClean || last.content.trim() === liveClean)
+  }, [showLiveTurn, liveTurn, visibleMessages])
 
   useEffect(() => {
     setChatMenuOpen(false)
@@ -2100,7 +2237,7 @@ export function Director() {
   }, [selectedId])
 
   useLayoutEffect(() => {
-    if (!detailSessionId && !sending && !liveTurn) return
+    if (!detailSessionId && !sendingCurrent && !showLiveTurn) return
     const isInitial = detailSessionId !== '' && lastSessionScrolledRef.current !== detailSessionId && visibleMessages.length > 0
     const hasNew = lastMsgId > lastMsgIdRef.current
 
@@ -2112,14 +2249,14 @@ export function Director() {
       return () => cancelAnimationFrame(raf)
     }
 
-    if (hasNew || sending || liveTurn) {
+    if (hasNew || sendingCurrent || showLiveTurn) {
       lastMsgIdRef.current = lastMsgId
-      if (stickToBottomRef.current || sending || liveTurn) {
-        const raf = requestAnimationFrame(() => scrollToBottom(sending || liveTurn ? 'auto' : 'smooth'))
+      if (stickToBottomRef.current || sendingCurrent || showLiveTurn) {
+        const raf = requestAnimationFrame(() => scrollToBottom(sendingCurrent || showLiveTurn ? 'auto' : 'smooth'))
         return () => cancelAnimationFrame(raf)
       }
     }
-  }, [detailSessionId, visibleMessages.length, lastMsgId, sending, liveTurn])
+  }, [detailSessionId, visibleMessages.length, lastMsgId, sendingCurrent, showLiveTurn])
 
   useEffect(() => {
     const vv = window.visualViewport
@@ -2171,6 +2308,8 @@ export function Director() {
         setFullTools(false)
         fullToolsRef.current = false
         detailSigRef.current = ''
+        setDetail(null)
+        selectedIdRef.current = res.session.id
         setSelectedId(res.session.id)
         if (newChatChannel === 'feishu' || newChatChannel === 'qq') setSyncChannel(true)
         await loadDetail(res.session.id, 60, true, false)
@@ -2187,7 +2326,8 @@ export function Director() {
   }
 
   const stopSending = useCallback(() => {
-    const sid = selectedId || activeSession?.id
+    const sid = activeSendSessionRef.current || selectedId || activeSession?.id
+    activeSendSessionRef.current = ''
     abortRef.current?.abort()
     abortRef.current = null
     reconnectAbortRef.current?.abort()
@@ -2298,6 +2438,7 @@ export function Director() {
       ? `${clean || '请分析附带的文件/图片。'}\n\n[附件 ${cleanAtts.length} 个：${cleanAtts.map(a => a.name).join('、')}]`
       : clean
     const sid = selectedId || activeSession?.id || ''
+    activeSendSessionRef.current = sid
     setLiveTurn({
       mode: 'send',
       sessionId: sid,
@@ -2369,7 +2510,11 @@ export function Director() {
       }
       if (ev.type === 'error') throw new Error(ev.message)
       if (ev.type === 'start') {
-        setLiveTurn(prev => (prev && prev.mode === 'send' ? { ...prev, model: ev.model || prev.model } : prev))
+        const startedSid = typeof ev.sessionId === 'string' && ev.sessionId ? ev.sessionId : ''
+        if (startedSid) activeSendSessionRef.current = startedSid
+        setLiveTurn(prev => (prev && prev.mode === 'send'
+          ? { ...prev, model: ev.model || prev.model, sessionId: startedSid || prev.sessionId }
+          : prev))
         return undefined
       }
       if (ev.type === 'text_delta') {
@@ -2456,7 +2601,9 @@ export function Director() {
       }
 
       if (usedSse && !finalResult && !ctl.signal.aborted) {
-        if (sid) await loadDetail(sid, detailLimitRef.current, true, fullToolsRef.current)
+        if (sid && (!selectedIdRef.current || selectedIdRef.current === sid)) {
+          await loadDetail(sid, detailLimitRef.current, true, fullToolsRef.current)
+        }
         sessionsPoll.reload()
         toast('流式连接意外中断，已刷新会话记录；如尚未生成回复可重试', true)
         return false
@@ -2478,24 +2625,35 @@ export function Director() {
       }
       if (finalResult?.sessionId) {
         const nextSid = String(finalResult.sessionId)
-        await loadDetail(nextSid, detailLimitRef.current, true, fullToolsRef.current)
-        setSelectedId(nextSid)
+        const curSid = selectedIdRef.current
+        const stayOnSameSession = !curSid || curSid === sid || curSid === nextSid
+        if (stayOnSameSession) {
+          selectedIdRef.current = nextSid
+          await loadDetail(nextSid, detailLimitRef.current, true, fullToolsRef.current)
+          setSelectedId(nextSid)
+        }
       }
       sessionsPoll.reload()
       missionsPoll.reload()
-      requestAnimationFrame(() => scrollToBottom('auto'))
+      if (!selectedIdRef.current || selectedIdRef.current === sid || selectedIdRef.current === String(finalResult?.sessionId || '')) {
+        requestAnimationFrame(() => scrollToBottom('auto'))
+      }
       return true
     } catch (e: any) {
       if (e?.name === 'AbortError') return true
       if (e?.code === 'SSE_IDLE_TIMEOUT') {
         ctl.abort()
-        if (sid) await loadDetail(sid, detailLimitRef.current, true, fullToolsRef.current)
+        if (sid && (!selectedIdRef.current || selectedIdRef.current === sid)) {
+          await loadDetail(sid, detailLimitRef.current, true, fullToolsRef.current)
+        }
         sessionsPoll.reload()
         toast(e.message, true)
         return false
       }
       toast(e?.message || '发送失败', true)
-      if (sid) void loadDetail(sid, detailLimitRef.current, true, fullToolsRef.current)
+      if (sid && (!selectedIdRef.current || selectedIdRef.current === sid)) {
+        void loadDetail(sid, detailLimitRef.current, true, fullToolsRef.current)
+      }
       return false
     } finally {
       if (abortRef.current === ctl) abortRef.current = null
@@ -2504,19 +2662,28 @@ export function Director() {
         streamRafRef.current = null
       }
       sendingRef.current = false
+      activeSendSessionRef.current = ''
       setSending(false)
       setLiveTurn(null)
     }
   }, [activeSession?.channel, activeSession?.userId, activeSession?.id, selectedId, syncChannel, sessionThinkingLevel, loadDetail, sessionsPoll.reload, missionsPoll.reload])
 
   const pickSession = (id: string) => {
-    if (id !== selectedId) {
+    if (id !== selectedIdRef.current) {
+      reconnectAbortRef.current?.abort()
+      reconnectAbortRef.current = null
+      reconnectSessionRef.current = ''
+      detailAbortRef.current?.abort()
+      detailAbortRef.current = null
+      setDetail(null)
       setDetailLimit(60)
       detailLimitRef.current = 60
       setFullTools(false)
       fullToolsRef.current = false
       detailSigRef.current = ''
       setDetailErr('')
+      setLiveTurn(prev => (prev?.mode === 'reconnect' ? null : prev))
+      selectedIdRef.current = id
     }
     setSelectedId(id)
     setSessionsOpen(false)
@@ -2533,6 +2700,23 @@ export function Director() {
       () => toast('当前环境无法自动复制', true),
     )
   }, [])
+
+  const compactCurrent = async () => {
+    if (!selectedId) return
+    const targetSid = selectedId
+    await run(async () => {
+      const res = await post<{ ok: boolean; compacted?: boolean; message?: string }>(
+        `api/director/sessions/${encodeURIComponent(targetSid)}/compact`,
+        {},
+      )
+      toast(res?.message || (res?.compacted ? '已整理并压缩当前对话上下文' : '当前对话上下文较少，无需压缩'))
+      detailSigRef.current = ''
+      if (selectedIdRef.current === targetSid) {
+        await loadDetail(targetSid, detailLimitRef.current, true, fullToolsRef.current)
+      }
+      sessionsPoll.reload()
+    })
+  }
 
   const resetCurrent = async () => {
     if (!selectedId) return
@@ -2667,7 +2851,7 @@ export function Director() {
   const retryMissionNode = (m: MissionRecord, node: MissionNodeRecord) =>
     run(() => post(`api/missions/${encodeURIComponent(m.id)}/nodes/${encodeURIComponent(node.key)}/retry`, {}), `已局部重试「${node.title}」`, missionsPoll.reload)
 
-  const pendingFollowups = (detail?.followups ?? []).filter(f => f.status === 'pending' || f.status === 'running')
+  const pendingFollowups = (matchedDetail?.followups ?? []).filter(f => f.status === 'pending' || f.status === 'running')
   const firstRunning = runningSteps[0]
   const firstRunningTitle = firstRunning ? (openTickets.find(t => t.id === firstRunning.id)?.title || '') : ''
 
@@ -2837,7 +3021,7 @@ export function Director() {
           )}
 
           {st && (() => {
-            const cu = detail?.contextUsage
+            const cu = matchedDetail?.contextUsage
             const ctxPct = cu ? cu.usedPercent : 0
             const ctxTone = ctxPct >= 92 ? 'bad' : ctxPct >= 75 ? 'warn' : 'ok'
             const ctxTip = cu
@@ -2959,10 +3143,10 @@ export function Director() {
       {/* 会话更多操作下拉条 */}
       {chatMenuOpen && (
         <div className="dir-menu" role="region" aria-label="会话操作">
-          {detail?.contextUsage && (
-            <div className="dir-ctx only-mobile mono" data-tone={detail.contextUsage.usedPercent >= 92 ? 'bad' : detail.contextUsage.usedPercent >= 75 ? 'warn' : 'ok'}>
-              <span>已用上下文 {fmtTok(detail.contextUsage.usedTokens)} / {fmtTok(detail.contextUsage.effectiveContextTokens)} ({detail.contextUsage.usedPercent}%) · {detail.contextUsage.activeMessageCount} 条</span>
-              <i className="dir-ctx__bar" aria-hidden="true"><b style={{ width: `${Math.min(100, detail.contextUsage.usedPercent)}%` }} /></i>
+          {matchedDetail?.contextUsage && (
+            <div className="dir-ctx only-mobile mono" data-tone={matchedDetail.contextUsage.usedPercent >= 92 ? 'bad' : matchedDetail.contextUsage.usedPercent >= 75 ? 'warn' : 'ok'}>
+              <span>已用上下文 {fmtTok(matchedDetail.contextUsage.usedTokens)} / {fmtTok(matchedDetail.contextUsage.effectiveContextTokens)} ({matchedDetail.contextUsage.usedPercent}%) · {matchedDetail.contextUsage.activeMessageCount} 条</span>
+              <i className="dir-ctx__bar" aria-hidden="true"><b style={{ width: `${Math.min(100, matchedDetail.contextUsage.usedPercent)}%` }} /></i>
             </div>
           )}
           {activeSession && (activeSession.channel === 'wechat' || activeSession.channel === 'feishu' || activeSession.channel === 'qq') && (
@@ -3035,6 +3219,11 @@ export function Director() {
             </button>
           )}
           {activeSession && (
+            <button type="button" className="ghost small" disabled={busy || sending} onClick={() => { setChatMenuOpen(false); void compactCurrent() }}>
+              压缩上下文
+            </button>
+          )}
+          {activeSession && (
             <button type="button" className="ghost small" disabled={busy || sending} onClick={() => { setChatMenuOpen(false); void resetCurrent() }}>
               清空上下文
             </button>
@@ -3049,7 +3238,7 @@ export function Director() {
       )}
 
       {/* 刷新/重连后检测到后台仍有进行中推理时提示 */}
-      {!sending && detail?.busy && (
+      {!sending && matchedDetail?.busy && (
         <div className="dir-pendingwrap" role="status" aria-live="polite">
           <div className="dir-reconnect-bar">
             <div className="dir-reconnect-bar__left">
@@ -3130,7 +3319,7 @@ export function Director() {
               </div>
             )}
 
-            {detail?.hasMore && (
+            {matchedDetail?.hasMore && (
               detailLimit < 300 ? (
                 <button
                   type="button"
@@ -3146,7 +3335,7 @@ export function Director() {
 
             {detailErr && <p className="warn dir__err">{detailErr}</p>}
 
-            {visibleMessages.length === 0 && !sending && !liveTurn && (
+            {visibleMessages.length === 0 && !sendingCurrent && !showLiveTurn && (!selectedId || matchedDetail !== null) && (
               <div className="dir-hero">
                 <div className="dir-hero__head">
                   <span className="dir-hero__eyebrow">✦ SA助手 · 先查证再回答 · 多引擎协同</span>
@@ -3195,7 +3384,7 @@ export function Director() {
               />
             ))}
 
-            {!sending && !liveTurn && !manageMsgs && (() => {
+            {!sendingCurrent && !showLiveTurn && !manageMsgs && (() => {
               const lastVisible = visibleMessages[visibleMessages.length - 1]
               if (!lastVisible || lastVisible.role !== 'assistant' || !lastVisible.content) return null
               const choices = extractQuickChoices(lastVisible.content)
@@ -3222,9 +3411,9 @@ export function Director() {
               )
             })()}
 
-            {liveTurn && (
+            {showLiveTurn && liveTurn && (
               <>
-                {liveTurn.mode === 'send' && (
+                {liveTurn.mode === 'send' && !liveUserAlreadyPersisted && (
                   <div className="dir-turn is-user">
                     <div className="dir-userbubble">
                       {summarizeContextTags(liveTurn.userContext).length > 0 && (

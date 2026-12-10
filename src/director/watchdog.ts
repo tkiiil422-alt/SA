@@ -43,6 +43,7 @@ interface MissionBrief {
   title: string
   status: string
   planVersion: number
+  sessionId?: string | null
   summary?: string
   nodes: MissionNodeBrief[]
 }
@@ -50,7 +51,9 @@ interface MissionBrief {
 const DEFAULT_INTERVAL_MS = 60_000
 const STALL_COOLDOWN_MS = 10 * 60_000
 const DISK_ALERT_COOLDOWN_MS = 6 * 60 * 60_000
-const PROXY_ALERT_COOLDOWN_MS = 15 * 60_000
+/** 代理持续异常时按 2h → 4h → 6h 指数退避，防止同一条代理告警每 15 分钟刷屏污染所有会话。 */
+const PROXY_ALERT_BASE_COOLDOWN_MS = 2 * 60 * 60_000
+const PROXY_ALERT_MAX_COOLDOWN_MS = 6 * 60 * 60_000
 const MAX_MILESTONES_PER_TICKET = 2
 
 export class DirectorWatchdog {
@@ -59,7 +62,7 @@ export class DirectorWatchdog {
   private timer?: ReturnType<typeof setInterval>
   private ticking = false
   private readonly stallNotifiedAt = new Map<string, number>()
-  private readonly milestoneSent = new Map<string, { count: number; lastAt: number }>()
+  private readonly milestoneSent = new Map<string, { count: number; lastAt: number; lastStep?: string }>()
   private readonly missionApprovalSent = new Set<string>()
   private readonly missionFailedNotified = new Set<string>()
   private diskAlertUntil = 0
@@ -127,14 +130,42 @@ export class DirectorWatchdog {
       if (stageName === 'queued' || stageName === 'idle' || stageName === 'ended') continue
 
       const act = this.deps.activity?.list(tk.id)
-      const lastStepItem = act?.items.at(-1)
+      const actItems = act?.items ?? []
+      // 计算「本轮续跑」的实际启动时间：优先取最新一条 user 指令步进，其次才回退到「多执行器分流/开始执行」或 tk.createdAt，
+      // 既避免 3 小时前的重开工单刚续跑几秒就误报「已运行 172 分钟」，也避免中途重连会话重置计时。
+      let runStartIso = tk.createdAt
+      let latestUserAt: string | undefined
+      let latestDispatchAt: string | undefined
+      for (let i = actItems.length - 1; i >= 0; i -= 1) {
+        const it = actItems[i]!
+        if (!latestUserAt && it.kind === 'user') {
+          latestUserAt = it.at
+          break
+        }
+        if (!latestDispatchAt && it.kind === 'turn' && /(?:多执行器分流|开始执行)/.test(it.summary || '')) {
+          latestDispatchAt = it.at
+        }
+      }
+      if (latestUserAt) runStartIso = latestUserAt
+      else if (latestDispatchAt) runStartIso = latestDispatchAt
+      // 跳过纯系统启动样板提示（如「外部会话就绪」「多执行器分流」），挑选最新一条有实际语义的进展步骤
+      const isBoilerplateNote = (s: { kind: string; summary?: string }): boolean =>
+        s.kind === 'turn' && /(?:外部会话就绪|多执行器分流|这一轮结束|已接单)/.test(s.summary || '')
+      let lastSubstantiveStep: (typeof actItems)[number] | undefined
+      for (let i = actItems.length - 1; i >= 0; i -= 1) {
+        const it = actItems[i]!
+        if (it.kind === 'user' || isBoilerplateNote(it)) continue
+        lastSubstantiveStep = it
+        break
+      }
+      const lastStepItem = lastSubstantiveStep ?? actItems.at(-1)
       const lastActivityIso = act?.updatedAt || tk.updatedAt || tk.createdAt
       const lastActivityMs = new Date(lastActivityIso).getTime()
-      const createdMs = new Date(tk.createdAt).getTime()
-      if (!Number.isFinite(lastActivityMs) || !Number.isFinite(createdMs)) continue
+      const runStartMs = new Date(runStartIso).getTime()
+      if (!Number.isFinite(lastActivityMs) || !Number.isFinite(runStartMs)) continue
 
       const idleMs = Math.max(0, nowMs - lastActivityMs)
-      const elapsedMs = Math.max(0, nowMs - createdMs)
+      const elapsedMs = Math.max(0, nowMs - runStartMs)
       const lastStepText = lastStepItem
         ? `${lastStepItem.tool ? `[${lastStepItem.tool}] ` : ''}${lastStepItem.summary || ''}`.trim()
         : undefined
@@ -156,13 +187,15 @@ export class DirectorWatchdog {
         continue
       }
 
-      // 2. 健康运行中的长耗时任务里程碑播报（每单最多 2 次，防刷屏）
+      // 2. 健康运行中的长耗时任务里程碑播报（按本轮耗时计时、跳过未出实质步骤的启动期、相同步骤不重复刷屏，每单最多 2 次）
       if (milestoneMs > 0 && elapsedMs >= milestoneMs) {
         const rec = this.milestoneSent.get(tk.id)
         const count = rec?.count ?? 0
         const sinceLast = rec ? nowMs - rec.lastAt : elapsedMs
-        if (count < MAX_MILESTONES_PER_TICKET && sinceLast >= milestoneMs) {
-          this.milestoneSent.set(tk.id, { count: count + 1, lastAt: nowMs })
+        const hasSubstantive = Boolean(lastSubstantiveStep) || actItems.length === 0
+        const repeatedStep = Boolean(rec?.lastStep && lastStepText && rec.lastStep === lastStepText)
+        if (count < MAX_MILESTONES_PER_TICKET && sinceLast >= milestoneMs && hasSubstantive && !repeatedStep) {
+          this.milestoneSent.set(tk.id, { count: count + 1, lastAt: nowMs, ...(lastStepText ? { lastStep: lastStepText } : {}) })
           await this.deps.bridge.notify({
             kind: 'milestone.progress',
             ticketId: tk.id,
@@ -196,6 +229,7 @@ export class DirectorWatchdog {
           kind: 'mission.waiting_approval',
           missionId: m.id,
           missionTitle: m.title,
+          ...(m.sessionId ? { sessionId: m.sessionId } : {}),
           nodeKey: n.key,
           nodeTitle: n.title,
           planVersion: m.planVersion,
@@ -219,6 +253,7 @@ export class DirectorWatchdog {
           kind: 'mission.failed',
           missionId: m.id,
           missionTitle: m.title,
+          ...(m.sessionId ? { sessionId: m.sessionId } : {}),
           failedNodes,
           summary: m.summary || `节点 ${failedNodes.map(n => n.title).join('、')} 执行失败`,
         })
@@ -262,7 +297,8 @@ export class DirectorWatchdog {
       }
       if (immediateRecheck) res = immediateRecheck
 
-      this.proxyAlertUntil = nowMs + PROXY_ALERT_COOLDOWN_MS
+      const backoffFactor = Math.min(3, Math.max(1, this.proxyFailStreak))
+      this.proxyAlertUntil = nowMs + Math.min(PROXY_ALERT_MAX_COOLDOWN_MS, PROXY_ALERT_BASE_COOLDOWN_MS * backoffFactor)
       let healed = false
       const controllerUp = Boolean(res.details?.controllerReachable)
       // 仅当控制面也不可达（core 确实掉线）时才尝试重启 systemd mihomo.service，避免 FlClash 托管模式下无效重启

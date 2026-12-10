@@ -60,6 +60,7 @@ export class PluginRegistry {
   private readonly onError: (pluginId: string, phase: string, error: unknown) => void
   private started = false
   private lastPromptStats: DirectorPromptSectionStats | undefined
+  private boardCache: { at: number; data: Record<string, Record<string, unknown>> } | undefined
 
   constructor(options: PluginRegistryOptions = {}) {
     this.db = options.db
@@ -117,6 +118,7 @@ export class PluginRegistry {
     if (!plugin) return undefined
     const prev = this.isEnabled(plugin)
     this.overrides.set(id, enabled)
+    this.boardCache = undefined
     if (this.db) {
       this.db.prepare(`
         INSERT INTO plugin_states (plugin_id, enabled, updated_at) VALUES (?, ?, ?)
@@ -141,7 +143,35 @@ export class PluginRegistry {
     this.byId.delete(id)
     const idx = this.plugins.indexOf(plugin)
     if (idx !== -1) this.plugins.splice(idx, 1)
+    this.boardCache = undefined
     return true
+  }
+
+  /** 清除插件态势快照缓存（收到领域/审计事件时调用以确保 150ms 内同步）。 */
+  invalidateBoardSnapshots(): void {
+    this.boardCache = undefined
+  }
+
+  /** 按插件 ID 同步收集已启用插件的轻量看板态势摘要（带异常隔离与短 TTL 缓存）。 */
+  collectBoardSnapshots(ttlMs = 1_500): Record<string, Record<string, unknown>> {
+    const nowMs = Date.now()
+    if (this.boardCache && nowMs - this.boardCache.at < ttlMs) {
+      return this.boardCache.data
+    }
+    const out: Record<string, Record<string, unknown>> = {}
+    for (const plugin of this.plugins) {
+      if (!plugin.boardSnapshot || !this.isEnabled(plugin)) continue
+      try {
+        const snap = plugin.boardSnapshot()
+        if (snap && typeof snap === 'object' && !Array.isArray(snap)) {
+          out[plugin.id] = snap
+        }
+      } catch (error) {
+        this.onError(plugin.id, 'boardSnapshot', error)
+      }
+    }
+    this.boardCache = { at: nowMs, data: out }
+    return out
   }
 
   /** 返回所有已注册插件的运行态摘要清单（供 `/api/plugins` 与 Director 自省使用）。 */

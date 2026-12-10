@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="400" viewBox="0 0 1200 400">
+  <rect width="1200" height="400" rx="48" fill="#11151C"/>
+  <g transform="translate(116, 72) scale(8)">
+    <rect x="1" y="1" width="30" height="30" rx="8.5" fill="#191D24" stroke="#2E3646" stroke-width="1.2"/>
+    <path d="M9 15.6a7 7 0 0 1 14 0v7.2c0 .85-.95 1.35-1.65.85l-1.8-1.3a1.2 1.2 0 0 0-1.45 0l-1.38 1.05a1.2 1.2 0 0 1-1.44 0l-1.38-1.05a1.2 1.2 0 0 0-1.45 0l-1.8 1.3c-.7.5-1.65 0-1.65-.85z" fill="#EDF0F5" fill-opacity="0.12" stroke="#EDF0F5" stroke-width="1.65" stroke-linejoin="round"/>
+    <path d="M16 6.2v4.6M12.8 14.3l3.2 2.9 3.2-2.9" fill="none" stroke="#4C8DFF" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="16" cy="5.8" r="1.5" fill="#4C8DFF"/>
+    <circle cx="12.8" cy="14.3" r="1.45" fill="#6BA2FF"/>
+    <circle cx="19.2" cy="14.3" r="1.45" fill="#6BA2FF"/>
+    <circle cx="16" cy="17.5" r="1.85" fill="#4C8DFF"/>
+  </g>
+  <text x="424" y="218" fill="#EDF0F5" font-family="Inter, Segoe UI, system-ui, -apple-system, sans-serif" font-size="136" font-weight="700" letter-spacing="-3">Ghosyn</text>
+  <text x="430" y="282" fill="#8D99AE" font-family="Inter, Segoe UI, Microsoft YaHei, system-ui, sans-serif" font-size="34" font-weight="500" letter-spacing="1">Multi-Engine AI Engineering Console</text>
+</svg>

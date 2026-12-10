@@ -34,6 +34,7 @@ import {
   type ThemeMode,
 } from '../ui'
 import { LiveContext, useLiveSource } from '../useLive'
+import { playGentleChime } from '../sound'
 import type { PluginDescriptor } from '../../../src/shared/api-types.ts'
 import { CommandPalette } from './CommandPalette'
 import { GhosynPet } from './GhosynPet'
@@ -56,25 +57,6 @@ export function usePluginState(): PluginStateValue {
 /** 读取当前停用的子系统插件集合（复用 AppShell 单次轮询，避免各子页重复拉取）。 */
 export function useDisabledPlugins(): ReadonlySet<string> {
   return useContext(PluginStateContext).disabled
-}
-
-/** 播放轻柔提示音并在播放后主动释放 AudioContext，防止浏览器音频上下文上限泄漏。 */
-function playGentleBeep(): void {
-  try {
-    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
-    if (!AudioCtx) return
-    const ctx = new AudioCtx()
-    const osc = ctx.createOscillator()
-    const gain = ctx.createGain()
-    osc.type = 'sine'
-    osc.frequency.value = 660
-    gain.gain.value = 0.055
-    osc.connect(gain)
-    gain.connect(ctx.destination)
-    osc.start()
-    osc.stop(ctx.currentTime + 0.16)
-    window.setTimeout(() => { void ctx.close().catch(() => {}) }, 260)
-  } catch { /* 忽略浏览器自动播放策略拦截 */ }
 }
 
 /** 当用户通过书签或直链访问已停用插件的页面时展示友好引导与一键启用入口。 */
@@ -253,7 +235,7 @@ export function AppShell({ hash, routeKey, isTicketDetail, onLogout, children }:
     const prev = prevNeedRef.current
     prevNeedRef.current = need
     if (!notifyOn || need <= prev) return
-    playGentleBeep()
+    playGentleChime('attention', `need:${need}`)
     if (typeof Notification !== 'undefined' && Notification.permission === 'granted' && document.hidden) {
       try {
         const n = new Notification('Ghosyn 需要你处理', {
@@ -770,6 +752,11 @@ export function AppShell({ hash, routeKey, isTicketDetail, onLogout, children }:
           kbOpen={kbOpen}
           modalOpen={toolsOpen || drawerOpen || cmdOpen || themePopOpen}
           routeKey={routeKey}
+          hash={hash}
+          isTicketDetail={isTicketDetail}
+          disabledPlugins={disabledPlugins}
+          onOpenCommandPalette={() => setCmdOpen(true)}
+          onNewChat={triggerNewChat}
         />
         <CommandPalette
           open={cmdOpen}

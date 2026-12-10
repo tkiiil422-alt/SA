@@ -255,6 +255,132 @@ const ROUTE_MODULES: readonly AdminRouteHandler[] = [
 export function createAdminApi(options: CreateAdminApiOptions): AdminApi {
   const { host, auth, options: store, ledger, events, cliToken, onPolicyOrSettingsChange, goals, plugins } = options
 
+  /** 汇总供 `/api/live/stream` 与 `/api/overview` 共享消费的实时扩展态势（SA 助手/待审批/插件/模型熔断/通道状态）。 */
+  const collectExtendedTelemetry = (): Record<string, unknown> => {
+    const plugSnaps = plugins?.collectBoardSnapshots() ?? {}
+    const missionsSnap = plugSnaps.missions as {
+      missions?: { running: number; waitingApproval: number; failed: number; active: Array<{ id: string; title: string; status: string; doneNodes: number; totalNodes: number }> }
+      approvalNodes?: Array<{ missionId: string; missionTitle: string; nodeKey: string; nodeTitle: string; planVersion: number; prompt?: string }>
+    } | undefined
+    const schedulesSnap = plugSnaps.scheduler as {
+      schedules?: { enabledCount: number; errorCount: number; nextRun?: { id: string; name: string; nextRunAt: string }; recentErrors: Array<{ id: string; name: string; lastSummary: string }> }
+    } | undefined
+    const evolutionSnap = plugSnaps.evolution as {
+      evolutionItems?: Array<{ kind: 'skill_candidate' | 'plugin_proposal'; id: string; title: string; summary: string; version?: number; riskTags?: string[] }>
+    } | undefined
+    const remoteSnap = plugSnaps['remote-nodes'] as {
+      remoteNodes?: { online: number; offline: number; queuedJobs: number }
+    } | undefined
+
+    // 1. SA 助手活跃轮次与待确认高危操作
+    let directorSummary: { busyCount: number; busySessions: Array<{ sessionId: string; title: string; channel: string; startedAt: string }>; pendingFollowups: number } | undefined
+    let directorActions: Array<{ id: string; sessionId: string; toolName: string; summary: string; expiresAt: string }> = []
+    if (options.director) {
+      try {
+        directorSummary = options.director.activeTurnSummary()
+        directorActions = options.director.listPendingActions(undefined, true).slice(0, 10).map(a => ({
+          id: a.id,
+          sessionId: a.sessionId,
+          toolName: a.toolName,
+          summary: a.summary.slice(0, 200),
+          expiresAt: a.expiresAt,
+        }))
+      } catch { /* ignore */ }
+    }
+
+    // 2. AI 密钥申请（通过 listSecrets O(1) 判定是否已录入密钥库，杜绝假批准）
+    let secretRequests: Array<{ id: string; ticketId: string; ticketTitle: string; name: string; why: string; existsInVault: boolean }> = []
+    try {
+      const pendingSecrets = host.secretRequests().filter(r => r.status === 'pending').slice(0, 10)
+      if (pendingSecrets.length > 0) {
+        const storedNames = new Set(host.listSecrets().map(s => s.name))
+        secretRequests = pendingSecrets.map(r => ({
+          id: r.id,
+          ticketId: r.ticketId,
+          ticketTitle: r.ticketTitle,
+          name: r.name,
+          why: r.why.slice(0, 200),
+          existsInVault: storedNames.has(r.name),
+        }))
+      }
+    } catch { /* ignore */ }
+
+    const missionNodes = missionsSnap?.approvalNodes ?? []
+    const evolutionItems = evolutionSnap?.evolutionItems ?? []
+    const approvalsTotal = directorActions.length + missionNodes.length + secretRequests.length + evolutionItems.length
+
+    // 3. 模型健康与熔断器摘要
+    let modelHealth: { openCircuits: Array<{ ref: string; openUntil?: string; lastError?: string }>; halfOpenCount: number; degradedCount: number } | undefined
+    if (options.modelHealth) {
+      try {
+        const list = options.modelHealth.snapshot()
+        const openCircuits = list
+          .filter(m => m.circuitState === 'open')
+          .slice(0, 8)
+          .map(m => ({
+            ref: m.ref,
+            ...(m.openUntil ? { openUntil: m.openUntil } : {}),
+            ...(m.lastError ? { lastError: m.lastError.slice(0, 160) } : {}),
+          }))
+        const halfOpenCount = list.filter(m => m.circuitState === 'half_open').length
+        const degradedCount = list.filter(m => m.circuitState === 'closed' && m.calls24h >= 3 && m.successRate < 0.7).length
+        modelHealth = { openCircuits, halfOpenCount, degradedCount }
+      } catch { /* ignore */ }
+    }
+
+    // 4. 外部通道异常摘要（仅输出存在异常的启用通道）
+    const channelErrors: Array<{ channel: 'feishu' | 'qq' | 'wechat' | 'email'; message: string; canReconnect: boolean }> = []
+    const pubOpts = store.getPublic()
+    try {
+      if (pubOpts.feishu.enabled) {
+        const fs = host.feishuStatus()
+        if (fs.state === 'error' || (fs.lastError && fs.state !== 'connected')) {
+          channelErrors.push({ channel: 'feishu', message: (fs.lastError || '飞书通道未连接').slice(0, 160), canReconnect: true })
+        }
+      }
+    } catch { /* ignore */ }
+    try {
+      if (pubOpts.qq?.enabled && host.qqStatus) {
+        const qs = host.qqStatus()
+        if (qs.state === 'error' || (qs.lastError && qs.state !== 'connected')) {
+          channelErrors.push({ channel: 'qq', message: (qs.lastError || 'QQ 通道未连接').slice(0, 160), canReconnect: Boolean(host.reconnectQq) })
+        }
+      }
+    } catch { /* ignore */ }
+    try {
+      if (pubOpts.wechat?.enabled && host.wechatStatus) {
+        const ws = host.wechatStatus()
+        if (ws.state === 'error' || (ws.lastError && ws.state !== 'connected')) {
+          channelErrors.push({ channel: 'wechat', message: (ws.lastError || '微信通道异常').slice(0, 160), canReconnect: false })
+        }
+      }
+    } catch { /* ignore */ }
+    try {
+      if (pubOpts.email.enabled) {
+        const es = host.emailStatus()
+        if (es.state === 'error' || (es.lastError && es.state !== 'connected')) {
+          channelErrors.push({ channel: 'email', message: (es.lastError || '邮箱轮询异常').slice(0, 160), canReconnect: false })
+        }
+      }
+    } catch { /* ignore */ }
+
+    return {
+      ...(directorSummary ? { director: directorSummary } : {}),
+      approvals: {
+        total: approvalsTotal,
+        directorActions,
+        missionNodes,
+        secretRequests,
+        ...(evolutionItems.length > 0 ? { evolutionItems } : {}),
+      },
+      ...(missionsSnap?.missions ? { missions: missionsSnap.missions } : {}),
+      ...(schedulesSnap?.schedules ? { schedules: schedulesSnap.schedules } : {}),
+      ...(modelHealth ? { modelHealth } : {}),
+      ...(channelErrors.length > 0 ? { channels: { errors: channelErrors } } : {}),
+      ...(remoteSnap?.remoteNodes ? { remoteNodes: remoteSnap.remoteNodes } : {}),
+    }
+  }
+
   /** 短 TTL 共享看板快照，防止多个并发 SSE 标签页重复查库。 */
   let cachedBoard: { at: number; body: string } | undefined
   const boardSnapshotJson = (): string => {
@@ -263,6 +389,7 @@ export function createAdminApi(options: CreateAdminApiOptions): AdminApi {
     const facts = host.overview()
     const totals = ledger.dayTotals()
     const budget = store.getPublic().budget
+    const budgetUsedPct = budget.enabled && budget.dailyUsd > 0 ? totals.usd / budget.dailyUsd : 0
     const open = host.listTickets({ status: 'open', limit: 60, offset: 0 }).items.map(labelSummary).map(item => {
       const goal = goals?.brief(item.id)
       return goal ? { ...item, goal } : item
@@ -272,12 +399,20 @@ export function createAdminApi(options: CreateAdminApiOptions): AdminApi {
       paused: facts.paused,
       slots: facts.slots,
       tickets: facts.tickets,
-      usage: { todayUsd: totals.usd, todayCalls: totals.calls, dailyBudgetUsd: budget.dailyUsd },
+      usage: {
+        todayUsd: totals.usd,
+        todayCalls: totals.calls,
+        dailyBudgetUsd: budget.dailyUsd,
+        budgetEnabled: budget.enabled,
+        budgetUsedPct,
+      },
+      host: facts.host,
       upstream: facts.upstream,
       runningSteps: facts.runningSteps ?? [],
       open,
       ended,
       alerts: buildAlerts(facts, budget, totals.usd, !devAutoAuthEnabled() && auth.usingGeneratedPassword),
+      ...collectExtendedTelemetry(),
     })
     cachedBoard = { at: nowMs, body }
     return body
@@ -490,13 +625,22 @@ export function createAdminApi(options: CreateAdminApiOptions): AdminApi {
         }, 150)
         coalesceTimer.unref()
       }
-      const unsubscribe = options.activity?.subscribe?.('*', () => schedulePush())
+      const LIVE_EVENT_PREFIXES = ['secret.', 'mission.', 'scheduler.', 'models.', 'admin.settings', 'plugin.', 'skill.', 'director.', 'ticket.', 'channel.', 'policy.']
+      const unsubscribeActivity = options.activity?.subscribe?.('*', () => schedulePush())
+      const unsubscribeEvents = events.onAdd?.(ev => {
+        if (LIVE_EVENT_PREFIXES.some(p => ev.kind.startsWith(p))) {
+          plugins?.invalidateBoardSnapshots()
+          schedulePush()
+        }
+      })
+      const unsubscribeDirectorTurn = options.director?.onTurnStateChange?.(() => schedulePush())
+      const hasRealtimeSub = Boolean(unsubscribeActivity || unsubscribeEvents || unsubscribeDirectorTurn)
       res.write('retry: 3000\n\n')
       try { push(false) } catch { /* next tick */ }
-      const fallbackMs = unsubscribe ? 3000 : 1000
+      const fallbackMs = hasRealtimeSub ? 3000 : 1000
       const timer = setInterval(() => {
         try {
-          if (unsubscribe) {
+          if (hasRealtimeSub) {
             push(true)
           } else {
             if (res.writableEnded || res.destroyed) return
@@ -517,7 +661,9 @@ export function createAdminApi(options: CreateAdminApiOptions): AdminApi {
       const stopStream = (): void => {
         clearInterval(timer)
         if (coalesceTimer) { clearTimeout(coalesceTimer); coalesceTimer = undefined }
-        unsubscribe?.()
+        unsubscribeActivity?.()
+        unsubscribeEvents?.()
+        unsubscribeDirectorTurn?.()
       }
       res.on('close', stopStream)
       res.on('error', stopStream)
@@ -542,12 +688,14 @@ export function createAdminApi(options: CreateAdminApiOptions): AdminApi {
           todayCalls: totals.calls,
           cacheHitRate: totals.hitRate,
           dailyBudgetUsd: budget.dailyUsd,
+          budgetEnabled: budget.enabled,
           budgetUsedPct,
         },
         host: facts.host,
         upstream: facts.upstream,
         ...(facts.runningSteps ? { runningSteps: facts.runningSteps } : {}),
         alerts: buildAlerts(facts, budget, totals.usd, !devAutoAuthEnabled() && auth.usingGeneratedPassword),
+        ...collectExtendedTelemetry(),
         recent: events.recent(15),
       })
       return

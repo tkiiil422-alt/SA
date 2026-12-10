@@ -31,6 +31,7 @@ import type { UsageRange } from '../../ledger/ledger.ts'
 import { GoalError, resolveGoal, type GoalSpec } from '../../goal/service.ts'
 import { readLatestPiSession } from '../../executor/pi-sessions.ts'
 import { runBrowserVerify } from '../../verify/browser.ts'
+import { materializeStagedAttachments, STAGED_ATTACHMENT_ID_RE } from '../workbench-attachments.ts'
 import type { AdminRouteDeps, AdminRouteRequest } from './types.ts'
 
 const CriterionSchema = z.union([
@@ -80,6 +81,7 @@ const CreateTicketSchema = z.object({
   thinkingLevel: ThinkingLevelSchema.optional(),
   permissionMode: PermissionModeSchema.optional(),
   customDir: z.string().trim().min(1, '自定义目录不能为空').max(500, '目录路径不能超过 500 字符').optional(),
+  attachmentStageIds: z.array(z.string().regex(STAGED_ATTACHMENT_ID_RE, '暂存附件编号不合法')).max(6, '单次最多附带 6 个附件').optional(),
 }).strict()
 
 const ReviewPostSchema = z.object({
@@ -285,8 +287,11 @@ export async function handleTicketsAndAuditRoutes(deps: AdminRouteDeps, { req, r
       }
     }
     const cleanModel = parsed.data.model?.trim() || undefined
+    const attachmentStageIds = parsed.data.attachmentStageIds && parsed.data.attachmentStageIds.length > 0
+      ? [...new Set(parsed.data.attachmentStageIds)]
+      : undefined
     const runner: TicketRunnerInput | undefined =
-      parsed.data.runnerId || parsed.data.thinkingLevel || parsed.data.permissionMode || validCustomDir
+      parsed.data.runnerId || parsed.data.thinkingLevel || parsed.data.permissionMode || validCustomDir || attachmentStageIds
         ? {
             runnerId: parsed.data.runnerId || 'pi',
             ...(parsed.data.scriptId ? { scriptId: parsed.data.scriptId } : {}),
@@ -295,6 +300,7 @@ export async function handleTicketsAndAuditRoutes(deps: AdminRouteDeps, { req, r
             ...(parsed.data.thinkingLevel ? { thinkingLevel: parsed.data.thinkingLevel } : {}),
             ...(parsed.data.permissionMode ? { permissionMode: parsed.data.permissionMode } : {}),
             ...(validCustomDir ? { customDir: validCustomDir } : {}),
+            ...(attachmentStageIds ? { attachmentStageIds } : {}),
           }
         : undefined
     const result = await host.createTicket(
@@ -307,6 +313,15 @@ export async function handleTicketsAndAuditRoutes(deps: AdminRouteDeps, { req, r
       parsed.data.projectMode,
       ...(runner ? [runner] : []),
     )
+    // 兜底幂等物化（防止无 runtime.ts 的测试 host 漏掉附件复制）
+    if (attachmentStageIds && result.ticketId) {
+      const wsDir = host.workspaceRoot(result.ticketId)
+      if (wsDir) {
+        try {
+          materializeStagedAttachments(host.info().stateDir, attachmentStageIds, wsDir)
+        } catch { /* best effort */ }
+      }
+    }
     sendJson(res, 200, { ok: true, ...result })
     return true
   }
@@ -411,8 +426,9 @@ export async function handleTicketsAndAuditRoutes(deps: AdminRouteDeps, { req, r
     if (id === undefined) { sendJson(res, 400, { error: 'invalid_path', message: '任务票编号不合法。' }); return true }
     if (host.ticket(id) === undefined) { sendJson(res, 404, { error: 'not_found', message: '找不到这张任务票。' }); return true }
     const after = clampInt(url.searchParams.get('after'), 0, 0, Number.MAX_SAFE_INTEGER)
+    const before = clampInt(url.searchParams.get('before'), 0, 0, Number.MAX_SAFE_INTEGER)
     const limit = clampInt(url.searchParams.get('limit'), 120, 1, 300)
-    sendJson(res, 200, activity ? activity.list(id, after, limit) : { items: [], last: 0 })
+    sendJson(res, 200, activity ? activity.list(id, after, limit, before) : { items: [], last: 0, hasMore: false })
     return true
   }
 

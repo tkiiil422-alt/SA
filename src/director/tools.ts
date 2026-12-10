@@ -1013,7 +1013,29 @@ export class DirectorToolExecutor {
 
         case 'proxy_status': {
           if (!this.deps.hostOps) return fail('当前运行时未启用宿主机运维模块')
-          return out(await this.deps.hostOps.proxyStatus())
+          const rawStatus = await this.deps.hostOps.proxyStatus()
+          if (args.verbose === true || !rawStatus.details?.groups?.length) {
+            return out(rawStatus)
+          }
+          // 默认精简策略组全量节点数组（常达 20KB+），保留当前选中节点与前 8 个候选节点
+          const compactGroups = rawStatus.details.groups.map(g => {
+            const allList = Array.isArray((g as { all?: unknown }).all) ? (g as { all: string[] }).all : []
+            if (allList.length <= 10) return g
+            const { all: _omitted, ...rest } = g as typeof g & { all?: string[] }
+            return {
+              ...rest,
+              totalNodes: allList.length,
+              sampleNodes: allList.slice(0, 8),
+            }
+          })
+          return out({
+            ...rawStatus,
+            details: {
+              ...rawStatus.details,
+              groups: compactGroups,
+              note: '策略组节点列表已精简；如需完整节点名请传 verbose:true。',
+            },
+          })
         }
 
         case 'host_exec': {

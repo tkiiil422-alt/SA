@@ -1,13 +1,15 @@
 {
-  "name": "superagent",
+  "name": "ghosyn",
   "version": "0.1.0",
-  "description": "SuperAgent 3.0 — Self-hosted multi-engine AI control plane unifying Claude Code, Codex, Antigravity (agy), Pi (Rootless Podman + pasta), OpenCode & 0-token scripts with live workbench, zero-code plugins, cross-tool MCP/Skill sync, tri-protocol Prefix-Cache gateway, DAG Missions, Goal/browser_verify gates & WeChat/Feishu/QQ/PWA consoles.",
+  "description": "Ghosyn (formerly SuperAgent) — Self-hosted multi-engine AI engineering control plane unifying Claude Code, Codex, Antigravity (agy), Pi (Rootless Podman + pasta), OpenCode & 0-token scripts with live workbench (25MB attachments & file editor), PetDeck floating telemetry dock, zero-code plugins, cross-tool MCP/Skill sync, tri-protocol Prefix-Cache gateway, DAG Missions, Goal/browser_verify gates & WeChat/Feishu/QQ/PWA consoles.",
   "keywords": [
+    "ghosyn",
     "superagent",
     "ai-agent",
     "multi-engine",
     "claude-code",
     "codex",
+    "antigravity",
     "opencode",
     "podman",
     "mcp",

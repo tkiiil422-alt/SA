@@ -56,6 +56,28 @@ export function createSchedulerPlugin(scheduler: SchedulerService, opts: Schedul
     start: () => scheduler.start(),
     stop: () => scheduler.stop(),
 
+    boardSnapshot: () => {
+      const items = scheduler.list()
+      const enabled = items.filter(s => s.enabled)
+      const errors = items.filter(s => s.lastStatus === 'error')
+      const nextCandidates = enabled
+        .filter(s => typeof s.nextRunAt === 'string' && s.nextRunAt.length > 0)
+        .sort((a, b) => String(a.nextRunAt).localeCompare(String(b.nextRunAt)))
+      const firstNext = nextCandidates[0]
+      return {
+        schedules: {
+          enabledCount: enabled.length,
+          errorCount: errors.length,
+          ...(firstNext && firstNext.nextRunAt ? { nextRun: { id: firstNext.id, name: firstNext.name, nextRunAt: firstNext.nextRunAt } } : {}),
+          recentErrors: errors.slice(0, 5).map(s => ({
+            id: s.id,
+            name: s.name,
+            lastSummary: (s.lastSummary || '最近执行失败').slice(0, 180),
+          })),
+        },
+      }
+    },
+
     handleRoute: async ctx => {
       const { req, res, url, method, route, sendJson, parseJsonBody, invalid, decodeSegment, clampInt, events } = ctx
       if (!route.startsWith('/schedules')) return false

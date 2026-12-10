@@ -8,7 +8,7 @@ import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import type { AdminHost } from '../admin/host.ts'
-import type { DirectorService } from '../director/service.ts'
+import { isSilentScheduleReply, type DirectorService } from '../director/service.ts'
 import type { EventLog } from '../ledger/events.ts'
 import type { Ledger } from '../ledger/ledger.ts'
 import type { GoalService, GoalSpec } from '../goal/service.ts'
@@ -171,7 +171,7 @@ export function wireCorePlugins(opts: WireCorePluginsOptions): CorePluginsBundle
     dispatchTicket: async input => {
       const host = opts.getAdminHost()
       if (!host) throw new Error('控制台宿主尚未就绪')
-      return host.createTicket(
+      const created = await host.createTicket(
         input.text,
         input.model,
         undefined,
@@ -181,6 +181,15 @@ export function wireCorePlugins(opts: WireCorePluginsOptions): CorePluginsBundle
         input.projectMode,
         input.runner,
       )
+      // 将 DAG 子工单自动绑定回发起该计划的 SA助手会话，防止完工与进度通知跨通道广播污染其他会话
+      if (created.ticketId && input.sessionId) {
+        const director = opts.getDirector()
+        const ownerSession = director?.store.getSession(input.sessionId)
+        if (director && ownerSession) {
+          director.store.linkTicket(created.ticketId, ownerSession)
+        }
+      }
+      return created
     },
     stopTicket: (ticketId, reason) => {
       opts.getAdminHost()?.stopTicket(ticketId, reason)
@@ -228,6 +237,7 @@ export function wireCorePlugins(opts: WireCorePluginsOptions): CorePluginsBundle
         channel: 'web',
         userId: 'mission-orchestrator',
         ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+        autoTrigger: { eventKind: 'mission_node', targetId: input.executionId },
       })
       return { reply: res.reply }
     },
@@ -268,11 +278,42 @@ export function wireCorePlugins(opts: WireCorePluginsOptions): CorePluginsBundle
     runDirectorPrompt: async input => {
       const director = opts.getDirector()
       if (!director) throw new Error('SA助手尚未就绪')
+      // 默认在隔离的定时巡检专用会话中执行，避免高频静默巡检反复灌入主人 QQ/微信/飞书主对话导致上下文爆炸
+      if (input.shareMainSession !== true && input.scheduleId) {
+        const isoUserId = `schedule:${input.scheduleId}`
+        const isoTitle = `定时巡检：${(input.scheduleName || input.scheduleId).slice(0, 48)}`
+        const isoSession = director.store.getOrCreateSession('web', isoUserId, isoTitle)
+        // 每次启动前先归档旧巡检轮次，确保巡检上下文永久轻量可控（不滚动膨胀）
+        director.store.archiveMessages(isoSession.id)
+        const res = await director.chat({
+          text: input.prompt,
+          channel: 'web',
+          userId: isoUserId,
+          sessionId: isoSession.id,
+          deliverToWechat: false,
+          autoTrigger: { eventKind: 'schedule', targetId: input.scheduleId },
+        })
+        const actionable = !res.modelFailed && !isSilentScheduleReply(res.reply)
+        if (actionable && input.deliverToWechat && input.channel !== 'web') {
+          const targetSession = director.store.getOrCreateSession(input.channel, input.userId)
+          director.recordEventInSession(
+            targetSession.id,
+            `[定时巡检告警：${input.scheduleName || input.scheduleId}]\n${res.reply.slice(0, 1_500)}`,
+            { eventKind: 'schedule.alert', alertKey: `schedule:${input.scheduleId}` },
+          )
+          await director.deliverChannelMessage(input.channel, input.userId, res.reply, {
+            queueUndeliveredOnFailure: true,
+            session: targetSession,
+          })
+        }
+        return { reply: res.reply, sessionId: res.sessionId }
+      }
       const res = await director.chat({
         text: input.prompt,
         channel: input.channel,
         userId: input.userId,
         deliverToWechat: input.deliverToWechat,
+        autoTrigger: { eventKind: 'schedule', targetId: input.scheduleId || 'schedule' },
       })
       return { reply: res.reply, sessionId: res.sessionId }
     },

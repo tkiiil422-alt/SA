@@ -9,7 +9,7 @@
  * - 桌面端可折叠右侧检查器抽屉（默认收起释放阅读宽度，随时展开终端、Diff 审查与预览），手机端全屏零横向溢出适配。
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
-import { API, del, get, post } from './api'
+import { API, del, get, post, uploadWorkbenchAttachment } from './api'
 import { FileInspector, type FileJumpTarget } from './components/FileInspector'
 import { ago, money, usePoll } from './hooks'
 import { Icon } from './icons'
@@ -20,6 +20,7 @@ import { useSteps, type LiveToolOutput, type Step } from './useSteps'
 import './workbench-files.css'
 import type {
   ConsoleModelOption,
+  HostDirCreateResponse,
   HostDirsResponse,
   RunnerDescriptor,
   RunnerPermissionMode,
@@ -30,72 +31,7 @@ import type {
   WorkbenchFleetResponse,
 } from '../../src/shared/api-types.ts'
 
-const ENGINE_META: Record<string, { label: string; short: string; color: string; hint: string }> = {
-  'claude-code': { label: 'Claude Code', short: 'Claude', color: '#E08B5B', hint: '复杂架构、多文件开发与深度推理' },
-  codex: { label: 'Codex', short: 'Codex', color: '#34C782', hint: '快速定点修复、单测补全与代码审查' },
-  agy: { label: 'Antigravity (AGY)', short: 'AGY', color: '#38BDF8', hint: 'Google Antigravity 代理引擎，支持深度规划与全权限执行' },
-  pi: { label: 'Pi 容器', short: 'Pi', color: '#6B9EFF', hint: '隔离容器沙箱，完整 MCP 与工具链' },
-  opencode: { label: 'OpenCode', short: 'OpenCode', color: '#A78BFA', hint: '开源多模型 CLI 编程助手' },
-  script: { label: '0 Token 脚本', short: '脚本', color: '#9B968D', hint: '零模型费用的确定性校验脚本' },
-}
-
-type ToolCategory = 'term' | 'read' | 'edit' | 'search' | 'web' | 'agent' | 'diff' | 'mcp' | 'other'
-
-const TOOL_SPEC: Record<string, { label: string; cat: ToolCategory }> = {
-  bash: { label: '执行命令', cat: 'term' },
-  Bash: { label: '执行命令', cat: 'term' },
-  run_command: { label: '执行命令', cat: 'term' },
-  read: { label: '读取文件', cat: 'read' },
-  Read: { label: '读取文件', cat: 'read' },
-  read_file: { label: '读取文件', cat: 'read' },
-  view_file: { label: '读取文件', cat: 'read' },
-  write: { label: '写入文件', cat: 'edit' },
-  Write: { label: '写入文件', cat: 'edit' },
-  write_file: { label: '写入文件', cat: 'edit' },
-  write_to_file: { label: '写入文件', cat: 'edit' },
-  edit: { label: '修改文件', cat: 'edit' },
-  Edit: { label: '修改文件', cat: 'edit' },
-  edit_file: { label: '修改文件', cat: 'edit' },
-  replace_file_content: { label: '修改文件', cat: 'edit' },
-  multi_replace_file_content: { label: '批量修改', cat: 'edit' },
-  sed_file: { label: '修改文件', cat: 'edit' },
-  notebook_edit: { label: '修改笔记本', cat: 'edit' },
-  MultiEdit: { label: '批量修改', cat: 'edit' },
-  file_change: { label: '文件变更', cat: 'diff' },
-  Grep: { label: '内容检索', cat: 'search' },
-  grep: { label: '内容检索', cat: 'search' },
-  grep_search: { label: '内容检索', cat: 'search' },
-  Glob: { label: '文件查找', cat: 'search' },
-  glob: { label: '文件查找', cat: 'search' },
-  find: { label: '文件查找', cat: 'search' },
-  find_by_name: { label: '文件查找', cat: 'search' },
-  ls: { label: '目录浏览', cat: 'search' },
-  list_dir: { label: '目录浏览', cat: 'search' },
-  subagent: { label: '协作子代理', cat: 'agent' },
-  Agent: { label: '协作子代理', cat: 'agent' },
-  Task: { label: '协作子代理', cat: 'agent' },
-  invoke_subagent: { label: '协作子代理', cat: 'agent' },
-  web_search: { label: '联网检索', cat: 'web' },
-  WebSearch: { label: '联网检索', cat: 'web' },
-  search_web: { label: '联网检索', cat: 'web' },
-  web_fetch: { label: '网页读取', cat: 'web' },
-  WebFetch: { label: '网页读取', cat: 'web' },
-  read_url_content: { label: '网页读取', cat: 'web' },
-  mcp: { label: '外部工具', cat: 'mcp' },
-  call_mcp_tool: { label: '外部工具', cat: 'mcp' },
-}
-
-const CAT_BADGE_NAME: Record<ToolCategory, string> = {
-  read: '读',
-  edit: '改',
-  diff: '变更',
-  term: '命令',
-  search: '搜',
-  web: '联网',
-  agent: '子代理',
-  mcp: 'MCP',
-  other: '操作',
-}
+import { CAT_BADGE_NAME, ENGINE_META, classifyTool, engineMeta, type ToolCategory } from './engine-meta'
 
 interface QuickTemplate {
   id: string
@@ -141,19 +77,6 @@ const QUICK_TEMPLATES: QuickTemplate[] = [
     prompt: '请整理指定资料或工作区文档，输出结构清晰的中文分析与行动清单报告（含核心结论、对比数据与待确认项）。',
   },
 ]
-
-function engineMeta(runnerId?: string) {
-  const key = runnerId || 'pi'
-  return ENGINE_META[key] ?? { label: key, short: key, color: '#9B968D', hint: '已注册执行器' }
-}
-
-function classifyTool(name?: string): { label: string; cat: ToolCategory } {
-  if (!name) return { label: '工具调用', cat: 'other' }
-  const exact = TOOL_SPEC[name]
-  if (exact) return exact
-  if (name.startsWith('mcp:') || name.startsWith('mcp__')) return { label: name.replace(/^mcp[:_]+/, 'MCP · '), cat: 'mcp' }
-  return { label: name, cat: 'other' }
-}
 
 function userModeLabel(mode?: string): string {
   switch (mode) {
@@ -282,53 +205,68 @@ function saveCustomTitles(titles: Record<string, string>) {
   try { localStorage.setItem(WB_TITLES_KEY, JSON.stringify(titles)) } catch { /* 忽略无存储环境 */ }
 }
 
+const MAX_WB_ATTACHMENT_BYTES = 25 * 1024 * 1024
+const SMALL_TEXT_INLINE_BYTES = 8 * 1024
+const TEXT_EXT_RE = /\.(txt|md|markdown|log|json|jsonc|yaml|yml|toml|ini|conf|env|ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|kt|c|cc|cpp|h|hpp|cs|rb|php|sh|bash|zsh|ps1|sql|csv|tsv|css|scss|less|html|htm|xml|svg|dockerfile|makefile)$/i
+
 interface WorkbenchAttachmentDraft {
   id: string
   name: string
+  savedName: string
   mimeType: string
   size: number
-  textContent?: string
-  isImage?: boolean
+  isImage: boolean
+  staged: boolean
+  stageId?: string
+  hostPath: string
+  workspaceRelPath: string
+  containerPath: string
+  previewUrl?: string
+  textPreview?: string
+  uploading?: boolean
 }
 
-async function readWorkbenchAttachment(file: File): Promise<WorkbenchAttachmentDraft> {
-  const mime = file.type || (/\.(png|jpe?g|gif|webp|svg)$/i.test(file.name) ? 'image/png' : 'text/plain')
-  if (mime.startsWith('image/') && !/svg/i.test(mime)) {
-    if (file.size > 4.5 * 1024 * 1024) throw new Error(`图片「${file.name}」超过 4.5 MB 上限`)
-    return {
-      id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-      name: file.name || 'screenshot.png',
-      mimeType: mime,
-      size: file.size,
-      isImage: true,
-    }
+function isLikelyTextFile(file: File): boolean {
+  const mime = (file.type || '').toLowerCase()
+  if (mime.startsWith('text/') || mime === 'application/json' || mime === 'application/xml' || mime === 'application/javascript') {
+    return true
   }
-  if (file.size > 120 * 1024) throw new Error(`文件「${file.name}」超过 120 KB，请截取关键片段或使用目录挂载`)
-  const textContent = await file.text()
-  return {
-    id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-    name: file.name || 'attachment.txt',
-    mimeType: mime,
-    size: file.size,
-    textContent,
+  return TEXT_EXT_RE.test(file.name || '')
+}
+
+async function readSmallTextPreview(file: File): Promise<string | undefined> {
+  if (file.size === 0 || file.size > SMALL_TEXT_INLINE_BYTES || !isLikelyTextFile(file)) return undefined
+  try {
+    const raw = await file.text()
+    if (!raw || raw.includes('\u0000')) return undefined
+    return raw.length > 2400 ? `${raw.slice(0, 2400)}\n...(已截断，完整文件已保存在工作区)` : raw
+  } catch {
+    return undefined
   }
 }
 
 function appendAttachmentsToText(baseText: string, attachments: WorkbenchAttachmentDraft[]): string {
   const clean = baseText.trim()
-  if (attachments.length === 0) return clean
+  const ready = attachments.filter(att => !att.uploading)
+  if (ready.length === 0) return clean
   const blocks: string[] = []
-  for (const att of attachments) {
-    if (att.isImage) {
-      blocks.push(`[图片附件：${att.name}（${bytes(att.size)}）— 当前工单文本通道暂不直传二进制图片，如需分析截图请放到工作区目录或使用「SA助手」上传]`)
-    } else if (typeof att.textContent === 'string') {
-      const ext = att.name.includes('.') ? att.name.split('.').pop() || '' : ''
-      const snippet = att.textContent.length > 3600 ? `${att.textContent.slice(0, 3600)}\n...(已截断，完整内容请放在工作区目录)` : att.textContent
-      blocks.push(`[附件：${att.name}（${bytes(att.size)}）]\n\`\`\`${ext}\n${snippet}\n\`\`\``)
+  for (const att of ready) {
+    const label = att.isImage ? '图片附件' : '文件附件'
+    const hint = att.isImage
+      ? '请直接使用 Read/视觉工具读取该图片文件进行分析'
+      : '文件已真实保存至工作区，请直接读取处理'
+    const pathDesc = att.staged
+      ? `工作区路径：${att.workspaceRelPath}（容器内：${att.containerPath}）`
+      : `工作区路径：${att.workspaceRelPath}｜宿主机路径：${att.hostPath}｜容器内：${att.containerPath}`
+    if (att.textPreview && !att.isImage) {
+      const ext = att.savedName.includes('.') ? att.savedName.split('.').pop() || '' : ''
+      blocks.push(`[${label}：${att.savedName}（${bytes(att.size)}）｜${pathDesc} — ${hint}]\n\`\`\`${ext}\n${att.textPreview}\n\`\`\``)
+    } else {
+      blocks.push(`[${label}：${att.savedName}（${bytes(att.size)}）｜${pathDesc} — ${hint}]`)
     }
   }
   const merged = [clean, ...blocks].filter(Boolean).join('\n\n')
-  return merged.length > 9800 ? `${merged.slice(0, 9760)}\n…(附件内容已按接口上限截断)` : merged
+  return merged.length > 9800 ? `${merged.slice(0, 9760)}\n…(文本摘要已按接口上限截断，完整附件已保存在工作区)` : merged
 }
 
 const syncTextareaHeight = (el: HTMLTextAreaElement | null) => {
@@ -631,6 +569,83 @@ export function buildConversationBlocks(params: {
   }
 
   return blocks
+}
+
+export interface ConversationTurnGroup {
+  id: string
+  turnIndex: number
+  at: string
+  userPreview: string
+  assistantPreview: string
+  toolCount: number
+  stepCount: number
+  hasError: boolean
+  isLive: boolean
+  blocks: ConversationBlock[]
+}
+
+const DEFAULT_EXPANDED_TURNS = 2
+
+const stripMdPreview = (text: string, max = 72): string => {
+  const flat = text
+    .replace(/```[\s\S]*?```/g, '[代码块]')
+    .replace(/[#>*_`~[\]()]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  return flat.length <= max ? flat : `${flat.slice(0, max)}…`
+}
+
+/**
+ * 将连续的对话块按「用户提问 → 工具执行轨 → AI 回复」聚合为轮次组，
+ * 供工作台默认折叠历史轮次、点开才挂载渲染，大幅降低超长会话 DOM 与 Markdown 解析开销。
+ */
+export function groupConversationTurns(blocks: ConversationBlock[]): ConversationTurnGroup[] {
+  if (blocks.length === 0) return []
+  const rawGroups: ConversationBlock[][] = []
+  let current: ConversationBlock[] = []
+  for (const b of blocks) {
+    if (b.type === 'user' && current.length > 0) {
+      rawGroups.push(current)
+      current = [b]
+    } else {
+      current.push(b)
+    }
+  }
+  if (current.length > 0) rawGroups.push(current)
+
+  return rawGroups.map((groupBlocks, idx) => {
+    const first = groupBlocks[0]!
+    const userBlock = groupBlocks.find(b => b.type === 'user')
+    const lastAssistant = [...groupBlocks].reverse().find(b => b.type === 'assistant')
+    let toolCount = 0
+    let stepCount = 0
+    let hasError = false
+    let isLive = Boolean(userBlock && userBlock.type === 'user' && userBlock.pending)
+    for (const b of groupBlocks) {
+      if (b.type === 'trace') {
+        stepCount += b.steps.length
+        for (const c of b.counts) toolCount += c.count
+        if (b.hasError) hasError = true
+        if (b.active) isLive = true
+      } else if (b.type === 'assistant' && b.live) {
+        isLive = true
+      }
+    }
+    const userRaw = userBlock && userBlock.type === 'user' ? userBlock.text : ''
+    const assistantRaw = lastAssistant && lastAssistant.type === 'assistant' ? lastAssistant.text : ''
+    return {
+      id: userBlock ? `turn-${userBlock.id}` : `turn-init-${first.id}`,
+      turnIndex: idx + 1,
+      at: userBlock?.at ?? first.at,
+      userPreview: userRaw ? stripMdPreview(userRaw, 84) : '初始执行记录',
+      assistantPreview: assistantRaw ? stripMdPreview(assistantRaw, 72) : '',
+      toolCount,
+      stepCount,
+      hasError,
+      isLive,
+      blocks: groupBlocks,
+    }
+  })
 }
 
 function StepRow({
@@ -1052,10 +1067,15 @@ function HostDirBrowserModal({
   const [err, setErr] = useState('')
   const [loading, setLoading] = useState(true)
   const [manualPath, setManualPath] = useState(initialPath || '')
+  const [creatingOpen, setCreatingOpen] = useState(false)
+  const [newDirName, setNewDirName] = useState('')
+  const [creating, setCreating] = useState(false)
+  const [createErr, setCreateErr] = useState('')
 
   const loadDir = useCallback(async (targetPath?: string) => {
     setLoading(true)
     setErr('')
+    setCreateErr('')
     try {
       const q = targetPath?.trim() ? `?path=${encodeURIComponent(targetPath.trim())}` : ''
       const res = await get<HostDirsResponse>(`api/system/dirs${q}`)
@@ -1067,6 +1087,30 @@ function HostDirBrowserModal({
       setLoading(false)
     }
   }, [])
+
+  const submitCreateDir = useCallback(async (selectImmediately: boolean) => {
+    const parent = data?.current?.trim()
+    const clean = newDirName.trim()
+    if (!parent || !clean || creating) return
+    setCreating(true)
+    setCreateErr('')
+    try {
+      const res = await post<HostDirCreateResponse>('api/system/dirs', { parent, name: clean })
+      setNewDirName('')
+      setCreatingOpen(false)
+      if (selectImmediately) {
+        toast(`已新建并选用目录「${res.dir.name}」`)
+        onSelect(res.dir.path)
+      } else {
+        toast(`已新建目录「${res.dir.name}」`)
+        await loadDir(res.dir.path)
+      }
+    } catch (e: any) {
+      setCreateErr(String(e?.message || e || '新建目录失败'))
+    } finally {
+      setCreating(false)
+    }
+  }, [data?.current, newDirName, creating, loadDir, onSelect])
 
   useEffect(() => {
     void loadDir(initialPath)
@@ -1099,7 +1143,57 @@ function HostDirBrowserModal({
               ⬑ 上级
             </button>
           )}
+          <button
+            type="button"
+            className="btn small"
+            disabled={loading || !data?.current || Boolean(err)}
+            onClick={() => { setCreatingOpen(v => !v); setCreateErr('') }}
+          >
+            + 新建目录
+          </button>
         </div>
+
+        {creatingOpen && data?.current && (
+          <div className="wb-dircreate">
+            <div className="wb-dircreate__row">
+              <input
+                className="mono"
+                value={newDirName}
+                onChange={e => { setNewDirName(e.target.value); setCreateErr('') }}
+                onKeyDown={e => { if (e.key === 'Enter') void submitCreateDir(false) }}
+                placeholder="输入新目录名称（如 my-app）…"
+                aria-label="新目录名称"
+                autoFocus
+                disabled={creating}
+              />
+              <button
+                type="button"
+                className="btn small"
+                disabled={creating || !newDirName.trim()}
+                onClick={() => void submitCreateDir(false)}
+              >
+                {creating ? '创建中…' : '创建并进入'}
+              </button>
+              <button
+                type="button"
+                className="primary small"
+                disabled={creating || !newDirName.trim()}
+                onClick={() => void submitCreateDir(true)}
+              >
+                创建并选用
+              </button>
+              <button
+                type="button"
+                className="btn small"
+                disabled={creating}
+                onClick={() => { setCreatingOpen(false); setNewDirName(''); setCreateErr('') }}
+              >
+                取消
+              </button>
+            </div>
+            {createErr && <p className="warn" role="alert" style={{ margin: 0, fontSize: '.78rem' }}>{createErr}</p>}
+          </div>
+        )}
 
         {data && (
           <div className="wb-dirpresets">
@@ -1335,7 +1429,17 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
   }, [openInspectorTab])
 
   // Active ticket live streams + details
-  const { steps, live: stepLive, streamingThought, streamingText, liveToolOutput, liveUsage } = useSteps(activeId)
+  const {
+    steps,
+    live: stepLive,
+    hasMore: hasOlderSteps,
+    loadingMore: loadingOlderSteps,
+    loadOlder: loadOlderSteps,
+    streamingThought,
+    streamingText,
+    liveToolOutput,
+    liveUsage,
+  } = useSteps(activeId)
   const ticketPoll = usePoll<any>(activeId ? `api/tickets/${encodeURIComponent(activeId)}` : '', 6000)
   const isActiveRunning = Boolean(activeItem && activeItem.status === 'open' && !activeItem.needsPerson)
   const termPoll = usePoll<TerminalBufferRes>(
@@ -1346,6 +1450,25 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
   const timelineEndRef = useRef<HTMLDivElement>(null)
   const streamScrollRef = useRef<HTMLDivElement>(null)
   const [autoScroll, setAutoScroll] = useState(true)
+  const [expandedTurnIds, setExpandedTurnIds] = useState<string[]>([])
+  const [expandAllHistory, setExpandAllHistory] = useState(false)
+
+  useEffect(() => {
+    setExpandedTurnIds([])
+    setExpandAllHistory(false)
+    setAutoScroll(true)
+  }, [activeId])
+
+  const expandedTurnSet = useMemo(() => new Set(expandedTurnIds), [expandedTurnIds])
+  const toggleHistoryTurn = useCallback((turnId: string, needLoadOlder: boolean) => {
+    setExpandedTurnIds(prev => (prev.includes(turnId) ? prev.filter(x => x !== turnId) : [...prev, turnId]))
+    if (needLoadOlder) void loadOlderSteps()
+  }, [loadOlderSteps])
+
+  const handleLoadOlderSteps = useCallback(() => {
+    setAutoScroll(false)
+    void loadOlderSteps()
+  }, [loadOlderSteps])
 
   const activeOptimistics = useMemo(
     () => optimisticMsgs.filter(m => m.ticketId === activeId),
@@ -1369,6 +1492,17 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
     }),
     [steps, detail?.prompt, detail?.inputs, activeOptimistics, isActiveRunning, streamingThought, streamingText, activeItem?.runnerId, detail?.runnerId],
   )
+  const conversationTurns = useMemo(() => groupConversationTurns(conversationBlocks), [conversationBlocks])
+  const olderTurnCount = Math.max(0, conversationTurns.length - DEFAULT_EXPANDED_TURNS)
+  const collapsedTurnCount = useMemo(() => {
+    if (expandAllHistory || olderTurnCount === 0) return 0
+    let count = 0
+    for (let i = 0; i < conversationTurns.length - DEFAULT_EXPANDED_TURNS; i += 1) {
+      const t = conversationTurns[i]!
+      if (!t.isLive && !expandedTurnSet.has(t.id)) count += 1
+    }
+    return count
+  }, [conversationTurns, olderTurnCount, expandAllHistory, expandedTurnSet])
 
   // 当 steps / detail.inputs 已落库同步后清理对应的本地乐观消息，避免内存累积
   useEffect(() => {
@@ -1436,27 +1570,74 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
   const addDraftFiles = useCallback(async (
     files: FileList | File[],
     setter: React.Dispatch<React.SetStateAction<WorkbenchAttachmentDraft[]>>,
+    targetTicketId?: string,
   ) => {
     const list = Array.from(files)
     if (list.length === 0) return
-    const next: WorkbenchAttachmentDraft[] = []
-    let hasImg = false
+
     for (const f of list) {
-      try {
-        const draft = await readWorkbenchAttachment(f)
-        if (draft.isImage) hasImg = true
-        next.push(draft)
-      } catch (e: any) {
-        toast(e?.message || '读取附件失败', true)
+      if (f.size > MAX_WB_ATTACHMENT_BYTES) {
+        toast(`文件「${f.name}」超过 25 MB 上限`, true)
+        continue
       }
-    }
-    if (next.length > 0) {
+      const tempId = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`
+      const guessImg = (f.type || '').startsWith('image/') && !/svg/i.test(f.type || '')
+      let exceeded = false
       setter(prev => {
-        const merged = [...prev, ...next].slice(0, 6)
-        if (prev.length + next.length > 6) toast('单次最多附带 6 个附件', true)
-        return merged
+        if (prev.length >= 6) {
+          exceeded = true
+          return prev
+        }
+        return [
+          ...prev,
+          {
+            id: tempId,
+            name: f.name || (guessImg ? 'screenshot.png' : 'attachment.bin'),
+            savedName: f.name || 'attachment.bin',
+            mimeType: f.type || 'application/octet-stream',
+            size: f.size,
+            isImage: guessImg,
+            staged: !targetTicketId,
+            hostPath: '',
+            workspaceRelPath: '',
+            containerPath: '',
+            uploading: true,
+          },
+        ]
       })
-      if (hasImg) toast('已记录图片附件信息（文本/代码文件将直接附带内容）')
+      if (exceeded) {
+        toast('单次最多附带 6 个附件', true)
+        break
+      }
+
+      try {
+        const [uploaded, textPreview] = await Promise.all([
+          uploadWorkbenchAttachment(f, targetTicketId),
+          readSmallTextPreview(f),
+        ])
+        setter(prev => prev.map(item => (item.id === tempId
+          ? {
+              id: tempId,
+              name: uploaded.name,
+              savedName: uploaded.savedName,
+              mimeType: uploaded.mimeType,
+              size: uploaded.size,
+              isImage: uploaded.isImage,
+              staged: uploaded.staged,
+              ...(uploaded.stageId ? { stageId: uploaded.stageId } : {}),
+              hostPath: uploaded.hostPath,
+              workspaceRelPath: uploaded.workspaceRelPath,
+              containerPath: uploaded.containerPath,
+              previewUrl: uploaded.previewUrl,
+              ...(textPreview ? { textPreview } : {}),
+              uploading: false,
+            }
+          : item)))
+        toast(`已上传${uploaded.isImage ? '图片' : '文件'}「${uploaded.savedName}」`)
+      } catch (e: any) {
+        setter(prev => prev.filter(item => item.id !== tempId))
+        toast(e?.message || `上传「${f.name}」失败`, true)
+      }
     }
   }, [])
 
@@ -1476,6 +1657,10 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
   }, [isMobile])
 
   const sendSteer = () => {
+    if (steerAttachments.some(a => a.uploading)) {
+      toast('附件仍在上传中，请稍候…', true)
+      return
+    }
     const finalPayload = appendAttachmentsToText(steerText, steerAttachments)
     if (!activeId || !finalPayload || busy) return
     const rawDraft = steerText
@@ -1513,8 +1698,12 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
     }, isActiveRunning ? (steerMode === 'steer' ? '已发送实时改向指令' : '已加入排队指令') : '已发送续跑指令')
   }
 
-  // 直接从新对话画布发起新任务（透传 runnerId / model / thinkingLevel / projectId 或 customDir）
+  // 直接从新对话画布发起新任务（透传 runnerId / model / thinkingLevel / projectId 或 customDir / attachmentStageIds）
   const submitNewChat = () => {
+    if (newAttachments.some(a => a.uploading)) {
+      toast('附件仍在上传中，请稍候…', true)
+      return
+    }
     const finalPayload = appendAttachmentsToText(newPrompt, newAttachments)
     if (!finalPayload || busy) return
     if (newWsMode === 'custom' && !newCustomDir.trim()) {
@@ -1522,6 +1711,7 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
       return
     }
     const cleanModel = newModel.trim()
+    const stageIds = newAttachments.map(a => a.stageId).filter((s): s is string => Boolean(s))
     void run(async () => {
       const r = await post('api/tickets', {
         text: finalPayload,
@@ -1532,6 +1722,7 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
         ...(newWsMode === 'custom' && newCustomDir.trim() ? { customDir: newCustomDir.trim() } : {}),
         ...(newRunnerId && newRunnerId !== 'pi' ? { runnerId: newRunnerId } : {}),
         ...(newRunnerId === 'script' ? { scriptId: newScriptId } : {}),
+        ...(stageIds.length > 0 ? { attachmentStageIds: stageIds } : {}),
       })
       const createdId: string = r?.ticketId ?? r?.id ?? ''
       setNewPrompt('')
@@ -1875,7 +2066,18 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
   }, [availableRunners, allItems])
 
   const engineFilterChips = (
-    <div className="wb-filters" role="tablist" aria-label="按执行引擎筛选">
+    <div
+      className="wb-filters"
+      role="tablist"
+      aria-label="按执行引擎筛选"
+      onWheel={e => {
+        const el = e.currentTarget
+        if (el.scrollWidth > el.clientWidth && Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+          el.scrollLeft += e.deltaY
+          e.preventDefault()
+        }
+      }}
+    >
       {filterEngineIds.map(fid => {
         const label = fid === 'all' ? '全部' : engineMeta(fid).short
         const stat = fid === 'all'
@@ -1954,9 +2156,13 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
             <div className="dir-atts">
               {newAttachments.map(att => (
                 <div key={att.id} className="dir-att">
-                  <Icon name={att.isImage ? 'image' : 'paperclip'} size={14} />
-                  <span className="dir-att__name" title={att.name}>{att.name}</span>
-                  <span className="meta">{bytes(att.size)}</span>
+                  {att.isImage && att.previewUrl ? (
+                    <img className="dir-att__thumb" src={API(att.previewUrl)} alt={att.name} />
+                  ) : (
+                    <Icon name={att.isImage ? 'image' : 'paperclip'} size={14} />
+                  )}
+                  <span className="dir-att__name" title={att.savedName || att.name}>{att.savedName || att.name}</span>
+                  <span className="meta">{att.uploading ? '上传中…' : bytes(att.size)}</span>
                   <button
                     type="button"
                     className="dir-att__rm"
@@ -1971,7 +2177,6 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
             ref={newFileRef}
             type="file"
             multiple
-            accept="image/*,.txt,.md,.log,.json,.yaml,.yml,.ts,.tsx,.js,.jsx,.py,.go,.rs,.sh,.sql,.csv,.css,.html"
             style={{ display: 'none' }}
             onChange={e => {
               if (e.target.files?.length) void addDraftFiles(e.target.files, setNewAttachments)
@@ -2087,7 +2292,7 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
                 type="button"
                 className="wb-chip"
                 disabled={busy}
-                title="上传文本、日志或代码片段（也支持直接粘贴或拖拽）"
+                title="上传任意文件或图片（最大 25 MB，真实存入工作区，支持直接粘贴或拖拽）"
                 onClick={() => newFileRef.current?.click()}
               >
                 <Icon name="paperclip" size={13} />
@@ -2098,7 +2303,7 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
             <button
               type="button"
               className="wb-sendcircle"
-              disabled={busy || (!newPrompt.trim() && newAttachments.length === 0)}
+              disabled={busy || newAttachments.some(a => a.uploading) || (!newPrompt.trim() && newAttachments.length === 0)}
               aria-label="发送任务"
               onClick={submitNewChat}
             >
@@ -2349,62 +2554,171 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
           }}
         >
           <div className="wb-feed__inner">
-            {conversationBlocks.length === 0 && (
+            {(hasOlderSteps || olderTurnCount > 0) && (
+              <div className="wb-histbar" role="region" aria-label="历史对话控制栏">
+                <div className="wb-histbar__info">
+                  {hasOlderSteps && (
+                    <button
+                      type="button"
+                      className="wb-histbar__btn is-primary"
+                      disabled={loadingOlderSteps}
+                      onClick={handleLoadOlderSteps}
+                    >
+                      {loadingOlderSteps ? '正在加载更早对话…' : '↑ 加载更早对话'}
+                    </button>
+                  )}
+                  {olderTurnCount > 0 && (
+                    <span className="wb-histbar__meta">
+                      已加载 {conversationTurns.length} 轮对话
+                      {collapsedTurnCount > 0 ? ` · 折叠 ${collapsedTurnCount} 轮历史（点开才加载渲染）` : ' · 已全部展开'}
+                    </span>
+                  )}
+                </div>
+                {olderTurnCount > 0 && (
+                  <button
+                    type="button"
+                    className="wb-histbar__btn"
+                    onClick={() => {
+                      setAutoScroll(false)
+                      setExpandAllHistory(v => {
+                        if (v) setExpandedTurnIds([])
+                        return !v
+                      })
+                    }}
+                  >
+                    {collapsedTurnCount > 0 ? `展开全部历史 (${collapsedTurnCount})` : '收起历史轮次'}
+                  </button>
+                )}
+              </div>
+            )}
+            {conversationTurns.length === 0 && (
               <Empty>
                 {isActiveRunning
                   ? `${curRunner.label} 已接单，正在建立工作区上下文并输出第一步…`
                   : '暂无对话与执行轨迹。你可以在下方直接发指令继续工作。'}
               </Empty>
             )}
-            {conversationBlocks.map(block => {
-              if (block.type === 'user') {
+            {conversationTurns.map((turn, turnIdx) => {
+              const isRecent = turnIdx >= conversationTurns.length - DEFAULT_EXPANDED_TURNS || turn.isLive
+              const isExpanded = isRecent || expandAllHistory || expandedTurnSet.has(turn.id)
+              const onlyUserWithoutTrace = turn.blocks.length === 1 && turn.blocks[0]?.type === 'user'
+
+              if (!isExpanded) {
                 return (
-                  <article key={block.id} className={`wb-turn is-user${block.pending ? ' is-pending' : ''}`}>
-                    <div className="wb-userbubble">{block.text}</div>
-                    <div className="wb-turn__meta">
-                      <span className="wb-tag">{block.tag}</span>
-                      <time className="mono">{new Date(block.at).toLocaleTimeString()}</time>
-                      <button type="button" className="wb-copybtn" onClick={() => copyText(block.text, '已复制我的发言')}>
-                        <Icon name="copy" size={12} /> 复制
+                  <button
+                    key={turn.id}
+                    type="button"
+                    className={`wb-histturn${turn.hasError ? ' is-error' : ''}`}
+                    aria-expanded={false}
+                    onClick={() => toggleHistoryTurn(turn.id, onlyUserWithoutTrace && hasOlderSteps)}
+                  >
+                    <span className="wb-histturn__idx mono">#{turn.turnIndex}</span>
+                    <span className="wb-histturn__main">
+                      <b className="wb-histturn__user">{turn.userPreview}</b>
+                      {turn.assistantPreview && (
+                        <span className="wb-histturn__reply">↳ {turn.assistantPreview}</span>
+                      )}
+                    </span>
+                    <span className="wb-histturn__meta mono">
+                      {turn.toolCount > 0 && <span className="wb-histturn__badge">{turn.toolCount} 工具</span>}
+                      {turn.toolCount === 0 && turn.stepCount > 0 && <span className="wb-histturn__badge">{turn.stepCount} 步</span>}
+                      {onlyUserWithoutTrace && hasOlderSteps && <span className="wb-histturn__badge">按需加载</span>}
+                      {turn.hasError && <span className="wb-histturn__badge is-err">异常</span>}
+                      <time>{new Date(turn.at).toLocaleTimeString()}</time>
+                      <span className="wb-histturn__chev">展开 ▸</span>
+                    </span>
+                  </button>
+                )
+              }
+
+              return (
+                <div key={turn.id} className={isRecent ? 'wb-turngroup' : 'wb-turngroup is-history-open'}>
+                  {!isRecent && (
+                    <button
+                      type="button"
+                      className="wb-histfold"
+                      aria-expanded={true}
+                      onClick={() => {
+                        if (expandAllHistory) {
+                          const keep = conversationTurns
+                            .slice(0, Math.max(0, conversationTurns.length - DEFAULT_EXPANDED_TURNS))
+                            .map(t => t.id)
+                            .filter(id => id !== turn.id)
+                          setExpandAllHistory(false)
+                          setExpandedTurnIds(keep)
+                        } else {
+                          toggleHistoryTurn(turn.id, false)
+                        }
+                      }}
+                    >
+                      <span className="mono">▾ 第 {turn.turnIndex} 轮历史对话</span>
+                      <span>点击收起</span>
+                    </button>
+                  )}
+                  {turn.blocks.map(block => {
+                    if (block.type === 'user') {
+                      return (
+                        <article key={block.id} className={`wb-turn is-user${block.pending ? ' is-pending' : ''}`}>
+                          <div className="wb-userbubble">{block.text}</div>
+                          <div className="wb-turn__meta">
+                            <span className="wb-tag">{block.tag}</span>
+                            <time className="mono">{new Date(block.at).toLocaleTimeString()}</time>
+                            <button type="button" className="wb-copybtn" onClick={() => copyText(block.text, '已复制我的发言')}>
+                              <Icon name="copy" size={12} /> 复制
+                            </button>
+                          </div>
+                        </article>
+                      )
+                    }
+                    if (block.type === 'trace') {
+                      return (
+                        <ExecutionTraceCard
+                          key={block.id}
+                          block={block}
+                          liveToolOutput={liveToolOutput}
+                          isTicketRunning={isActiveRunning}
+                          onOpenDiff={() => openInspectorTab('diff')}
+                        />
+                      )
+                    }
+                    const meta = engineMeta(block.runnerId)
+                    return (
+                      <article key={block.id} className={`wb-turn is-ai${block.live ? ' is-live' : ''}`}>
+                        <div className="wb-aihead">
+                          <span className="wb-aidot" style={{ background: meta.color }} />
+                          <b>{meta.label}</b>
+                          {block.model && <span className="wb-chip">{block.model}</span>}
+                          {block.live ? (
+                            <span className="wb-livechip"><i className="wb-pulse" />实时回复中</span>
+                          ) : (
+                            <time className="mono">{new Date(block.at).toLocaleTimeString()}</time>
+                          )}
+                          {!block.live && (
+                            <button type="button" className="wb-copybtn" onClick={() => copyText(block.text, '已复制 AI 回复')}>
+                              <Icon name="copy" size={12} /> 复制
+                            </button>
+                          )}
+                        </div>
+                        <div className="wb-assistant">
+                          <Markdown text={block.text} />
+                          {block.live && <span className="dir-stream__cursor" aria-hidden="true" />}
+                        </div>
+                      </article>
+                    )
+                  })}
+                  {onlyUserWithoutTrace && hasOlderSteps && (
+                    <div className="wb-histturn__loadmore">
+                      <button
+                        type="button"
+                        className="wb-histbar__btn"
+                        disabled={loadingOlderSteps}
+                        onClick={handleLoadOlderSteps}
+                      >
+                        {loadingOlderSteps ? '正在拉取历史步骤…' : '加载该轮历史执行与回复详情'}
                       </button>
                     </div>
-                  </article>
-                )
-              }
-              if (block.type === 'trace') {
-                return (
-                  <ExecutionTraceCard
-                    key={block.id}
-                    block={block}
-                    liveToolOutput={liveToolOutput}
-                    isTicketRunning={isActiveRunning}
-                    onOpenDiff={() => openInspectorTab('diff')}
-                  />
-                )
-              }
-              const meta = engineMeta(block.runnerId)
-              return (
-                <article key={block.id} className={`wb-turn is-ai${block.live ? ' is-live' : ''}`}>
-                  <div className="wb-aihead">
-                    <span className="wb-aidot" style={{ background: meta.color }} />
-                    <b>{meta.label}</b>
-                    {block.model && <span className="wb-chip">{block.model}</span>}
-                    {block.live ? (
-                      <span className="wb-livechip"><i className="wb-pulse" />实时回复中</span>
-                    ) : (
-                      <time className="mono">{new Date(block.at).toLocaleTimeString()}</time>
-                    )}
-                    {!block.live && (
-                      <button type="button" className="wb-copybtn" onClick={() => copyText(block.text, '已复制 AI 回复')}>
-                        <Icon name="copy" size={12} /> 复制
-                      </button>
-                    )}
-                  </div>
-                  <div className="wb-assistant">
-                    <Markdown text={block.text} />
-                    {block.live && <span className="dir-stream__cursor" aria-hidden="true" />}
-                  </div>
-                </article>
+                  )}
+                </div>
               )
             })}
             <div ref={timelineEndRef} />
@@ -2493,16 +2807,20 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
             onDrop={e => {
               e.preventDefault()
               setSteerDragging(false)
-              if (e.dataTransfer.files?.length) void addDraftFiles(e.dataTransfer.files, setSteerAttachments)
+              if (e.dataTransfer.files?.length) void addDraftFiles(e.dataTransfer.files, setSteerAttachments, activeId)
             }}
           >
             {steerAttachments.length > 0 && (
               <div className="dir-atts">
                 {steerAttachments.map(att => (
                   <div key={att.id} className="dir-att">
-                    <Icon name={att.isImage ? 'image' : 'paperclip'} size={14} />
-                    <span className="dir-att__name" title={att.name}>{att.name}</span>
-                    <span className="meta">{bytes(att.size)}</span>
+                    {att.isImage && att.previewUrl ? (
+                      <img className="dir-att__thumb" src={API(att.previewUrl)} alt={att.name} />
+                    ) : (
+                      <Icon name={att.isImage ? 'image' : 'paperclip'} size={14} />
+                    )}
+                    <span className="dir-att__name" title={att.savedName || att.name}>{att.savedName || att.name}</span>
+                    <span className="meta">{att.uploading ? '上传中…' : bytes(att.size)}</span>
                     <button
                       type="button"
                       className="dir-att__rm"
@@ -2517,10 +2835,9 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
               ref={steerFileRef}
               type="file"
               multiple
-              accept="image/*,.txt,.md,.log,.json,.yaml,.yml,.ts,.tsx,.js,.jsx,.py,.go,.rs,.sh,.sql,.csv,.css,.html"
               style={{ display: 'none' }}
               onChange={e => {
-                if (e.target.files?.length) void addDraftFiles(e.target.files, setSteerAttachments)
+                if (e.target.files?.length) void addDraftFiles(e.target.files, setSteerAttachments, activeId)
                 e.target.value = ''
               }}
             />
@@ -2533,7 +2850,7 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
                 const files = items.filter(it => it.kind === 'file').map(it => it.getAsFile()).filter((f): f is File => f !== null)
                 if (files.length > 0) {
                   e.preventDefault()
-                  void addDraftFiles(files, setSteerAttachments)
+                  void addDraftFiles(files, setSteerAttachments, activeId)
                 }
               }}
               onKeyDown={e => onComposerKeyDown(e, sendSteer)}
@@ -2617,7 +2934,7 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
                 <button
                   type="button"
                   className="wb-sendcircle"
-                  disabled={busy || (!steerText.trim() && steerAttachments.length === 0)}
+                  disabled={busy || steerAttachments.some(a => a.uploading) || (!steerText.trim() && steerAttachments.length === 0)}
                   aria-label="发送消息"
                   onClick={sendSteer}
                 >

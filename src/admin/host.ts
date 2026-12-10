@@ -263,6 +263,8 @@ export interface TicketRunnerInput {
   thinkingLevel?: ThinkingLevel
   permissionMode?: RunnerPermissionMode
   customDir?: string
+  /** 工作台新建对话时预上传暂存的附件 stageId 列表（工单首次启动前自动物化至工作区 uploads/）。 */
+  attachmentStageIds?: string[]
 }
 
 /** What `POST /tickets` reports back, mirroring `sa ask`. */

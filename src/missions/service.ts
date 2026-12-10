@@ -48,6 +48,7 @@ export interface MissionServiceDeps {
   dispatchTicket: (input: {
     text: string
     executionId: string
+    sessionId?: string | null
     model?: string
     projectId?: string
     projectMode?: ProjectWorkspaceMode
@@ -870,6 +871,7 @@ export class MissionService {
         const created = await this.deps.dispatchTicket({
           text: prompt,
           executionId,
+          ...(mission.sessionId ? { sessionId: mission.sessionId } : {}),
           ...(model ? { model } : {}),
           ...(projectId ? { projectId } : {}),
           ...(projectMode ? { projectMode } : {}),

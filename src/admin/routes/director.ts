@@ -30,6 +30,9 @@ const DirectorChatContextSchema = z.object({
   permissionMode: PermissionModeSchema.nullable().optional(),
   strategy: z.enum(['auto', 'plan_first', 'council_first']).optional(),
   requireVerify: z.boolean().optional(),
+  focusTicketId: z.string().trim().max(120).optional(),
+  pageRoute: z.string().trim().max(120).optional(),
+  pageLabel: z.string().trim().max(120).optional(),
 }).strict()
 
 const DirectorChatSchema = z.object({
@@ -289,6 +292,17 @@ export async function handleDirectorRoutes(deps: AdminRouteDeps, { req, res, url
     sendJson(res, 200, { ok: true })
     return true
   }
+  const dirCompactMatch = /^\/director\/sessions\/([^/]+)\/compact$/.exec(route)
+  if (dirCompactMatch !== null && method === 'POST') {
+    const sid = decodeSegment(dirCompactMatch[1] ?? '')
+    if (!sid || !requireDirector(deps).store.getSession(sid)) {
+      sendJson(res, 404, { error: 'not_found', message: '找不到这个 SA助手会话。' })
+      return true
+    }
+    const result = await requireDirector(deps).compactSession(sid, { force: true })
+    sendJson(res, result.ok ? 200 : 409, result)
+    return true
+  }
   const dirSessionMatch = /^\/director\/sessions\/([^/]+)$/.exec(route)
   if (dirSessionMatch !== null && method === 'PATCH') {
     const sid = decodeSegment(dirSessionMatch[1] ?? '')
@@ -366,29 +380,39 @@ export async function handleDirectorRoutes(deps: AdminRouteDeps, { req, res, url
     })
     res.flushHeaders?.()
     try { res.write(': ok\n\n') } catch { /* 忽略已关闭连接 */ }
+    let streamClosed = false
+    const abortOnDisconnect = url.searchParams.get('abortOnDisconnect') === '1'
+    const abort = abortOnDisconnect ? new AbortController() : undefined
     const writeEvent = (ev: unknown): void => {
-      if (res.writableEnded || res.destroyed) return
+      if (streamClosed || res.writableEnded || res.destroyed) return
       try {
         res.write(`event: progress\ndata: ${JSON.stringify(ev)}\n\n`)
       } catch {
-        abort.abort(new Error('sse_write_failed'))
+        streamClosed = true
+        abort?.abort(new Error('sse_write_failed'))
       }
     }
-    const abort = new AbortController()
     const onClose = (): void => {
-      if (!res.writableEnded) abort.abort(new Error('client_disconnected'))
+      if (streamClosed) return
+      streamClosed = true
+      clearInterval(heartbeat)
+      res.off('close', onClose)
+      req.off('aborted', onClose)
+      // 默认情况下，前端切换页面、刷新或短暂网络抖动导致 SSE 断开时仅卸载本次连接，
+      // 保持 SA助手 在后台继续完成推理（切回页面后通过 GET /sessions/:id/stream 自动无缝重连）；
+      // 仅用户显式点击「停止」触发 POST /sessions/:id/abort（或调用方显式传 abortOnDisconnect=1）时才中止推理。
+      if (abort && !res.writableEnded) abort.abort(new Error('client_disconnected'))
     }
     const heartbeat = setInterval(() => {
-      if (res.writableEnded || res.destroyed) {
-        clearInterval(heartbeat)
+      if (streamClosed || res.writableEnded || res.destroyed) {
         onClose()
         return
       }
       try {
         res.write(': keepalive\n\n')
       } catch {
-        clearInterval(heartbeat)
-        abort.abort(new Error('sse_keepalive_failed'))
+        onClose()
+        abort?.abort(new Error('sse_keepalive_failed'))
       }
     }, 15_000)
     heartbeat.unref?.()
@@ -397,7 +421,7 @@ export async function handleDirectorRoutes(deps: AdminRouteDeps, { req, res, url
     try {
       const resChat = await svc.chat({
         ...payload,
-        signal: abort.signal,
+        ...(abort ? { signal: abort.signal } : {}),
         onProgress: ev => writeEvent(ev),
       })
       writeEvent({ type: 'done', result: { ok: true, ...resChat } })
@@ -407,7 +431,7 @@ export async function handleDirectorRoutes(deps: AdminRouteDeps, { req, res, url
       clearInterval(heartbeat)
       res.off('close', onClose)
       req.off('aborted', onClose)
-      if (!res.writableEnded) res.end()
+      if (!res.writableEnded && !res.destroyed) res.end()
     }
     return true
   }

@@ -172,6 +172,10 @@ describe('Director (SA助手 Grok Bot 级交互体验)', () => {
         }
         return jsonRes({ ok: false }, 404)
       }
+      const compactMatch = /^api\/director\/sessions\/([^/?]+)\/compact$/.exec(url)
+      if (compactMatch && method === 'POST') {
+        return jsonRes({ ok: true, compacted: true, archivedCount: 4, message: '已整理并压缩 4 条历史消息。' })
+      }
       const sessionDetailMatch = /^api\/director\/sessions\/([^/?]+)(?:\?.*)?$/.exec(url)
       if (sessionDetailMatch && !url.includes('/stream')) {
         const sid = decodeURIComponent(sessionDetailMatch[1]!)
@@ -504,6 +508,108 @@ describe('Director (SA助手 Grok Bot 级交互体验)', () => {
       const clearPlanPatch = calls.find(c => c.url === 'api/director/sessions/sess_plan_2' && c.method === 'PATCH' && c.body?.permissionMode === null)
       expect(clearPlanPatch).toBeDefined()
       expect(extraSessions[0]!.preferences.permissionMode).toBeUndefined()
+    })
+  })
+
+  it('切换会话隔离防串台（不残留旧会话消息与活跃流）且支持手动「压缩上下文」与 /压缩 指令', async () => {
+    detailBusy = true
+    extraSessions = [
+      {
+        id: 'sess_clean_2',
+        channel: 'web',
+        userId: 'user_2',
+        title: '第二个干净会话',
+        summary: '',
+        preferences: { thinkingLevel: 'medium' },
+        messageCount: 1,
+        pendingActions: 0,
+        updatedAt: '2026-12-08T12:15:00.000Z',
+      },
+    ]
+
+    render(
+      <LiveContext.Provider value={{ live: true, err: '', skew: 0 }}>
+        <Director />
+        <ToastHost />
+        <DialogHost />
+      </LiveContext.Provider>,
+    )
+
+    // 1. 会话 A 处于 busy 重连状态，展示其历史消息与实时重连输出
+    await screen.findByText('帮我检查支付接口')
+    expect(await screen.findByText(/刷新重连后的实时回复正文/)).toBeTruthy()
+
+    // 2. 切到会话 B 后，立即清除会话 A 的历史消息与重连流，避免串台
+    detailBusy = false
+    fireEvent.click(screen.getByTitle('切换或管理历史对话'))
+    fireEvent.click(await screen.findByText('第二个干净会话'))
+    await screen.findByText('只读会话规划需求')
+    expect(screen.queryByText('帮我检查支付接口')).toBeNull()
+    expect(screen.queryByText(/刷新重连后的实时回复正文/)).toBeNull()
+
+    // 3. 验证「更多会话操作」中的「压缩上下文」按钮触发 POST /compact
+    fireEvent.click(screen.getByRole('button', { name: '更多会话操作' }))
+    const compactBtn = await screen.findByRole('button', { name: '压缩上下文' })
+    fireEvent.click(compactBtn)
+    await waitFor(() => {
+      expect(calls.some(c => c.url === 'api/director/sessions/sess_clean_2/compact' && c.method === 'POST')).toBe(true)
+    })
+
+    // 4. 验证斜杠命令菜单包含 /压缩
+    const input = screen.getByPlaceholderText(/向 SA助手 下达目标/)
+    fireEvent.change(input, { target: { value: '/压缩' } })
+    const slashList = await screen.findByRole('listbox', { name: '斜杠命令补全' })
+    expect(within(slashList).getByText('/压缩')).toBeTruthy()
+    reconnectHoldResolve?.()
+  })
+
+  it('发送指令进行中不会提前重复拉取详情，且不出现两条重复用户指令气泡', async () => {
+    let releaseSendStream: (() => void) | null = null
+    const baseFetch = globalThis.fetch
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url === 'api/director/chat/stream' && init?.method === 'POST') {
+        const enc = new TextEncoder()
+        const stream = new ReadableStream<Uint8Array>({
+          async start(controller) {
+            controller.enqueue(enc.encode(`event: progress\ndata: ${JSON.stringify({ type: 'start', sessionId: 'sess_web_1', model: 'p1/claude-sonnet' })}\n\n`))
+            controller.enqueue(enc.encode(`event: progress\ndata: ${JSON.stringify({ type: 'thinking', step: 1, message: '正在执行测试任务' })}\n\n`))
+            await new Promise<void>(resolve => { releaseSendStream = resolve })
+            controller.enqueue(enc.encode(`event: progress\ndata: ${JSON.stringify({ type: 'done', result: { sessionId: 'sess_web_1', reply: '测试已完成', model: 'p1/claude-sonnet' }, durationMs: 80 })}\n\n`))
+            controller.close()
+          },
+        })
+        return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+      }
+      return baseFetch(input, init)
+    }) as typeof fetch
+
+    render(
+      <LiveContext.Provider value={{ live: true, err: '', skew: 0 }}>
+        <Director />
+        <ToastHost />
+        <DialogHost />
+      </LiveContext.Provider>,
+    )
+
+    await screen.findByText('帮我检查支付接口')
+    const detailCallsBefore = calls.filter(c => c.url.startsWith('api/director/sessions/sess_web_1') && c.method === 'GET').length
+
+    const input = screen.getByPlaceholderText(/向 SA助手 下达目标/)
+    fireEvent.change(input, { target: { value: '测试Claude多智能体模式是否正常' } })
+    fireEvent.click(screen.getByRole('button', { name: '发送消息' }))
+
+    await screen.findAllByText('正在执行测试任务')
+    // 发送进行中不得因为 sending 状态切换而额外触发 GET /sessions/:id
+    const detailCallsDuring = calls.filter(c => c.url.startsWith('api/director/sessions/sess_web_1') && c.method === 'GET').length
+    expect(detailCallsDuring).toBe(detailCallsBefore)
+    // 页面中同一条用户指令只能渲染 1 次
+    expect(screen.getAllByText('测试Claude多智能体模式是否正常')).toHaveLength(1)
+
+    releaseSendStream?.()
+    await waitFor(() => {
+      const detailCallsAfter = calls.filter(c => c.url.startsWith('api/director/sessions/sess_web_1') && c.method === 'GET').length
+      expect(detailCallsAfter).toBeGreaterThan(detailCallsDuring)
     })
   })
 })

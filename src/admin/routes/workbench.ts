@@ -8,9 +8,17 @@
  * - `POST /workbench/tickets/:id/handoff`：开放或已完结工单热切换/分叉交接至另一执行引擎；
  * - `POST /workbench/design-feedback`：预览页面元素批注定位直接回传给当前工单执行引擎。
  */
+import { createReadStream } from 'node:fs'
 import { z } from 'zod'
 import { AdminError, type AdminHost } from '../host.ts'
-import { decodeSegment, invalid, issuesOf, labelSummary, parseJsonBody, sendJson } from '../http.ts'
+import { SECURITY_HEADERS, decodeSegment, encodeRFC5987, header, invalid, issuesOf, labelSummary, parseJsonBody, sendJson } from '../http.ts'
+import {
+  MAX_WORKBENCH_ATTACHMENT_BYTES,
+  readRawBinaryBody,
+  resolveStagedAttachmentFile,
+  saveStagedWorkbenchAttachment,
+  saveTicketWorkbenchAttachment,
+} from '../workbench-attachments.ts'
 import { findModel, parseRef } from '../options.ts'
 import { validateCustomDir } from '../../shared/path-guard.ts'
 import type { RunnerPermissionMode, ThinkingLevel, WorkbenchFleetItem, WorkbenchFleetResponse } from '../../shared/api-types.ts'
@@ -99,6 +107,95 @@ function isValidRunnerId(deps: AdminRouteDeps, runnerId: string): boolean {
 
 export async function handleWorkbenchRoutes(deps: AdminRouteDeps, { req, res, url, method, route }: AdminRouteRequest): Promise<boolean> {
   const { host, events, activity, projects, runners, multiRunner } = deps
+
+  // 工作台真实文件与图片附件上传（支持已有工单直落工作区 uploads/ 与新对话暂存，最大 25 MB 二进制直传）
+  if (route === '/workbench/attachments' && method === 'POST') {
+    const rawName = url.searchParams.get('name') || header(req, 'x-file-name') || 'attachment.bin'
+    const rawMime = url.searchParams.get('mime') || header(req, 'x-file-mime') || header(req, 'content-type') || ''
+    const ticketId = (url.searchParams.get('ticketId') ?? '').trim()
+
+    if (ticketId) {
+      if (host.ticket(ticketId) === undefined) {
+        sendJson(res, 404, { error: 'not_found', message: '找不到这张任务票。' })
+        return true
+      }
+    }
+
+    const bodyRes = await readRawBinaryBody(req, MAX_WORKBENCH_ATTACHMENT_BYTES)
+    if (!bodyRes.ok || !bodyRes.buffer) {
+      const limitMb = Math.round(MAX_WORKBENCH_ATTACHMENT_BYTES / (1024 * 1024))
+      if (bodyRes.reason === 'too_large') {
+        sendJson(res, 413, { error: 'file_too_large', message: `附件太大，单个文件上限为 ${limitMb} MB。` })
+      } else {
+        sendJson(res, 400, { error: 'read_error', message: '读取上传文件内容失败，请重试。' })
+      }
+      return true
+    }
+    if (bodyRes.buffer.length === 0) {
+      sendJson(res, 400, { error: 'empty_file', message: '上传的文件内容为空。' })
+      return true
+    }
+
+    if (ticketId) {
+      const wsDir = host.workspaceRoot(ticketId)
+      if (!wsDir) {
+        sendJson(res, 404, { error: 'not_found', message: '找不到该工单的工作区目录。' })
+        return true
+      }
+      const saved = saveTicketWorkbenchAttachment({
+        workspaceDir: wsDir,
+        ticketId,
+        name: rawName,
+        mimeType: rawMime,
+        buffer: bodyRes.buffer,
+      })
+      try {
+        events.add({
+          kind: 'workbench.attachment',
+          level: 'info',
+          ticketId,
+          text: `工作台上传附件：${saved.savedName}（${saved.size} B）`,
+          data: { savedName: saved.savedName, size: saved.size, isImage: saved.isImage, path: saved.workspaceRelPath },
+        })
+      } catch { /* best effort */ }
+      sendJson(res, 200, saved)
+      return true
+    }
+
+    const stateDir = host.info().stateDir
+    const staged = saveStagedWorkbenchAttachment({
+      stateDir,
+      name: rawName,
+      mimeType: rawMime,
+      buffer: bodyRes.buffer,
+    })
+    sendJson(res, 200, staged)
+    return true
+  }
+
+  // 工作台新对话暂存附件安全预览/下载（仅限合法 stageId）
+  const stagedPreviewMatch = /^\/workbench\/attachments\/staged\/([^/]+)\/([^/]+)$/.exec(route)
+  if (stagedPreviewMatch !== null && method === 'GET') {
+    const stageId = decodeSegment(stagedPreviewMatch[1] ?? '')
+    const filename = decodeSegment(stagedPreviewMatch[2] ?? '')
+    if (!stageId || !filename) {
+      sendJson(res, 400, { error: 'invalid_path', message: '暂存附件路径不合法。' })
+      return true
+    }
+    const found = resolveStagedAttachmentFile(host.info().stateDir, stageId, filename)
+    if (!found) {
+      sendJson(res, 404, { error: 'not_found', message: '找不到该暂存附件或已过期。' })
+      return true
+    }
+    res.writeHead(200, {
+      ...SECURITY_HEADERS,
+      'content-type': found.mimeType,
+      'content-length': String(found.size),
+      ...(found.isImage ? {} : { 'content-disposition': `attachment; filename*=UTF-8''${encodeRFC5987(filename)}` }),
+    })
+    createReadStream(found.filePath).pipe(res)
+    return true
+  }
 
   if (route === '/workbench/fleet' && method === 'GET') {
     const runnerFilter = (url.searchParams.get('runner') ?? '').trim()

@@ -15,6 +15,7 @@ import type { DatabaseSync } from 'node:sqlite'
 import type { Assignment, EngineForExecutor, Executor, Ticket, Trigger, WorkerReport } from '../core/index.ts'
 import type { SyncToolId, ThinkingLevel, ToolProviderMode, ToolProxyPreferredStrategy } from '../shared/api-types.ts'
 import { validateCustomDir } from '../shared/path-guard.ts'
+import { listTicketUploadedAttachments } from '../admin/workbench-attachments.ts'
 import { discoverWebPreview } from '../admin/preview.ts'
 import { buildHostRunnerEnvPrompt } from '../projects/agents-md.ts'
 import { buildBaseUrlGatewayEnv } from '../tools/proxy-probe.ts'
@@ -51,6 +52,34 @@ export function stripTicketInstructionWrapper(raw: string): string {
   return trimmed
 }
 
+const FAKE_SUCCESS_STDERR_RE = /(?:api\s*error|authentication[_\s]*error|invalid\s+api\s*key|please\s+run\s+\/login|not\s+logged\s+in|credit\s+balance|quota|rate\s*limit|permission[_\s]*error|unauthorized|forbidden|econnrefused|enotfound|etimedout|timed?\s*out|enoent|fatal|traceback|unhandled|exception|\b(?:401|403|429|500|502|503|504)\b)/i
+const FAKE_SUCCESS_STDOUT_RE = /(?:^(?:api\s*error\s*[:：]\s*(?:4\d\d|5\d\d)|error\s*[:：]\s*(?:econnrefused|enotfound|etimedout|fetch\s+failed|401|403|429|50[0234])|execution\s+error\s*[:：]|fatal\s+error\s*[:：]|⚠\s*failed\s+to\s+construct\s+executor)|invalid\s+api\s*key|please\s+run\s+\/login|not\s+logged\s+in|credit\s+balance\s+is\s+too\s+low|you['’]ve\s+hit\s+your\s+limit|overloaded_error|authentication_error|your\s+message\s+(?:came\s+through|appears\s+to\s+be|is)\s+empty|^(?:(?:hi|hey|hello)[!.,\s]*)?(?:how\s+(?:can|may)\s+i\s+(?:help|assist)\s+you(?:\s+today)?|what\s+can\s+i\s+help\s+you\s+with(?:\s+today)?)[!?.]*$|^(?:抱歉|对不起|很抱歉|sorry)[^\n]{0,40}(?:没有权限|无权限|无法执行|未登录|尚未登录|缺少.{0,16}(?:api|密钥|key|token|权限)|无法完成该任务))/i
+
+/**
+ * 兜底识别 CLI 以退出码 0 结束、但实际未执行任务或仅吐出 API/鉴权/网关报错的「假成功」结果。
+ * 为避免误杀正常完工汇报：只要本轮有实际工具调用或文件产物，仅在 stdout 为空且 stderr 明确报错时才拦截。
+ */
+export function detectFakeSuccessOutcome(input: {
+  ok: boolean
+  stdout: string
+  stderr: string
+  artifacts: readonly string[]
+  hadSubstantiveTools: boolean
+}): string | undefined {
+  if (!input.ok) return undefined
+  const out = (input.stdout || '').trim()
+  const err = (input.stderr || '').trim()
+  const hasArtifacts = input.artifacts.length > 0
+
+  if (!out && !hasArtifacts && err && FAKE_SUCCESS_STDERR_RE.test(err)) {
+    return `进程虽返回退出码 0，但无任何正文产出且 stderr 报错：${err.slice(0, 200)}`
+  }
+  if (!input.hadSubstantiveTools && !hasArtifacts && out.length > 0 && out.length <= 420 && FAKE_SUCCESS_STDOUT_RE.test(out)) {
+    return `进程虽返回退出码 0，但未执行任何工具且输出命中异常/拒绝特征：${out.slice(0, 200)}`
+  }
+  return undefined
+}
+
 export interface TicketRunnerSelection {
   runnerId: string
   scriptId?: string
@@ -62,6 +91,8 @@ export interface TicketRunnerSelection {
   reviewMode?: boolean
   resumeSessionId?: string
   forkSession?: boolean
+  /** 工作台新建对话时预上传暂存的附件 stageId 列表。 */
+  attachmentStageIds?: string[]
 }
 
 export interface TicketRunnerMeta {
@@ -867,9 +898,21 @@ export class MultiRunnerExecutor implements Executor {
             ...(sharedSnapshot ? { shared: sharedSnapshot } : {}),
           })
         : ''
+      const uploadedFiles = adapter.kind === 'agent' ? listTicketUploadedAttachments(ws) : []
+      const uploadsPrompt = uploadedFiles.length > 0
+        ? [
+            '## 本工单用户上传附件目录（已真实落盘，可直接读取/分析）',
+            `- 附件目录：\`${join(ws, 'uploads')}\``,
+            ...uploadedFiles.map(f => {
+              const sizeStr = f.size >= 1024 * 1024 ? `${(f.size / (1024 * 1024)).toFixed(1)} MB` : f.size >= 1024 ? `${(f.size / 1024).toFixed(1)} KB` : `${f.size} B`
+              return `- \`${f.savedName}\`（${f.isImage ? '图片' : '文件'}，${sizeStr}）：\`${f.hostPath}\``
+            }),
+            '- 如用户提及截图、图片或上传的文件，请直接使用 Read / 视觉 / 文件工具读取上述真实路径。',
+          ].join('\n')
+        : ''
       const projectAgentsMd = this.readProjectAgentsPrompt(ws, cwd)
       const pluginSections = this.deps.collectPromptSections?.(latestInitial) ?? []
-      const combinedSystemPrompt = [hostEnvPrompt, projectAgentsMd, ...pluginSections].filter(Boolean).join('\n\n')
+      const combinedSystemPrompt = [hostEnvPrompt, uploadsPrompt, projectAgentsMd, ...pluginSections].filter(Boolean).join('\n\n')
 
       const drainedInit = this.pendingPrompts.get(ticket.id)?.splice(0) ?? []
       let nextPrompt = drainedInit.length > 0
@@ -1043,6 +1086,7 @@ export class MultiRunnerExecutor implements Executor {
         }
 
         let result
+        let turnHadTool = false
         try {
           result = await adapter.runOnce({
             id: `${assignment.id}_t${turn}`,
@@ -1064,7 +1108,10 @@ export class MultiRunnerExecutor implements Executor {
             ...(effectivePermission ? { permissionMode: effectivePermission } : {}),
             ...(hostMcp ? { mcpConfigPath: hostMcp.configPath } : {}),
             ...(combinedSystemPrompt && sel.runnerId === 'claude-code' ? { appendSystemPrompt: combinedSystemPrompt } : {}),
-            onEvent: ev => this.bridgeStreamEvent(ticket.id, triggerId, sel.runnerId, metaState, ev, active),
+            onEvent: ev => {
+              if (ev.type === 'tool_start' || ev.type === 'tool_end' || ev.type === 'diff') turnHadTool = true
+              this.bridgeStreamEvent(ticket.id, triggerId, sel.runnerId, metaState, ev, active)
+            },
           })
         } finally {
           if (livePreviewTimer) {
@@ -1156,34 +1203,45 @@ export class MultiRunnerExecutor implements Executor {
           continue
         }
 
+        const fakeSuccessReason = detectFakeSuccessOutcome({
+          ok: result.ok,
+          stdout: result.stdout || '',
+          stderr: result.stderr || '',
+          artifacts: result.artifacts,
+          hadSubstantiveTools: turnHadTool,
+        })
+        const effectiveOk = result.ok && !fakeSuccessReason
         const durLabel = result.durationMs >= 60_000 ? formatDurationZh(result.durationMs) : `${result.durationMs}ms`
-        const statusText = result.ok
+        const statusText = effectiveOk
           ? '执行完成'
-          : result.timedOut
-            ? (result.timeoutReason === 'idle' ? '静默超时中止' : '总时长超时中止')
-            : '执行失败'
+          : fakeSuccessReason
+            ? '执行异常（假成功拦截）'
+            : result.timedOut
+              ? (result.timeoutReason === 'idle' ? '静默超时中止' : '总时长超时中止')
+              : '执行失败'
         const summaryText = [
           `[${sel.runnerId}${sel.scriptId ? `:${sel.scriptId}` : ''}] ${statusText}（耗时 ${durLabel}，费用 $${result.costUsd.toFixed(4)}）`,
+          fakeSuccessReason ? `拦截原因：${fakeSuccessReason}` : '',
           result.stdout ? result.stdout.slice(0, 1200) : '',
-          !result.ok && result.stderr ? `错误输出：${result.stderr.slice(0, 600)}` : '',
+          !effectiveOk && result.stderr ? `错误输出：${result.stderr.slice(0, 600)}` : '',
           result.artifacts.length > 0 ? `生成产物：${result.artifacts.join('、')}` : '',
         ].filter(Boolean).join('\n')
 
         const report: WorkerReport = {
-          state: result.ok ? 'ready' : 'failed',
+          state: effectiveOk ? 'ready' : 'failed',
           summary: summaryText,
         }
 
         const goals = this.deps.goals?.()
         if (!goals) {
-          this.updateStatus(triggerId, ticket.id, result.ok ? 'completed' : 'failed')
+          this.updateStatus(triggerId, ticket.id, effectiveOk ? 'completed' : 'failed')
           this.reportSafely(ticket.id, report)
           return
         }
 
         const decision = await goals.gate(ticket.id, report)
         if (decision.action === 'pass') {
-          this.updateStatus(triggerId, ticket.id, 'completed')
+          this.updateStatus(triggerId, ticket.id, effectiveOk ? 'completed' : 'failed')
           this.reportSafely(ticket.id, report)
           return
         }

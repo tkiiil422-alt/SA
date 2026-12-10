@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { API, HttpError, get } from './api'
 
 export interface Step {
@@ -58,6 +58,9 @@ interface StepsStreamState {
   ownerId: string
   steps: Step[]
   live: boolean
+  hasMore: boolean
+  oldestSeq: number
+  loadingMore: boolean
   streamingThought: string
   streamingText: string
   liveToolOutput: LiveToolOutput | null
@@ -68,20 +71,35 @@ const emptyStepsState = (ownerId: string): StepsStreamState => ({
   ownerId,
   steps: [],
   live: false,
+  hasMore: false,
+  oldestSeq: 0,
+  loadingMore: false,
   streamingThought: '',
   streamingText: '',
   liveToolOutput: null,
   liveUsage: null,
 })
 
+const INITIAL_STEPS_LIMIT = 60
+const LOAD_OLDER_BATCH = 80
+const MAX_LOADED_STEPS = 1_500
 const MAX_DELTA_CHARS = 16_384
 const capTail = (s: string) => (s.length > MAX_DELTA_CHARS ? s.slice(-MAX_DELTA_CHARS) : s)
 
-/** 订阅工单步进活动流与实时增量 delta（思考/回复/工具 stdout/用量）；SSE 断开时自动退回 3 秒轮询，严格按工单 id 隔离避免跨会话串流。 */
+/** 订阅工单步进活动流与实时增量 delta（思考/回复/工具 stdout/用量）；默认按需只加载最近 60 条，支持点击向前翻页，严格按工单 id 隔离避免跨会话串流。 */
 export function useSteps(id: string) {
   const [state, setState] = useState<StepsStreamState>(() => emptyStepsState(id))
+  const capRef = useRef(300)
+  const oldestSeqRef = useRef(0)
+  const olderCtlRef = useRef<AbortController | null>(null)
+  const idRef = useRef(id)
+  idRef.current = id
 
   useEffect(() => {
+    olderCtlRef.current?.abort()
+    olderCtlRef.current = null
+    capRef.current = 300
+    oldestSeqRef.current = 0
     setState(emptyStepsState(id))
     if (!id) return
 
@@ -130,12 +148,19 @@ export function useSteps(id: string) {
       }
     }
 
-    const merge = (items: Step[]) => updateOwned(cur => {
+    const merge = (items: Step[], extra?: { hasMore?: boolean; oldestSeq?: number }) => updateOwned(cur => {
       const m = new Map(cur.steps.map(s => [s.id, s]))
       items.forEach(s => m.set(s.id, s))
+      const sorted = [...m.values()].sort((a, b) => a.seq - b.seq).slice(-capRef.current)
+      const nextOldest = extra?.oldestSeq && extra.oldestSeq > 0
+        ? (cur.oldestSeq > 0 ? Math.min(cur.oldestSeq, extra.oldestSeq) : extra.oldestSeq)
+        : (sorted[0]?.seq ?? cur.oldestSeq)
+      oldestSeqRef.current = nextOldest
       return {
         ...cur,
-        steps: [...m.values()].sort((a, b) => a.seq - b.seq).slice(-500),
+        steps: sorted,
+        oldestSeq: nextOldest,
+        ...(extra?.hasMore !== undefined ? { hasMore: extra.hasMore } : {}),
       }
     })
 
@@ -145,17 +170,23 @@ export function useSteps(id: string) {
       const ctl = new AbortController()
       pullCtl = ctl
       try {
+        const isInitial = lastSeq === 0
         const d = await get(
-          `api/tickets/${encodeURIComponent(id)}/activity?${lastSeq ? `after=${lastSeq}` : 'limit=200'}`,
+          `api/tickets/${encodeURIComponent(id)}/activity?${isInitial ? `limit=${INITIAL_STEPS_LIMIT}` : `after=${lastSeq}`}`,
           ctl.signal,
         )
         if (dead || ctl.signal.aborted) return
         if ((d.last || 0) < lastSeq) {
           lastSeq = 0
-          updateOwned(cur => ({ ...cur, steps: [] }))
+          oldestSeqRef.current = 0
+          updateOwned(cur => ({ ...cur, steps: [], oldestSeq: 0, hasMore: false }))
         }
         lastSeq = Math.max(lastSeq, d.last || 0)
-        if (d.items?.length) merge(d.items)
+        if (d.items?.length) {
+          merge(d.items, isInitial ? { hasMore: Boolean(d.hasMore), oldestSeq: Number(d.oldestSeq || d.items[0]?.seq || 0) } : undefined)
+        } else if (isInitial) {
+          updateOwned(cur => ({ ...cur, hasMore: Boolean(d.hasMore) }))
+        }
       } catch (e) {
         if (dead || ctl.signal.aborted || (e instanceof Error && e.name === 'AbortError')) return
         if (e instanceof HttpError && (e.status === 404 || e.status === 400)) notFound = true
@@ -200,7 +231,8 @@ export function useSteps(id: string) {
         updateOwned(cur => {
           const m = new Map(cur.steps.map(x => [x.id, x]))
           m.set(s.id, s)
-          const stepsNext = [...m.values()].sort((a, b) => a.seq - b.seq).slice(-500)
+          const stepsNext = [...m.values()].sort((a, b) => a.seq - b.seq).slice(-capRef.current)
+          if (oldestSeqRef.current === 0 && stepsNext[0]) oldestSeqRef.current = stepsNext[0].seq
           let thought = cur.streamingThought
           let text = cur.streamingText
           let toolOut = cur.liveToolOutput
@@ -293,6 +325,8 @@ export function useSteps(id: string) {
 
     return () => {
       dead = true
+      olderCtlRef.current?.abort()
+      olderCtlRef.current = null
       pullCtl?.abort()
       pullCtl = undefined
       es?.close()
@@ -307,10 +341,54 @@ export function useSteps(id: string) {
     }
   }, [id])
 
+  const loadOlder = useCallback(async () => {
+    const targetId = idRef.current
+    const cursor = oldestSeqRef.current
+    if (!targetId || cursor <= 1) return
+    olderCtlRef.current?.abort()
+    const ctl = new AbortController()
+    olderCtlRef.current = ctl
+    setState(prev => (prev.ownerId === targetId ? { ...prev, loadingMore: true } : prev))
+    try {
+      const d = await get(
+        `api/tickets/${encodeURIComponent(targetId)}/activity?before=${cursor}&limit=${LOAD_OLDER_BATCH}`,
+        ctl.signal,
+      )
+      if (ctl.signal.aborted || idRef.current !== targetId) return
+      const olderItems: Step[] = Array.isArray(d?.items) ? d.items : []
+      capRef.current = Math.min(MAX_LOADED_STEPS, Math.max(capRef.current + olderItems.length + 40, 300))
+      setState(prev => {
+        if (prev.ownerId !== targetId) return prev
+        const m = new Map<number, Step>()
+        for (const s of olderItems) m.set(s.id, s)
+        for (const s of prev.steps) m.set(s.id, s)
+        const sorted = [...m.values()].sort((a, b) => a.seq - b.seq).slice(-capRef.current)
+        const nextOldest = Number(d?.oldestSeq || sorted[0]?.seq || prev.oldestSeq)
+        oldestSeqRef.current = nextOldest
+        return {
+          ...prev,
+          steps: sorted,
+          oldestSeq: nextOldest,
+          hasMore: Boolean(d?.hasMore) && olderItems.length > 0,
+          loadingMore: false,
+        }
+      })
+    } catch {
+      if (!ctl.signal.aborted && idRef.current === targetId) {
+        setState(prev => (prev.ownerId === targetId ? { ...prev, loadingMore: false } : prev))
+      }
+    } finally {
+      if (olderCtlRef.current === ctl) olderCtlRef.current = null
+    }
+  }, [])
+
   const isCurrent = state.ownerId === id
   return {
     steps: isCurrent ? state.steps : [],
     live: isCurrent ? state.live : false,
+    hasMore: isCurrent ? state.hasMore : false,
+    loadingMore: isCurrent ? state.loadingMore : false,
+    loadOlder,
     streamingThought: isCurrent ? state.streamingThought : '',
     streamingText: isCurrent ? state.streamingText : '',
     liveToolOutput: isCurrent ? state.liveToolOutput : null,

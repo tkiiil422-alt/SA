@@ -2,7 +2,7 @@
 import React from 'react'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { WorkbenchPage, buildConversationBlocks } from '../src/workbench'
+import { WorkbenchPage, buildConversationBlocks, groupConversationTurns } from '../src/workbench'
 import { LiveContext } from '../src/useLive'
 import { DialogHost, ToastHost } from '../src/ui'
 import type { Step } from '../src/useSteps'
@@ -726,5 +726,208 @@ describe('WorkbenchPage 交互升级：模型选择、思考等级、自定义�
     await new Promise(r => setTimeout(r, 30))
     expect(screen.queryByText('不该混入的工单 A 回复')).toBeNull()
     expect(screen.getByText('仅属于工单 B 的回复')).toBeTruthy()
+  })
+
+  it('长对话默认只拉最近 60 条并折叠更早轮次，点击历史轮次才挂载渲染，且支持点击「加载更早对话」按 before 游标分页', async () => {
+    // 1. 纯函数校验 groupConversationTurns
+    const sampleBlocks = buildConversationBlocks({
+      steps: [
+        { id: 1, seq: 1, at: '2026-12-09T10:00:00.000Z', kind: 'user', tool: 'initial', summary: '第1轮提问', detail: '第1轮提问', status: 'done' },
+        { id: 2, seq: 2, at: '2026-12-09T10:00:05.000Z', kind: 'say', summary: '第1轮回复正文', detail: '第1轮回复正文', status: 'done' },
+        { id: 3, seq: 3, at: '2026-12-09T10:01:00.000Z', kind: 'user', tool: 'reply', summary: '第2轮提问', detail: '第2轮提问', status: 'done' },
+        { id: 4, seq: 4, at: '2026-12-09T10:01:05.000Z', kind: 'say', summary: '第2轮回复正文', detail: '第2轮回复正文', status: 'done' },
+        { id: 5, seq: 5, at: '2026-12-09T10:02:00.000Z', kind: 'user', tool: 'reply', summary: '第3轮提问', detail: '第3轮提问', status: 'done' },
+        { id: 6, seq: 6, at: '2026-12-09T10:02:05.000Z', kind: 'say', summary: '第3轮回复正文', detail: '第3轮回复正文', status: 'done' },
+        { id: 7, seq: 7, at: '2026-12-09T10:03:00.000Z', kind: 'user', tool: 'reply', summary: '第4轮提问', detail: '第4轮提问', status: 'done' },
+        { id: 8, seq: 8, at: '2026-12-09T10:03:05.000Z', kind: 'say', summary: '第4轮回复正文', detail: '第4轮回复正文', status: 'done' },
+      ],
+      isRunning: false,
+    })
+    const turns = groupConversationTurns(sampleBlocks)
+    expect(turns).toHaveLength(4)
+    expect(turns[0]?.userPreview).toBe('第1轮提问')
+    expect(turns[3]?.assistantPreview).toBe('第4轮回复正文')
+
+    // 2. 组件级校验：默认仅展开最近 2 轮，前 2 轮折叠不渲染 Markdown 正文，点击才展开；点击「加载更早对话」请求 before=101
+    const baseFetch = globalThis.fetch
+    const actUrls: string[] = []
+    fleetItems = [{
+      ticketId: 'tk_long',
+      title: '超长对话工单',
+      status: 'ended',
+      stage: 'completed',
+      outcome: 'completed',
+      needsPerson: false,
+      runnerId: 'claude-code',
+      createdAt: '2026-12-09T10:00:00.000Z',
+      updatedAt: '2026-12-09T10:05:00.000Z',
+      costUsd: 0.2,
+    }]
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      const jsonRes = (data: unknown) => new Response(JSON.stringify(data), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+      if (url.startsWith('api/tickets/tk_long/activity')) {
+        actUrls.push(url)
+        if (url.includes('before=101')) {
+          return jsonRes({
+            items: [
+              { id: 51, seq: 51, at: '2026-12-09T09:50:00.000Z', kind: 'user', tool: 'initial', summary: '更早的第0轮需求', detail: '更早的第0轮需求', status: 'done' },
+              { id: 52, seq: 52, at: '2026-12-09T09:50:05.000Z', kind: 'say', summary: '更早的第0轮完整回复', detail: '更早的第0轮完整回复', status: 'done' },
+            ],
+            last: 108,
+            oldestSeq: 51,
+            hasMore: false,
+          })
+        }
+        return jsonRes({
+          items: [
+            { id: 101, seq: 101, at: '2026-12-09T10:00:00.000Z', kind: 'user', tool: 'reply', summary: '第1轮提问', detail: '第1轮提问', status: 'done' },
+            { id: 102, seq: 102, at: '2026-12-09T10:00:05.000Z', kind: 'say', summary: '第1轮完整秘密正文_UNMOUNTED_UNTIL_CLICK', detail: '第1轮完整秘密正文_UNMOUNTED_UNTIL_CLICK', status: 'done' },
+            { id: 103, seq: 103, at: '2026-12-09T10:01:00.000Z', kind: 'user', tool: 'reply', summary: '第2轮提问', detail: '第2轮提问', status: 'done' },
+            { id: 104, seq: 104, at: '2026-12-09T10:01:05.000Z', kind: 'say', summary: '第2轮回复正文', detail: '第2轮回复正文', status: 'done' },
+            { id: 105, seq: 105, at: '2026-12-09T10:02:00.000Z', kind: 'user', tool: 'reply', summary: '第3轮提问', detail: '第3轮提问', status: 'done' },
+            { id: 106, seq: 106, at: '2026-12-09T10:02:05.000Z', kind: 'say', summary: '第3轮最近回复', detail: '第3轮最近回复', status: 'done' },
+            { id: 107, seq: 107, at: '2026-12-09T10:03:00.000Z', kind: 'user', tool: 'reply', summary: '第4轮提问', detail: '第4轮提问', status: 'done' },
+            { id: 108, seq: 108, at: '2026-12-09T10:03:05.000Z', kind: 'say', summary: '第4轮最新回复', detail: '第4轮最新回复', status: 'done' },
+          ],
+          last: 108,
+          oldestSeq: 101,
+          hasMore: true,
+        })
+      }
+      if (url.startsWith('api/tickets/tk_long')) {
+        return jsonRes({ id: 'tk_long', title: '超长对话工单', status: 'ended', runnerId: 'claude-code', deliverables: [], previews: [] })
+      }
+      return await baseFetch(input, init)
+    }) as typeof fetch
+
+    render(
+      React.createElement(
+        LiveContext.Provider,
+        { value: { live: true, err: '', skew: 0 } },
+        React.createElement(WorkbenchPage, { ticketId: 'tk_long' }),
+      ),
+    )
+
+    // 最近 2 轮默认展开可见，且首屏按 limit=60 拉取
+    expect(await screen.findByText('第4轮最新回复')).toBeTruthy()
+    expect(screen.getByText('第3轮最近回复')).toBeTruthy()
+    expect(actUrls.some(u => u.includes('limit=60'))).toBe(true)
+
+    // 第 1 轮默认处于折叠态，按钮 aria-expanded="false"，且其 Markdown 正文尚未挂载进 .wb-assistant
+    const turn1Btn = screen.getByRole('button', { name: /第1轮提问/ })
+    expect(turn1Btn.getAttribute('aria-expanded')).toBe('false')
+    expect(document.querySelectorAll('.wb-assistant')).toHaveLength(2)
+
+    // 点开第 1 轮后才挂载其 Markdown 完整正文
+    fireEvent.click(turn1Btn)
+    await waitFor(() => {
+      expect(document.querySelectorAll('.wb-assistant')).toHaveLength(3)
+    })
+
+    // 点击「↑ 加载更早对话」按 before=101 向前加载历史轮次
+    const loadMoreBtn = screen.getByRole('button', { name: /加载更早对话/ })
+    fireEvent.click(loadMoreBtn)
+    await waitFor(() => {
+      expect(actUrls.some(u => u.includes('before=101'))).toBe(true)
+      expect(screen.getByRole('button', { name: /更早的第0轮需求/ })).toBeTruthy()
+    })
+  })
+
+  it('新对话支持直接上传真实图片/二进制文件并物化至工作区，且宿主机目录选择器支持原地新建目录并选用', async () => {
+    const baseFetch = globalThis.fetch
+    const uploadedCalls: string[] = []
+    let createdDirBody: Record<string, any> | null = null
+    let ticketPostBody: Record<string, any> | null = null
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      const method = init?.method || 'GET'
+      const jsonRes = (data: unknown) => new Response(JSON.stringify(data), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+      if (url.startsWith('api/workbench/attachments') && method === 'POST') {
+        uploadedCalls.push(url)
+        return jsonRes({
+          ok: true,
+          staged: true,
+          stageId: 'wbatt_0123456789abcdef',
+          name: 'image.png',
+          savedName: 'image.png',
+          mimeType: 'image/png',
+          size: 35328,
+          isImage: true,
+          hostPath: '/home/dev/state/workbench-staging/wbatt_0123456789abcdef/image.png',
+          workspaceRelPath: 'uploads/image.png',
+          containerPath: '/workspace/uploads/image.png',
+          previewUrl: 'api/workbench/attachments/staged/wbatt_0123456789abcdef/image.png',
+        })
+      }
+      if (url === 'api/system/dirs' && method === 'POST') {
+        createdDirBody = JSON.parse(String(init?.body || '{}'))
+        return jsonRes({
+          ok: true,
+          dir: { name: 'brand-new-dir', path: '/home/dev/workspace/brand-new-dir', hasGit: false, canSelect: true },
+        })
+      }
+      if (url === 'api/tickets' && method === 'POST') {
+        ticketPostBody = JSON.parse(String(init?.body || '{}'))
+        return jsonRes({ ok: true, ticketId: 'tk_with_img' })
+      }
+      return await baseFetch(input, init)
+    }) as typeof fetch
+
+    const view = render(
+      React.createElement(
+        LiveContext.Provider,
+        { value: { live: true, err: '', skew: 0 } },
+        React.createElement(React.Fragment, null, React.createElement(WorkbenchPage, {}), React.createElement(ToastHost), React.createElement(DialogHost)),
+      ),
+    )
+
+    // 1. 切换宿主机自定义目录 -> 浏览目录 -> 点击「+ 新建目录」并「创建并选用」
+    fireEvent.click(await screen.findByRole('tab', { name: '宿主机自定义目录' }))
+    fireEvent.click(screen.getByRole('button', { name: '浏览目录' }))
+    await screen.findByText('浏览宿主机目录')
+    fireEvent.click(screen.getByRole('button', { name: '+ 新建目录' }))
+    const dirNameInput = await screen.findByLabelText('新目录名称')
+    fireEvent.change(dirNameInput, { target: { value: 'brand-new-dir' } })
+    fireEvent.click(screen.getByRole('button', { name: '创建并选用' }))
+
+    await waitFor(() => {
+      expect(createdDirBody).toEqual({ parent: '/home/dev/workspace', name: 'brand-new-dir' })
+      const customDirInput = screen.getByLabelText('宿主机自定义目录') as HTMLInputElement
+      expect(customDirInput.value).toBe('/home/dev/workspace/brand-new-dir')
+    })
+
+    // 2. 上传 PNG 截图 -> 走真实 POST api/workbench/attachments -> 展示缩略图 -> 发送时透传 attachmentStageIds 且不再出现旧版拒绝提示
+    const fileInput = document.querySelector('input[type="file"]') as HTMLInputElement
+    expect(fileInput.hasAttribute('accept')).toBe(false)
+    const pngFile = new File([new Uint8Array([137, 80, 78, 71])], 'image.png', { type: 'image/png' })
+    fireEvent.change(fileInput, { target: { files: [pngFile] } })
+
+    await waitFor(() => {
+      expect(uploadedCalls.some(u => u.includes('api/workbench/attachments') && u.includes('name=image.png'))).toBe(true)
+      expect(document.querySelector('img.dir-att__thumb')).not.toBeNull()
+    })
+
+    const promptBox = screen.getByPlaceholderText(/发送任务/)
+    fireEvent.change(promptBox, { target: { value: '请分析这张截图' } })
+    fireEvent.click(screen.getByRole('button', { name: '发送任务' }))
+
+    await waitFor(() => {
+      expect(ticketPostBody).not.toBeNull()
+      expect(ticketPostBody!.attachmentStageIds).toEqual(['wbatt_0123456789abcdef'])
+      expect(ticketPostBody!.text).toContain('uploads/image.png')
+      expect(ticketPostBody!.text).not.toContain('当前工单文本通道暂不直传二进制图片')
+      expect(ticketPostBody!.customDir).toBe('/home/dev/workspace/brand-new-dir')
+    })
+
+    view.unmount()
   })
 })

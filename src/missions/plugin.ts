@@ -152,6 +152,44 @@ export function createMissionsPlugin(deps: MissionPluginDeps): SubsystemPlugin {
     start: () => missions.start(),
     stop: () => missions.stop(),
 
+    boardSnapshot: () => {
+      const list = missions.list({ limit: 30 }).items
+      let running = 0
+      let waitingApproval = 0
+      let failed = 0
+      const active: Array<{ id: string; title: string; status: string; doneNodes: number; totalNodes: number }> = []
+      const approvalNodes: Array<{ missionId: string; missionTitle: string; nodeKey: string; nodeTitle: string; planVersion: number; prompt?: string }> = []
+      for (const m of list) {
+        if (m.status === 'running') running += 1
+        if (m.status === 'failed') failed += 1
+        const waiting = m.nodes.filter(n => n.status === 'waiting_approval')
+        waitingApproval += waiting.length
+        for (const n of waiting) {
+          approvalNodes.push({
+            missionId: m.id,
+            missionTitle: m.title,
+            nodeKey: n.key,
+            nodeTitle: n.title,
+            planVersion: m.planVersion,
+            ...(n.prompt ? { prompt: n.prompt.slice(0, 160) } : {}),
+          })
+        }
+        if (m.status === 'running' || m.status === 'paused' || waiting.length > 0) {
+          active.push({
+            id: m.id,
+            title: m.title,
+            status: m.status,
+            doneNodes: m.nodes.filter(n => n.status === 'completed' || n.status === 'skipped').length,
+            totalNodes: m.nodes.length,
+          })
+        }
+      }
+      return {
+        missions: { running, waitingApproval, failed, active: active.slice(0, 6) },
+        approvalNodes: approvalNodes.slice(0, 10),
+      }
+    },
+
     handleRoute: async ctx => {
       const { req, res, url, method, route, sendJson, parseJsonBody, invalid, decodeSegment, clampInt } = ctx
       if (!route.startsWith('/missions')) return false
@@ -279,7 +317,28 @@ export function createMissionsPlugin(deps: MissionPluginDeps): SubsystemPlugin {
         const id = str(args.id) || str(args.missionId)
         if (!id) return { ok: false, error: '缺少任务计划 id' }
         const item = missions.get(id)
-        return item ? { ok: true, item: hydrateMission(item) } : { ok: false, error: `找不到任务计划 ${id}` }
+        if (!item) return { ok: false, error: `找不到任务计划 ${id}` }
+        const hydrated = hydrateMission(item)
+        if (args.full === true) return { ok: true, item: hydrated }
+        // 默认精简各节点超长 prompt / outputSummary，避免高频巡检 DAG 时单次返回 30KB+ 重复 JSON 撑爆上下文
+        const clip = (s: string | undefined | null, max: number): string | undefined => {
+          if (!s) return undefined
+          return s.length > max ? `${s.slice(0, max)}…（共 ${s.length} 字，传 full:true 查看全文）` : s
+        }
+        return {
+          ok: true,
+          item: {
+            ...hydrated,
+            goal: clip(hydrated.goal, 600) ?? hydrated.goal,
+            ...(hydrated.summary ? { summary: clip(hydrated.summary, 1_000) } : {}),
+            nodes: hydrated.nodes.map(n => ({
+              ...n,
+              prompt: clip(n.prompt, 480) ?? n.prompt,
+              ...(n.outputSummary ? { outputSummary: clip(n.outputSummary, 600) } : {}),
+              ...(n.error ? { error: clip(n.error, 400) } : {}),
+            })),
+          },
+        }
       },
     },
 

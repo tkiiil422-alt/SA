@@ -311,6 +311,29 @@ export interface HostDirsResponse {
   presets: Array<{ label: string; path: string }>
 }
 
+/** 宿主机新建目录响应（`POST /api/system/dirs`）。 */
+export interface HostDirCreateResponse {
+  ok: true
+  dir: HostDirItem
+}
+
+/** 多引擎工作台真实文件/图片附件上传响应（`POST /api/workbench/attachments`）。 */
+export interface WorkbenchAttachmentUploadResponse {
+  ok: true
+  staged: boolean
+  stageId?: string
+  ticketId?: string
+  name: string
+  savedName: string
+  mimeType: string
+  size: number
+  isImage: boolean
+  hostPath: string
+  workspaceRelPath: string
+  containerPath: string
+  previewUrl: string
+}
+
 export interface WorkbenchFleetItem {
   ticketId: string
   title: string
@@ -398,12 +421,61 @@ export interface LiveBoardSnapshot {
   paused: boolean
   slots: { used: number; max: number; reservedForPerson?: number }
   tickets: { open: number; running: number; needsPerson: number; endedToday: number }
-  usage: { todayUsd: number; todayCalls?: number; dailyBudgetUsd?: number }
+  usage: { todayUsd: number; todayCalls?: number; dailyBudgetUsd?: number; budgetEnabled?: boolean; budgetUsedPct?: number }
   upstream?: { ok: boolean; model?: string; provider?: string }
   runningSteps: LiveRunningStep[]
   open: LiveBoardTicket[]
   ended: LiveBoardTicket[]
-  alerts: { level: string; text: string; link?: string }[]
+  alerts: { level: string; code?: string; text: string; link?: string }[]
+  /** 宿主机实时脉搏（可选，向后兼容）。 */
+  host?: { load1: number; cpuCount: number; memUsedPct: number; diskFreeGb: number }
+  /** SA 助手后台活跃思考轮次与待触发自动续接。 */
+  director?: {
+    busyCount: number
+    busySessions: Array<{ sessionId: string; title: string; channel: string; startedAt: string }>
+    pendingFollowups: number
+  }
+  /** 全平台统一待人工拍板/审批聚合队列。 */
+  approvals?: {
+    total: number
+    directorActions: Array<{ id: string; sessionId: string; toolName: string; summary: string; expiresAt: string }>
+    missionNodes: Array<{ missionId: string; missionTitle: string; nodeKey: string; nodeTitle: string; planVersion: number; prompt?: string }>
+    secretRequests: Array<{ id: string; ticketId: string; ticketTitle: string; name: string; why: string; existsInVault: boolean }>
+    evolutionItems?: Array<{
+      kind: 'skill_candidate' | 'plugin_proposal'
+      id: string
+      title: string
+      summary: string
+      version?: number
+      riskTags?: string[]
+    }>
+  }
+  /** DAG 任务计划实时摘要。 */
+  missions?: {
+    running: number
+    waitingApproval: number
+    failed: number
+    active: Array<{ id: string; title: string; status: string; doneNodes: number; totalNodes: number }>
+  }
+  /** 主动定时与巡检摘要。 */
+  schedules?: {
+    enabledCount: number
+    errorCount: number
+    nextRun?: { id: string; name: string; nextRunAt: string }
+    recentErrors: Array<{ id: string; name: string; lastSummary: string }>
+  }
+  /** 模型健康与熔断器摘要。 */
+  modelHealth?: {
+    openCircuits: Array<{ ref: string; openUntil?: string; lastError?: string }>
+    halfOpenCount: number
+    degradedCount: number
+  }
+  /** 外部通道连接异常摘要。 */
+  channels?: {
+    errors: Array<{ channel: 'feishu' | 'qq' | 'wechat' | 'email'; message: string; canReconnect: boolean }>
+  }
+  /** 远程执行节点摘要（仅启用 remote-nodes 插件时存在）。 */
+  remoteNodes?: { online: number; offline: number; queuedJobs: number }
 }
 
 /** 扩展后的项目挂载模式：`copy` 独立副本、`direct` 原件直改、`worktree` Git 并发隔离分支。 */

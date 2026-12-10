@@ -1,5 +1,5 @@
 /* ==========================================================================
-   Ghosyn 品牌标识与自主巡游动态状态小宠物样式
+   Ghosyn 品牌标识与随身智能运维宠物（Ambient Ops Copilot）样式
    - 与 web/src/style.css 解耦，使用现有主题 CSS 变量自动适配 carbon / obsidian / light
    - z-index 严格设为 60，低于 .sdrawer-mask (80) / .theme-pop (90) / .sheet (95) / .toast (120)
    ========================================================================== */
@@ -55,14 +55,26 @@
   pointer-events: none;
 }
 
-/* 轻量动态状态气泡（不拦截页面点击） */
-.ghosyn-pet__bubble {
+/* 气泡定位外包层 */
+.ghosyn-pet__bubble-wrap {
   position: absolute;
-  bottom: calc(100% + 8px);
-  max-width: min(210px, calc(100vw - 32px));
+  bottom: calc(100% + 9px);
+  z-index: 2;
+  pointer-events: none;
+}
+.ghosyn-pet__bubble-wrap.is-left { left: 0; }
+.ghosyn-pet__bubble-wrap.is-right { right: 0; }
+.ghosyn-pet__bubble-wrap.is-center { left: 50%; transform: translateX(-50%); }
+
+/* 轻量动态状态气泡（普通态不拦截点击；is-interactive 可点击原地直达） */
+.ghosyn-pet__bubble {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: min(286px, calc(100vw - 28px));
   padding: 5px 10px;
   border-radius: 999px;
-  background: color-mix(in srgb, var(--sheet) 94%, var(--accent-bg));
+  background: color-mix(in srgb, var(--sheet) 95%, var(--accent-bg));
   border: 1px solid var(--line2);
   box-shadow: var(--highlight), var(--shadow-dock);
   color: var(--ink);
@@ -75,9 +87,63 @@
   pointer-events: none;
   animation: ghosynBubbleIn .22s var(--ease);
 }
-.ghosyn-pet__bubble.is-left { left: 0; }
-.ghosyn-pet__bubble.is-right { right: 0; }
-.ghosyn-pet__bubble.is-center { left: 50%; transform: translateX(-50%); }
+.ghosyn-pet__bubble[data-tone="warn"] {
+  border-color: color-mix(in srgb, var(--need) 60%, var(--line2));
+  background: color-mix(in srgb, var(--sheet) 92%, var(--need-bg));
+}
+.ghosyn-pet__bubble[data-tone="error"] {
+  border-color: color-mix(in srgb, var(--bad) 65%, var(--line2));
+  background: color-mix(in srgb, var(--sheet) 92%, var(--bad-bg));
+}
+.ghosyn-pet__bubble[data-tone="success"] {
+  border-color: color-mix(in srgb, var(--run) 55%, var(--line2));
+  background: color-mix(in srgb, var(--sheet) 92%, var(--run-bg));
+}
+.ghosyn-pet__bubble.is-interactive {
+  pointer-events: auto;
+  padding: 4px 6px 4px 10px;
+}
+.ghosyn-pet__bubble-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ghosyn-pet__bubble-act {
+  flex: none;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--accent-border);
+  background: var(--accent-bg);
+  color: var(--accent-hi);
+  font-size: .7rem;
+  font-weight: 620;
+  cursor: pointer;
+}
+.ghosyn-pet__bubble-act:hover {
+  background: var(--accent);
+  color: #fff;
+}
+.ghosyn-pet__bubble-x {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--mute);
+  font-size: .9rem;
+  line-height: 1;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.ghosyn-pet__bubble-x:hover {
+  background: var(--elev);
+  color: var(--ink);
+}
 
 /* 小宠物本体按钮（轻盈悬浮精灵样式 + 柔和氛围光晕） */
 .ghosyn-pet__orb {
@@ -101,7 +167,7 @@
   cursor: grab;
   -webkit-backdrop-filter: blur(8px);
   backdrop-filter: blur(8px);
-  transition: border-color .18s, box-shadow .18s, transform .2s var(--ease), opacity .18s;
+  transition: border-color .18s, box-shadow .18s, transform .22s var(--ease), opacity .18s;
 }
 .ghosyn-pet.is-dragging .ghosyn-pet__orb {
   cursor: grabbing;
@@ -116,6 +182,36 @@
   width: 44px;
   height: 44px;
   border-radius: 16px;
+}
+
+/* 拖拽文本喂食悬停反馈光环 */
+.ghosyn-pet.is-drop-feed .ghosyn-pet__orb {
+  border: 2px dashed var(--accent);
+  box-shadow: 0 0 0 6px var(--accent-bg), 0 8px 24px rgba(0, 0, 0, .25);
+  transform: scale(1.12);
+}
+
+/* 磁吸左右边缘半隐栖息（鼠标靠近或出现告警自动滑出） */
+.ghosyn-pet[data-perched="left"] .ghosyn-pet__orb {
+  transform: translateX(-20px);
+  opacity: .84;
+}
+.ghosyn-pet[data-perched="right"] .ghosyn-pet__orb {
+  transform: translateX(20px);
+  opacity: .84;
+}
+.ghosyn-pet[data-perched="left"] .ghosyn-pet__orb:hover,
+.ghosyn-pet[data-perched="right"] .ghosyn-pet__orb:hover {
+  transform: translateX(0) scale(1.06);
+  opacity: 1;
+}
+
+/* 专注免打扰态微低存在感 */
+.ghosyn-pet[data-mode="focus"] .ghosyn-pet__orb {
+  opacity: .82;
+}
+.ghosyn-pet[data-mode="focus"] .ghosyn-pet__orb:hover {
+  opacity: 1;
 }
 
 /* 移动方向自然前倾（仅在巡游移动时生效，停驻回正） */
@@ -155,8 +251,8 @@
 }
 
 .ghosyn-pet__svg {
-  width: 50px;
-  height: 50px;
+  width: 48px;
+  height: 48px;
   display: block;
   overflow: visible;
   pointer-events: none;
@@ -166,12 +262,12 @@
   height: 34px;
 }
 
-/* 动作级躯干 / 四肢 / 特效动画 */
+/* 动作级躯干 / 四肢 / 道具特效动画 */
 .ghosyn-pet__body {
-  transform-origin: 27px 28px;
+  transform-origin: 28px 30px;
 }
 .ghosyn-pet__shadow {
-  transform-origin: 27px 48.5px;
+  transform-origin: 28px 51.5px;
 }
 .ghosyn-pet[data-pet-action="idle"] .ghosyn-pet__body {
   animation: ghosynFloat 3.4s ease-in-out infinite;
@@ -191,12 +287,12 @@
 .ghosyn-pet[data-pet-action="work"] .ghosyn-pet__body {
   animation: ghosynWorkBody 1.4s ease-in-out infinite;
 }
-.ghosyn-pet[data-pet-action="work"] .ghosyn-pet__hand--l {
-  transform-origin: 12px 28px;
+.ghosyn-pet[data-pet-action="work"] .ghosyn-pet__arm.is-left {
+  transform-origin: 14px 30px;
   animation: ghosynWorkHand .42s ease-in-out infinite alternate;
 }
-.ghosyn-pet[data-pet-action="work"] .ghosyn-pet__hand--r {
-  transform-origin: 42px 28px;
+.ghosyn-pet[data-pet-action="work"] .ghosyn-pet__arm.is-right {
+  transform-origin: 42px 30px;
   animation: ghosynWorkHand .42s ease-in-out .21s infinite alternate;
 }
 .ghosyn-pet[data-pet-action="dash"] .ghosyn-pet__body {
@@ -205,8 +301,8 @@
 .ghosyn-pet[data-pet-action="wave"] .ghosyn-pet__body {
   animation: ghosynWaveHop 1.5s ease-in-out infinite;
 }
-.ghosyn-pet[data-pet-action="wave"] .ghosyn-pet__hand--r {
-  transform-origin: 39.5px 25.5px;
+.ghosyn-pet[data-pet-action="wave"] .ghosyn-pet__arm.is-right {
+  transform-origin: 42px 29px;
   animation: ghosynWaveArm .55s ease-in-out infinite alternate;
 }
 .ghosyn-pet[data-pet-action="panic"] .ghosyn-pet__body {
@@ -223,35 +319,32 @@
 }
 
 .ghosyn-pet__orbit {
-  transform-origin: 27px 26px;
-  animation: ghosynOrbit 3.4s linear infinite;
+  transform-origin: 28px 31px;
+  animation: ghosynOrbit 3.6s linear infinite;
 }
-.ghosyn-pet__orbit--alt {
-  transform-origin: 27px 26px;
-  animation: ghosynOrbit 4.8s linear infinite reverse;
+.ghosyn-pet__minighosts {
+  animation: ghosynFloat 1.8s ease-in-out infinite;
+}
+.ghosyn-pet__thinkcloud {
+  animation: ghosynFloat 2.1s ease-in-out infinite;
 }
 .ghosyn-pet__signal {
-  transform-origin: 27px 7.5px;
+  transform-origin: 28px 6px;
   animation: ghosynSignal 1.4s ease-out infinite;
 }
-.ghosyn-pet__sparkles {
-  transform-origin: 27px 16px;
+.ghosyn-pet__stars,
+.ghosyn-pet__spark {
+  transform-origin: 28px 16px;
   animation: ghosynSparkle .9s ease-in-out infinite alternate;
 }
 .ghosyn-pet__sweat {
   animation: ghosynSweat 1.15s ease-in infinite;
 }
+.ghosyn-pet__steam {
+  animation: ghosynZzz 1.8s ease-in-out infinite;
+}
 .ghosyn-pet__zzz {
   animation: ghosynZzz 2.6s ease-in-out infinite;
-}
-.ghosyn-pet__zzz--2 {
-  animation-delay: 1.1s;
-}
-.ghosyn-pet__qmark {
-  animation: ghosynFloat 1.2s ease-in-out infinite;
-}
-.ghosyn-pet__trail {
-  animation: ghosynTrail .45s ease-in-out infinite alternate;
 }
 
 /* 角标（待处理数 / 并行工位数 / 告警叹号） */
@@ -286,38 +379,73 @@
   color: #081510;
 }
 
-/* 紧凑实时状态浮卡（水平偏移与宽度由 JS 按视口动态钳制，避免小屏中段拖拽越界） */
+/* ==========================================================================
+   三段式 4-Tab 随身工作舱（PetDeck）
+   ========================================================================== */
 .ghosyn-pet__popover {
   position: absolute;
-  width: 276px;
+  width: 340px;
   max-width: calc(100vw - 24px);
-  padding: 12px 13px;
+  padding: 11px 12px 9px;
   border-radius: var(--r2);
   background: var(--sheet);
   border: 1px solid var(--line2);
   box-shadow: var(--highlight), var(--shadow-sheet);
   display: flex;
   flex-direction: column;
-  gap: 9px;
+  gap: 8px;
+  overflow: hidden;
   touch-action: auto;
   animation: fadePop .15s var(--ease);
 }
 .ghosyn-pet__popover.is-top { bottom: calc(100% + 10px); }
 .ghosyn-pet__popover.is-bottom { top: calc(100% + 10px); }
 
+/* 第一段：常驻态势头 */
+.ghosyn-deck__head {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
 .ghosyn-pet__pophead {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
 }
+.ghosyn-deck__headright {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.ghosyn-deck__x {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--mute);
+  font-size: 1rem;
+  line-height: 1;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.ghosyn-deck__x:hover {
+  background: var(--elev);
+  color: var(--ink);
+}
 .ghosyn-pet__statechip {
   display: inline-flex;
   align-items: center;
   gap: 6px;
   font-size: .82rem;
-  font-weight: 650;
+  font-weight: 660;
   color: var(--ink);
+  min-width: 0;
 }
 .ghosyn-pet__dot {
   width: 8px;
@@ -334,13 +462,13 @@
 .ghosyn-pet__dot.is-paused { background: var(--done); }
 
 .ghosyn-pet__live {
-  font-size: .72rem;
+  font-size: .71rem;
   color: var(--mute);
 }
 .ghosyn-pet__summary {
   margin: 0;
-  font-size: .8rem;
-  line-height: 1.5;
+  font-size: .77rem;
+  line-height: 1.45;
   color: var(--ink2);
   word-break: break-word;
 }
@@ -350,14 +478,483 @@
   gap: 5px;
 }
 .ghosyn-pet__eng {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   padding: 2px 7px;
   border-radius: 6px;
-  font-size: .72rem;
+  font-size: .71rem;
   font-family: var(--mono);
   background: var(--accent-bg);
   color: var(--accent-hi);
   border: 1px solid var(--accent-border);
 }
+
+/* 第二段：4-Tab 栏 + 滚动业务容器 */
+.ghosyn-deck__tabs {
+  flex: none;
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 4px;
+  padding: 3px;
+  border-radius: 9px;
+  background: var(--sunk);
+  border: 1px solid var(--line);
+}
+.ghosyn-deck__tab {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-height: 28px;
+  padding: 0 4px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--mute);
+  font-size: .75rem;
+  font-weight: 560;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background .14s, color .14s;
+}
+.ghosyn-deck__tab:hover {
+  color: var(--ink);
+}
+.ghosyn-deck__tab.is-active {
+  background: var(--surface);
+  color: var(--ink);
+  font-weight: 660;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, .14);
+}
+.ghosyn-deck__tbadge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: 99px;
+  font: 700 10px/15px var(--mono);
+  font-style: normal;
+}
+.ghosyn-deck__tbadge.is-warn { background: var(--need); color: #111; }
+.ghosyn-deck__tbadge.is-run { background: var(--run); color: #081510; }
+.ghosyn-deck__tbadge.is-bad { background: var(--bad); color: #fff; }
+
+.ghosyn-deck__body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  padding-right: 1px;
+}
+
+/* 工作舱内卡片、表单与按钮原语 */
+.ghosyn-deck__list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.ghosyn-deck__card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 9px;
+  border-radius: 9px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+}
+.ghosyn-deck__card.is-warn {
+  border-color: color-mix(in srgb, var(--need) 45%, var(--line));
+}
+.ghosyn-deck__card.is-bad {
+  border-color: color-mix(in srgb, var(--bad) 48%, var(--line));
+}
+.ghosyn-deck__card.is-accent {
+  border-color: var(--accent-border);
+}
+.ghosyn-deck__cardhead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+.ghosyn-deck__cardtitle {
+  margin: 0;
+  font-size: .79rem;
+  font-weight: 620;
+  color: var(--ink);
+}
+.ghosyn-deck__cardtext {
+  margin: 0;
+  font-size: .75rem;
+  line-height: 1.42;
+  color: var(--ink2);
+  word-break: break-word;
+}
+.ghosyn-deck__meta {
+  font-size: .71rem;
+  color: var(--mute);
+  min-width: 0;
+}
+.ghosyn-deck__tag {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 5px;
+  font-size: .68rem;
+  font-weight: 620;
+  background: var(--elev);
+  color: var(--ink2);
+}
+.ghosyn-deck__tag.is-warn { background: var(--need-bg); color: var(--need); }
+.ghosyn-deck__tag.is-bad { background: var(--bad-bg); color: var(--bad); }
+.ghosyn-deck__tag.is-accent { background: var(--accent-bg); color: var(--accent-hi); }
+
+.ghosyn-deck__engpill {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 1px 6px;
+  border-radius: 6px;
+  border: 1px solid var(--line2);
+  font-size: .7rem;
+  font-weight: 620;
+  color: var(--ink);
+}
+.ghosyn-deck__engdot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex: none;
+}
+.ghosyn-deck__risks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.ghosyn-deck__acts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+.ghosyn-deck__btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 25px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--line2);
+  background: var(--elev);
+  color: var(--ink);
+  font-size: .72rem;
+  font-weight: 560;
+  text-decoration: none;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color .13s, background .13s, opacity .13s;
+}
+.ghosyn-deck__btn:hover:not(:disabled) {
+  border-color: var(--accent-border);
+  color: var(--accent-hi);
+}
+.ghosyn-deck__btn:disabled {
+  opacity: .45;
+  cursor: default;
+}
+.ghosyn-deck__btn.is-primary {
+  background: var(--accent-bg);
+  border-color: var(--accent-border);
+  color: var(--accent-hi);
+  font-weight: 620;
+}
+.ghosyn-deck__btn.is-primary:hover:not(:disabled) {
+  background: var(--accent);
+  color: #fff;
+}
+.ghosyn-deck__btn.is-danger {
+  border-color: color-mix(in srgb, var(--bad) 45%, var(--line2));
+  color: var(--bad);
+}
+.ghosyn-deck__btn.is-danger:hover:not(:disabled) {
+  background: var(--bad-bg);
+}
+.ghosyn-deck__done {
+  font-size: .72rem;
+  font-weight: 620;
+  color: var(--run);
+}
+.ghosyn-deck__input {
+  width: 100%;
+  min-width: 0;
+  height: 29px;
+  padding: 0 8px;
+  border-radius: 7px;
+  border: 1px solid var(--line2);
+  background: var(--sunk);
+  color: var(--ink);
+  font-size: .76rem;
+}
+.ghosyn-deck__input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+.ghosyn-deck__inlineform,
+.ghosyn-deck__vaultbox,
+.ghosyn-deck__steerbox {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ghosyn-deck__seg {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: 1fr;
+  gap: 3px;
+  padding: 2px;
+  border-radius: 7px;
+  background: var(--sunk);
+  border: 1px solid var(--line);
+}
+.ghosyn-deck__seg > button {
+  height: 24px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--mute);
+  font-size: .71rem;
+  font-weight: 560;
+  cursor: pointer;
+}
+.ghosyn-deck__seg > button.is-on {
+  background: var(--surface);
+  color: var(--ink);
+  font-weight: 640;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, .14);
+}
+
+.ghosyn-deck__bar {
+  height: 5px;
+  border-radius: 99px;
+  background: var(--sunk);
+  overflow: hidden;
+}
+.ghosyn-deck__barfill {
+  height: 100%;
+  border-radius: 99px;
+  background: var(--accent);
+  transition: width .25s var(--ease);
+}
+.ghosyn-deck__barfill.is-warn { background: var(--need); }
+.ghosyn-deck__barfill.is-bad { background: var(--bad); }
+
+.ghosyn-deck__empty {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 6px;
+  text-align: center;
+}
+.ghosyn-deck__empty-title {
+  margin: 0;
+  font-size: .8rem;
+  font-weight: 620;
+  color: var(--ink);
+}
+.ghosyn-deck__empty-sub {
+  margin: 0;
+  font-size: .74rem;
+  line-height: 1.45;
+  color: var(--mute);
+}
+.ghosyn-deck__empty .ghosyn-pet__links {
+  justify-content: center;
+  margin-top: 2px;
+}
+
+/* 实时思考流轨迹 */
+.ghosyn-deck__trace {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 7px;
+  border-radius: 7px;
+  background: var(--sunk);
+  border: 1px solid var(--line);
+}
+.ghosyn-deck__tracenote {
+  font-size: .71rem;
+  color: var(--mute);
+}
+.ghosyn-deck__step {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: .72rem;
+  color: var(--ink2);
+  min-width: 0;
+}
+.ghosyn-deck__stepdot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--done);
+}
+.ghosyn-deck__step.is-running .ghosyn-deck__stepdot { background: var(--run); }
+.ghosyn-deck__step.is-done .ghosyn-deck__stepdot { background: var(--accent); }
+.ghosyn-deck__step.is-error .ghosyn-deck__stepdot { background: var(--bad); }
+
+/* 问 SA 迷你副驾区 */
+.ghosyn-copilot {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.ghosyn-copilot__bar {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+.ghosyn-copilot__ctx {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 25px;
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 1px dashed var(--line2);
+  background: transparent;
+  color: var(--mute);
+  font-size: .71rem;
+  cursor: pointer;
+}
+.ghosyn-copilot__ctx.is-on {
+  border-style: solid;
+  border-color: var(--accent-border);
+  background: var(--accent-bg);
+  color: var(--accent-hi);
+}
+.ghosyn-copilot__chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.ghosyn-copilot__chip {
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 99px;
+  border: 1px solid var(--line2);
+  background: var(--surface);
+  color: var(--ink2);
+  font-size: .71rem;
+  cursor: pointer;
+}
+.ghosyn-copilot__chip:hover:not(:disabled) {
+  border-color: var(--accent-border);
+  color: var(--accent-hi);
+}
+.ghosyn-copilot__chip.is-zero {
+  border-style: dashed;
+}
+.ghosyn-copilot__feed {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 165px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+.ghosyn-copilot__msg {
+  padding: 6px 8px;
+  border-radius: 8px;
+  font-size: .75rem;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.ghosyn-copilot__msg.is-user {
+  align-self: flex-end;
+  max-width: 88%;
+  background: var(--accent-bg);
+  border: 1px solid var(--accent-border);
+  color: var(--ink);
+}
+.ghosyn-copilot__msg.is-assistant {
+  align-self: flex-start;
+  max-width: 96%;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  color: var(--ink);
+}
+.ghosyn-copilot__msg.is-err {
+  border-color: color-mix(in srgb, var(--bad) 50%, var(--line));
+  color: var(--bad);
+}
+.ghosyn-copilot__form {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+/* 脉搏页指标网格 */
+.ghosyn-pulse__grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px;
+}
+.ghosyn-pulse__metric {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 5px 7px;
+  border-radius: 7px;
+  background: var(--sunk);
+  border: 1px solid var(--line);
+}
+.ghosyn-pulse__metric small {
+  font-size: .68rem;
+  color: var(--mute);
+}
+.ghosyn-pulse__metric b {
+  font-size: .77rem;
+  color: var(--ink);
+}
+.ghosyn-pulse__metric.is-warn b { color: var(--need); }
+.ghosyn-pulse__metric.is-bad b { color: var(--bad); }
+.ghosyn-pulse__budget {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.ghosyn-pulse__row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: .73rem;
+  color: var(--ink2);
+  min-width: 0;
+}
+.ghosyn-pulse__toggles {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+/* 旧版通用快捷链接胶囊（兼容保留） */
 .ghosyn-pet__links {
   display: flex;
   flex-wrap: wrap;
@@ -367,13 +964,13 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-height: 28px;
+  min-height: 26px;
   padding: 0 9px;
   border-radius: 7px;
   border: 1px solid var(--line2);
   background: var(--surface);
   color: var(--ink);
-  font-size: .76rem;
+  font-size: .74rem;
   font-weight: 500;
   text-decoration: none;
   transition: border-color .14s, background .14s;
@@ -389,12 +986,15 @@
   color: var(--accent-hi);
   font-weight: 600;
 }
+
+/* 第三段：固定底部控制栏 */
 .ghosyn-pet__controls {
+  flex: none;
   display: flex;
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: 4px;
+  gap: 3px;
   padding-top: 7px;
   border-top: 1px solid var(--line);
 }
@@ -402,18 +1002,23 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  min-height: 26px;
-  padding: 0 7px;
+  min-height: 24px;
+  padding: 0 6px;
   border-radius: 6px;
   border: 1px solid transparent;
   background: transparent;
   color: var(--mute);
-  font-size: .73rem;
+  font-size: .72rem;
   cursor: pointer;
 }
 .ghosyn-pet__ctrlbtn:hover {
   background: var(--elev);
   color: var(--ink);
+}
+.ghosyn-pet__ctrlbtn.is-on {
+  background: var(--accent-bg);
+  border-color: var(--accent-border);
+  color: var(--accent-hi);
 }
 
 /* 丰富角色动效关键帧 */
@@ -486,8 +1091,8 @@
   to { transform: rotate(360deg); }
 }
 @keyframes ghosynSignal {
-  0% { transform: scale(.7); opacity: .85; }
-  100% { transform: scale(2.1); opacity: 0; }
+  0% { transform: scale(.8); opacity: .85; }
+  100% { transform: scale(1.35); opacity: 0; }
 }
 @keyframes ghosynSparkle {
   0% { opacity: .45; transform: scale(.88); }
@@ -503,10 +1108,6 @@
   35% { opacity: .85; }
   100% { transform: translate(4px, -6px) scale(1.08); opacity: 0; }
 }
-@keyframes ghosynTrail {
-  0% { opacity: .35; transform: translateX(0); }
-  100% { opacity: .85; transform: translateX(-2px); }
-}
 @keyframes ghosynAlertPulse {
   0% { box-shadow: 0 0 0 0 rgba(235, 87, 87, .52), 0 6px 18px rgba(0, 0, 0, .2); }
   75% { box-shadow: 0 0 0 11px rgba(235, 87, 87, 0), 0 6px 18px rgba(0, 0, 0, .2); }
@@ -517,15 +1118,16 @@
 @media (prefers-reduced-motion: reduce) {
   .ghosyn-pet__body,
   .ghosyn-pet__shadow,
-  .ghosyn-pet__hand,
+  .ghosyn-pet__arm,
   .ghosyn-pet__orbit,
-  .ghosyn-pet__orbit--alt,
+  .ghosyn-pet__minighosts,
+  .ghosyn-pet__thinkcloud,
   .ghosyn-pet__signal,
-  .ghosyn-pet__sparkles,
+  .ghosyn-pet__stars,
+  .ghosyn-pet__spark,
   .ghosyn-pet__sweat,
+  .ghosyn-pet__steam,
   .ghosyn-pet__zzz,
-  .ghosyn-pet__qmark,
-  .ghosyn-pet__trail,
   .ghosyn-pet__bubble,
   .ghosyn-pet[data-pet-state="alert"] .ghosyn-pet__orb,
   .ghosyn-pet__popover {

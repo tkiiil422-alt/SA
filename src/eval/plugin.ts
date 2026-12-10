@@ -61,6 +61,48 @@ export function createEvolutionPlugin(deps: EvolutionPluginDeps): SubsystemPlugi
     version: '2.3.0',
     routesPrefix: '/evolution',
 
+    boardSnapshot: () => {
+      const evolutionItems: Array<{
+        kind: 'skill_candidate' | 'plugin_proposal'
+        id: string
+        title: string
+        summary: string
+        version?: number
+        riskTags?: string[]
+      }> = []
+      const allSkills = skills.list({ limit: 100 }).items
+      for (const sk of allSkills) {
+        const vers = skills.listVersions(sk.id)
+        for (const v of vers) {
+          if (v.status === 'candidate') {
+            evolutionItems.push({
+              kind: 'skill_candidate',
+              id: sk.id,
+              title: `${sk.name} v${v.version}`,
+              summary: (v.reason || '技能候选版本待审定').slice(0, 160),
+              version: v.version,
+            })
+          }
+        }
+      }
+      const proposals = pluginEvolution.listProposals(20)
+      for (const p of proposals) {
+        if (p.status === 'pending_approval') {
+          const riskTags: string[] = []
+          if (p.irreversibleMigration) riskTags.push('不可逆迁移')
+          if (p.externalWritePermissions.length > 0) riskTags.push(`外部写权限(${p.externalWritePermissions.length})`)
+          evolutionItems.push({
+            kind: 'plugin_proposal',
+            id: p.id,
+            title: p.pluginName,
+            summary: (p.summary || '高风险插件研发提案待审批').slice(0, 160),
+            ...(riskTags.length > 0 ? { riskTags } : {}),
+          })
+        }
+      }
+      return { evolutionItems: evolutionItems.slice(0, 8) }
+    },
+
     handleRoute: async ctx => {
       const { req, res, method, route, sendJson, parseJsonBody, invalid, decodeSegment } = ctx
       if (!route.startsWith('/evolution')) return false
