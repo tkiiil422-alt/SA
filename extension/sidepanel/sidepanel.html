@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Ghosyn 随身工作舱</title>
+  <link rel="stylesheet" href="sidepanel.css">
+</head>
+<body>
+  <div class="sp-app">
+    <header class="sp-head">
+      <div class="sp-brand">
+        <img src="../icons/icon-48.png" width="24" height="24" alt="Ghosyn">
+        <div class="sp-brand-txt">
+          <h1>Ghosyn</h1>
+          <span id="sp-status-line" class="sp-status">正在连接控制台…</span>
+        </div>
+      </div>
+      <div class="sp-head-acts">
+        <button type="button" id="btn-refresh" class="sp-iconbtn" title="刷新实时态势" aria-label="刷新实时态势">刷新</button>
+        <button type="button" id="btn-open-web" class="sp-iconbtn" title="打开完整 Web 控制台" aria-label="打开完整控制台">控制台</button>
+      </div>
+    </header>
+
+    <section id="sp-banner" class="sp-banner is-hidden" role="status" aria-live="polite"></section>
+
+    <nav class="sp-tabs" role="tablist" aria-label="工作舱分区">
+      <button type="button" role="tab" data-tab="copilot" aria-selected="true" class="sp-tab is-active">问 SA</button>
+      <button type="button" role="tab" data-tab="approvals" aria-selected="false" class="sp-tab">
+        <span>待办</span>
+        <i id="badge-approvals" class="sp-tbadge is-hidden"></i>
+      </button>
+      <button type="button" role="tab" data-tab="fleet" aria-selected="false" class="sp-tab">
+        <span>工位</span>
+        <i id="badge-fleet" class="sp-tbadge is-run is-hidden"></i>
+      </button>
+      <button type="button" role="tab" data-tab="setup" aria-selected="false" class="sp-tab">连接</button>
+    </nav>
+
+    <main class="sp-body">
+      <!-- Tab 1: 问 SA（带当前网页上下文） -->
+      <section id="panel-copilot" class="sp-panel" role="tabpanel">
+        <div class="sp-ctxbar">
+          <label class="sp-check">
+            <input type="checkbox" id="chk-attach-page" checked>
+            <span id="lbl-page-ctx" class="sp-ellipsis">附带当前网页上下文</span>
+          </label>
+          <button type="button" id="btn-grab-page" class="sp-btn">读取当前页</button>
+        </div>
+
+        <div class="sp-chips">
+          <button type="button" class="sp-chip" data-quick="/状态">平台状态</button>
+          <button type="button" class="sp-chip" data-quick="/计划">活跃计划</button>
+          <button type="button" class="sp-chip" data-quick="summarize-page">总结当前网页</button>
+          <button type="button" class="sp-chip" data-quick="dispatch-page">将当前页派单</button>
+        </div>
+
+        <div id="copilot-feed" class="sp-feed" aria-live="polite"></div>
+
+        <form id="copilot-form" class="sp-form">
+          <textarea
+            id="copilot-input"
+            rows="2"
+            placeholder="问 SA 助手，或输入 /状态 /计划（Enter 发送，Shift+Enter 换行）…"
+            aria-label="输入指令或问题"
+          ></textarea>
+          <div class="sp-form-foot">
+            <button type="button" id="btn-clear-chat" class="sp-btn">清空</button>
+            <button type="submit" id="btn-send-chat" class="sp-btn is-primary">发送给 SA</button>
+          </div>
+        </form>
+      </section>
+
+      <!-- Tab 2: 原地待办与审批 -->
+      <section id="panel-approvals" class="sp-panel is-hidden" role="tabpanel">
+        <div id="approvals-list" class="sp-list"></div>
+      </section>
+
+      <!-- Tab 3: 工位监控与极速派单 -->
+      <section id="panel-fleet" class="sp-panel is-hidden" role="tabpanel">
+        <form id="quick-dispatch-form" class="sp-card">
+          <div class="sp-card-head">
+            <span class="sp-tag is-accent">极速派单到多引擎工作台</span>
+            <select id="dispatch-runner" aria-label="选择执行引擎">
+              <option value="claude-code">Claude Code</option>
+              <option value="codex">Codex</option>
+              <option value="agy">AGY</option>
+              <option value="pi">Pi 沙箱</option>
+              <option value="opencode">OpenCode</option>
+            </select>
+          </div>
+          <input
+            type="text"
+            id="dispatch-prompt"
+            class="sp-input"
+            placeholder="描述要交给工作台执行的工程任务…"
+            aria-label="派单任务描述"
+          >
+          <div class="sp-acts">
+            <button type="submit" id="btn-dispatch" class="sp-btn is-primary">立即创建工单</button>
+          </div>
+        </form>
+        <div id="fleet-list" class="sp-list"></div>
+      </section>
+
+      <!-- Tab 4: 连接与伴侣设置 -->
+      <section id="panel-setup" class="sp-panel is-hidden" role="tabpanel">
+        <form id="setup-form" class="sp-card">
+          <div class="sp-card-head">
+            <span class="sp-tag">Ghosyn 实例连接</span>
+          </div>
+          <label class="sp-field">
+            <span>控制台地址（Base URL）</span>
+            <input type="url" id="cfg-base-url" class="sp-input" placeholder="http://localhost:3000" required>
+          </label>
+          <label class="sp-field">
+            <span>API Key（可选，留空时复用浏览器 Cookie 登录态）</span>
+            <input type="password" id="cfg-api-key" class="sp-input" placeholder="sa_live_...（在设置 -> 账号与 API Key 创建）" autocomplete="off">
+          </label>
+          <label class="sp-check">
+            <input type="checkbox" id="cfg-pet-enabled" checked>
+            <span>在普通网页显示 Ghosyn 悬浮宠物精灵与划词快问</span>
+          </label>
+          <label class="sp-check">
+            <input type="checkbox" id="cfg-notify-enabled" checked>
+            <span>待审批与模型熔断时推送桌面通知</span>
+          </label>
+          <div class="sp-acts">
+            <button type="submit" id="btn-save-cfg" class="sp-btn is-primary">保存并测活</button>
+            <button type="button" id="btn-test-conn" class="sp-btn">仅测试连通</button>
+          </div>
+          <p id="setup-result" class="sp-meta"></p>
+        </form>
+
+        <div class="sp-card">
+          <div class="sp-card-head">
+            <span class="sp-tag">高效交互提示</span>
+          </div>
+          <ul class="sp-tips">
+            <li>地址栏输入 <code>ghosyn</code> + 空格可直接提问或 <code>! 任务</code> 极速派单</li>
+            <li>任意网页划选报错后右键即可送入 SA 助手或创建工单</li>
+            <li>快捷键 <code>Alt+Shift+G</code> 随时展开/聚焦本侧边栏</li>
+            <li>快捷键 <code>Alt+Shift+P</code> 切换当前网页的悬浮宠物精灵</li>
+          </ul>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script type="module" src="sidepanel.js"></script>
+</body>
+</html>

@@ -11,6 +11,7 @@ import { useState } from 'react'
 import { post } from '../../../api'
 import { toast } from '../../../ui'
 import type { LiveBoardSnapshot } from '../../../../../src/shared/api-types.ts'
+import { recordPetBrainEvent } from '../storage'
 
 export interface ApprovalsTabProps {
   board?: LiveBoardSnapshot
@@ -49,6 +50,7 @@ export function ApprovalsTab({ board, onCloseDeck }: ApprovalsTabProps) {
     try {
       await fn()
       setDoneKeys(prev => ({ ...prev, [key]: doneTag }))
+      recordPetBrainEvent('approval', okMsg, 14)
       toast(okMsg)
     } catch (e: unknown) {
       const msg = e instanceof Error ? e.message : String(e)

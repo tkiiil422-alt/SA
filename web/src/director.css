@@ -29,6 +29,39 @@
   border-color: var(--line);
   color: var(--ink);
 }
+.dir-pinbtn.is-on {
+  color: var(--accent-hi);
+  background: var(--accent-bg);
+  border-color: var(--accent-border);
+}
+.dir-defaultbadge {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: .68rem;
+  font-weight: 640;
+  line-height: 1.35;
+  background: var(--accent-bg);
+  color: var(--accent-hi);
+  border: 1px solid var(--accent-border);
+}
+.dir-defaultbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  margin-bottom: 8px;
+  border-radius: 9px;
+  background: var(--sunk);
+  border: 1px solid var(--line);
+}
+.dir-defaultbar b {
+  color: var(--ink);
+  font-weight: 620;
+}
 .dir-renameform {
   display: inline-flex;
   align-items: center;

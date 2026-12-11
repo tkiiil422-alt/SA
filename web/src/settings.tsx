@@ -729,12 +729,35 @@ const DIRECTOR_AUTONOMY_OPTS: [string, string][] = [
   ['confirm_all', '严格确认：全部高危与宿主机变更操作均生成确认短码/卡片等待批准'],
 ]
 
+const DIRECTOR_SESSION_CHANNEL_LABELS: Record<string, string> = {
+  web: '网页',
+  feishu: '飞书',
+  qq: 'QQ',
+  wechat: '微信',
+}
+
 function DirectorForm({ f, set }: FormProps) {
   const opts = useModelOptions()
+  const sessionsPoll = usePoll<{ items: Array<{ id: string; channel: string; title?: string; userId: string; messageCount?: number }> }>('api/director/sessions', 30000)
+  const sessionOpts: [string, string][] = [
+    ['', '自动（优先打开最近活跃的网页 / 飞书对话）'],
+    ...(sessionsPoll.d?.items ?? []).map((s): [string, string] => {
+      const ch = DIRECTOR_SESSION_CHANNEL_LABELS[s.channel] || s.channel
+      const countText = typeof s.messageCount === 'number' ? ` · ${s.messageCount}条` : ''
+      return [s.id, `[${ch}] ${s.title || s.userId}${countText}`]
+    }),
+  ]
   return <>
     <Group title="SA助手（Director）" hint="接管微信、飞书、QQ 与控制台多轮对话：读取全平台运行数据、理解需求后自动派发任务、主动盯盘自愈并闭环汇报。">
       <Check label="启用SA助手" hint="关闭后微信与飞书私聊消息将自动退回旧版直通工单模式" v={f.enabled ?? true} set={v => set({ enabled: v })} />
       <RefSelect label="SA助手专用模型" hint="建议选择工具调用（Function Calling）稳定且响应快的模型；留空则跟随默认执行模型" nullLabel="跟随默认执行模型" v={f.model ?? null} options={opts} set={v => set({ model: v })} />
+      <Select
+        label="默认优先打开的对话"
+        hint="每次打开 SA助手 或随身宠物主会话时，优先加载选定的对话（跨网页/飞书/QQ/微信通用）；也可在 SA助手 对话列表中一键「设为默认」"
+        v={f.defaultSessionId ?? ''}
+        options={sessionOpts}
+        set={v => set({ defaultSessionId: v ? v : null })}
+      />
       <Select label="主动汇报范围（微信 / 飞书）" v={f.notifyScope || 'all'} set={v => set({ notifyScope: v })} options={DIRECTOR_NOTIFY_OPTS} />
       <Check label="复杂完工报告由SA助手润色提炼" hint="开启后超过 400 字的工单报告会自动整理成手机端易读的 3–5 条要点" v={f.summarizeReports ?? true} set={v => set({ summarizeReports: v })} />
       <Select

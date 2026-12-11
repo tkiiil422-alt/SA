@@ -1,0 +1,507 @@
+/* ==========================================================================
+   Ghosyn 前端流畅度引擎与现代交互微动效升级（Modern Web Guidance 规范落地）
+   - CSS Containment 与 content-visibility: auto 离屏跳过渲染（含降级）
+   - Same-Document View Transitions 平滑路由切换与无障碍降级
+   - @starting-style 丝滑浮层进场动画
+   - 径向宠物快捷指挥环、选中文本悬浮快问条、快捷键速查表、宠物洞察卡片样式
+   ========================================================================== */
+
+/* 1. 主舞台与复杂面板渲染隔离，阻断局部更新引发的全页回流 */
+.aside,
+.subbar,
+.mbar,
+.mtabbar {
+  contain: layout style;
+}
+
+.app-main {
+  contain: layout style;
+  overscroll-behavior: contain;
+}
+
+/* 长列表、历史对话流、工单卡片与审计日志启用 content-visibility: auto 显著降低 INP */
+.row.tk,
+.wb-turn,
+.wb-turngroup,
+.dir-msg,
+.dir-row,
+.ev-row,
+.mem-card {
+  content-visibility: auto;
+  contain-intrinsic-size: auto none auto 78px;
+}
+
+@supports not (content-visibility: auto) {
+  .row.tk,
+  .wb-turn,
+  .wb-turngroup,
+  .dir-msg,
+  .dir-row,
+  .ev-row,
+  .mem-card {
+    contain: layout style paint;
+  }
+}
+
+/* 2. 原生 View Transitions 路由过渡（仅作用于主舞台，保持侧栏与宠物稳定不闪烁） */
+.app-main {
+  view-transition-name: ghosyn-stage;
+}
+
+::view-transition-old(ghosyn-stage) {
+  animation: ghosynStageOut 120ms cubic-bezier(.4, 0, 1, 1) both;
+}
+
+::view-transition-new(ghosyn-stage) {
+  animation: ghosynStageIn 170ms cubic-bezier(.22, 1, .36, 1) both;
+}
+
+@keyframes ghosynStageOut {
+  from { opacity: 1; transform: translateY(0); }
+  to { opacity: 0; transform: translateY(-3px); }
+}
+
+@keyframes ghosynStageIn {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+/* 3. @starting-style 流畅入场动画（弹窗、工作舱、主题菜单、悬浮选区条） */
+.sheet__body,
+.ghosyn-pet__popover,
+.theme-pop,
+.ghosyn-selbar,
+.ghosyn-radial {
+  transition: opacity .18s var(--ease), transform .2s var(--ease);
+}
+
+@starting-style {
+  .sheet__body {
+    opacity: 0;
+    transform: translateY(8px) scale(.985);
+  }
+  .ghosyn-pet__popover {
+    opacity: 0;
+    transform: translateY(6px) scale(.97);
+  }
+  .theme-pop {
+    opacity: 0;
+    transform: translateY(4px) scale(.97);
+  }
+  .ghosyn-selbar {
+    opacity: 0;
+    transform: translate(-50%, 6px) scale(.96);
+  }
+}
+
+/* 4. 顶栏与侧栏迷你宠物健康召唤胶囊 */
+.subbar__petbtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line2);
+  background: var(--surface);
+  color: var(--ink2);
+  font-size: .74rem;
+  font-weight: 580;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color .15s, background .15s, color .15s, transform .14s;
+}
+.subbar__petbtn:hover {
+  border-color: var(--accent-border);
+  background: var(--elev);
+  color: var(--ink);
+}
+.subbar__petbtn:active {
+  transform: scale(.97);
+}
+.subbar__petbtn.is-warn {
+  border-color: color-mix(in srgb, var(--need) 55%, var(--line2));
+  background: color-mix(in srgb, var(--surface) 88%, var(--need-bg));
+  color: var(--ink);
+}
+.subbar__petbtn.is-bad {
+  border-color: color-mix(in srgb, var(--bad) 60%, var(--line2));
+  background: color-mix(in srgb, var(--surface) 88%, var(--bad-bg));
+  color: var(--bad);
+}
+.subbar__petscore {
+  font-family: var(--mono);
+  font-size: .7rem;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: var(--sunk);
+  color: var(--run);
+}
+.subbar__petscore.is-warn { color: var(--need); }
+.subbar__petscore.is-bad { color: var(--bad); }
+
+/* 5. 全局划词浮动快捷工具条（Selection Quick Action Bar） */
+.ghosyn-selbar {
+  position: fixed;
+  z-index: 75;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 4px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--sheet) 96%, var(--accent-bg));
+  border: 1px solid var(--accent-border);
+  box-shadow: var(--highlight), var(--shadow-dock);
+  transform: translate(-50%, 0);
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
+}
+.ghosyn-selbar__btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--ink);
+  font-size: .72rem;
+  font-weight: 580;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background .12s, color .12s;
+}
+.ghosyn-selbar__btn:hover {
+  background: var(--elev);
+  color: var(--accent-hi);
+}
+.ghosyn-selbar__btn.is-primary {
+  background: var(--accent);
+  color: #fff;
+}
+.ghosyn-selbar__btn.is-primary:hover {
+  background: var(--btn-hover);
+  color: #fff;
+}
+
+/* 6. 宠物右键/长按快捷指挥菜单（Radial / Smart Context Menu） */
+.ghosyn-radial {
+  position: absolute;
+  z-index: 6;
+  width: 224px;
+  padding: 8px;
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--sheet) 96%, var(--surface));
+  border: 1px solid var(--line2);
+  box-shadow: var(--highlight), var(--shadow-sheet);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  touch-action: auto;
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+}
+.ghosyn-radial.is-top { bottom: calc(100% + 10px); }
+.ghosyn-radial.is-bottom { top: calc(100% + 10px); }
+.ghosyn-radial__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 0 2px;
+  font-size: .72rem;
+  color: var(--mute);
+}
+.ghosyn-radial__head b {
+  color: var(--ink);
+  font-weight: 660;
+}
+.ghosyn-radial__grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px;
+}
+.ghosyn-radial__item {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 7px 8px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--ink);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color .14s, background .14s, transform .12s;
+}
+.ghosyn-radial__item:hover {
+  border-color: var(--accent-border);
+  background: var(--elev);
+  transform: translateY(-1px);
+}
+.ghosyn-radial__item.is-primary {
+  border-color: var(--accent-border);
+  background: var(--accent-bg);
+}
+.ghosyn-radial__item b {
+  font-size: .74rem;
+  font-weight: 640;
+  color: var(--ink);
+}
+.ghosyn-radial__item small {
+  font-size: .66rem;
+  color: var(--mute);
+}
+
+/* 7. 宠物 5-Tab 随身工作舱增强 + 洞察页 + 快速派单 + 斜杠菜单 + 硬件眼动 */
+.ghosyn-pet__gaze-group {
+  transform: translate(var(--pet-gx, 0px), var(--pet-gy, 0px));
+  will-change: transform;
+}
+.ghosyn-pet__popover.is-expanded {
+  width: min(460px, calc(100vw - 24px)) !important;
+}
+.ghosyn-deck__tabs.is-five {
+  grid-template-columns: repeat(5, 1fr);
+}
+.ghosyn-deck__healthpill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font: 700 10px/15px var(--mono);
+  background: var(--run-bg);
+  color: var(--run);
+}
+.ghosyn-deck__healthpill.is-warn {
+  background: var(--need-bg);
+  color: var(--need);
+}
+.ghosyn-deck__healthpill.is-bad {
+  background: var(--bad-bg);
+  color: var(--bad);
+}
+.ghosyn-deck__lvbadge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 5px;
+  border-radius: 5px;
+  font: 660 10px/14px var(--mono);
+  background: var(--accent-bg);
+  color: var(--accent-hi);
+  border: 1px solid var(--accent-border);
+}
+
+/* 智能洞察分与行动卡片 */
+.ghosyn-insight__hero {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 10px;
+  border-radius: 10px;
+  background: linear-gradient(135deg, color-mix(in srgb, var(--accent-bg) 75%, var(--surface)), var(--surface));
+  border: 1px solid var(--accent-border);
+}
+.ghosyn-insight__scorewrap {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+}
+.ghosyn-insight__score {
+  font: 760 1.45rem/1 var(--num);
+  color: var(--run);
+}
+.ghosyn-insight__score.is-warn { color: var(--need); }
+.ghosyn-insight__score.is-bad { color: var(--bad); }
+.ghosyn-insight__xpbar {
+  height: 4px;
+  border-radius: 99px;
+  background: var(--sunk);
+  overflow: hidden;
+  margin-top: 4px;
+}
+.ghosyn-insight__xpfill {
+  height: 100%;
+  border-radius: 99px;
+  background: linear-gradient(90deg, var(--accent), var(--run));
+  transition: width .3s var(--ease);
+}
+
+/* 问 SA 流式回复与斜杠补全浮层 */
+.ghosyn-copilot__slash {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px;
+  border-radius: 8px;
+  background: var(--sunk);
+  border: 1px solid var(--accent-border);
+  max-height: 140px;
+  overflow-y: auto;
+}
+.ghosyn-copilot__slashitem {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 5px 7px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ink);
+  font-size: .72rem;
+  text-align: left;
+  cursor: pointer;
+}
+.ghosyn-copilot__slashitem:hover,
+.ghosyn-copilot__slashitem.is-active {
+  background: var(--accent-bg);
+  color: var(--accent-hi);
+}
+.ghosyn-copilot__slashitem small {
+  color: var(--mute);
+  font-size: .68rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ghosyn-copilot__msgfoot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 5px;
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px solid var(--line);
+}
+.ghosyn-copilot__msg.is-streaming {
+  border-color: var(--accent-border);
+}
+.ghosyn-copilot__cursor {
+  display: inline-block;
+  width: 6px;
+  height: 12px;
+  margin-left: 2px;
+  vertical-align: -1px;
+  border-radius: 2px;
+  background: var(--accent);
+  animation: ghosynBlinkCursor .9s steps(2) infinite;
+}
+@keyframes ghosynBlinkCursor {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0; }
+}
+.ghosyn-copilot__md {
+  font-size: .75rem;
+  line-height: 1.48;
+}
+.ghosyn-copilot__md p { margin: 0 0 4px; }
+.ghosyn-copilot__md p:last-child { margin-bottom: 0; }
+.ghosyn-copilot__md pre {
+  margin: 4px 0;
+  padding: 6px;
+  font-size: .7rem;
+  overflow-x: auto;
+}
+
+/* 宠物活动日志时间线 */
+.ghosyn-log__list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.ghosyn-log__item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: .71rem;
+  color: var(--ink2);
+  padding: 3px 0;
+  border-bottom: 1px dashed var(--line);
+}
+.ghosyn-log__item:last-child { border-bottom: 0; }
+
+/* 8. 快捷键速查表 */
+.kbd-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 8px;
+}
+.kbd-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  font-size: .8rem;
+}
+.kbd-card small {
+  display: block;
+  font-size: .72rem;
+  color: var(--mute);
+  margin-top: 2px;
+}
+.kbd-key {
+  flex: none;
+  padding: 3px 7px;
+  border-radius: 6px;
+  background: var(--sunk);
+  border: 1px solid var(--line2);
+  font: 620 .72rem/1.2 var(--mono);
+  color: var(--ink);
+}
+
+/* 9. 命令面板前缀模式提示芯片 */
+.cmd-prefixes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+.cmd-prefixchip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line2);
+  background: var(--sunk);
+  color: var(--ink2);
+  font-size: .72rem;
+  cursor: pointer;
+}
+.cmd-prefixchip:hover,
+.cmd-prefixchip.is-on {
+  border-color: var(--accent-border);
+  background: var(--accent-bg);
+  color: var(--accent-hi);
+}
+
+/* 10. 无障碍减弱动效全面覆盖 */
+@media (prefers-reduced-motion: reduce) {
+  ::view-transition-group(*),
+  ::view-transition-old(*),
+  ::view-transition-new(*) {
+    animation: none !important;
+  }
+  .sheet__body,
+  .ghosyn-pet__popover,
+  .theme-pop,
+  .ghosyn-selbar,
+  .ghosyn-radial,
+  .ghosyn-copilot__cursor {
+    animation: none !important;
+    transition: none !important;
+  }
+}

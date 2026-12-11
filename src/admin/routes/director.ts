@@ -54,6 +54,10 @@ const DirectorSessionModelSchema = z.object({
   model: z.string().trim().max(200).nullable(),
 }).strict()
 
+const DirectorDefaultSessionSchema = z.object({
+  sessionId: z.string().trim().max(200).nullable(),
+}).strict()
+
 const DirectorPatchSessionSchema = z.object({
   title: z.string().trim().min(1, '会话标题不能为空').max(120, '会话标题不能超过 120 字').optional(),
   model: z.string().trim().max(200).nullable().optional(),
@@ -148,6 +152,33 @@ export async function handleDirectorRoutes(deps: AdminRouteDeps, { req, res, url
     sendJson(res, 201, { ok: true, session })
     return true
   }
+  if (route === '/director/default-session' && method === 'PUT') {
+    const parsed = DirectorDefaultSessionSchema.safeParse(await parseJsonBody(req))
+    if (!parsed.success) { invalid(res, issuesOf(parsed.error)); return true }
+    const svc = requireDirector(deps)
+    const rawId = parsed.data.sessionId?.trim() || null
+    let targetTitle = ''
+    if (rawId) {
+      const target = svc.store.getSession(rawId)
+      if (!target) {
+        sendJson(res, 404, { error: 'not_found', message: '找不到这个 SA助手会话，无法设为默认打开。' })
+        return true
+      }
+      targetTitle = target.title || target.userId
+    }
+    const cur = deps.store.get().director
+    const updated = deps.store.update('director', { ...cur, defaultSessionId: rawId })
+    if (updated.changed.length > 0) {
+      deps.recordSettings(
+        'director',
+        updated.changed,
+        rawId ? `将 SA助手 默认优先打开的对话设为「${targetTitle}」` : '恢复 SA助手 自动选择默认打开的对话',
+      )
+      deps.notify({ section: 'director', changed: updated.changed })
+    }
+    sendJson(res, 200, { ok: true, defaultSessionId: rawId })
+    return true
+  }
   if (route === '/director/sessions' && method === 'GET') {
     const channelRaw = url.searchParams.get('channel')
     const channel = channelRaw === 'wechat' || channelRaw === 'web' || channelRaw === 'feishu' || channelRaw === 'qq' ? channelRaw : undefined
@@ -156,6 +187,7 @@ export async function handleDirectorRoutes(deps: AdminRouteDeps, { req, res, url
       status: svc.status(),
       items: svc.listSessions(channel),
       pendingActions: svc.listPendingActions(undefined, true),
+      defaultSessionId: deps.store.getPublic().director.defaultSessionId ?? null,
     })
     return true
   }
@@ -163,6 +195,10 @@ export async function handleDirectorRoutes(deps: AdminRouteDeps, { req, res, url
     const parsed = DirectorBatchDeleteSessionsSchema.safeParse(await parseJsonBody(req))
     if (!parsed.success) { invalid(res, issuesOf(parsed.error)); return true }
     const out = requireDirector(deps).deleteSessions(parsed.data.ids)
+    const curDir = deps.store.get().director
+    if (curDir.defaultSessionId && parsed.data.ids.includes(curDir.defaultSessionId)) {
+      deps.store.update('director', { ...curDir, defaultSessionId: null })
+    }
     sendJson(res, 200, { ok: true, ...out })
     return true
   }
@@ -325,6 +361,10 @@ export async function handleDirectorRoutes(deps: AdminRouteDeps, { req, res, url
     if (!sid || !requireDirector(deps).deleteSession(sid)) {
       sendJson(res, 404, { error: 'not_found', message: '找不到这个 SA助手会话。' })
       return true
+    }
+    const curDir = deps.store.get().director
+    if (curDir.defaultSessionId === sid) {
+      deps.store.update('director', { ...curDir, defaultSessionId: null })
     }
     sendJson(res, 200, { ok: true, id: sid })
     return true

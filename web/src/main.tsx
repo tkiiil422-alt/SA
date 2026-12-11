@@ -2,31 +2,28 @@
  * Ghosyn Web 应用入口：
  * - 发版旧分片 404 自动节流自愈
  * - 商业级鉴权登录屏
- * - 全量懒加载路由表（首屏体积精简，按域拆包）
+ * - 全量懒加载路由表 + 悬停/空闲预取 + View Transitions 平滑切换
  */
 import { createRoot } from 'react-dom/client'
-import { Suspense, lazy, useEffect, useState, type ComponentType } from 'react'
+import { Suspense, startTransition, useEffect, useState } from 'react'
 import { get, post } from './api'
 import { AppShell } from './components/AppShell'
 import { GhosynLogo, GhosynMark, Icon } from './icons'
+import {
+  AiToolsPage,
+  Director,
+  More,
+  PAGES,
+  TicketDetail,
+  WorkbenchPage,
+  reloadOnceOnStaleAsset,
+  runWithViewTransition,
+  scheduleIdleRouteWarmup,
+} from './route-loader'
 import { DialogHost, ErrorBoundary, Skeleton, ToastHost, safeDecode, useTheme } from './ui'
 import './style.css'
 import './styles/ghosyn.css'
-
-const CHUNK_LOAD_ERR_RE = /ChunkLoadError|Failed to fetch dynamically imported module|Importing a module script failed|Loading chunk/i
-
-/** 节流自动刷新一次，应对发版后旧标签页请求已清理分片导致的 404。 */
-function reloadOnceOnStaleAsset(): boolean {
-  try {
-    const last = Number(sessionStorage.getItem('sa-chunk-reload-at') || '0')
-    if (!last || Date.now() - last > 15_000) {
-      sessionStorage.setItem('sa-chunk-reload-at', String(Date.now()))
-      location.reload()
-      return true
-    }
-  } catch { /* 忽略无 sessionStorage 环境 */ }
-  return false
-}
+import './styles/perf-upgrade.css'
 
 /**
  * 移动端视口锁定与防意外缩放：
@@ -38,15 +35,25 @@ export function installMobileViewportLock(): () => void {
   if (typeof window === 'undefined' || typeof document === 'undefined') return () => {}
   const root = document.documentElement
   const isMobileWidth = () => window.innerWidth <= 959
+  let lastVh = ''
+  let lastVtop = ''
 
   const syncViewport = () => {
     const vv = window.visualViewport
     const height = Math.round(vv?.height || window.innerHeight || 0)
     const offsetTop = Math.max(0, Math.round(vv?.offsetTop || 0))
     if (height > 0) {
-      root.style.setProperty('--app-vh', `${height}px`)
+      const nextVh = `${height}px`
+      if (nextVh !== lastVh) {
+        lastVh = nextVh
+        root.style.setProperty('--app-vh', nextVh)
+      }
     }
-    root.style.setProperty('--app-vtop', isMobileWidth() ? `${offsetTop}px` : '0px')
+    const nextVtop = isMobileWidth() ? `${offsetTop}px` : '0px'
+    if (nextVtop !== lastVtop) {
+      lastVtop = nextVtop
+      root.style.setProperty('--app-vtop', nextVtop)
+    }
     if (isMobileWidth() && (window.scrollX !== 0 || window.scrollY !== 0)) {
       window.scrollTo(0, 0)
     }
@@ -100,82 +107,17 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined' && document
   }, true)
 }
 
-function lazyWithRetry<T extends ComponentType<any>>(loader: () => Promise<{ default: T }>) {
-  return lazy(async () => {
-    try {
-      return await loader()
-    } catch (err: any) {
-      const msg = String(err?.message || err || '')
-      if (CHUNK_LOAD_ERR_RE.test(msg) && reloadOnceOnStaleAsset()) {
-        return await new Promise<{ default: T }>(() => {})
-      }
-      throw err
-    }
-  })
-}
-
-const Director = lazyWithRetry(() => import('./director').then(m => ({ default: m.Director })))
-const WorkbenchPage = lazyWithRetry(() => import('./workbench').then(m => ({ default: m.WorkbenchPage })))
-const HubPage = lazyWithRetry(() => import('./hub').then(m => ({ default: m.HubPage })))
-const Today = lazyWithRetry(() => import('./tickets').then(m => ({ default: m.Today })))
-const Tickets = lazyWithRetry(() => import('./tickets').then(m => ({ default: m.Tickets })))
-const TicketDetail = lazyWithRetry(() => import('./tickets').then(m => ({ default: m.TicketDetail })))
-const NewTask = lazyWithRetry(() => import('./pages').then(m => ({ default: m.NewTask })))
-const Projects = lazyWithRetry(() => import('./pages').then(m => ({ default: m.Projects })))
-const Usage = lazyWithRetry(() => import('./pages').then(m => ({ default: m.Usage })))
-const Events = lazyWithRetry(() => import('./pages').then(m => ({ default: m.Events })))
-const Decisions = lazyWithRetry(() => import('./pages').then(m => ({ default: m.Decisions })))
-const System = lazyWithRetry(() => import('./pages').then(m => ({ default: m.System })))
-const Connections = lazyWithRetry(() => import('./pages').then(m => ({ default: m.Connections })))
-const Secrets = lazyWithRetry(() => import('./pages').then(m => ({ default: m.Secrets })))
-const Councils = lazyWithRetry(() => import('./pages').then(m => ({ default: m.Councils })))
-const More = lazyWithRetry(() => import('./pages').then(m => ({ default: m.More })))
-const Settings = lazyWithRetry(() => import('./settings').then(m => ({ default: m.Settings })))
-const MemoryPage = lazyWithRetry(() => import('./memory').then(m => ({ default: m.MemoryPage })))
-const SchedulerPage = lazyWithRetry(() => import('./scheduler').then(m => ({ default: m.SchedulerPage })))
-const MissionsPage = lazyWithRetry(() => import('./missions').then(m => ({ default: m.MissionsPage })))
-const RemoteNodesPage = lazyWithRetry(() => import('./remote').then(m => ({ default: m.RemoteNodesPage })))
-const TerminalPage = lazyWithRetry(() => import('./terminal').then(m => ({ default: m.TerminalPage })))
-const DevEnv = lazyWithRetry(() => import('./devenv').then(m => ({ default: m.DevEnv })))
-const AiToolsPage = lazyWithRetry(() => import('./tools').then(m => ({ default: m.AiToolsPage })))
-const PiLegacyPage = lazyWithRetry(() => import('./tools').then(m => ({ default: m.AiToolsPage })).then(m => ({ default: (props: Record<string, unknown>) => <m.default {...props} initialTab="pi-container" /> })))
-const Pentest = lazyWithRetry(() => import('./pentest').then(m => ({ default: m.Pentest })))
-const Defense = lazyWithRetry(() => import('./pentest').then(m => ({ default: m.Defense })))
-
-const PAGES: Record<string, ComponentType<any>> = {
-  director: Director,
-  workbench: WorkbenchPage,
-  hub: HubPage,
-  today: Today,
-  tickets: Tickets,
-  new: NewTask,
-  projects: Projects,
-  usage: Usage,
-  events: Events,
-  decisions: Decisions,
-  system: System,
-  connections: Connections,
-  secrets: Secrets,
-  councils: Councils,
-  settings: Settings,
-  memory: MemoryPage,
-  schedules: SchedulerPage,
-  missions: MissionsPage,
-  remote: RemoteNodesPage,
-  terminal: TerminalPage,
-  devenv: DevEnv,
-  tools: AiToolsPage,
-  pi: PiLegacyPage,
-  pentest: Pentest,
-  defense: Defense,
-}
-
 function useHash() {
   const [h, set] = useState(location.hash || '#/director')
   useEffect(() => {
-    const f = () => set(location.hash || '#/director')
-    addEventListener('hashchange', f)
-    return () => removeEventListener('hashchange', f)
+    const onHash = () => {
+      const next = location.hash || '#/director'
+      runWithViewTransition(() => {
+        startTransition(() => set(next))
+      })
+    }
+    addEventListener('hashchange', onHash)
+    return () => removeEventListener('hashchange', onHash)
   }, [])
   return h
 }
@@ -254,6 +196,17 @@ function App() {
     return () => removeEventListener('sa-401', f)
   }, [])
 
+  const ticketMatch = /^#\/tickets\/([^/?]+)/.exec(h)
+  const wbMatch = /^#\/workbench\/([^/?]+)/.exec(h)
+  const rawKey = /^#\/([a-z0-9-]+)/.exec(h)?.[1] || 'director'
+  // 未知路由统一归一化为 director，保证 AppShell 布局模式与主舞台内容始终同步
+  const key = ticketMatch ? 'tickets' : (rawKey === 'more' || rawKey === 'pi' || PAGES[rawKey]) ? rawKey : 'director'
+
+  useEffect(() => {
+    if (auth !== 'in') return
+    return scheduleIdleRouteWarmup(key)
+  }, [auth, key])
+
   if (auth === 'unknown') {
     return (
       <main className="login">
@@ -279,11 +232,6 @@ function App() {
     post('api/logout', {}).catch(() => {}).finally(() => setAuth('out'))
   }
 
-  const ticketMatch = /^#\/tickets\/([^/?]+)/.exec(h)
-  const wbMatch = /^#\/workbench\/([^/?]+)/.exec(h)
-  const rawKey = /^#\/([a-z0-9-]+)/.exec(h)?.[1] || 'director'
-  // 未知路由统一归一化为 director，保证 AppShell 布局模式与主舞台内容始终同步
-  const key = ticketMatch ? 'tickets' : (rawKey === 'more' || PAGES[rawKey]) ? rawKey : 'director'
   const Page = PAGES[key]
   const wbTicketId = wbMatch?.[1] ? safeDecode(wbMatch[1]) : undefined
 
@@ -294,11 +242,13 @@ function App() {
           ? <TicketDetail key={ticketMatch[1]} id={safeDecode(ticketMatch[1]!)} />
           : key === 'workbench'
             ? <WorkbenchPage ticketId={wbTicketId} />
-            : key === 'more'
-              ? <More onLogout={logout} />
-              : Page
-                ? <Page />
-                : <Director />}
+            : key === 'pi'
+              ? <AiToolsPage initialTab="pi-container" />
+              : key === 'more'
+                ? <More onLogout={logout} />
+                : Page
+                  ? <Page />
+                  : <Director />}
       </Suspense>
     </AppShell>
   )

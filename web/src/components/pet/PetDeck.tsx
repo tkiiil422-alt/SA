@@ -1,21 +1,35 @@
 /**
- * Ghosyn 随身工作舱主壳（PetDeck）：
+ * Ghosyn 随身工作舱主壳（PetDeck 旗舰 5-Tab 版）：
  * 采用三段式稳定布局，严格保障所有历史测试契约：
- * 1. 顶部常驻态势摘要（状态灯 + 标签 + live/轮询 + summary + 活跃引擎胶囊，切任何 Tab 均常驻可见）
- * 2. 中部 4-Tab 原地运维工作区（待办 / 工位 / 问 SA / 脉搏）
+ * 1. 顶部常驻态势摘要（状态灯 + 标签 + 健康评分胶囊 + 等级徽章 + live/轮询 + 宽屏切换 + summary + 活跃引擎胶囊）
+ * 2. 中部 5-Tab 原地运维工作区（待办 / 工位 / 问 SA / 洞察 / 脉搏）
  * 3. 底部固定控制条（保留「停止巡游 / 开启巡游」「停靠默认角」「最小化收起」精确文案 + 专注免打扰快捷切换）
  */
 import { engineMeta } from '../../engine-meta'
 import type { LiveBoardSnapshot } from '../../../../src/shared/api-types.ts'
-import type { PetDeckTab, PetMode, PetPageContext, PetStatusView } from './types'
+import { computePetLevel } from './intelligence'
+import type {
+  PetBrainProfile,
+  PetDeckTab,
+  PetHealthReport,
+  PetMode,
+  PetPageContext,
+  PetPersona,
+  PetStatusView,
+} from './types'
 import { ApprovalsTab } from './tabs/ApprovalsTab'
 import { FleetTab } from './tabs/FleetTab'
+import { InsightsTab } from './tabs/InsightsTab'
 import { MiniCopilotTab } from './tabs/MiniCopilotTab'
 import { PulseTab } from './tabs/PulseTab'
 
 export interface PetDeckProps {
   board?: LiveBoardSnapshot
   status: PetStatusView
+  health: PetHealthReport
+  brain: PetBrainProfile
+  persona: PetPersona
+  deckExpanded: boolean
   liveLabel: string
   activeTab: PetDeckTab
   onSelectTab: (tab: PetDeckTab) => void
@@ -27,22 +41,34 @@ export interface PetDeckProps {
   bubblesEnabled: boolean
   soundEnabled: boolean
   copilotMode: 'resume_main' | 'standalone'
-  seedPrompt?: { id: number; text: string } | null
+  seedPrompt?: { id: number; text: string; autoSend?: boolean } | null
   onConsumeSeed?: () => void
+  onAskCopilot: (prompt: string, autoSend?: boolean) => void
   onChangeCopilotMode: (mode: 'resume_main' | 'standalone') => void
   onChangeMode: (mode: PetMode) => void
+  onChangePersona: (persona: PetPersona) => void
+  onToggleDeckExpanded: () => void
   onToggleRoaming: () => void
   onToggleBubbles: () => void
   onToggleSound: () => void
+  onToggleSoundTo?: (enabled: boolean) => void
+  onSelectTheme?: (mode: 'carbon' | 'obsidian' | 'light') => void
   onDockDefault: () => void
   onCollapse: () => void
   onOpenCommandPalette?: () => void
+  onNewChat?: () => void
   onClose: () => void
 }
+
+const TAB_ORDER: readonly PetDeckTab[] = ['approvals', 'fleet', 'copilot', 'insights', 'pulse']
 
 export function PetDeck({
   board,
   status,
+  health,
+  brain,
+  persona,
+  deckExpanded,
   liveLabel,
   activeTab,
   onSelectTab,
@@ -56,23 +82,43 @@ export function PetDeck({
   copilotMode,
   seedPrompt,
   onConsumeSeed,
+  onAskCopilot,
   onChangeCopilotMode,
   onChangeMode,
+  onChangePersona,
+  onToggleDeckExpanded,
   onToggleRoaming,
   onToggleBubbles,
   onToggleSound,
+  onToggleSoundTo,
+  onSelectTheme,
   onDockDefault,
   onCollapse,
   onOpenCommandPalette,
+  onNewChat,
   onClose,
 }: PetDeckProps) {
   const pendingCount = status.approvalsCount + status.needsPersonCount
   const runningCount = (board?.tickets?.running ?? 0) + status.directorBusyCount
   const pulseWarn = status.openCircuitsCount > 0 || status.state === 'alert' || Boolean(board?.paused)
+  const insightWarnCount = health.insights.filter(i => i.severity === 'critical' || i.severity === 'warn').length
+  const levelInfo = computePetLevel(brain.xp)
+  const healthCls = health.tone === 'bad' ? 'is-bad' : health.tone === 'warn' ? 'is-warn' : ''
+
+  const onTabKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const idx = TAB_ORDER.indexOf(activeTab)
+    if (e.key === 'ArrowRight') {
+      e.preventDefault()
+      onSelectTab(TAB_ORDER[(idx + 1) % TAB_ORDER.length]!)
+    } else if (e.key === 'ArrowLeft') {
+      e.preventDefault()
+      onSelectTab(TAB_ORDER[(idx - 1 + TAB_ORDER.length) % TAB_ORDER.length]!)
+    }
+  }
 
   return (
     <section
-      className={`ghosyn-pet__popover ghosyn-deck ${layout.vertClass}`}
+      className={`ghosyn-pet__popover ghosyn-deck ${layout.vertClass}${deckExpanded ? ' is-expanded' : ''}`}
       style={{
         width: `${layout.width}px`,
         left: `${layout.leftOffset}px`,
@@ -82,7 +128,7 @@ export function PetDeck({
       aria-label="Ghosyn 随身工作舱"
       onPointerDown={e => e.stopPropagation()}
     >
-      {/* 第一段：常驻态势头（切换任意 Tab 均完整展示状态、摘要与活跃引擎） */}
+      {/* 第一段：常驻态势头（切换任意 Tab 均完整展示状态、健康分、摘要与活跃引擎） */}
       <div className="ghosyn-deck__head">
         <div className="ghosyn-pet__pophead">
           <span className="ghosyn-pet__statechip">
@@ -90,7 +136,28 @@ export function PetDeck({
             <span>{status.label}</span>
           </span>
           <div className="ghosyn-deck__headright">
+            <button
+              type="button"
+              className={`ghosyn-deck__healthpill ${healthCls}`}
+              title={`系统健康 ${health.score} 分（${health.grade} 级）· 点击查看智能诊断`}
+              onClick={() => onSelectTab('insights')}
+              style={{ border: 0, cursor: 'pointer' }}
+            >
+              {health.grade}·{health.score}
+            </button>
+            <span className="ghosyn-deck__lvbadge" title={`${levelInfo.title}（XP ${levelInfo.xp}）`}>
+              Lv.{levelInfo.level}
+            </span>
             <span className="ghosyn-pet__live">{liveLabel}</span>
+            <button
+              type="button"
+              className="ghosyn-deck__x"
+              title={deckExpanded ? '恢复紧凑宽度' : '展开宽幅工作舱'}
+              aria-label={deckExpanded ? '恢复紧凑宽度' : '展开宽幅工作舱'}
+              onClick={onToggleDeckExpanded}
+            >
+              {deckExpanded ? '⇤' : '⇥'}
+            </button>
             <button
               type="button"
               className="ghosyn-deck__x"
@@ -119,8 +186,13 @@ export function PetDeck({
         )}
       </div>
 
-      {/* 第二段：4-Tab 切换栏 + 可滚动业务区 */}
-      <div className="ghosyn-deck__tabs" role="tablist" aria-label="随身工作舱功能分区">
+      {/* 第二段：5-Tab 切换栏 + 可滚动业务区 */}
+      <div
+        className="ghosyn-deck__tabs is-five"
+        role="tablist"
+        aria-label="随身工作舱功能分区"
+        onKeyDown={onTabKeyDown}
+      >
         <button
           type="button"
           role="tab"
@@ -153,6 +225,16 @@ export function PetDeck({
         <button
           type="button"
           role="tab"
+          aria-selected={activeTab === 'insights'}
+          className={activeTab === 'insights' ? 'ghosyn-deck__tab is-active' : 'ghosyn-deck__tab'}
+          onClick={() => onSelectTab('insights')}
+        >
+          <span>洞察</span>
+          {insightWarnCount > 0 && <i className={`ghosyn-deck__tbadge ${health.tone === 'bad' ? 'is-bad' : 'is-warn'}`}>{insightWarnCount > 9 ? '9+' : insightWarnCount}</i>}
+        </button>
+        <button
+          type="button"
+          role="tab"
           aria-selected={activeTab === 'pulse'}
           className={activeTab === 'pulse' ? 'ghosyn-deck__tab is-active' : 'ghosyn-deck__tab'}
           onClick={() => onSelectTab('pulse')}
@@ -170,11 +252,30 @@ export function PetDeck({
         {activeTab === 'copilot' && (
           <MiniCopilotTab
             board={board}
+            health={health}
             pageCtx={pageCtx}
             copilotMode={copilotMode}
             onChangeCopilotMode={onChangeCopilotMode}
+            onSelectTab={onSelectTab}
+            onChangeMode={onChangeMode}
+            onToggleSoundTo={onToggleSoundTo}
+            onSelectTheme={onSelectTheme}
+            onOpenCommandPalette={onOpenCommandPalette}
+            onNewChat={onNewChat}
             seedPrompt={seedPrompt}
             onConsumeSeed={onConsumeSeed}
+            onCloseDeck={onClose}
+          />
+        )}
+        {activeTab === 'insights' && (
+          <InsightsTab
+            board={board}
+            health={health}
+            brain={brain}
+            persona={persona}
+            onChangePersona={onChangePersona}
+            onSelectTab={onSelectTab}
+            onAskCopilot={prompt => onAskCopilot(prompt, false)}
             onCloseDeck={onClose}
           />
         )}

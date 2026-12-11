@@ -43,11 +43,13 @@ export type GhosynPetAction =
 
 export type GhosynPetFacing = 'left' | 'right'
 
-export type PetDeckTab = 'approvals' | 'fleet' | 'copilot' | 'pulse'
+export type PetDeckTab = 'approvals' | 'fleet' | 'copilot' | 'pulse' | 'insights'
 
 export type PetMode = 'smart_roam' | 'docked' | 'focus'
 
 export type PetPerchSide = 'none' | 'left' | 'right'
+
+export type PetPersona = 'pro' | 'cheerful' | 'architect'
 
 export interface GhosynPetPersistedState {
   version?: 2
@@ -61,6 +63,8 @@ export interface GhosynPetPersistedState {
   bubblesEnabled?: boolean
   soundEnabled?: boolean
   copilotMode?: 'resume_main' | 'standalone'
+  persona?: PetPersona
+  deckExpanded?: boolean
 }
 
 export interface PetStatusView {
@@ -111,6 +115,68 @@ export interface PetBubbleItem {
   durationMs: number
 }
 
+export type PetInsightActionKind =
+  | 'reset_circuits'
+  | 'open_tab'
+  | 'navigate'
+  | 'ask_copilot'
+  | 'rerun_schedule'
+  | 'reconnect_channel'
+  | 'retry_ticket'
+  | 'resume_pause'
+
+export interface PetInsight {
+  id: string
+  severity: 'critical' | 'warn' | 'info' | 'tip'
+  category: 'model' | 'approval' | 'host' | 'budget' | 'ticket' | 'schedule' | 'channel' | 'ops'
+  title: string
+  detail: string
+  actionLabel: string
+  actionKind: PetInsightActionKind
+  actionPayload?: string
+}
+
+export interface PetHealthReport {
+  score: number
+  grade: 'S' | 'A' | 'B' | 'C' | 'D'
+  tone: 'ok' | 'warn' | 'bad'
+  summary: string
+  insights: PetInsight[]
+}
+
+export interface PetActivityItem {
+  id: string
+  at: string
+  kind: 'approval' | 'ask' | 'heal' | 'dispatch' | 'pet' | 'intent'
+  text: string
+}
+
+export interface PetBrainProfile {
+  xp: number
+  stats: {
+    approvals: number
+    asks: number
+    heals: number
+    dispatches: number
+    pets: number
+  }
+  routeHits: Record<string, number>
+  activities: PetActivityItem[]
+}
+
+export type PetLocalIntent =
+  | { kind: 'navigate'; href: string; label: string }
+  | { kind: 'theme'; mode: 'carbon' | 'obsidian' | 'light'; label: string }
+  | { kind: 'pet_mode'; mode: PetMode; label: string }
+  | { kind: 'toggle_sound'; enabled: boolean; label: string }
+  | { kind: 'open_tab'; tab: PetDeckTab; label: string }
+  | { kind: 'open_cmd'; label: string }
+  | { kind: 'new_chat'; label: string }
+  | { kind: 'reset_circuits'; label: string }
+  | { kind: 'briefing'; label: string }
+  | { kind: 'clear_chat'; label: string }
+  | { kind: 'quick_dispatch'; prompt: string; label: string }
+
 export interface GhosynPetProps {
   kbOpen?: boolean
   modalOpen?: boolean
@@ -120,6 +186,7 @@ export interface GhosynPetProps {
   disabledPlugins?: ReadonlySet<string>
   onOpenCommandPalette?: () => void
   onNewChat?: () => void
+  onSelectTheme?: (mode: 'carbon' | 'obsidian' | 'light') => void
 }
 
 export interface BoardDiffResult {

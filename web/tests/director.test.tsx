@@ -612,4 +612,114 @@ describe('Director (SA助手 Grok Bot 级交互体验)', () => {
       expect(detailCallsAfter).toBeGreaterThan(detailCallsDuring)
     })
   })
+
+  it('支持默认优先打开对话设置：首次挂载优先打开 defaultSessionId，并在对话列表与顶栏一键设为默认 / 取消默认', async () => {
+    const calls: Array<{ url: string; method: string; body?: any }> = []
+    let defaultSid: string | null = 'sess_feishu_9'
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      const method = init?.method || 'GET'
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined
+      calls.push({ url, method, body })
+
+      if (url === 'api/director/default-session' && method === 'PUT') {
+        defaultSid = body?.sessionId ?? null
+        return new Response(JSON.stringify({ ok: true, defaultSessionId: defaultSid }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (url === 'api/director/sessions') {
+        return new Response(JSON.stringify({
+          status: { enabled: true, model: 'p1/claude-sonnet' },
+          defaultSessionId: defaultSid,
+          items: [
+            {
+              id: 'sess_web_1',
+              channel: 'web',
+              userId: 'console',
+              title: '日常研发对话',
+              messageCount: 3,
+              pendingActions: 0,
+              createdAt: '2026-12-11T07:00:00Z',
+              updatedAt: '2026-12-11T07:30:00Z',
+              lastMessage: '网页对话最新内容',
+            },
+            {
+              id: 'sess_feishu_9',
+              channel: 'feishu',
+              userId: 'ou_boss',
+              title: '飞书核心值守群',
+              messageCount: 12,
+              pendingActions: 0,
+              createdAt: '2026-12-11T06:00:00Z',
+              updatedAt: '2026-12-11T07:20:00Z',
+              lastMessage: '飞书核心对话内容',
+            },
+          ],
+          pendingActions: [],
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (url.startsWith('api/director/sessions/sess_feishu_9')) {
+        return new Response(JSON.stringify({
+          session: {
+            id: 'sess_feishu_9',
+            channel: 'feishu',
+            userId: 'ou_boss',
+            title: '飞书核心值守群',
+            messageCount: 1,
+            createdAt: '2026-12-11T06:00:00Z',
+            updatedAt: '2026-12-11T07:20:00Z',
+          },
+          busy: false,
+          messages: [{ id: 101, sessionId: 'sess_feishu_9', role: 'assistant', content: '欢迎回到默认飞书值守对话', archived: false, createdAt: '2026-12-11T07:20:00Z' }],
+          pendingActions: [],
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (url.startsWith('api/director/sessions/sess_web_1')) {
+        return new Response(JSON.stringify({
+          session: {
+            id: 'sess_web_1',
+            channel: 'web',
+            userId: 'console',
+            title: '日常研发对话',
+            messageCount: 1,
+            createdAt: '2026-12-11T07:00:00Z',
+            updatedAt: '2026-12-11T07:30:00Z',
+          },
+          busy: false,
+          messages: [{ id: 102, sessionId: 'sess_web_1', role: 'assistant', content: '日常网页研发对话消息', archived: false, createdAt: '2026-12-11T07:30:00Z' }],
+          pendingActions: [],
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      return new Response(JSON.stringify({ items: [] }), { status: 200, headers: { 'content-type': 'application/json' } })
+    }) as typeof fetch
+
+    const { container } = render(
+      <LiveContext.Provider value={{ live: true, err: '', skew: 0 }}>
+        <Director />
+        <ToastHost />
+        <DialogHost />
+      </LiveContext.Provider>,
+    )
+
+    // 即使 web 会话在列表首位，也必须优先自动打开 defaultSessionId 指定的飞书会话
+    await screen.findByText('欢迎回到默认飞书值守对话')
+    expect(container.querySelector('.dir-sessbtn')?.textContent).toContain('飞书核心值守群')
+    expect(container.querySelector('.dir-sessbtn')?.textContent).toContain('默认')
+
+    // 打开对话列表抽屉，默认会话自动排第一，点另一会话的「设为默认」
+    fireEvent.click(container.querySelector('.dir-sessbtn') as HTMLButtonElement)
+    const rows = container.querySelectorAll('.dir-sessrow')
+    expect(rows[0]?.textContent).toContain('飞书核心值守群')
+    expect(rows[0]?.textContent).toContain('默认打开')
+
+    fireEvent.click(screen.getByRole('button', { name: '设为默认 日常研发对话' }))
+    await waitFor(() => expect(calls.some(c => c.url === 'api/director/default-session' && c.body?.sessionId === 'sess_web_1')).toBe(true))
+
+    // 点击「恢复自动」取消默认设置
+    fireEvent.click(screen.getByRole('button', { name: '恢复自动' }))
+    await waitFor(() => expect(calls.some(c => c.url === 'api/director/default-session' && c.body?.sessionId === null)).toBe(true))
+  })
 })

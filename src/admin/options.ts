@@ -403,6 +403,8 @@ export const DirectorSchema = z.object({
   milestoneMinutes: z.number().int('必须是整数').min(0, '不能小于 0').max(120, '最多 120 分钟').default(5),
   /** Send interactive Feishu button cards for high-risk confirmations, DAG approvals, vault requests, and escalations. */
   feishuInteractiveCards: z.boolean().default(true),
+  /** 默认优先打开的 SA助手会话 ID（null 表示按自动策略优先打开最近网页/飞书会话）。 */
+  defaultSessionId: z.string().trim().max(200).nullable().default(null),
 }).strict()
 
 /** Outbound proxy (e.g. host FlClash / Mihomo mixed-port & controller). Controller secret never leaves in public views. */
@@ -1428,6 +1430,7 @@ export function defaultOptions(env: NodeJS.ProcessEnv): Options {
       stallMinutes: 8,
       milestoneMinutes: 5,
       feishuInteractiveCards: true,
+      defaultSessionId: null,
     },
     proxy: {
       enabled: false,

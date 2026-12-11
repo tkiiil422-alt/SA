@@ -20,8 +20,32 @@ export function useLiveSource(enabled: boolean): Live {
     let probeCtl: AbortController | undefined
     let probing = false
     let lastProbeAt = 0
+    let lastFingerprint = ''
     let dead = false
-    const take = (b: Board, live: boolean) => setState({ board: b, live, err: '', skew: Date.parse(b.now) - Date.now() || 0 })
+    const take = (b: Board, live: boolean) => {
+      const nextSkew = Date.parse(b.now) - Date.now() || 0
+      // 忽略仅 `now` 时间戳刷新而业务状态完全一致的帧，避免整树无意义重渲染
+      let fingerprint = ''
+      try {
+        const { now: _ignoreNow, ...rest } = b
+        fingerprint = JSON.stringify(rest)
+      } catch {
+        fingerprint = ''
+      }
+      setState(prev => {
+        if (
+          fingerprint
+          && fingerprint === lastFingerprint
+          && prev.board
+          && prev.live === live
+          && prev.err === ''
+        ) {
+          return prev
+        }
+        lastFingerprint = fingerprint
+        return { board: b, live, err: '', skew: nextSkew }
+      })
+    }
     const probeUnauthorized = async () => {
       if (dead || probing || Date.now() - lastProbeAt < 3000) return
       probing = true

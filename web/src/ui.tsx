@@ -137,10 +137,15 @@ export function useAction() {
   return { busy, run }
 }
 
-/** 维护全局弹窗栈，确保多层弹窗叠加时按 Esc 只关闭最顶层弹窗。 */
+/** 维护全局弹窗栈，确保多层弹窗叠加时按 Esc 只关闭最顶层弹窗，并通过事件零开销同步悬浮宠物让位。 */
 const sheetStack: symbol[] = []
 export function hasOpenSheet(): boolean {
   return sheetStack.length > 0
+}
+function emitOverlayChange(): void {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('ghosyn-overlay-change', { detail: { open: sheetStack.length > 0 } }))
+  }
 }
 
 /** 应用级弹窗/移动端底部抽屉（支持顶层 ESC、遮罩点击关闭与安全区适配）。 */
@@ -150,6 +155,7 @@ export function Sheet({ title, onClose, wide = false, children }: { title: strin
   useEffect(() => {
     const token = Symbol('sheet')
     sheetStack.push(token)
+    emitOverlayChange()
     const f = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && sheetStack[sheetStack.length - 1] === token) {
         e.stopPropagation()
@@ -161,6 +167,7 @@ export function Sheet({ title, onClose, wide = false, children }: { title: strin
       removeEventListener('keydown', f)
       const idx = sheetStack.lastIndexOf(token)
       if (idx >= 0) sheetStack.splice(idx, 1)
+      emitOverlayChange()
     }
   }, [])
   return (

@@ -1,0 +1,73 @@
+{
+  "manifest_version": 3,
+  "name": "Ghosyn — 随身 AI 工程宠物与多引擎工作台伴侣",
+  "short_name": "Ghosyn",
+  "version": "1.0.0",
+  "description": "将 Ghosyn 智能宠物与 SA 助手随身带到任意网页：侧边栏直连工作台、划词喂食分析、原地一键审批、地址栏快捷派单与全网页悬浮精灵。",
+  "icons": {
+    "16": "icons/icon-16.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
+  "action": {
+    "default_title": "打开 Ghosyn 随身工作舱侧边栏",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "48": "icons/icon-48.png",
+      "128": "icons/icon-128.png"
+    }
+  },
+  "side_panel": {
+    "default_path": "sidepanel/sidepanel.html"
+  },
+  "background": {
+    "service_worker": "service-worker.js",
+    "type": "module"
+  },
+  "permissions": [
+    "sidePanel",
+    "storage",
+    "alarms",
+    "contextMenus",
+    "notifications",
+    "tabs",
+    "scripting"
+  ],
+  "host_permissions": [
+    "http://localhost/*",
+    "http://127.0.0.1/*",
+    "https://*/*"
+  ],
+  "content_scripts": [
+    {
+      "matches": [
+        "http://localhost/*",
+        "http://127.0.0.1/*",
+        "https://*/*"
+      ],
+      "js": [
+        "content/pet-overlay.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "omnibox": {
+    "keyword": "ghosyn"
+  },
+  "commands": {
+    "open-ghosyn-panel": {
+      "suggested_key": {
+        "default": "Alt+Shift+G",
+        "mac": "Alt+Shift+G"
+      },
+      "description": "打开 Ghosyn 随身工作舱侧边栏"
+    },
+    "toggle-page-pet": {
+      "suggested_key": {
+        "default": "Alt+Shift+P",
+        "mac": "Alt+Shift+P"
+      },
+      "description": "在当前网页切换 Ghosyn 悬浮宠物精灵"
+    }
+  }
+}

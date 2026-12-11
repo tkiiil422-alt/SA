@@ -1,10 +1,11 @@
 /**
- * 随身工作舱 Tab 2 — 正在运行的工位、SA 后台思考与活跃 DAG（FleetTab）：
- * - 查看所有活跃工单的引擎颜色标识、当前工具步骤与费用
- * - 原地给运行中的工作台发送 Steer（立即改向）或 Follow-up（排队追问）
- * - 经确认弹窗安全停止工位
- * - 围观 SA 助手后台长思考 SSE 流（并支持一键中止或跳转主舞台）
- * - 查看活跃 DAG 计划进度条
+ * 随身工作舱 Tab 2 — 正在运行的工位、极速原地派单、SA 后台思考与活跃 DAG（FleetTab）：
+ * - 新增「原地极速派单」：不离开当前页直接选择引擎（Claude Code / Codex / AGY / Pi / OpenCode）并创建工单；
+ * - 查看所有活跃工单的引擎颜色标识、当前工具步骤与费用；
+ * - 原地给运行中的工作台发送 Steer（立即改向）或 Follow-up（排队追问）；
+ * - 经确认弹窗安全停止工位；
+ * - 围观 SA 助手后台长思考 SSE 流（并支持一键中止或跳转主舞台）；
+ * - 查看活跃 DAG 计划进度条。
  */
 import { useEffect, useRef, useState } from 'react'
 import { API, post } from '../../../api'
@@ -12,12 +13,21 @@ import { applyDirectorProgressStep, consumeDirectorSseResponse, type DirectorStr
 import { classifyTool, engineMeta } from '../../../engine-meta'
 import { confirmAction, toast } from '../../../ui'
 import type { LiveBoardSnapshot } from '../../../../../src/shared/api-types.ts'
+import { recordPetBrainEvent } from '../storage'
 
 export interface FleetTabProps {
   board?: LiveBoardSnapshot
   disabledPlugins?: ReadonlySet<string>
   onCloseDeck: () => void
 }
+
+const QUICK_ENGINES = [
+  { id: 'claude-code', label: 'Claude' },
+  { id: 'codex', label: 'Codex' },
+  { id: 'agy', label: 'AGY' },
+  { id: 'pi', label: 'Pi' },
+  { id: 'opencode', label: 'OpenCode' },
+] as const
 
 function formatAge(iso?: string): string {
   if (!iso) return ''
@@ -44,6 +54,11 @@ export function FleetTab({ board, disabledPlugins, onCloseDeck }: FleetTabProps)
   const [steerText, setSteerText] = useState('')
   const [steerMode, setSteerMode] = useState<'steer' | 'follow_up'>('steer')
   const [busyKey, setBusyKey] = useState<string | null>(null)
+
+  // 原地极速派单状态
+  const [dispatchOpen, setDispatchOpen] = useState(false)
+  const [dispatchRunner, setDispatchRunner] = useState<string>('claude-code')
+  const [dispatchPrompt, setDispatchPrompt] = useState('')
 
   // SA 后台会话实时围观流状态
   const [spectateSid, setSpectateSid] = useState<string | null>(null)
@@ -106,12 +121,39 @@ export function FleetTab({ board, disabledPlugins, onCloseDeck }: FleetTabProps)
   const showMissions = !disabledPlugins?.has('missions')
   const activeMissions = showMissions ? (board?.missions?.active ?? []) : []
 
+  const submitQuickDispatch = async () => {
+    const prompt = dispatchPrompt.trim()
+    if (!prompt || busyKey) return
+    setBusyKey('quick:dispatch')
+    try {
+      const res = await post<{ ticket?: { id?: string }; id?: string }>('api/tickets', {
+        title: prompt.slice(0, 42),
+        prompt,
+        runnerId: dispatchRunner,
+      })
+      const tid = res?.ticket?.id || res?.id
+      recordPetBrainEvent('dispatch', `原地派单(${dispatchRunner})：${prompt.slice(0, 22)}`, 15)
+      toast(`已通过 ${dispatchRunner} 创建工单`)
+      setDispatchPrompt('')
+      setDispatchOpen(false)
+      if (tid) {
+        window.location.hash = `#/workbench/${encodeURIComponent(tid)}`
+        onCloseDeck()
+      }
+    } catch (e: unknown) {
+      toast(`派单失败：${e instanceof Error ? e.message : String(e)}`, true)
+    } finally {
+      setBusyKey(null)
+    }
+  }
+
   const sendSteer = async (ticketId: string) => {
     const text = steerText.trim()
     if (!text || busyKey) return
     setBusyKey(`steer:${ticketId}`)
     try {
       await post(`api/workbench/tickets/${encodeURIComponent(ticketId)}/steer`, { text, mode: steerMode })
+      recordPetBrainEvent('intent', `工位改向：${text.slice(0, 24)}`, 10)
       toast(steerMode === 'steer' ? '已实时改向发送给工位' : '已加入排队追问队列')
       setSteerText('')
       setSteerOpenId(null)
@@ -162,19 +204,73 @@ export function FleetTab({ board, disabledPlugins, onCloseDeck }: FleetTabProps)
   }
 
   const hasAny = activeTickets.length > 0 || busySessions.length > 0 || activeMissions.length > 0
+  const used = board?.slots?.used ?? 0
+  const max = board?.slots?.max ?? 0
+
+  const renderQuickDispatchCard = () => (
+    <div className="ghosyn-deck__card is-accent">
+      <div className="ghosyn-deck__cardhead">
+        <span className="ghosyn-deck__tag is-accent">原地极速派单</span>
+        <button
+          type="button"
+          className="ghosyn-deck__btn"
+          onClick={() => setDispatchOpen(v => !v)}
+        >
+          {dispatchOpen ? '收起' : '展开派单'}
+        </button>
+      </div>
+      {dispatchOpen && (
+        <div className="ghosyn-deck__inlineform">
+          <div className="ghosyn-deck__seg" role="group" aria-label="选择执行引擎">
+            {QUICK_ENGINES.map(eng => (
+              <button
+                key={eng.id}
+                type="button"
+                className={dispatchRunner === eng.id ? 'is-on' : ''}
+                onClick={() => setDispatchRunner(eng.id)}
+              >
+                {eng.label}
+              </button>
+            ))}
+          </div>
+          <input
+            type="text"
+            className="ghosyn-deck__input"
+            aria-label="极速派单任务描述"
+            placeholder="输入要交给工作台执行的任务，回车立即发单…"
+            value={dispatchPrompt}
+            onChange={e => setDispatchPrompt(e.target.value)}
+            onKeyDown={e => { if (e.key === 'Enter') void submitQuickDispatch() }}
+          />
+          <div className="ghosyn-deck__acts">
+            <button
+              type="button"
+              className="ghosyn-deck__btn is-primary"
+              disabled={!dispatchPrompt.trim() || busyKey === 'quick:dispatch'}
+              onClick={() => void submitQuickDispatch()}
+            >
+              {busyKey === 'quick:dispatch' ? '派发中…' : '立即派发'}
+            </button>
+            <a className="ghosyn-deck__btn" href="#/new" onClick={onCloseDeck}>完整表单</a>
+          </div>
+        </div>
+      )}
+    </div>
+  )
 
   if (!hasAny) {
-    const used = board?.slots?.used ?? 0
-    const max = board?.slots?.max ?? 0
     return (
-      <div className="ghosyn-deck__empty">
-        <p className="ghosyn-deck__empty-title">当前没有正在运行的工位</p>
-        <p className="ghosyn-deck__empty-sub">
-          执行槽位 {used}/{max || 3} 全部空闲，随时可以开新对话或去工作台派单。
-        </p>
-        <div className="ghosyn-pet__links">
-          <a className="ghosyn-pet__link is-primary" href="#/workbench" onClick={onCloseDeck}>打开工作台</a>
-          <a className="ghosyn-pet__link" href="#/director" onClick={onCloseDeck}>去 SA 助手</a>
+      <div className="ghosyn-deck__list">
+        {renderQuickDispatchCard()}
+        <div className="ghosyn-deck__empty">
+          <p className="ghosyn-deck__empty-title">当前没有正在运行的工位</p>
+          <p className="ghosyn-deck__empty-sub">
+            执行槽位 {used}/{max || 3} 全部空闲，可直接在上方极速派单或进入完整工作台。
+          </p>
+          <div className="ghosyn-pet__links">
+            <a className="ghosyn-pet__link is-primary" href="#/workbench" onClick={onCloseDeck}>打开工作台</a>
+            <a className="ghosyn-pet__link" href="#/director" onClick={onCloseDeck}>去 SA 助手</a>
+          </div>
         </div>
       </div>
     )
@@ -182,6 +278,8 @@ export function FleetTab({ board, disabledPlugins, onCloseDeck }: FleetTabProps)
 
   return (
     <div className="ghosyn-deck__list">
+      {renderQuickDispatchCard()}
+
       {/* 1. 运行中工位 */}
       {activeTickets.map(tk => {
         const step = stepByTicket.get(tk.id)

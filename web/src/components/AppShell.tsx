@@ -1,8 +1,9 @@
 /**
- * 商业级应用外壳（AppShell）：
- * - PC 端（>=960px）：可折叠应用侧边栏（224px 完整标签 / 64px 精简轨道）+ 48px 上下文域导航顶栏 + 全高工作视口
+ * 商业级应用外壳（AppShell 旗舰流畅版）：
+ * - PC 端（>=960px）：可折叠应用侧边栏（224px 完整标签 / 64px 精简轨道）+ 48px 上下文域导航顶栏 + 迷你健康召唤胶囊 + 全高工作视口
  * - 移动端（<960px）：48px 精简磨砂顶栏 + 子域横滑胶囊条 + 原生 5 格底部导航栏（打字弹软键盘时自动收起）+ 全功能应用抽屉
- * - 统一管理 SSE 实时态势上下文、全局 ⌘K 命令面板、主题切换与无泄漏桌面提示音
+ * - 悬停/聚焦智能路由预取（0ms 瞬开切页）、全局快捷键体系（⌘K / Alt+1..5 / Alt+N / Alt+F / Shift+?）
+ * - 集成全局划词快捷工具条（SelectionQuickBar）、快捷键速查表（ShortcutSheet）与 5-Tab 随身智能宠物（GhosynPet）
  */
 import { createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { put } from '../api'
@@ -20,6 +21,7 @@ import {
   isNavVisible,
   type NavItem,
 } from '../nav'
+import { prefetchRoute } from '../route-loader'
 import {
   DialogHost,
   Sheet,
@@ -36,18 +38,29 @@ import {
 import { LiveContext, useLiveSource } from '../useLive'
 import { playGentleChime } from '../sound'
 import type { PluginDescriptor } from '../../../src/shared/api-types.ts'
-import { CommandPalette } from './CommandPalette'
-import { GhosynPet } from './GhosynPet'
+import { CommandPalette, rememberVisitedRoute } from './CommandPalette'
+import { GhosynPet, evaluateSystemHealth } from './GhosynPet'
+import { SelectionQuickBar } from './SelectionQuickBar'
+import { ShortcutSheet } from './ShortcutSheet'
 import '../styles/ghosyn.css'
 
 const SIDEBAR_COLLAPSE_KEY = 'sa-sidebar-collapsed-v1'
 const EMPTY_PLUGIN_SET: ReadonlySet<string> = new Set()
+const ALT_ROUTE_KEYS: readonly string[] = ['director', 'workbench', 'tickets', 'hub', 'settings']
+
 interface PluginStateValue {
   disabled: ReadonlySet<string>
   ready: boolean
 }
 const DEFAULT_PLUGIN_STATE: PluginStateValue = { disabled: EMPTY_PLUGIN_SET, ready: false }
 const PluginStateContext = createContext<PluginStateValue>(DEFAULT_PLUGIN_STATE)
+
+function isEditableTarget(el: EventTarget | null): boolean {
+  if (!(el instanceof HTMLElement)) return false
+  const tag = el.tagName
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true
+  return el.isContentEditable === true
+}
 
 /** 读取当前插件启用态与是否已完成首次拉取（避免受插件控制的子页在首帧误发 404 轮询）。 */
 export function usePluginState(): PluginStateValue {
@@ -175,28 +188,17 @@ export function AppShell({ hash, routeKey, isTicketDetail, onLogout, children }:
   const [toolsOpen, setToolsOpen] = useState(false)
   const [drawerOpen, setDrawerOpen] = useState(false)
   const [themePopOpen, setThemePopOpen] = useState(false)
+  const [shortcutsOpen, setShortcutsOpen] = useState(false)
 
+  // 记录最近访问路由供 ⌘K 置顶
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
-        e.preventDefault()
-        setCmdOpen(v => !v)
-      } else if (e.key === 'Escape') {
-        // 若当前存在顶层 Sheet/确认弹窗，交由 Sheet 栈逐层关闭，避免误关底层壳层状态
-        if (hasOpenSheet()) return
-        setThemePopOpen(false)
-        setDrawerOpen(false)
-      }
-    }
-    addEventListener('keydown', onKey)
-    return () => removeEventListener('keydown', onKey)
-  }, [])
-
-  // 路由切换逻辑已前移至 domainTabs 声明后，确保子域变化也能同步居中激活项
+    if (!isTicketDetail && routeKey) rememberVisitedRoute(routeKey)
+  }, [routeKey, isTicketDetail])
 
   const b = live.board
   const need = b?.tickets.needsPerson ?? 0
   const running = b?.tickets.running ?? 0
+  const health = useMemo(() => evaluateSystemHealth(b), [b])
   const isDirector = !isTicketDetail && routeKey === 'director'
   const isWorkbench = !isTicketDetail && routeKey === 'workbench'
   const routeNav = !isTicketDetail ? NAV_BY_KEY[routeKey] : undefined
@@ -209,6 +211,59 @@ export function AppShell({ hash, routeKey, isTicketDetail, onLogout, children }:
     [routeKey, isTicketDetail, disabledPlugins],
   )
   const liveWord = live.live ? '实时' : b ? '轮询' : live.err ? '断开' : '连接中'
+
+  const triggerNewChat = () => {
+    setDrawerOpen(false)
+    setToolsOpen(false)
+    if (isDirector) {
+      window.dispatchEvent(new CustomEvent('sa-director-new-chat'))
+    } else {
+      try { sessionStorage.setItem('sa-director-new-chat', '1') } catch { /* ignore */ }
+      location.hash = '#/director'
+      setTimeout(() => window.dispatchEvent(new CustomEvent('sa-director-new-chat')), 80)
+    }
+  }
+
+  // 全站快捷键体系：⌘K / Alt+1..5 / Alt+N / Alt+F / Shift+? / Esc
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault()
+        setCmdOpen(v => !v)
+        return
+      }
+      if (e.key === 'Escape') {
+        if (hasOpenSheet()) return
+        setThemePopOpen(false)
+        setDrawerOpen(false)
+        return
+      }
+      if (isEditableTarget(e.target) || hasOpenSheet()) return
+
+      if (e.altKey && !e.ctrlKey && !e.metaKey) {
+        const lower = e.key.toLowerCase()
+        if (lower >= '1' && lower <= '5') {
+          const targetKey = ALT_ROUTE_KEYS[Number(lower) - 1]
+          if (targetKey) {
+            e.preventDefault()
+            prefetchRoute(targetKey)
+            location.hash = `#/${targetKey}`
+          }
+        } else if (lower === 'n') {
+          e.preventDefault()
+          triggerNewChat()
+        } else if (lower === 'f') {
+          e.preventDefault()
+          window.dispatchEvent(new CustomEvent('ghosyn-pet-toggle-focus'))
+        }
+      } else if (e.shiftKey && (e.key === '?' || e.key === '？') && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault()
+        setShortcutsOpen(v => !v)
+      }
+    }
+    addEventListener('keydown', onKey)
+    return () => removeEventListener('keydown', onKey)
+  }, [isDirector]) // eslint-disable-line react-hooks/exhaustive-deps
 
   // 路由切换或子域胶囊变化时收起弹出层、复位滚动条，并将移动端当前胶囊滚入视野
   useEffect(() => {
@@ -262,19 +317,6 @@ export function AppShell({ hash, routeKey, isTicketDetail, onLogout, children }:
     toast('已开启待处理桌面与提示音提醒')
   }
 
-  const triggerNewChat = () => {
-    setDrawerOpen(false)
-    setToolsOpen(false)
-    if (isDirector) {
-      window.dispatchEvent(new CustomEvent('sa-director-new-chat'))
-    } else {
-      // 同时写入 sessionStorage 兜底，避免 Director 懒加载分片尚未挂载时错过定时事件
-      try { sessionStorage.setItem('sa-director-new-chat', '1') } catch { /* ignore */ }
-      location.hash = '#/director'
-      setTimeout(() => window.dispatchEvent(new CustomEvent('sa-director-new-chat')), 80)
-    }
-  }
-
   const pickTheme = (mode: ThemeMode) => {
     theme.setMode(mode)
     setThemePopOpen(false)
@@ -286,6 +328,11 @@ export function AppShell({ hash, routeKey, isTicketDetail, onLogout, children }:
     const order: ThemeMode[] = ['carbon', 'obsidian', 'light']
     const next = order[(order.indexOf(theme.mode) + 1) % order.length]!
     pickTheme(next)
+  }
+
+  const summonPetDeck = (tab?: 'approvals' | 'insights' | 'copilot') => {
+    const targetTab = tab ?? (need > 0 || (b?.approvals?.total ?? 0) > 0 ? 'approvals' : 'insights')
+    window.dispatchEvent(new CustomEvent('ghosyn-pet-open', { detail: { tab: targetTab } }))
   }
 
   const currentDomain = isTicketDetail ? 'tasks' : (NAV_BY_KEY[routeKey]?.domain ?? 'core')
@@ -318,6 +365,10 @@ export function AppShell({ hash, routeKey, isTicketDetail, onLogout, children }:
     kbOpen ? 'is-kb-open' : '',
   ].filter(Boolean).join(' ')
 
+  const anyOverlayOpen = toolsOpen || drawerOpen || cmdOpen || themePopOpen || shortcutsOpen
+  const petBtnTone = health.tone === 'bad' ? 'is-bad' : health.tone === 'warn' || need > 0 ? 'is-warn' : ''
+  const petScoreTone = health.tone === 'bad' ? 'is-bad' : health.tone === 'warn' ? 'is-warn' : ''
+
   return (
     <LiveContext.Provider value={liveValue}>
       <PluginStateContext.Provider value={pluginStateValue}>
@@ -325,7 +376,12 @@ export function AppShell({ hash, routeKey, isTicketDetail, onLogout, children }:
         {/* ============ PC 端可折叠商业级应用侧边栏 ============ */}
         <aside className={themePopOpen ? 'aside only-desktop has-pop' : 'aside only-desktop'} aria-label="主导航">
           <div className="aside__head">
-            <a className="aside__brand" href="#/director" title="Ghosyn 指挥台">
+            <a
+              className="aside__brand"
+              href="#/director"
+              title="Ghosyn 指挥台"
+              onPointerEnter={() => prefetchRoute('director')}
+            >
               <GhosynMark size={28} />
               {!collapsed && (
                 <span className="aside__brandtxt">
@@ -352,7 +408,7 @@ export function AppShell({ hash, routeKey, isTicketDetail, onLogout, children }:
             <button
               type="button"
               className="aside__newbtn"
-              title="新开对话（网页 / 飞书 / QQ）"
+              title="新开对话（网页 / 飞书 / QQ · Alt+N）"
               aria-label="新开对话"
               onClick={triggerNewChat}
             >
@@ -363,7 +419,7 @@ export function AppShell({ hash, routeKey, isTicketDetail, onLogout, children }:
               <button
                 type="button"
                 className="aside__kbtn"
-                title="全局搜索与跳转（⌘K / Ctrl+K）"
+                title="全局超级命令面板（⌘K / Ctrl+K）"
                 aria-label="全局搜索"
                 onClick={() => setCmdOpen(true)}
               >
@@ -392,6 +448,8 @@ export function AppShell({ hash, routeKey, isTicketDetail, onLogout, children }:
                       className={active ? 'aside__item is-active' : 'aside__item'}
                       aria-current={active ? 'page' : undefined}
                       title={collapsed ? item.label : undefined}
+                      onPointerEnter={() => prefetchRoute(item.key)}
+                      onFocus={() => prefetchRoute(item.key)}
                     >
                       <Icon name={item.icon} size={18} />
                       {!collapsed && <span className="aside__label">{item.label}</span>}
@@ -427,6 +485,15 @@ export function AppShell({ hash, routeKey, isTicketDetail, onLogout, children }:
                 <Icon name="search" size={16} />
               </button>
             )}
+            <button
+              type="button"
+              className="aside__tool"
+              title="快捷键与手势速查（Shift+?）"
+              aria-label="快捷键速查"
+              onClick={() => setShortcutsOpen(true)}
+            >
+              <span className="mono" style={{ fontSize: 13, fontWeight: 700 }}>?</span>
+            </button>
             <button
               type="button"
               className={notifyOn ? 'aside__tool is-on' : 'aside__tool'}
@@ -519,7 +586,7 @@ export function AppShell({ hash, routeKey, isTicketDetail, onLogout, children }:
             </div>
           </header>
 
-          {/* 移动端同域快速切换条（仅多子页域显示，一键横向切换如 全部任务 / DAG / 项目 / 定时） */}
+          {/* 移动端同域快速切换条（仅多子页域显示） */}
           {isMobile && domainTabs.length > 1 && !isTicketDetail && (
             <nav ref={msubtabsRef} className="msubtabs only-mobile" aria-label="子模块切换">
               {domainTabs.map(tab => (
@@ -528,6 +595,7 @@ export function AppShell({ hash, routeKey, isTicketDetail, onLogout, children }:
                   href={`#/${tab.key}`}
                   className={routeKey === tab.key ? 'msubtabs__item is-active' : 'msubtabs__item'}
                   aria-current={routeKey === tab.key ? 'page' : undefined}
+                  onPointerEnter={() => prefetchRoute(tab.key)}
                 >
                   {tab.shortLabel}
                 </a>
@@ -535,7 +603,7 @@ export function AppShell({ hash, routeKey, isTicketDetail, onLogout, children }:
             </nav>
           )}
 
-          {/* PC 端上下文顶栏（非SA助手页面展示子域导航 + 实时态势 + 搜索） */}
+          {/* PC 端上下文顶栏（非SA助手页面展示子域导航 + 实时态势 + 智能健康直达 + 搜索） */}
           {!isDirector && (
             <header className="subbar only-desktop" role="banner">
               <div className="subbar__left">
@@ -544,7 +612,13 @@ export function AppShell({ hash, routeKey, isTicketDetail, onLogout, children }:
                     {domainTabs.map(tab => {
                       const active = routeKey === tab.key || (isTicketDetail && tab.key === 'tickets')
                       return (
-                        <a key={tab.key} href={`#/${tab.key}`} aria-current={active ? 'page' : undefined}>
+                        <a
+                          key={tab.key}
+                          href={`#/${tab.key}`}
+                          aria-current={active ? 'page' : undefined}
+                          onPointerEnter={() => prefetchRoute(tab.key)}
+                          onFocus={() => prefetchRoute(tab.key)}
+                        >
                           {tab.shortLabel}
                         </a>
                       )
@@ -560,14 +634,20 @@ export function AppShell({ hash, routeKey, isTicketDetail, onLogout, children }:
                 )}
               </div>
               <div className="subbar__right">
-                <span className="subbar__live" data-on={live.live}>
+                <button
+                  type="button"
+                  className={`subbar__petbtn ${petBtnTone}`}
+                  title="打开 Ghosyn 智能随身工作舱与系统体检（Ctrl+Shift+G）"
+                  onClick={() => summonPetDeck()}
+                >
                   <i className="live-dot" data-on={live.live} />
-                  <span>{liveWord}</span>
-                  {b && <span className="mono subbar__slots">· {b.slots.used}/{b.slots.max} 工位</span>}
-                </span>
+                  <span>{b ? `健康 ${health.grade}` : liveWord}</span>
+                  {b && <span className={`subbar__petscore ${petScoreTone}`}>{health.score}</span>}
+                  {b && <span className="mono subbar__slots">· {b.slots.used}/{b.slots.max}</span>}
+                </button>
                 <button type="button" className="subbar__search" onClick={() => setCmdOpen(true)}>
                   <Icon name="search" size={14} />
-                  <span>搜索或跳转…</span>
+                  <span>搜索 / &gt; 动作 / ? 问宠…</span>
                   <kbd>⌘K</kbd>
                 </button>
               </div>
@@ -596,27 +676,47 @@ export function AppShell({ hash, routeKey, isTicketDetail, onLogout, children }:
             )}
           </main>
 
-          {/* 移动端原生 5 格底部导航栏（单手拇指热区 >= 48px，输入法弹起时自动隐去） */}
+          {/* 移动端原生 5 格底部导航栏 */}
           <nav className="mtabbar only-mobile" aria-label="底部主导航">
-            <a href="#/director" className={isDirector ? 'mtabbar__item is-active' : 'mtabbar__item'} aria-current={isDirector ? 'page' : undefined}>
+            <a
+              href="#/director"
+              className={isDirector ? 'mtabbar__item is-active' : 'mtabbar__item'}
+              aria-current={isDirector ? 'page' : undefined}
+              onPointerEnter={() => prefetchRoute('director')}
+            >
               <span className="mtabbar__ic">
                 <Icon name="director" size={20} />
                 {need > 0 && <i className="mtabbar__badge is-warn">{need > 9 ? '9+' : need}</i>}
               </span>
               <span>SA助手</span>
             </a>
-            <a href="#/workbench" className={isWorkbench ? 'mtabbar__item is-active' : 'mtabbar__item'} aria-current={isWorkbench ? 'page' : undefined}>
+            <a
+              href="#/workbench"
+              className={isWorkbench ? 'mtabbar__item is-active' : 'mtabbar__item'}
+              aria-current={isWorkbench ? 'page' : undefined}
+              onPointerEnter={() => prefetchRoute('workbench')}
+            >
               <span className="mtabbar__ic">
                 <Icon name="workbench" size={20} />
                 {running > 0 && <i className="mtabbar__badge is-run">{running > 9 ? '9+' : running}</i>}
               </span>
               <span>工作台</span>
             </a>
-            <a href="#/tickets" className={isTasksTab ? 'mtabbar__item is-active' : 'mtabbar__item'} aria-current={isTasksTab ? 'page' : undefined}>
+            <a
+              href="#/tickets"
+              className={isTasksTab ? 'mtabbar__item is-active' : 'mtabbar__item'}
+              aria-current={isTasksTab ? 'page' : undefined}
+              onPointerEnter={() => prefetchRoute('tickets')}
+            >
               <span className="mtabbar__ic"><Icon name="tickets" size={20} /></span>
               <span>任务</span>
             </a>
-            <a href="#/hub" className={isCapTab ? 'mtabbar__item is-active' : 'mtabbar__item'} aria-current={isCapTab ? 'page' : undefined}>
+            <a
+              href="#/hub"
+              className={isCapTab ? 'mtabbar__item is-active' : 'mtabbar__item'}
+              aria-current={isCapTab ? 'page' : undefined}
+              onPointerEnter={() => prefetchRoute('hub')}
+            >
               <span className="mtabbar__ic"><Icon name="hub" size={20} /></span>
               <span>能力</span>
             </a>
@@ -648,6 +748,7 @@ export function AppShell({ hash, routeKey, isTicketDetail, onLogout, children }:
                           key={item.key}
                           href={`#/${item.key}`}
                           className={routeKey === item.key ? 'tools-item is-on' : 'tools-item'}
+                          onPointerEnter={() => prefetchRoute(item.key)}
                           onClick={() => setToolsOpen(false)}
                         >
                           <Icon name={item.icon} size={17} />
@@ -748,15 +849,17 @@ export function AppShell({ hash, routeKey, isTicketDetail, onLogout, children }:
           </div>
         )}
 
+        <SelectionQuickBar disabled={kbOpen || anyOverlayOpen} />
         <GhosynPet
           kbOpen={kbOpen}
-          modalOpen={toolsOpen || drawerOpen || cmdOpen || themePopOpen}
+          modalOpen={anyOverlayOpen}
           routeKey={routeKey}
           hash={hash}
           isTicketDetail={isTicketDetail}
           disabledPlugins={disabledPlugins}
           onOpenCommandPalette={() => setCmdOpen(true)}
           onNewChat={triggerNewChat}
+          onSelectTheme={pickTheme}
         />
         <CommandPalette
           open={cmdOpen}
@@ -765,7 +868,9 @@ export function AppShell({ hash, routeKey, isTicketDetail, onLogout, children }:
           setTheme={pickTheme}
           disabledPlugins={disabledPlugins}
           onNewChat={triggerNewChat}
+          onOpenShortcuts={() => setShortcutsOpen(true)}
         />
+        <ShortcutSheet open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
         <ToastHost />
         <DialogHost />
       </div>

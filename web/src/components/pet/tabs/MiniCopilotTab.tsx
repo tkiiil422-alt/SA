@@ -1,82 +1,147 @@
 /**
- * 随身工作舱 Tab 3 — 上下文感知随身 SA 助手（MiniCopilotTab）：
- * - 自动感知当前页面路由与聚焦工单 ID，提供可开关的「页面上下文胶囊」并透传给 `POST /api/director/chat/stream`
- * - 双轨会话策略（已确认方案 A）：
- *   1. 默认复用主 Web 会话（`userId: 'console'`），在任一子页快问也能和主舞台无缝接续；
- *   2. 若主 Web 会话正在后台深度思考，自动接入 `GET /api/director/sessions/:id/stream` 实时围观流，并提供一键切换「独立快问 (`userId: 'copilot'`)」；
- * - 零 Token 快捷斜杠指令（`/状态`、`/计划`）+ 动态页面快捷提问芯片 + 拖拽文字喂食自动回填；
- * - 一键带会话/草稿无缝接力跳转 `#/director` 主舞台。
+ * 随身工作舱 Tab 3 — 智能上下文感知随身 SA 助手（MiniCopilotTab）：
+ * - 真正实时流式渲染 SSE `text_delta`（rAF 合批 + Markdown 排版 + 复制/转派工单快捷操作）；
+ * - 本地零 Token 自然语言与斜杠命令路由（`/诊断` `/派单` `/审批` `/工作台` `/专注` `/清屏` `"切暗夜"` 等毫秒响应）；
+ * - 斜杠命令 `/` 实时键盘可导航补全菜单；
+ * - 自动感知当前页面路由、聚焦工单 ID 与页面划选文本；
+ * - 双轨会话策略（默认复用主 Web 会话，忙碌时自动接入围观流并可一键切独立快问）；
+ * - 浏览器原生语音口述输入（可用时自动启用）与会话内消息缓存无损衔接。
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { API, get, post } from '../../../api'
 import { applyDirectorProgressStep, consumeDirectorSseResponse, type DirectorStreamStep } from '../../../director-stream'
-import { toast } from '../../../ui'
+import { Markdown, copyText, toast } from '../../../ui'
 import type { LiveBoardSnapshot } from '../../../../../src/shared/api-types.ts'
-import type { PetPageContext } from '../types'
-
-interface MiniMessage {
-  id: string
-  role: 'user' | 'assistant'
-  text: string
-  error?: boolean
-}
+import {
+  PET_SLASH_COMMANDS,
+  buildDailyBriefing,
+  extractSelectionSnippet,
+  parseLocalPetIntent,
+} from '../intelligence'
+import {
+  readCachedCopilotMessages,
+  recordPetBrainEvent,
+  writeCachedCopilotMessages,
+  type CachedCopilotMsg,
+} from '../storage'
+import type { PetDeckTab, PetHealthReport, PetMode, PetPageContext } from '../types'
 
 export interface MiniCopilotTabProps {
   board?: LiveBoardSnapshot
+  health?: PetHealthReport
   pageCtx: PetPageContext
   copilotMode: 'resume_main' | 'standalone'
   onChangeCopilotMode: (mode: 'resume_main' | 'standalone') => void
-  seedPrompt?: { id: number; text: string } | null
+  onSelectTab?: (tab: PetDeckTab) => void
+  onChangeMode?: (mode: PetMode) => void
+  onToggleSoundTo?: (enabled: boolean) => void
+  onSelectTheme?: (mode: 'carbon' | 'obsidian' | 'light') => void
+  onOpenCommandPalette?: () => void
+  onNewChat?: () => void
+  seedPrompt?: { id: number; text: string; autoSend?: boolean } | null
   onConsumeSeed?: () => void
   onCloseDeck: () => void
 }
 
+interface SpeechRecognitionLike {
+  lang: string
+  interimResults: boolean
+  continuous: boolean
+  onresult: ((ev: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null
+  onerror: (() => void) | null
+  onend: (() => void) | null
+  start: () => void
+  stop: () => void
+}
+
+function getSpeechRecognitionCtor(): (new () => SpeechRecognitionLike) | null {
+  if (typeof window === 'undefined') return null
+  const w = window as unknown as {
+    SpeechRecognition?: new () => SpeechRecognitionLike
+    webkitSpeechRecognition?: new () => SpeechRecognitionLike
+  }
+  return w.SpeechRecognition || w.webkitSpeechRecognition || null
+}
+
 export function MiniCopilotTab({
   board,
+  health,
   pageCtx,
   copilotMode,
   onChangeCopilotMode,
+  onSelectTab,
+  onChangeMode,
+  onToggleSoundTo,
+  onSelectTheme,
+  onOpenCommandPalette,
+  onNewChat,
   seedPrompt,
   onConsumeSeed,
   onCloseDeck,
 }: MiniCopilotTabProps) {
   const [attachContext, setAttachContext] = useState(true)
   const [draft, setDraft] = useState('')
-  const [messages, setMessages] = useState<MiniMessage[]>([])
+  const [messages, setMessages] = useState<CachedCopilotMsg[]>(() => readCachedCopilotMessages())
+  const [streamingReply, setStreamingReply] = useState('')
   const [sending, setSending] = useState(false)
   const [steps, setSteps] = useState<DirectorStreamStep[]>([])
   const [primarySessionId, setPrimarySessionId] = useState<string | null>(null)
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null)
   const [spectateSteps, setSpectateSteps] = useState<DirectorStreamStep[]>([])
   const [spectateNote, setSpectateNote] = useState('')
+  const [slashIdx, setSlashIdx] = useState(0)
+  const [selectionHint, setSelectionHint] = useState<string>(() => extractSelectionSnippet())
+  const [listening, setListening] = useState(false)
 
   const inputRef = useRef<HTMLInputElement>(null)
+  const feedRef = useRef<HTMLDivElement>(null)
   const abortRef = useRef<AbortController | null>(null)
-  const msgSeqRef = useRef(0)
+  const speechRef = useRef<SpeechRecognitionLike | null>(null)
+  const streamBufRef = useRef('')
+  const streamRafRef = useRef<number | null>(null)
+  const msgSeqRef = useRef(messages.length + 1)
   const stepSeqRef = useRef(0)
 
-  // 懒加载最近 Web 会话以确定默认主会话 ID
+  const speechSupported = useMemo(() => Boolean(getSpeechRecognitionCtor()), [])
+
+  // 持久化随身会话记录到 sessionStorage，切 Tab 不丢上下文
+  useEffect(() => {
+    writeCachedCopilotMessages(messages)
+  }, [messages])
+
+  // 自动滚动迷你消息流到底部
+  useEffect(() => {
+    if (feedRef.current) {
+      feedRef.current.scrollTop = feedRef.current.scrollHeight
+    }
+  }, [messages.length, streamingReply, steps.length])
+
+  // 懒加载最近会话：优先遵循主人设定的默认优先打开对话，否则回退主 Web 会话
   useEffect(() => {
     let alive = true
     void (async () => {
       try {
-        const res = await get<{ items?: Array<{ id: string; userId?: string; channel?: string }> }>('api/director/sessions?channel=web&limit=8')
+        const res = await get<{
+          defaultSessionId?: string | null
+          items?: Array<{ id: string; userId?: string; channel?: string }>
+        }>('api/director/sessions?limit=20')
         if (!alive) return
         const list = res?.items ?? []
-        const main = list.find(s => s.userId === 'console') || list[0]
+        const pinned = res?.defaultSessionId ? list.find(s => s.id === res.defaultSessionId) : undefined
+        const main = pinned
+          || list.find(s => s.channel === 'web' && s.userId === 'console')
+          || list.find(s => s.channel === 'web')
+          || list[0]
         if (main?.id) setPrimarySessionId(main.id)
       } catch { /* 无权限或离线时静默降级为自动创建会话 */ }
     })()
     return () => { alive = false }
   }, [])
 
-  // 接收拖拽文字喂食或外部预填提示词
+  // 定时刷新当前页面选中文本感知（挂载瞬间读取）
   useEffect(() => {
-    if (!seedPrompt?.text) return
-    setDraft(seedPrompt.text)
-    onConsumeSeed?.()
-    window.setTimeout(() => inputRef.current?.focus(), 40)
-  }, [seedPrompt, onConsumeSeed])
+    setSelectionHint(extractSelectionSnippet())
+  }, [pageCtx.hash])
 
   // 检测主 Web 会话是否正在后台思考
   const busyPrimary = useMemo(() => {
@@ -128,16 +193,142 @@ export function MiniCopilotTab({
     return () => ctl.abort()
   }, [shouldSpectateMain, busyPrimary])
 
-  useEffect(() => () => { abortRef.current?.abort() }, [])
+  useEffect(() => () => {
+    abortRef.current?.abort()
+    speechRef.current?.stop()
+    if (streamRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(streamRafRef.current)
+    }
+  }, [])
+
+  // 斜杠命令动态补全匹配
+  const slashMatches = useMemo(() => {
+    const trimmed = draft.trim()
+    if (!trimmed.startsWith('/')) return []
+    const needle = trimmed.toLowerCase()
+    return PET_SLASH_COMMANDS.filter(c =>
+      c.cmd.toLowerCase().includes(needle) || c.label.toLowerCase().includes(needle),
+    )
+  }, [draft])
+
+  useEffect(() => {
+    setSlashIdx(0)
+  }, [slashMatches.length, draft])
+
+  const appendPair = useCallback((userText: string, assistantText: string, error = false) => {
+    setMessages(prev => [
+      ...prev.slice(-10),
+      { id: `u_${++msgSeqRef.current}`, role: 'user', text: userText },
+      { id: `a_${++msgSeqRef.current}`, role: 'assistant', text: assistantText, error },
+    ])
+  }, [])
+
+  const quickCreateTicket = useCallback(async (promptText: string) => {
+    const clean = promptText.trim()
+    if (!clean) return
+    try {
+      const res = await post<{ ticket?: { id?: string }; id?: string }>('api/tickets', {
+        title: clean.slice(0, 42),
+        prompt: clean,
+      })
+      const tid = res?.ticket?.id || res?.id
+      recordPetBrainEvent('dispatch', `极速派单：${clean.slice(0, 28)}`, 15)
+      toast('工单已创建并投入工作台')
+      if (tid) {
+        appendPair(`/派单 ${clean}`, `已为您创建工单 \`#${tid.slice(-6)}\`，点击下方跳转工作台或前往「工位」实时改向。`)
+      } else {
+        appendPair(`/派单 ${clean}`, '工单已创建并提交调度队列。')
+      }
+    } catch (e: unknown) {
+      const msg = e instanceof Error ? e.message : String(e)
+      toast(`派单失败：${msg}`, true)
+      appendPair(`/派单 ${clean}`, `派单失败：${msg}`, true)
+    }
+  }, [appendPair])
 
   const sendPrompt = useCallback(async (rawText: string) => {
     const text = rawText.trim()
     if (!text || sending) return
     setDraft('')
+
+    // 先跑零 Token 本地智能意图路由器，高频操作毫秒直达
+    const intent = parseLocalPetIntent(text)
+    if (intent) {
+      recordPetBrainEvent('intent', intent.label, 6)
+      if (intent.kind === 'clear_chat') {
+        setMessages([])
+        setStreamingReply('')
+        setSteps([])
+        toast('已清空随身对话记录')
+        return
+      }
+      if (intent.kind === 'briefing') {
+        const report = health
+          ? buildDailyBriefing(board, health, pageCtx)
+          : '正在等待实时态势接入，稍后再试。'
+        appendPair(text, report)
+        return
+      }
+      if (intent.kind === 'navigate') {
+        appendPair(text, `已为您直达「${intent.label}」。`)
+        window.location.hash = intent.href
+        onCloseDeck()
+        return
+      }
+      if (intent.kind === 'open_tab') {
+        onSelectTab?.(intent.tab)
+        return
+      }
+      if (intent.kind === 'theme') {
+        onSelectTheme?.(intent.mode)
+        appendPair(text, `已执行：${intent.label}。`)
+        return
+      }
+      if (intent.kind === 'pet_mode') {
+        onChangeMode?.(intent.mode)
+        appendPair(text, `已执行：${intent.label}。`)
+        return
+      }
+      if (intent.kind === 'toggle_sound') {
+        onToggleSoundTo?.(intent.enabled)
+        appendPair(text, `已执行：${intent.label}。`)
+        return
+      }
+      if (intent.kind === 'open_cmd') {
+        onCloseDeck()
+        onOpenCommandPalette?.()
+        return
+      }
+      if (intent.kind === 'new_chat') {
+        onCloseDeck()
+        onNewChat?.()
+        return
+      }
+      if (intent.kind === 'reset_circuits') {
+        try {
+          await post('api/models/health/reset', {})
+          recordPetBrainEvent('heal', '通过语音/指令重置全部熔断', 16)
+          toast('已重置全部模型熔断器')
+          appendPair(text, '已一键重置全部模型熔断状态，调用链路已恢复。')
+        } catch (e: unknown) {
+          const msg = e instanceof Error ? e.message : String(e)
+          appendPair(text, `重置熔断失败：${msg}`, true)
+        }
+        return
+      }
+      if (intent.kind === 'quick_dispatch') {
+        await quickCreateTicket(intent.prompt)
+        return
+      }
+    }
+
     setSending(true)
     setSteps([])
+    setStreamingReply('')
+    streamBufRef.current = ''
     const userMsgId = `u_${++msgSeqRef.current}`
-    setMessages(prev => [...prev.slice(-8), { id: userMsgId, role: 'user', text }])
+    setMessages(prev => [...prev.slice(-10), { id: userMsgId, role: 'user', text }])
+    recordPetBrainEvent('ask', `快问 SA：${text.slice(0, 26)}`, 10)
 
     const ctl = new AbortController()
     abortRef.current = ctl
@@ -158,6 +349,11 @@ export function MiniCopilotTab({
         pageRoute: pageCtx.routeKey,
         pageLabel: pageCtx.pageLabel,
       }
+    }
+
+    const flushStream = () => {
+      streamRafRef.current = null
+      setStreamingReply(streamBufRef.current)
     }
 
     try {
@@ -182,7 +378,6 @@ export function MiniCopilotTab({
       }
 
       let finalReply = ''
-      let streamedText = ''
       let resolvedSid = ''
       let streamErr = ''
 
@@ -194,10 +389,17 @@ export function MiniCopilotTab({
             setActiveSessionId(ev.sessionId)
             if (copilotMode === 'resume_main') setPrimarySessionId(ev.sessionId)
           } else if (ev.type === 'text_delta' && ev.delta) {
-            streamedText += ev.delta
+            streamBufRef.current += ev.delta
+            if (typeof requestAnimationFrame === 'function') {
+              if (streamRafRef.current === null) {
+                streamRafRef.current = requestAnimationFrame(flushStream)
+              }
+            } else {
+              setStreamingReply(streamBufRef.current)
+            }
           } else if (ev.type === 'done') {
             const resObj = ev.result as { reply?: unknown; session?: { id?: string } } | undefined
-            finalReply = typeof resObj?.reply === 'string' ? resObj.reply : streamedText
+            finalReply = typeof resObj?.reply === 'string' ? resObj.reply : streamBufRef.current
             const sid = typeof resObj?.session?.id === 'string' ? resObj.session.id : ''
             if (sid) {
               resolvedSid = sid
@@ -212,6 +414,12 @@ export function MiniCopilotTab({
         ctl.signal,
       )
 
+      if (streamRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(streamRafRef.current)
+        streamRafRef.current = null
+      }
+      setStreamingReply('')
+
       if (streamErr) {
         setMessages(prev => [...prev, { id: `a_${++msgSeqRef.current}`, role: 'assistant', text: streamErr, error: true }])
       } else if (finalReply) {
@@ -220,6 +428,7 @@ export function MiniCopilotTab({
         setMessages(prev => [...prev, { id: `a_${++msgSeqRef.current}`, role: 'assistant', text: '已完成处理，可在主舞台查看完整记录。' }])
       }
     } catch (e: unknown) {
+      setStreamingReply('')
       if (!ctl.signal.aborted) {
         const msg = e instanceof Error ? e.message : String(e)
         setMessages(prev => [...prev, { id: `a_${++msgSeqRef.current}`, role: 'assistant', text: msg, error: true }])
@@ -228,7 +437,39 @@ export function MiniCopilotTab({
       if (abortRef.current === ctl) abortRef.current = null
       setSending(false)
     }
-  }, [sending, copilotMode, primarySessionId, activeSessionId, attachContext, pageCtx])
+  }, [
+    sending,
+    copilotMode,
+    primarySessionId,
+    activeSessionId,
+    attachContext,
+    pageCtx,
+    health,
+    board,
+    appendPair,
+    onCloseDeck,
+    onSelectTab,
+    onSelectTheme,
+    onChangeMode,
+    onToggleSoundTo,
+    onOpenCommandPalette,
+    onNewChat,
+    quickCreateTicket,
+  ])
+
+  // 接收拖拽文字喂食、划词快捷浮条或洞察卡片预填提示词
+  useEffect(() => {
+    if (!seedPrompt?.text) return
+    const text = seedPrompt.text
+    const shouldAuto = Boolean(seedPrompt.autoSend)
+    onConsumeSeed?.()
+    if (shouldAuto) {
+      void sendPrompt(text)
+    } else {
+      setDraft(text)
+      window.setTimeout(() => inputRef.current?.focus(), 40)
+    }
+  }, [seedPrompt, onConsumeSeed, sendPrompt])
 
   const abortCurrentTurn = async () => {
     const sid = activeSessionId || primarySessionId
@@ -239,7 +480,38 @@ export function MiniCopilotTab({
       } catch { /* ignore */ }
     }
     abortRef.current?.abort()
+    setStreamingReply('')
     setSending(false)
+  }
+
+  const toggleVoiceInput = () => {
+    const Ctor = getSpeechRecognitionCtor()
+    if (!Ctor) return
+    if (listening && speechRef.current) {
+      speechRef.current.stop()
+      setListening(false)
+      return
+    }
+    try {
+      const rec = new Ctor()
+      rec.lang = 'zh-CN'
+      rec.interimResults = false
+      rec.continuous = false
+      rec.onresult = ev => {
+        const transcript = ev.results?.[0]?.[0]?.transcript?.trim()
+        if (transcript) {
+          setDraft(prev => (prev ? `${prev} ${transcript}` : transcript))
+          inputRef.current?.focus()
+        }
+      }
+      rec.onerror = () => setListening(false)
+      rec.onend = () => setListening(false)
+      speechRef.current = rec
+      setListening(true)
+      rec.start()
+    } catch {
+      setListening(false)
+    }
   }
 
   const openInMainStage = () => {
@@ -259,6 +531,15 @@ export function MiniCopilotTab({
     onCloseDeck()
   }
 
+  const applySlashCommand = (cmd: (typeof PET_SLASH_COMMANDS)[number]) => {
+    if (cmd.autoRun) {
+      void sendPrompt(cmd.insert)
+    } else {
+      setDraft(cmd.insert)
+      inputRef.current?.focus()
+    }
+  }
+
   return (
     <div className="ghosyn-copilot">
       {/* 顶行：页面上下文胶囊 + 会话轨道切换 + 去主舞台 */}
@@ -269,8 +550,7 @@ export function MiniCopilotTab({
           title={attachContext ? '点击取消附带当前页面上下文' : '点击附带当前页面上下文'}
           onClick={() => setAttachContext(v => !v)}
         >
-          <span>📎</span>
-          <span className="ellipsis">{attachContext ? pageCtx.pageLabel : '未附带页面上下文'}</span>
+          <span className="ellipsis">{attachContext ? `上下文：${pageCtx.pageLabel}` : '未附带页面上下文'}</span>
         </button>
 
         <button
@@ -283,7 +563,7 @@ export function MiniCopilotTab({
         </button>
 
         <button type="button" className="ghosyn-deck__btn" onClick={openInMainStage}>
-          主舞台 ↗
+          主舞台
         </button>
       </div>
 
@@ -310,14 +590,37 @@ export function MiniCopilotTab({
         </div>
       )}
 
-      {/* 快捷动态提问芯片（包含零 Token 命令与页面感知提问） */}
+      {/* 快捷动态提问芯片（含页面选中文本感知、零 Token 体检、页面动态提问） */}
       <div className="ghosyn-copilot__chips">
+        {selectionHint && (
+          <button
+            type="button"
+            className="ghosyn-copilot__chip"
+            disabled={sending || shouldSpectateMain}
+            title={selectionHint}
+            onClick={() => {
+              const snippet = selectionHint
+              setSelectionHint('')
+              void sendPrompt(`请分析我刚选中的这段内容并给出处理建议：\n${snippet}`)
+            }}
+          >
+            分析选中文本
+          </button>
+        )}
+        <button
+          type="button"
+          className="ghosyn-copilot__chip is-zero"
+          disabled={sending}
+          onClick={() => void sendPrompt('/诊断')}
+        >
+          零Token体检
+        </button>
         {pageCtx.quickPrompts.map(qp => (
           <button
             key={qp.label}
             type="button"
             className={qp.zeroToken ? 'ghosyn-copilot__chip is-zero' : 'ghosyn-copilot__chip'}
-            disabled={sending || shouldSpectateMain}
+            disabled={sending || (shouldSpectateMain && !qp.zeroToken)}
             onClick={() => void sendPrompt(qp.prompt)}
           >
             {qp.label}
@@ -325,18 +628,48 @@ export function MiniCopilotTab({
         ))}
       </div>
 
-      {/* 迷你对话流与实时思考轨迹 */}
-      {(messages.length > 0 || steps.length > 0) && (
-        <div className="ghosyn-copilot__feed">
+      {/* 迷你对话流与实时流式回复 + 思考轨迹 */}
+      {(messages.length > 0 || steps.length > 0 || streamingReply) && (
+        <div ref={feedRef} className="ghosyn-copilot__feed">
           {messages.map(m => (
             <div key={m.id} className={`ghosyn-copilot__msg is-${m.role}${m.error ? ' is-err' : ''}`}>
-              {m.text}
+              {m.role === 'assistant' && !m.error ? (
+                <>
+                  <div className="ghosyn-copilot__md"><Markdown text={m.text} /></div>
+                  <div className="ghosyn-copilot__msgfoot">
+                    <button
+                      type="button"
+                      className="ghosyn-pet__ctrlbtn"
+                      onClick={() => copyText(m.text, '已复制回复')}
+                    >
+                      复制
+                    </button>
+                    <button
+                      type="button"
+                      className="ghosyn-pet__ctrlbtn"
+                      onClick={() => void quickCreateTicket(m.text.slice(0, 600))}
+                    >
+                      转派工单
+                    </button>
+                  </div>
+                </>
+              ) : (
+                m.text
+              )}
             </div>
           ))}
+          {sending && streamingReply && (
+            <div className="ghosyn-copilot__msg is-assistant is-streaming">
+              <div className="ghosyn-copilot__md">
+                {streamingReply}
+                <span className="ghosyn-copilot__cursor" aria-hidden="true" />
+              </div>
+            </div>
+          )}
           {sending && (
             <div className="ghosyn-deck__trace">
               {steps.length === 0 ? (
-                <div className="ghosyn-deck__tracenote">SA 助手正在思考…</div>
+                <div className="ghosyn-deck__tracenote">SA 助手正在流式推理…</div>
               ) : (
                 steps.slice(-5).map(st => (
                   <div key={st.id} className={`ghosyn-deck__step is-${st.status}`}>
@@ -347,6 +680,26 @@ export function MiniCopilotTab({
               )}
             </div>
           )}
+        </div>
+      )}
+
+      {/* 斜杠命令补全弹层 */}
+      {slashMatches.length > 0 && !sending && (
+        <div className="ghosyn-copilot__slash" role="listbox" aria-label="快捷斜杠指令">
+          {slashMatches.slice(0, 6).map((item, idx) => (
+            <button
+              key={item.cmd}
+              type="button"
+              role="option"
+              aria-selected={idx === slashIdx}
+              className={idx === slashIdx ? 'ghosyn-copilot__slashitem is-active' : 'ghosyn-copilot__slashitem'}
+              onMouseEnter={() => setSlashIdx(idx)}
+              onClick={() => applySlashCommand(item)}
+            >
+              <strong className="mono">{item.cmd}</strong>
+              <small>{item.desc}</small>
+            </button>
+          ))}
         </div>
       )}
 
@@ -362,12 +715,38 @@ export function MiniCopilotTab({
           ref={inputRef}
           type="text"
           className="ghosyn-deck__input"
-          placeholder={shouldSpectateMain ? '主会话忙碌中，可点上方「切换独立快问」…' : '问 SA 助手，或输入 /状态 /计划…'}
+          placeholder={shouldSpectateMain ? '主会话忙碌中，可点上方「切换独立快问」或输 /诊断…' : '问 SA，或输入 /诊断 /派单 /工作台 /专注…'}
           aria-label="向 SA 助手快问"
-          disabled={shouldSpectateMain}
+          disabled={shouldSpectateMain && !draft.startsWith('/')}
           value={draft}
           onChange={e => setDraft(e.target.value)}
+          onKeyDown={e => {
+            if (slashMatches.length === 0) return
+            if (e.key === 'ArrowDown') {
+              e.preventDefault()
+              setSlashIdx(i => (i + 1) % Math.min(6, slashMatches.length))
+            } else if (e.key === 'ArrowUp') {
+              e.preventDefault()
+              const n = Math.min(6, slashMatches.length)
+              setSlashIdx(i => (i - 1 + n) % n)
+            } else if (e.key === 'Tab') {
+              e.preventDefault()
+              const chosen = slashMatches[slashIdx]
+              if (chosen) setDraft(chosen.insert)
+            }
+          }}
         />
+        {speechSupported && !sending && (
+          <button
+            type="button"
+            className={listening ? 'ghosyn-deck__btn is-danger' : 'ghosyn-deck__btn'}
+            aria-label={listening ? '停止语音输入' : '语音输入'}
+            title={listening ? '正在听写，点击停止' : '中文语音口述指令'}
+            onClick={toggleVoiceInput}
+          >
+            {listening ? '听写中' : '语音'}
+          </button>
+        )}
         {sending ? (
           <button type="button" className="ghosyn-deck__btn is-danger" onClick={() => void abortCurrentTurn()}>
             停止
@@ -376,7 +755,7 @@ export function MiniCopilotTab({
           <button
             type="submit"
             className="ghosyn-deck__btn is-primary"
-            disabled={shouldSpectateMain || !draft.trim()}
+            disabled={(shouldSpectateMain && !draft.trim().startsWith('/')) || !draft.trim()}
           >
             发送
           </button>

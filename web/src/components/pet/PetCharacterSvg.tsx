@@ -1,14 +1,16 @@
 /**
- * Ghosyn 增强矢量小宠物角色 SVG（零外部图片依赖）：
+ * Ghosyn 增强矢量小宠物角色 SVG（零外部图片依赖 + React.memo + GPU CSS 变量 120Hz 零重渲染眼动）：
  * - 支持 6 主状态 + 10 动作表情 + 工具分类专属姿态（终端/代码/检索/联网/子代理分身/SA思考云）；
  * - 多任务并行时双能量轨道按真实引擎品牌色着色（Claude/Codex/AGY/Pi/OpenCode）；
  * - 支持高危审批牌、密钥小钥匙、模型熔断闪电火花、主机降温蒸汽、预算吃紧徽饰；
- * - 支持柔和瞳孔眼神追踪（由父级 60ms 节流注入 gazeX/gazeY）。
+ * - 瞳孔组使用 CSS 变量 `--pet-gx / --pet-gy` 直接在硬件合成层平移，彻底消除 pointermove 触发的 React 重渲染；
+ * - Lv.3+ 进阶宠物自动显现克制的量子护盾微光环。
  */
+import { memo } from 'react'
 import { engineMeta } from '../../engine-meta'
 import type { GhosynPetAction, GhosynPetState, GhosynPetSubstate } from './types'
 
-export function PetCharacterSvg({
+export const PetCharacterSvg = memo(function PetCharacterSvg({
   state,
   substate = 'none',
   action,
@@ -17,6 +19,7 @@ export function PetCharacterSvg({
   collapsed,
   gazeX = 0,
   gazeY = 0,
+  level = 1,
 }: {
   state: GhosynPetState
   substate?: GhosynPetSubstate
@@ -26,6 +29,7 @@ export function PetCharacterSvg({
   collapsed: boolean
   gazeX?: number
   gazeY?: number
+  level?: number
 }) {
   const isSleep = action === 'sleep'
   const isPanic = action === 'panic'
@@ -40,8 +44,9 @@ export function PetCharacterSvg({
   const orbitColor1 = engineIds[0] ? engineMeta(engineIds[0]).color : undefined
   const orbitColor2 = engineIds[1] ? engineMeta(engineIds[1]).color : orbitColor1
   const showMiniGhosts = substate === 'tool_agent' && !collapsed
-  const gx = isSleep || isPanic || isCelebrate || isHappy ? 0 : gazeX
-  const gy = isSleep || isPanic || isCelebrate || isHappy ? 0 : gazeY
+  const allowGaze = !(isSleep || isPanic || isCelebrate || isHappy)
+  const gx = allowGaze ? gazeX : 0
+  const gy = allowGaze ? gazeY : 0
 
   const renderEyes = () => {
     if (isSleep) {
@@ -78,7 +83,7 @@ export function PetCharacterSvg({
     }
     if (isWork || isDash) {
       return (
-        <g className="ghosyn-pet__eyes is-focus">
+        <g className="ghosyn-pet__eyes is-focus ghosyn-pet__gaze-group">
           <rect x={18.5 + gx} y={26 + gy} width="6" height="4.4" rx="2.1" fill="currentColor" />
           <rect x={31.5 + gx} y={26 + gy} width="6" height="4.4" rx="2.1" fill="currentColor" />
           <path d="M18.2 24.2 L24.6 25.5" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
@@ -90,7 +95,7 @@ export function PetCharacterSvg({
     }
     if (isCurious) {
       return (
-        <g className="ghosyn-pet__eyes is-curious">
+        <g className="ghosyn-pet__eyes is-curious ghosyn-pet__gaze-group">
           <ellipse cx={21.5 + gx} cy={27.5 + gy} rx="2.8" ry="3.4" fill="currentColor" />
           <ellipse cx={34.5 + gx} cy={27.5 + gy} rx="3.3" ry="3.9" fill="currentColor" />
           <circle cx={22.4 + gx} cy={26.2 + gy} r="1.1" fill="var(--surface, #fff)" />
@@ -99,7 +104,7 @@ export function PetCharacterSvg({
       )
     }
     return (
-      <g className="ghosyn-pet__eyes">
+      <g className="ghosyn-pet__eyes ghosyn-pet__gaze-group">
         <ellipse cx={21.5 + gx} cy={27.6 + gy} rx="2.75" ry="3.3" fill="currentColor" />
         <ellipse cx={34.5 + gx} cy={27.6 + gy} rx="2.75" ry="3.3" fill="currentColor" />
         <circle cx={22.4 + gx} cy={26.4 + gy} r="1.05" fill="var(--surface, #fff)" />
@@ -129,6 +134,11 @@ export function PetCharacterSvg({
     >
       {/* 底部漂浮阴影 */}
       <ellipse className="ghosyn-pet__shadow" cx="28" cy="51.5" rx="13" ry="2.6" fill="currentColor" opacity="0.16" />
+
+      {/* Lv.3+ 高阶伴侣微光晕 */}
+      {level >= 3 && !collapsed && (
+        <circle cx="28" cy="28" r="24.5" stroke="var(--accent, #4C8DFF)" strokeWidth="0.9" strokeDasharray="3 5" opacity="0.34" />
+      )}
 
       {/* 多任务并行或运行能量环（按真实引擎品牌色着色） */}
       {(state === 'running' || state === 'multi_running') && (
@@ -162,7 +172,7 @@ export function PetCharacterSvg({
       {/* 主体：俏皮小幽灵躯干 + 左右小手 + 脸部 */}
       <g className="ghosyn-pet__body">
         <line x1="28" y1="12" x2="28" y2="7.2" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" opacity="0.82" />
-        <circle className="ghosyn-pet__antenna-tip" cx="28" cy="5.8" r="2.6" fill="currentColor" />
+        <circle className="ghosyn-pet__antenna-tip" cx="28" cy="5.8" r="2.6" fill={level >= 4 ? 'var(--accent, currentColor)' : 'currentColor'} />
 
         {/* 联网检索天线信号波 */}
         {substate === 'tool_web' && !collapsed && (
@@ -291,4 +301,4 @@ export function PetCharacterSvg({
       )}
     </svg>
   )
-}
+})

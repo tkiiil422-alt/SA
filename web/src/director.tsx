@@ -9,7 +9,7 @@
  *   4. 顶栏模型 + 思考等级切换、会话内联重命名、斜杠命令补全菜单（含 /总控 向后兼容别名）
  */
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject, type ReactNode } from 'react'
-import { API, del, get, patch, post } from './api'
+import { API, del, get, patch, post, put } from './api'
 import './director.css'
 import { usePluginState } from './components/AppShell'
 import { usePoll, ago, money } from './hooks'
@@ -1742,7 +1742,8 @@ const DirectorComposer = memo(function DirectorComposer({
 export function Director() {
   const { disabled: disabledPlugins, ready: pluginsReady } = usePluginState()
   const missionsEnabled = pluginsReady && !disabledPlugins.has('missions')
-  const sessionsPoll = usePoll<{ status: any; items: SessionItem[]; pendingActions: PendingAct[] }>('api/director/sessions', 6000)
+  const sessionsPoll = usePoll<{ status: any; items: SessionItem[]; pendingActions: PendingAct[]; defaultSessionId?: string | null }>('api/director/sessions', 6000)
+  const [defaultSessionOverride, setDefaultSessionOverride] = useState<string | null | undefined>(undefined)
   const missionsPoll = usePoll<MissionListResponse>(missionsEnabled ? 'api/missions?limit=12' : null, 6000)
   const projectsPoll = usePoll<{ items: { id: string; name: string; status: string }[] }>('api/projects', 30000)
   const modelsPoll = usePoll<{ default?: string; items?: ConsoleModelOption[] }>('api/models', 60000)
@@ -1874,9 +1875,18 @@ export function Director() {
   }
 
   const rawItems = sessionsPoll.d?.items ?? []
-  const items = useMemo(
-    () => (removedSessionIds.length > 0 ? rawItems.filter(s => !removedSessionIds.includes(s.id)) : rawItems),
-    [rawItems, removedSessionIds],
+  const persistedDefaultSessionId = sessionsPoll.d?.defaultSessionId ?? null
+  const defaultSessionId = defaultSessionOverride !== undefined ? defaultSessionOverride : persistedDefaultSessionId
+  const items = useMemo(() => {
+    const filtered = removedSessionIds.length > 0 ? rawItems.filter(s => !removedSessionIds.includes(s.id)) : rawItems
+    if (!defaultSessionId) return filtered
+    const idx = filtered.findIndex(s => s.id === defaultSessionId)
+    if (idx <= 0) return filtered
+    return [filtered[idx]!, ...filtered.slice(0, idx), ...filtered.slice(idx + 1)]
+  }, [rawItems, removedSessionIds, defaultSessionId])
+  const defaultSessionItem = useMemo(
+    () => (defaultSessionId ? items.find(s => s.id === defaultSessionId) ?? null : null),
+    [items, defaultSessionId],
   )
   const feishuSessions = useMemo(() => items.filter(s => s.channel === 'feishu'), [items])
   const qqSessions = useMemo(() => items.filter(s => s.channel === 'qq'), [items])
@@ -1922,8 +1932,21 @@ export function Director() {
   }, [rawItems, removedSessionIds])
 
   useEffect(() => {
+    if (defaultSessionOverride !== undefined && persistedDefaultSessionId === defaultSessionOverride) {
+      setDefaultSessionOverride(undefined)
+    }
+  }, [defaultSessionOverride, persistedDefaultSessionId])
+
+  useEffect(() => {
+    const pickPreferred = (list: SessionItem[]): SessionItem => {
+      if (defaultSessionId) {
+        const pinned = list.find(s => s.id === defaultSessionId)
+        if (pinned) return pinned
+      }
+      return list.find(s => s.channel === 'web') ?? list.find(s => s.channel === 'feishu') ?? list[0]!
+    }
     if (selectedId && items.length > 0 && !items.some(s => s.id === selectedId)) {
-      const next = items.find(s => s.channel === 'web') ?? items[0]!
+      const next = pickPreferred(items)
       setDetailLimit(60)
       detailLimitRef.current = 60
       setFullTools(false)
@@ -1942,11 +1965,11 @@ export function Director() {
       return
     }
     if (!selectedId && items.length > 0) {
-      const preferred = items.find(s => s.channel === 'web') ?? items.find(s => s.channel === 'feishu') ?? items[0]!
+      const preferred = pickPreferred(items)
       selectedIdRef.current = preferred.id
       setSelectedId(preferred.id)
     }
-  }, [items, selectedId, sessionsPoll.d])
+  }, [items, selectedId, sessionsPoll.d, defaultSessionId])
 
   useEffect(() => {
     if (pickedSessions.length === 0) return
@@ -2773,6 +2796,18 @@ export function Director() {
     })
   }
 
+  const setDefaultSession = (sid: string | null, title?: string) => {
+    const label = title ? `「${title}」` : '当前对话'
+    return run(
+      async () => {
+        await put('api/director/default-session', { sessionId: sid })
+        setDefaultSessionOverride(sid)
+      },
+      sid ? `已将${label}设为默认优先打开的对话` : '已取消默认打开设置（恢复自动选择）',
+      () => { sessionsPoll.reload() },
+    )
+  }
+
   const startRename = (sid: string, currentTitle: string) => {
     setRenamingId(sid)
     setRenameDraft(currentTitle)
@@ -3004,18 +3039,36 @@ export function Director() {
               >
                 <span className="dir-chan">{CHANNEL_LABEL[activeSession?.channel || 'web'] || '网页'}</span>
                 <b>{activeSession ? (activeSession.title || activeSession.userId) : '新网页对话'}</b>
+                {activeSession && defaultSessionId === activeSession.id && (
+                  <span className="dir-defaultbadge" title="每次进入 SA助手 时优先打开此对话">默认</span>
+                )}
                 <Icon name="chevronDown" size={14} />
               </button>
               {activeSession && (
-                <button
-                  type="button"
-                  className="dir-renamebtn only-desktop"
-                  title="重命名当前会话"
-                  aria-label="重命名当前会话"
-                  onClick={() => startRename(activeSession.id, activeSession.title || activeSession.userId)}
-                >
-                  ✎
-                </button>
+                <>
+                  <button
+                    type="button"
+                    className={defaultSessionId === activeSession.id ? 'dir-renamebtn dir-pinbtn is-on only-desktop' : 'dir-renamebtn dir-pinbtn only-desktop'}
+                    title={defaultSessionId === activeSession.id ? '已设为默认优先打开（点击取消）' : '设为每次打开 SA助手 时的默认对话'}
+                    aria-label={defaultSessionId === activeSession.id ? '取消默认打开当前会话' : '设为默认打开当前会话'}
+                    disabled={busy}
+                    onClick={() => void setDefaultSession(
+                      defaultSessionId === activeSession.id ? null : activeSession.id,
+                      activeSession.title || activeSession.userId,
+                    )}
+                  >
+                    {defaultSessionId === activeSession.id ? '★' : '☆'}
+                  </button>
+                  <button
+                    type="button"
+                    className="dir-renamebtn only-desktop"
+                    title="重命名当前会话"
+                    aria-label="重命名当前会话"
+                    onClick={() => startRename(activeSession.id, activeSession.title || activeSession.userId)}
+                  >
+                    ✎
+                  </button>
+                </>
               )}
             </div>
           )}
@@ -3197,6 +3250,22 @@ export function Director() {
           <button type="button" className="ghost small" onClick={() => { setChatMenuOpen(false); setSessionsOpen(true) }}>
             历史会话 ({items.length})
           </button>
+          {activeSession && (
+            <button
+              type="button"
+              className={defaultSessionId === activeSession.id ? 'ghost small is-active' : 'ghost small'}
+              disabled={busy}
+              onClick={() => {
+                setChatMenuOpen(false)
+                void setDefaultSession(
+                  defaultSessionId === activeSession.id ? null : activeSession.id,
+                  activeSession.title || activeSession.userId,
+                )
+              }}
+            >
+              {defaultSessionId === activeSession.id ? '取消默认打开' : '设为默认打开'}
+            </button>
+          )}
           {activeSession && visibleMessages.length > 0 && (
             <button type="button" className="ghost small" onClick={() => { setChatMenuOpen(false); exportMarkdown() }}>
               导出 Markdown
@@ -3551,6 +3620,24 @@ export function Director() {
             </button>
           )}
         </div>
+        {items.length > 0 && (
+          <div className="dir-defaultbar">
+            <span className="meta">
+              默认优先打开：
+              <b>{defaultSessionItem ? `${CHANNEL_LABEL[defaultSessionItem.channel] || defaultSessionItem.channel} · ${defaultSessionItem.title || defaultSessionItem.userId}` : '自动（最近网页 / 飞书对话）'}</b>
+            </span>
+            {defaultSessionId && (
+              <button
+                type="button"
+                className="ghost small"
+                disabled={busy}
+                onClick={() => void setDefaultSession(null)}
+              >
+                恢复自动
+              </button>
+            )}
+          </div>
+        )}
         {manageSessions && items.length > 0 && (
           <div className="dir__bulkbar">
             <label className="dir__checkall">
@@ -3569,6 +3656,7 @@ export function Director() {
             {items.map(s => {
               const picked = pickedSessions.includes(s.id)
               const active = !manageSessions && s.id === selectedId
+              const isDefault = defaultSessionId === s.id
               const isRenaming = renamingId === s.id
               return (
                 <div key={s.id} className="dir-sessitem">
@@ -3609,6 +3697,7 @@ export function Director() {
                           )}
                           <span className="dir-chan">{CHANNEL_LABEL[s.channel] || s.channel}</span>
                           <b>{s.title || s.userId}</b>
+                          {isDefault && <span className="dir-defaultbadge">默认打开</span>}
                           {s.pendingActions > 0 && <span className="nb need">{s.pendingActions}</span>}
                         </div>
                         <span className="meta dir-sessrow__preview">{s.lastMessage || '（空会话）'}</span>
@@ -3616,6 +3705,16 @@ export function Director() {
                       </button>
                       {!manageSessions && (
                         <div className="dir-sessitem__acts">
+                          <button
+                            type="button"
+                            className={isDefault ? 'ghost small is-active' : 'ghost small'}
+                            disabled={busy}
+                            title={isDefault ? '取消默认优先打开' : '设为每次进入 SA助手 优先打开的默认对话'}
+                            aria-label={isDefault ? `取消默认 ${s.title || s.userId}` : `设为默认 ${s.title || s.userId}`}
+                            onClick={() => void setDefaultSession(isDefault ? null : s.id, s.title || s.userId)}
+                          >
+                            {isDefault ? '取消默认' : '设为默认'}
+                          </button>
                           <button
                             type="button"
                             className="ghost small"

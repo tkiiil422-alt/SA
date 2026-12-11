@@ -510,8 +510,27 @@ export function createAdminApi(options: CreateAdminApiOptions): AdminApi {
     handleFiles,
   }
 
+  const CHROME_EXT_ORIGIN_RE = /^chrome-extension:\/\/[a-z]{32}$/
+
+  function applyExtensionCors(req: IncomingMessage, res: ServerResponse): boolean {
+    const origin = header(req, 'origin')
+    if (!origin || !CHROME_EXT_ORIGIN_RE.test(origin)) return false
+    res.setHeader('access-control-allow-origin', origin)
+    res.setHeader('access-control-allow-credentials', 'true')
+    res.setHeader('access-control-allow-methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS')
+    res.setHeader('access-control-allow-headers', 'content-type, authorization, x-sa-request, accept')
+    res.setHeader('vary', 'Origin')
+    return true
+  }
+
   async function handle(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
     const method = (req.method ?? 'GET').toUpperCase()
+    const isExtOrigin = applyExtensionCors(req, res)
+    if (method === 'OPTIONS' && isExtOrigin) {
+      res.writeHead(204, securityHeaders())
+      res.end()
+      return
+    }
     const route = url.pathname.slice(API_PREFIX.length) || '/'
     const isHealth = route === '/health' && method === 'GET'
     const isLogin = route === '/login' && method === 'POST'
