@@ -230,7 +230,7 @@ function ProviderEdit({ p, upd }: { p: any; upd: (patch: any) => void }) {
     <Secret label="API Key" isSet={p.apiKeySet} tail={p.apiKeyTail} v={p.apiKey} set={v => upd({ apiKey: v })} />
     <div className="cols">
       <Text label="会话头（可选）" hint="有的网关按这个请求头把同一任务路由到同一后端，保留缓存" mono v={p.sessionHeader} set={v => upd({ sessionHeader: v })} />
-      <Num label="单次请求体上限（KB，0=不限）" hint="部分中转网关会在约 192KB 处静默截断末尾消息导致SA助手重复回答旧问题；填入网关安全上限（如 160）后自动从最旧历史裁剪并压缩，始终保住最新提问" min={0} max={102400} step={16} v={p.maxPromptKb ?? 0} set={v => upd({ maxPromptKb: Math.max(0, Math.round(v)) })} />
+      <Num label="单次请求体上限（KB，0=不限）" hint="部分中转网关会在约 192KB 处静默截断末尾消息导致GY 智能体重复回答旧问题；填入网关安全上限（如 160）后自动从最旧历史裁剪并压缩，始终保住最新提问" min={0} max={102400} step={16} v={p.maxPromptKb ?? 0} set={v => upd({ maxPromptKb: Math.max(0, Math.round(v)) })} />
     </div>
     <div className="headrow"><h4>模型 <small>{(p.models || []).length}</small></h4>
       <button type="button" disabled={busy || !p.baseUrl} onClick={discover}>{busy ? '获取中…' : '从接口获取模型列表'}</button></div>
@@ -314,7 +314,7 @@ function FeishuForm({ f, set }: FormProps) {
       <Check label="启用飞书" v={f.enabled} set={v => set({ enabled: v })} />
       <Select label="接收方式" hint="使用长连接时，请在飞书开放平台「事件与回调 → 回调配置」中也选择「使用长连接接收回调」并勾选「卡片回传交互（card.action.trigger）」，即可在飞书里直接点击按钮一键确认高危操作、DAG 审批与密钥授权。" v={f.mode} set={v => set({ mode: v })} options={[['ws', '长连接（推荐，不需要公网回调地址）'], ['webhook', 'HTTP 回调']]} />
       <Select label="群聊里" v={f.groupMode} set={v => set({ groupMode: v })} options={[['mention', '@ 它才响应'], ['all', '所有消息都看']]} />
-      <Select label="私聊消息处理方式" hint="选「SA助手」后，允许名单里的人私聊机器人即可自由对话、查进度/花费、智能派单并接收任务主动汇报；群聊仍按原方式直接建单。" v={f.routingMode || 'direct'} set={v => set({ routingMode: v })} options={[['director', 'SA助手（对话、查数据、派单、主动汇报）'], ['direct', '直接建工单（原方式）']]} />
+      <Select label="私聊消息处理方式" hint="选「GY 智能体」后，允许名单里的人私聊机器人即可自由对话、查进度/花费、智能派单并接收任务主动汇报；群聊仍按原方式直接建单。" v={f.routingMode || 'direct'} set={v => set({ routingMode: v })} options={[['director', 'GY 智能体（对话、查数据、派单、主动汇报）'], ['direct', '直接建工单（原方式）']]} />
       <Text label="App ID" mono v={f.appId} set={v => set({ appId: v })} />
       <Text label="接口地址" mono v={f.apiBase} set={v => set({ apiBase: v })} />
     </Group>
@@ -355,12 +355,12 @@ function QqForm({ f, set }: FormProps) {
         <Secret label="App Secret（clientSecret）" isSet={f.appSecretSet} v={f.appSecret} set={v => set({ appSecret: v })} />
       </div>
       <div className="cols">
-        <Select label="消息处理方式" v={f.routingMode || 'director'} set={v => set({ routingMode: v })} options={[['director', 'SA助手（对话、按钮审批、主动汇报）'], ['direct', '直接建工单']]} />
+        <Select label="消息处理方式" v={f.routingMode || 'director'} set={v => set({ routingMode: v })} options={[['director', 'GY 智能体（对话、按钮审批、主动汇报）'], ['direct', '直接建工单']]} />
         <Select label="QQ 群里触发方式" v={f.groupMode || 'mention'} set={v => set({ groupMode: v })} options={[['mention', '@机器人时触发（推荐）'], ['all', '读取群内全部消息']]} />
       </div>
       <Check label="启用原生可点击交互按钮与智能选项按钮" hint="发送高危确认、DAG 审批或识别到多选一提问时，自动附带可点击 QQ 按钮；若机器人尚未获官方按钮权限，网关拒绝后会自动降级为纯文本优化排版重发，绝不丢消息。" v={f.interactiveButtons !== false} set={v => set({ interactiveButtons: v })} />
       <Check label="沙箱环境" hint="仅用于 QQ 开放平台沙箱联调；正式上线请关闭" v={f.sandbox} set={v => set({ sandbox: v })} />
-      <Lines label="允许访问的用户 openid 白名单（可选）" hint="一行一个 user_openid；留空表示允许所有收到消息的用户。私聊机器人发 /状态 后可在SA助手会话列表查看对应 openid。" mono v={f.allowedUsers || []} set={v => set({ allowedUsers: v })} />
+      <Lines label="允许访问的用户 openid 白名单（可选）" hint="一行一个 user_openid；留空表示允许所有收到消息的用户。私聊机器人发 /状态 后可在GY 智能体会话列表查看对应 openid。" mono v={f.allowedUsers || []} set={v => set({ allowedUsers: v })} />
     </Group>
     <Group title="高阶模板与网关参数（可选）" hint="仅当你在 QQ 开放平台申请并审核通过了自定义 Markdown/Keyboard 模板时填写；留空将使用内置动态按钮与无感纯文本降级。">
       <div className="cols">
@@ -437,13 +437,13 @@ const WECHAT_MODE_OPTS: [string, string][] = [
   ['webhook', '微信群机器人 / 个人微信桥接网关（企微机器人、Server酱、PushPlus 或 Wechaty/GeWeChat）'],
 ]
 const WECHAT_ROUTE_OPTS: [string, string][] = [
-  ['director', 'SA助手（推荐 · 多轮对话理解需求、查全平台数据、自动派单与汇报）'],
+  ['director', 'GY 智能体（推荐 · 多轮对话理解需求、查全平台数据、自动派单与汇报）'],
   ['direct', '直通工单模式（旧版行为 · 每条微信消息直接进入工单队列）'],
 ]
 const DIRECTOR_NOTIFY_OPTS: [string, string][] = [
   ['all', '全平台所有任务的重要动态（完成、失败、阻塞提问、预算熔断、密钥审批、会商结论）'],
-  ['wechat_only', '仅汇报通过微信SA助手派发或跟进过的任务'],
-  ['off', '关闭主动推送（仅写入SA助手记忆，等你主动问时再回答）'],
+  ['wechat_only', '仅汇报通过微信GY 智能体派发或跟进过的任务'],
+  ['off', '关闭主动推送（仅写入GY 智能体记忆，等你主动问时再回答）'],
 ]
 
 function WechatIlinkCard({ onBound }: { onBound?: (userId?: string) => void }) {
@@ -550,8 +550,8 @@ function WechatForm({ f, set, reload, dirty }: FormProps) {
         if (v === 'wecom' && (!f.apiBase || f.apiBase === 'https://api.weixin.qq.com')) patch.apiBase = 'https://qyapi.weixin.qq.com'
         set(patch)
       }} options={WECHAT_MODE_OPTS} />
-      <Select label="消息处理方式" hint="开启「SA助手」后可在微信里自由聊天、查进度/花费/项目/工单并智能派单；发 /直通 可临时直建工单。" v={f.routingMode || 'director'} set={v => set({ routingMode: v })} options={WECHAT_ROUTE_OPTS} />
-      <Check label="任务完成/结束时自动推送结果到微信" hint="直通模式下启用；SA助手模式下由「设置 → SA助手」的主动汇报策略接管" v={f.notifyOnComplete ?? true} set={v => set({ notifyOnComplete: v })} />
+      <Select label="消息处理方式" hint="开启「GY 智能体」后可在微信里自由聊天、查进度/花费/项目/工单并智能派单；发 /直通 可临时直建工单。" v={f.routingMode || 'director'} set={v => set({ routingMode: v })} options={WECHAT_ROUTE_OPTS} />
+      <Check label="任务完成/结束时自动推送结果到微信" hint="直通模式下启用；GY 智能体模式下由「设置 → GY 智能体」的主动汇报策略接管" v={f.notifyOnComplete ?? true} set={v => set({ notifyOnComplete: v })} />
       {mode !== 'ilink' && <div className="field">
         <span>消息回调地址（配置到企业微信/公众号或桥接网关）</span>
         <div className="quick" style={{ marginTop: 6 }}>
@@ -748,21 +748,21 @@ function DirectorForm({ f, set }: FormProps) {
     }),
   ]
   return <>
-    <Group title="SA助手（Director）" hint="接管微信、飞书、QQ 与控制台多轮对话：读取全平台运行数据、理解需求后自动派发任务、主动盯盘自愈并闭环汇报。">
-      <Check label="启用SA助手" hint="关闭后微信与飞书私聊消息将自动退回旧版直通工单模式" v={f.enabled ?? true} set={v => set({ enabled: v })} />
-      <RefSelect label="SA助手专用模型" hint="建议选择工具调用（Function Calling）稳定且响应快的模型；留空则跟随默认执行模型" nullLabel="跟随默认执行模型" v={f.model ?? null} options={opts} set={v => set({ model: v })} />
+    <Group title="GY 智能体（Director）" hint="接管微信、飞书、QQ 与控制台多轮对话：读取全平台运行数据、理解需求后自动派发任务、主动盯盘自愈并闭环汇报。">
+      <Check label="启用GY 智能体" hint="关闭后微信与飞书私聊消息将自动退回旧版直通工单模式" v={f.enabled ?? true} set={v => set({ enabled: v })} />
+      <RefSelect label="GY 智能体专用模型" hint="建议选择工具调用（Function Calling）稳定且响应快的模型；留空则跟随默认执行模型" nullLabel="跟随默认执行模型" v={f.model ?? null} options={opts} set={v => set({ model: v })} />
       <Select
         label="默认优先打开的对话"
-        hint="每次打开 SA助手 或随身宠物主会话时，优先加载选定的对话（跨网页/飞书/QQ/微信通用）；也可在 SA助手 对话列表中一键「设为默认」"
+        hint="每次打开 GY 智能体 或随身宠物主会话时，优先加载选定的对话（跨网页/飞书/QQ/微信通用）；也可在 GY 智能体 对话列表中一键「设为默认」"
         v={f.defaultSessionId ?? ''}
         options={sessionOpts}
         set={v => set({ defaultSessionId: v ? v : null })}
       />
       <Select label="主动汇报范围（微信 / 飞书）" v={f.notifyScope || 'all'} set={v => set({ notifyScope: v })} options={DIRECTOR_NOTIFY_OPTS} />
-      <Check label="复杂完工报告由SA助手润色提炼" hint="开启后超过 400 字的工单报告会自动整理成手机端易读的 3–5 条要点" v={f.summarizeReports ?? true} set={v => set({ summarizeReports: v })} />
+      <Check label="复杂完工报告由GY 智能体润色提炼" hint="开启后超过 400 字的工单报告会自动整理成手机端易读的 3–5 条要点" v={f.summarizeReports ?? true} set={v => set({ summarizeReports: v })} />
       <Select
         label="系统级自主权限模式"
-        hint="控制SA助手操作宿主机、进程、文件、SSH、FlClash 代理与系统配置的审批策略（仍始终保护敏感凭据原文不泄露）"
+        hint="控制GY 智能体操作宿主机、进程、文件、SSH、FlClash 代理与系统配置的审批策略（仍始终保护敏感凭据原文不泄露）"
         v={f.systemAutonomy || (f.confirmHighRisk === false ? 'full' : 'confirm_all')}
         options={DIRECTOR_AUTONOMY_OPTS}
         set={v => set({ systemAutonomy: v, confirmHighRisk: v !== 'full' })}
@@ -770,8 +770,8 @@ function DirectorForm({ f, set }: FormProps) {
       <Check label="高危操作代码级二次确认" hint="开启时按上方权限模式拦截待确认操作；关闭则等价于授予完整系统级自主权限" v={f.confirmHighRisk ?? true} set={v => set({ confirmHighRisk: v, ...(v === false ? { systemAutonomy: 'full' } : f.systemAutonomy === 'full' ? { systemAutonomy: 'confirm_all' } : {}) })} />
       <Check label="飞书交互式按钮卡片一键确认" hint="开启后，高危操作确认、DAG 节点审批、密钥申请与故障升级在飞书端均以可点击按钮卡片发出，点一下即可直接执行（仍保留 /确认 短码兜底）" v={f.feishuInteractiveCards ?? true} set={v => set({ feishuInteractiveCards: v })} />
     </Group>
-    <Group title="主动盯盘与故障自愈闭环" hint="后台看门狗平时 0 Token 低开销巡检；发现工单失败、卡死、阻塞或高危命令出错时，自动唤醒SA助手排查解决并在验证完成后汇报，同时沉淀避坑经验到长期记忆。">
-      <Check label="启用故障/卡死主动发现并自愈" hint="发现任务失败、阻塞或长时间无进展时，先由SA助手诊断现场并自主修复重试；超出轮次上限或需你拍板时再发卡片通知" v={f.autoHeal ?? true} set={v => set({ autoHeal: v })} />
+    <Group title="主动盯盘与故障自愈闭环" hint="后台看门狗平时 0 Token 低开销巡检；发现工单失败、卡死、阻塞或高危命令出错时，自动唤醒GY 智能体排查解决并在验证完成后汇报，同时沉淀避坑经验到长期记忆。">
+      <Check label="启用故障/卡死主动发现并自愈" hint="发现任务失败、阻塞或长时间无进展时，先由GY 智能体诊断现场并自主修复重试；超出轮次上限或需你拍板时再发卡片通知" v={f.autoHeal ?? true} set={v => set({ autoHeal: v })} />
       <div className="cols">
         <Num label="单任务最多自动自愈轮次" hint="0–5 轮，默认 2（防死循环与失控扣费，超限后转人工卡片决策）" step={1} min={0} max={5} v={f.maxAutoHealRounds ?? 2} set={v => set({ maxAutoHealRounds: v })} />
         <Num label="任务静默卡死判定（分钟）" hint="0–720 分钟，默认 8（0 表示关闭静默卡死唤醒；运行中持续有流式/终端输出会自动续期）" step={1} min={0} max={720} v={f.stallMinutes ?? 8} set={v => set({ stallMinutes: v })} />
@@ -788,9 +788,9 @@ function DirectorForm({ f, set }: FormProps) {
         <Num label="上下文对齐比例（%）" hint="10–95%，默认 80（自动模式下按模型窗口比例对齐，并在超长 1M 模型下默认安全软封顶 200,000 tokens 防止中转网关截断）" step={5} min={10} max={95} v={f.contextWindowPercent ?? 80} set={v => set({ contextWindowPercent: v })} />
         <Num label="上下文硬上限（tokens，0=自动）" hint="0 表示自动（最高软封顶 200,000 tokens）；若确认网关支持更长上下文，直接填正整数（如 400000 / 800000）即可放开，最高按模型窗口 95% 封顶" step={10000} min={0} max={10000000} v={f.maxContextTokens ?? 0} set={v => set({ maxContextTokens: v })} />
         <Num label="单步最大输出（tokens，0=自动）" hint="0 表示按比例自动对齐模型 maxTokens 且不超过剩余上下文余量（默认约 80%）" step={1024} min={0} max={1000000} v={f.maxOutputTokens ?? 0} set={v => set({ maxOutputTokens: v })} />
-        <Num label="SA助手每日独立预算（美元）" hint="0 表示仅受全局每日预算约束" min={0} max={1000} v={f.dailyUsd ?? 5} set={v => set({ dailyUsd: v })} />
+        <Num label="GY 智能体每日独立预算（美元）" hint="0 表示仅受全局每日预算约束" min={0} max={1000} v={f.dailyUsd ?? 5} set={v => set({ dailyUsd: v })} />
       </div>
-      <Area label="主人附加指令（可选）" hint="追加到SA助手系统提示词末尾，如称呼偏好、默认模型习惯、汇报风格等" rows={4} v={f.extraPrompt || ''} set={v => set({ extraPrompt: v })} />
+      <Area label="主人附加指令（可选）" hint="追加到GY 智能体系统提示词末尾，如称呼偏好、默认模型习惯、汇报风格等" rows={4} v={f.extraPrompt || ''} set={v => set({ extraPrompt: v })} />
     </Group>
   </>
 }
@@ -808,7 +808,7 @@ function ProxyForm({ f, set }: FormProps) {
     </Group>
     <Group title="代理作用域" hint="可按模块精细控制是否经过代理；本地回环与内网网段始终直连。">
       <Check label="GitHub（仓库连通测试、同步拉取代码与自动创建 PR）" v={f.applyToGithub ?? true} set={v => set({ applyToGithub: v })} />
-      <Check label="SA助手宿主机命令（host_exec 默认注入 HTTP_PROXY / HTTPS_PROXY）" v={f.applyToHostExec ?? true} set={v => set({ applyToHostExec: v })} />
+      <Check label="GY 智能体宿主机命令（host_exec 默认注入 HTTP_PROXY / HTTPS_PROXY）" v={f.applyToHostExec ?? true} set={v => set({ applyToHostExec: v })} />
       <Check label="Pi Worker 执行容器（pasta 仅安全转发代理端口，绝不暴露控制器端口）" v={f.applyToContainers ?? true} set={v => set({ applyToContainers: v })} />
       <Check label="联网搜索后端（Exa MCP 出站请求）" v={f.applyToWebSearch ?? true} set={v => set({ applyToWebSearch: v })} />
     </Group>
@@ -846,8 +846,8 @@ function McpForm({ f, set, dirty }: FormProps) {
   })
 
   return <>
-    <Group title="外部 MCP 工具生态" hint="接入任意兼容 Model Context Protocol 的外部工具服务（Streamable HTTP / SSE / stdio），供SA助手动态发现并调用。">
-      <Check label="启用外部 MCP" hint="开启后SA助手可通过 mcp_list_tools / mcp_call_tool 调用已启用的外部 MCP 服务" v={f.enabled} set={v => set({ enabled: v })} />
+    <Group title="外部 MCP 工具生态" hint="接入任意兼容 Model Context Protocol 的外部工具服务（Streamable HTTP / SSE / stdio），供GY 智能体动态发现并调用。">
+      <Check label="启用外部 MCP" hint="开启后GY 智能体可通过 mcp_list_tools / mcp_call_tool 调用已启用的外部 MCP 服务" v={f.enabled} set={v => set({ enabled: v })} />
       <p className="hint" style={{ marginTop: 6 }}>
         如需将下列外部 MCP 服务按工具勾选同步到 <code className="mono">pi / claude-code / codex / opencode / agy</code> 原生配置，请前往{' '}
         <a href="#/tools"><b>AI 工具 → 跨工具同步矩阵 →</b></a>
@@ -911,7 +911,7 @@ function McpForm({ f, set, dirty }: FormProps) {
             )}
             <div className="cols">
               <Check label="启用此服务" v={s.enabled} set={v => upd({ enabled: v })} />
-              <Check label="对SA助手开放" v={s.exposeToDirector !== false} set={v => upd({ exposeToDirector: v })} />
+              <Check label="对GY 智能体开放" v={s.exposeToDirector !== false} set={v => upd({ exposeToDirector: v })} />
             </div>
             <div className="actions" style={{ marginTop: 8 }}>
               <button type="button" className="small" disabled={busy} onClick={() => probeServer(s)}>探测并列出工具</button>
@@ -941,7 +941,7 @@ function McpForm({ f, set, dirty }: FormProps) {
 const WEBHOOK_EVENTS: [string, string][] = [
   ['ticket.ended', '工单结束'],
   ['ticket.needs_person', '工单等待人工回复'],
-  ['director.confirm_requested', 'SA助手发起高危审批'],
+  ['director.confirm_requested', 'GY 智能体发起高危审批'],
   ['budget.blocked', '预算超限拦截'],
   ['system.backup', '备份完成'],
   ['*', '订阅全部系统事件'],
@@ -967,7 +967,7 @@ function WebhooksForm({ f, set, dirty }: FormProps) {
   })
 
   return <>
-    <Group title="入站 Webhook 规则（外部事件触发 SuperAgent）" hint="支持 GitHub push 自动同步项目库、Issue/PR 关键词建单，以及 Prometheus/Grafana/Sentry/Uptime Kuma 告警自动交给SA助手排查。">
+    <Group title="入站 Webhook 规则（外部事件触发 SuperAgent）" hint="支持 GitHub push 自动同步项目库、Issue/PR 关键词建单，以及 Prometheus/Grafana/Sentry/Uptime Kuma 告警自动交给GY 智能体排查。">
       <ListEdit
         items={inbound}
         onChange={v => set({ inbound: v })}
@@ -1000,7 +1000,7 @@ function WebhooksForm({ f, set, dirty }: FormProps) {
             </div>
             <div className="cols">
               <Select label="来源类型" v={r.kind || 'generic'} set={v => upd({ kind: v })} options={[['github', 'GitHub Webhook'], ['alert', '监控告警（Grafana/Sentry/Prometheus）'], ['generic', '通用 JSON Webhook']]} />
-              <Select label="触发动作" v={r.action || 'director'} set={v => upd({ action: v })} options={[['director', '唤醒SA助手研判处理'], ['ticket', '直接创建执行工单']]} />
+              <Select label="触发动作" v={r.action || 'director'} set={v => upd({ action: v })} options={[['director', '唤醒GY 智能体研判处理'], ['ticket', '直接创建执行工单']]} />
             </div>
             <Secret label="签名密钥（HMAC-SHA256 / Bearer Token）" isSet={r.secretSet} v={r.secret} set={v => upd({ secret: v })} />
             <div className="cols">
@@ -1095,7 +1095,7 @@ type SectionGroup = '核心智能' | '通道与集成' | '运行与环境' | '�
 const SECTION_GROUPS: readonly SectionGroup[] = ['核心智能', '通道与集成', '运行与环境', '治理与安全']
 
 const SECTIONS: { key: string; group: SectionGroup; label: string; desc: string; form?: (p: FormProps) => JSX.Element; test?: boolean }[] = [
-  { key: 'director', group: '核心智能', label: 'SA助手', desc: 'SA助手 AI、专用模型、主动汇报与高危确认', form: DirectorForm },
+  { key: 'director', group: '核心智能', label: 'GY 智能体', desc: 'GY 智能体 AI、专用模型、主动汇报与高危确认', form: DirectorForm },
   { key: 'models', group: '核心智能', label: '模型与健康', desc: 'AI 服务商、默认模型、可用率与熔断保护', form: ModelsForm },
   { key: 'collab', group: '核心智能', label: '多模型协作', desc: '任务中调用子代理侦察、规划与审查', form: CollabForm },
   { key: 'council', group: '核心智能', label: '多角色会商', desc: '角色设定、讨论轮数与主持人配置', form: CouncilForm },
@@ -1159,7 +1159,7 @@ const API_KEY_SCOPES: [string, string][] = [
   ['read', '只读查询（概览/工单/花费/搜索）'],
   ['tickets', '工单读写（创建/回复/停止/重试）'],
   ['projects', '项目管理（同步/快照）'],
-  ['director', 'SA助手对话'],
+  ['director', 'GY 智能体对话'],
   ['admin', '全量管理员权限'],
 ]
 

@@ -20,6 +20,7 @@ import {
   runWithViewTransition,
   scheduleIdleRouteWarmup,
 } from './route-loader'
+import { registerSilentServiceWorker } from './platform'
 import { DialogHost, ErrorBoundary, Skeleton, ToastHost, safeDecode, useTheme } from './ui'
 import './style.css'
 import './styles/ghosyn.css'
@@ -95,6 +96,7 @@ export function installMobileViewportLock(): () => void {
 
 if (typeof window !== 'undefined' && typeof document !== 'undefined' && document.getElementById('root')) {
   installMobileViewportLock()
+  registerSilentServiceWorker()
   window.addEventListener('vite:preloadError', ev => {
     ev.preventDefault()
     reloadOnceOnStaleAsset()
@@ -151,7 +153,7 @@ function Login({ onDone }: { onDone: () => void }) {
       <div className="login__frame">
         <form onSubmit={submit} className="login__card">
           <div className="login__brand">
-            <GhosynLogo size={42} heading subtitle="多引擎 AI 工程与 SA助手指挥台" />
+            <GhosynLogo size={42} heading subtitle="多引擎 AI 工程与 GY 智能体指挥台" />
           </div>
           <label className="field">
             <span>管理员口令</span>
@@ -196,11 +198,21 @@ function App() {
     return () => removeEventListener('sa-401', f)
   }, [])
 
+  // 兼容旧快捷路径：#/skills、#/mcp、#/channels 自动归一化到能力中心对应分段，杜绝 404
+  useEffect(() => {
+    const aliasMatch = /^#\/(skills|mcp|channels)(?:\/|\?|$)/.exec(h)
+    if (aliasMatch) {
+      const targetTab = aliasMatch[1]
+      location.replace(`#/hub?tab=${targetTab}`)
+    }
+  }, [h])
+
   const ticketMatch = /^#\/tickets\/([^/?]+)/.exec(h)
   const wbMatch = /^#\/workbench\/([^/?]+)/.exec(h)
   const rawKey = /^#\/([a-z0-9-]+)/.exec(h)?.[1] || 'director'
+  const normalizedKey = (rawKey === 'skills' || rawKey === 'mcp' || rawKey === 'channels') ? 'hub' : rawKey
   // 未知路由统一归一化为 director，保证 AppShell 布局模式与主舞台内容始终同步
-  const key = ticketMatch ? 'tickets' : (rawKey === 'more' || rawKey === 'pi' || PAGES[rawKey]) ? rawKey : 'director'
+  const key = ticketMatch ? 'tickets' : (normalizedKey === 'more' || normalizedKey === 'pi' || PAGES[normalizedKey]) ? normalizedKey : 'director'
 
   useEffect(() => {
     if (auth !== 'in') return

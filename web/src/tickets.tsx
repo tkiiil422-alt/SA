@@ -193,12 +193,12 @@ function QuickCommand() {
             if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && text.trim()) { e.preventDefault(); dispatchNow() }
             else if (e.key === 'Enter' && text.trim()) { e.preventDefault(); askDirector() }
           }}
-          placeholder="向 SA助手 交代目标，或直接派发工单…"
+          placeholder="向 GY 智能体 交代目标，或直接派发工单…"
         />
       </div>
       <div className="cmdbar__acts">
         <button type="button" className="primary" disabled={busy} onClick={askDirector}>
-          <Icon name="director" size={15} />交给 SA助手
+          <Icon name="director" size={15} />交给 GY 智能体
         </button>
         <button type="button" disabled={busy || !text.trim()} onClick={dispatchNow}>
           <Icon name="new" size={15} />直接派单

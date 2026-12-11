@@ -484,7 +484,7 @@ function ProjectSnapshots({ id, name }: { id: string; name: string }) {
 const RANGES: [string, string][] = [['today', '今天'], ['7d', '7 天'], ['30d', '30 天']]
 const SOURCE_LABEL: Record<string, string> = {
   worker: '工单执行',
-  director: 'SA助手',
+  director: 'GY 智能体',
   subagent: '协作子角色',
   council: '智囊团会商',
   assessor: '模型评估',
@@ -517,7 +517,7 @@ export function Usage() {
     {!!d?.topTickets?.length && <h2>花得最多的任务</h2>}
     {(d?.topTickets || []).map((x: any, idx: number) => x.ticketId
       ? <a className="row" key={x.ticketId} href={`#/tickets/${encodeURIComponent(x.ticketId)}`}><b>{x.title || x.ticketId}</b><span className="meta">{money(x.usd)}</span></a>
-      : <div className="row" key={`sys-${idx}`}><b>系统分析 / SA助手 / 会商调用</b><span className="meta">{money(x.usd)}</span></div>)}
+      : <div className="row" key={`sys-${idx}`}><b>系统分析 / GY 智能体 / 会商调用</b><span className="meta">{money(x.usd)}</span></div>)}
     <h2>最近调用</h2>
     {(calls.d?.items || []).map((c: any, i: number) => <div className="row" key={c.id ?? i} data-lv={c.status === 200 ? '' : 'warn'}><b>{c.model}</b><span className="meta">{c.status} · {money(c.costUsd ?? c.usd)} · {c.latencyMs ? `${(c.latencyMs / 1000).toFixed(1)}s · ` : ''}{ago(c.at)}</span></div>)}
     {calls.d && !(calls.d.items || []).length && <Empty>没有调用记录。</Empty>}</>

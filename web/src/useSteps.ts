@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { API, HttpError, get } from './api'
+import { getFetchCredentials, withPlatformAuthHeaders } from './platform'
 
 export interface Step {
   id: number
@@ -130,7 +131,11 @@ export function useSteps(id: string) {
       const ctl = new AbortController()
       probeCtl = ctl
       try {
-        const res = await fetch(API('api/me'), { credentials: 'same-origin', signal: ctl.signal })
+        const res = await fetch(API('api/me'), {
+          credentials: getFetchCredentials(),
+          headers: withPlatformAuthHeaders(),
+          signal: ctl.signal,
+        })
         if (!dead && !ctl.signal.aborted && res.status === 401) {
           // 登录已过期：中止 SSE 重连与轮询并通知登录壳层
           dead = true
@@ -317,7 +322,11 @@ export function useSteps(id: string) {
     const vis = () => {
       if (dead || document.hidden || notFound) return
       void pull()
-      if (!es && !dead && !notFound) open()
+      if ((!es || es.readyState !== 1) && !dead && !notFound) {
+        es?.close()
+        es = undefined
+        open()
+      }
     }
     document.addEventListener('visibilitychange', vis)
     window.addEventListener('pageshow', vis)

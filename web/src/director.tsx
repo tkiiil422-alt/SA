@@ -1,7 +1,7 @@
 /**
- * SA助手主工作台（默认首页 #/director）：
- * - PC 端：左侧宽幅 SA助手 主对话画布 + 右侧实时任务执行与进度面板（可折叠）
- * - 手机端：打开即 SA助手 对话 + 顶部可展开实时进度条
+ * GY 智能体主工作台（默认首页 #/director）：
+ * - PC 端：左侧宽幅 GY 智能体 主对话画布 + 右侧实时任务执行与进度面板（可折叠）
+ * - 手机端：打开即 GY 智能体 对话 + 顶部可展开实时进度条
  * - Grok Bot 级交互体验：
  *   1. 可折叠「思考与行动轨」：实时展示 thought_delta 推理流与工具调用耗时/完整 JSON 详情
  *   2. 活跃流刷新重连（GET /api/director/sessions/:id/stream）：切换会话或刷新后无缝接续
@@ -94,14 +94,14 @@ interface SlashCommandItem {
 }
 
 const SLASH_COMMANDS: SlashCommandItem[] = [
-  { cmd: '/状态', desc: '查看 SA助手 运行配置、工位负载与在线通道状态', insert: '/状态', autoSend: true, aliases: ['/status'] },
+  { cmd: '/状态', desc: '查看 GY 智能体 运行配置、工位负载与在线渠道状态', insert: '/状态', autoSend: true, aliases: ['/status'] },
   { cmd: '/计划', desc: '列出当前活跃或待审批的 DAG 任务计划', insert: '/计划', autoSend: true, aliases: ['/plan'] },
   { cmd: '/压缩', desc: '整理并压缩当前对话上下文，释放 token 空间', insert: '/压缩', autoSend: true, aliases: ['/compact'] },
   { cmd: '/停止', desc: '立即中止当前正在进行中的推理或后台轮次', insert: '/停止', autoSend: false, action: 'stop', aliases: ['/stop'] },
-  { cmd: '/新对话', desc: '开启新的 SA助手 对话（网页 / 飞书 / QQ）', insert: '/新对话', autoSend: false, action: 'new_chat', aliases: ['/new'] },
-  { cmd: '/直通', desc: '跳过 SA助手 直接创建执行工单：/直通 <任务描述>', insert: '/直通 ', autoSend: false, aliases: ['/direct'] },
-  { cmd: '/帮助', desc: '查看 SA助手 全部快捷口令与使用指引', insert: '/帮助', autoSend: true, aliases: ['/help'] },
-  { cmd: '/SA', desc: '唤醒 SA助手（同时兼容旧口令 /总控）', insert: '/SA ', autoSend: false, aliases: ['/总控', '/助手'] },
+  { cmd: '/新对话', desc: '新建智能体（网页 / 微信 / QQ / 飞书）', insert: '/新对话', autoSend: false, action: 'new_chat', aliases: ['/new'] },
+  { cmd: '/直通', desc: '跳过 GY 智能体 直接创建执行工单：/直通 <任务描述>', insert: '/直通 ', autoSend: false, aliases: ['/direct'] },
+  { cmd: '/帮助', desc: '查看 GY 智能体 全部快捷口令与使用指引', insert: '/帮助', autoSend: true, aliases: ['/help'] },
+  { cmd: '/SA', desc: '唤醒 GY 智能体（同时兼容旧口令 /SA、/总控）', insert: '/SA ', autoSend: false, aliases: ['/总控', '/助手'] },
 ]
 
 const DIRECTOR_CTX_STORAGE_KEY = 'sa-director-ctx-v1'
@@ -340,7 +340,7 @@ const STARTER_CARDS: { title: string; desc: string; tag: string; prompt: string;
   },
   {
     title: '沉淀我的偏好与工作口径',
-    desc: '告诉 SA助手 长期习惯，自动写入主人意图画像并持续遵循',
+    desc: '告诉 GY 智能体 长期习惯，自动写入主人意图画像并持续遵循',
     tag: '越用越懂',
     prompt: '记住我的长期习惯：以后所有汇报先给核心结论再列明细，修改代码前必须先跑单测并附验证结果。',
   },
@@ -647,9 +647,9 @@ const ThinkingActionTrack = memo(function ThinkingActionTrack({
     } else if (lastThink?.summary) {
       summaryText = lastThink.summary
     } else if (trimmedThought) {
-      summaryText = 'SA助手正在深度思考…'
+      summaryText = 'GY 智能体正在深度思考…'
     } else {
-      summaryText = 'SA助手正在推理与调度…'
+      summaryText = 'GY 智能体正在推理与调度…'
     }
   } else {
     const parts: string[] = []
@@ -1516,7 +1516,7 @@ const DirectorComposer = memo(function DirectorComposer({
                     }
                   }}
                 >
-                  <option value="">由 SA助手 自动挑选</option>
+                  <option value="">由 GY 智能体 自动挑选</option>
                   {runners.map(r => (
                     <option key={r.id} value={r.id} disabled={!r.available}>
                       {r.name}{r.available ? '' : '（未就绪）'}
@@ -1668,10 +1668,10 @@ const DirectorComposer = memo(function DirectorComposer({
               }}
               placeholder={
                 activeChannel === 'feishu'
-                  ? '发消息给 SA助手（输入 / 查看快捷命令，支持粘贴截图/拖入日志，同步推送飞书）…'
+                  ? '发消息给 GY 智能体（输入 / 查看快捷命令，支持粘贴截图/拖入日志，同步推送飞书）…'
                   : activeChannel === 'qq'
-                    ? '发消息给 SA助手（输入 / 查看快捷命令，支持粘贴截图/拖入日志，同步推送 QQ）…'
-                    : '向 SA助手 下达目标（输入 / 查看命令，粘贴截图或拖入日志文件）…'
+                    ? '发消息给 GY 智能体（输入 / 查看快捷命令，支持粘贴截图/拖入日志，同步推送 QQ）…'
+                    : '向 GY 智能体 下达目标（输入 / 查看命令，粘贴截图或拖入日志文件）…'
               }
             />
             <div className="dir-box__bar">
@@ -1787,7 +1787,7 @@ export function Director() {
   const [newTplTitle, setNewTplTitle] = useState('')
   const [newTplPrompt, setNewTplPrompt] = useState('')
 
-  // 从 Ctrl+K 全局搜索跳转指定 SA助手 会话
+  // 从 Ctrl+K 全局搜索跳转指定 GY 智能体 会话
   useEffect(() => {
     const applyPending = (sid?: string) => {
       if (!sid) return
@@ -1908,7 +1908,7 @@ export function Director() {
   const waitingApprovals = missions.reduce((sum, m) => sum + m.nodes.filter(n => n.status === 'waiting_approval').length, 0)
   const progressAlertCount = needCount + waitingApprovals
 
-  // 同步外部「新开对话」事件（来自左轨 / 抽屉 / ⌘K，兼容冷启动懒加载 sessionStorage 兜底）
+  // 同步外部「新建智能体」事件（来自左轨 / 抽屉 / ⌘K，兼容冷启动懒加载 sessionStorage 兜底）
   useEffect(() => {
     try {
       if (sessionStorage.getItem('sa-director-new-chat') === '1') {
@@ -2206,7 +2206,7 @@ export function Director() {
     if (streamRafRef.current !== null) cancelAnimationFrame(streamRafRef.current)
   }, [])
 
-  // 承接其他页或 Ghosyn 随身工作舱转交的 SA助手 指令（同时支持首次挂载 sessionStorage 与同页 CustomEvent）
+  // 承接其他页或 Ghosyn 随身工作舱转交的 GY 智能体 指令（同时支持首次挂载 sessionStorage 与同页 CustomEvent）
   useEffect(() => {
     const consumeHandoff = (incoming?: string) => {
       const clean = (incoming ?? '').trim()
@@ -2342,10 +2342,10 @@ export function Director() {
       sessionsPoll.reload()
       setFocusNonce(n => n + 1)
     }, newChatChannel === 'feishu'
-      ? '已开启飞书 SA助手 对话（回复将自动同步飞书）'
+      ? '已新建飞书智能体对话（回复将自动同步飞书）'
       : newChatChannel === 'qq'
-        ? '已开启 QQ SA助手 对话（回复将自动同步推送至 QQ）'
-        : '已开启全新 SA助手 对话')
+        ? '已新建 QQ 智能体对话（回复将自动同步推送至 QQ）'
+        : '已新建 GY 智能体对话')
   }
 
   const stopSending = useCallback(() => {
@@ -2763,7 +2763,7 @@ export function Director() {
   const deletePickedSessions = async () => {
     if (pickedSessions.length === 0) return
     const count = pickedSessions.length
-    if (!await confirmAction(`永久删除已选中的 ${count} 个 SA助手 对话及其全部历史消息？此操作不可撤销。`, { title: '批量删除对话', okLabel: `删除 ${count} 个`, danger: true })) return
+    if (!await confirmAction(`永久删除已选中的 ${count} 个 GY 智能体对话及其全部历史消息？此操作不可撤销。`, { title: '批量删除对话', okLabel: `删除 ${count} 个`, danger: true })) return
     const toDelete = [...pickedSessions]
     await run(async () => {
       const r = await post('api/director/sessions/batch-delete', { ids: toDelete })
@@ -2901,7 +2901,7 @@ export function Director() {
     if (!sid) return
     void run(async () => {
       await patch(`api/director/sessions/${encodeURIComponent(sid)}`, { model: nextModel || null })
-      toast(nextModel ? `当前会话已切换至 ${nextModel}` : '当前会话已恢复使用全局默认 SA助手 模型')
+      toast(nextModel ? `当前会话已切换至 ${nextModel}` : '当前会话已恢复使用全局默认 GY 智能体模型')
       await loadDetail(sid, detailLimitRef.current, true, fullToolsRef.current)
       sessionsPoll.reload()
     })
@@ -2934,7 +2934,7 @@ export function Director() {
       '',
     ]
     for (const m of visibleMessages) {
-      const who = m.role === 'user' ? '我' : m.role === 'assistant' ? 'SA助手' : '平台事件'
+      const who = m.role === 'user' ? '我' : m.role === 'assistant' ? 'GY 智能体' : '平台事件'
       lines.push(`## ${who} (${new Date(m.createdAt).toLocaleString('zh-CN')})`, '', m.content, '')
     }
     const blob = new Blob([lines.join('\n')], { type: 'text/markdown;charset=utf-8' })
@@ -3009,8 +3009,8 @@ export function Director() {
       </div>
     )}
 
-    {/* 左侧宽幅主舞台：SA助手 对话画布 */}
-    <section className="dir-stage" aria-label="SA助手对话">
+    {/* 左侧宽幅主舞台：GY 智能体 对话画布 */}
+    <section className="dir-stage" aria-label="GY 智能体对话">
       {/* 轻盈顶栏 */}
       <header className="dir-bar">
         <div className="dir-bar__left">
@@ -3040,7 +3040,7 @@ export function Director() {
                 <span className="dir-chan">{CHANNEL_LABEL[activeSession?.channel || 'web'] || '网页'}</span>
                 <b>{activeSession ? (activeSession.title || activeSession.userId) : '新网页对话'}</b>
                 {activeSession && defaultSessionId === activeSession.id && (
-                  <span className="dir-defaultbadge" title="每次进入 SA助手 时优先打开此对话">默认</span>
+                  <span className="dir-defaultbadge" title="每次进入 GY 智能体时优先打开此对话">默认</span>
                 )}
                 <Icon name="chevronDown" size={14} />
               </button>
@@ -3049,7 +3049,7 @@ export function Director() {
                   <button
                     type="button"
                     className={defaultSessionId === activeSession.id ? 'dir-renamebtn dir-pinbtn is-on only-desktop' : 'dir-renamebtn dir-pinbtn only-desktop'}
-                    title={defaultSessionId === activeSession.id ? '已设为默认优先打开（点击取消）' : '设为每次打开 SA助手 时的默认对话'}
+                    title={defaultSessionId === activeSession.id ? '已设为默认优先打开（点击取消）' : '设为每次打开 GY 智能体时的默认对话'}
                     aria-label={defaultSessionId === activeSession.id ? '取消默认打开当前会话' : '设为默认打开当前会话'}
                     disabled={busy}
                     onClick={() => void setDefaultSession(
@@ -3302,7 +3302,7 @@ export function Director() {
               删除当前会话
             </button>
           )}
-          <a className="ghost small" href="#/settings/director" onClick={() => setChatMenuOpen(false)}>SA助手设置</a>
+          <a className="ghost small" href="#/settings/director" onClick={() => setChatMenuOpen(false)}>GY 智能体设置</a>
         </div>
       )}
 
@@ -3312,7 +3312,7 @@ export function Director() {
           <div className="dir-reconnect-bar">
             <div className="dir-reconnect-bar__left">
               <span className="dir__pulse" aria-hidden="true" />
-              <b>SA助手 正在后台运行本轮推理，已自动重连实时思考与输出流…</b>
+              <b>GY 智能体正在后台运行本轮推理，已自动重连实时思考与输出流…</b>
             </div>
             <button type="button" className="danger small" disabled={busy} onClick={() => void abortRemoteBusy()}>立即中止</button>
           </div>
@@ -3407,7 +3407,7 @@ export function Director() {
             {visibleMessages.length === 0 && !sendingCurrent && !showLiveTurn && (!selectedId || matchedDetail !== null) && (
               <div className="dir-hero">
                 <div className="dir-hero__head">
-                  <span className="dir-hero__eyebrow">✦ SA助手 · 先查证再回答 · 多引擎协同</span>
+                  <span className="dir-hero__eyebrow">✦ GY 智能体 · 先查证再回答 · 多引擎协同</span>
                   <h1>有什么可以帮你？</h1>
                   <p className="meta">直接交代目标、查询进度或沉淀偏好。我会结合实时工位、项目代码与你的长期习惯自动推进。</p>
                 </div>
@@ -3602,10 +3602,10 @@ export function Director() {
 
     {/* 历史会话抽屉 Sheet（含内联重命名、删除、批量删除） */}
     {sessionsOpen && (
-      <Sheet title={`SA助手 对话列表 (${items.length})`} onClose={() => { setSessionsOpen(false); setManageSessions(false); setPickedSessions([]); setRenamingId('') }}>
+      <Sheet title={`GY 智能体对话列表 (${items.length})`} onClose={() => { setSessionsOpen(false); setManageSessions(false); setPickedSessions([]); setRenamingId('') }}>
         <div className="dir-sheethead">
           <button type="button" className="primary small" onClick={() => { setSessionsOpen(false); openNewChatModal() }}>
-            <Icon name="new" size={14} />新开对话（网页 / 飞书）
+            <Icon name="new" size={14} />新建智能体（网页 / 飞书 / QQ）
           </button>
           {items.length > 0 && (
             <button
@@ -3650,7 +3650,7 @@ export function Director() {
           </div>
         )}
         {items.length === 0 ? (
-          <Empty>还没有历史会话，点击上方「新开对话」即可开始。</Empty>
+          <Empty>还没有历史会话，点击上方「新建智能体」即可开始。</Empty>
         ) : (
           <div className="dir-sesslist">
             {items.map(s => {
@@ -3709,7 +3709,7 @@ export function Director() {
                             type="button"
                             className={isDefault ? 'ghost small is-active' : 'ghost small'}
                             disabled={busy}
-                            title={isDefault ? '取消默认优先打开' : '设为每次进入 SA助手 优先打开的默认对话'}
+                            title={isDefault ? '取消默认优先打开' : '设为每次进入 GY 智能体优先打开的默认对话'}
                             aria-label={isDefault ? `取消默认 ${s.title || s.userId}` : `设为默认 ${s.title || s.userId}`}
                             onClick={() => void setDefaultSession(isDefault ? null : s.id, s.title || s.userId)}
                           >
@@ -3745,11 +3745,11 @@ export function Director() {
       </Sheet>
     )}
 
-    {/* 新开对话通道选择弹窗（网页对话 / 飞书对话 / QQ 对话） */}
+    {/* 新建智能体通道选择弹窗（网页对话 / 飞书对话 / QQ 对话） */}
     {newChatOpen && (
-      <Sheet title="新开 SA助手 对话" onClose={() => setNewChatOpen(false)}>
+      <Sheet title="新建智能体" onClose={() => setNewChatOpen(false)}>
         <div className="dir-newmodal">
-          <div className="dir-chanpick" role="radiogroup" aria-label="选择对话通道">
+          <div className="dir-chanpick" role="radiogroup" aria-label="选择智能体对话渠道">
             <button
               type="button"
               role="radio"
@@ -3779,7 +3779,7 @@ export function Director() {
                   <b>飞书对话</b>
                   <span className="dir-chancard__dot" aria-hidden="true">{newChatChannel === 'feishu' && <Icon name="check" size={11} stroke={2.8} />}</span>
                 </div>
-                <span className="meta">绑定飞书会话，SA助手 回复与任务战报实时同步推送至飞书</span>
+                <span className="meta">绑定飞书会话，GY 智能体回复与任务战报实时同步推送至飞书</span>
               </div>
             </button>
             <button

@@ -1,5 +1,5 @@
 /* ==========================================================================
-   SA助手 Grok Bot 级交互升级专属样式（独立文件，避免与全局 style.css 冲突）
+   GY 智能体 Grok Bot 级交互升级专属样式（独立文件，避免与全局 style.css 冲突）
    ========================================================================== */
 
 /* 顶栏内联重命名与思考等级控制 */
@@ -156,18 +156,34 @@
 }
 
 /* Grok 式「思考与行动轨」 */
+@keyframes dir-shimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
 .dir-track {
   width: 100%;
   margin-bottom: 8px;
   border-radius: 13px;
   border: 1px solid var(--line);
   background: color-mix(in srgb, var(--surface) 88%, var(--sunk));
+  box-shadow: inset 0 1px 0 var(--spec, transparent);
   overflow: hidden;
   transition: border-color .18s ease, box-shadow .18s ease;
 }
 .dir-track.is-live {
   border-color: var(--accent-border);
-  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 16%, transparent), 0 6px 20px rgba(0, 0, 0, .14);
+  background-image: linear-gradient(
+    110deg,
+    transparent 25%,
+    color-mix(in srgb, var(--accent) 9%, transparent) 50%,
+    transparent 75%
+  );
+  background-size: 220% 100%;
+  animation: dir-shimmer 2.4s linear infinite;
+  box-shadow: inset 0 1px 0 var(--spec, transparent), 0 0 0 1px color-mix(in srgb, var(--accent) 16%, transparent), 0 6px 20px rgba(0, 0, 0, .14);
+}
+@media (prefers-reduced-motion: reduce) {
+  .dir-track.is-live { animation: none; background-image: none; }
 }
 .dir-track.is-error {
   border-color: color-mix(in srgb, var(--bad) 45%, var(--line));

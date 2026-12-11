@@ -113,18 +113,20 @@ describe.skipIf(hasDaemon)('前端全站交互与 R3 盲区回归（SA助手品�
     globalThis.EventSource = origEventSource
   })
 
-  it('NAV_ITEMS 与 AppShell 呈现「SA助手」与「#/tools」且无用户可见「总控」残留', async () => {
+  it('NAV_ITEMS 与 AppShell 呈现「GY 智能体」与「#/tools」且无用户可见「总控 / SA助手」残留', async () => {
     const dirNav = NAV_ITEMS.find(n => n.key === 'director')!
-    expect(dirNav.label).toBe('SA助手')
-    expect(dirNav.shortLabel).toBe('SA助手')
+    expect(dirNav.label).toBe('GY 智能体')
+    expect(dirNav.shortLabel).toBe('GY 智能体')
     expect(NAV_ITEMS.some(n => n.key === 'tools')).toBe(true)
     expect(NAV_ITEMS.some(n => n.key === 'novel')).toBe(false)
 
-    // 检查所有导航可见字段不含「总控」（允许 keywords 检索索引含兼容词）
+    // 检查所有导航可见字段不含「总控」与「SA助手」（允许 keywords 检索索引含兼容词）
     for (const item of NAV_ITEMS) {
       expect(item.label).not.toContain('总控')
       expect(item.shortLabel).not.toContain('总控')
       expect(item.desc).not.toContain('总控')
+      expect(item.label).not.toContain('SA助手')
+      expect(item.label).not.toContain('SA 助手')
     }
 
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
@@ -138,15 +140,16 @@ describe.skipIf(hasDaemon)('前端全站交互与 R3 盲区回归（SA助手品�
 
     const { container } = render(
       <AppShell hash="#/director" routeKey="director" isTicketDetail={false} onLogout={() => {}}>
-        <div>SA助手主面板</div>
+        <div>GY 智能体主面板</div>
       </AppShell>,
     )
-    expect(await screen.findAllByText('SA助手')).not.toHaveLength(0)
+    expect(await screen.findAllByText('GY 智能体')).not.toHaveLength(0)
     const activeLink = container.querySelector('a.aside__item.is-active[href="#/director"]')
     expect(activeLink).not.toBeNull()
     expect(activeLink?.getAttribute('aria-current')).toBe('page')
-    expect(activeLink?.textContent).toContain('SA助手')
+    expect(activeLink?.textContent).toContain('GY 智能体')
     expect(container.textContent).not.toContain('总控')
+    expect(container.textContent).not.toContain('SA助手')
   })
 
   it('Projects 页面文件上传 input 的 accept 严格为 ".zip" 且提示仅支持 zip', async () => {

@@ -4,7 +4,7 @@
  * - 查看所有活跃工单的引擎颜色标识、当前工具步骤与费用；
  * - 原地给运行中的工作台发送 Steer（立即改向）或 Follow-up（排队追问）；
  * - 经确认弹窗安全停止工位；
- * - 围观 SA 助手后台长思考 SSE 流（并支持一键中止或跳转主舞台）；
+ * - 围观 GY 智能体后台长思考 SSE 流（并支持一键中止或跳转主舞台）；
  * - 查看活跃 DAG 计划进度条。
  */
 import { useEffect, useRef, useState } from 'react'
@@ -185,7 +185,7 @@ export function FleetTab({ board, disabledPlugins, onCloseDeck }: FleetTabProps)
 
   const abortDirector = async (sessionId: string, title: string) => {
     if (busyKey) return
-    const ok = await confirmAction(`确定中止 SA 助手会话「${title}」的当前推理吗？`, {
+    const ok = await confirmAction(`确定中止 GY 智能体会话「${title}」的当前推理吗？`, {
       title: '中止思考确认',
       danger: true,
       okLabel: '确认中止',
@@ -269,7 +269,7 @@ export function FleetTab({ board, disabledPlugins, onCloseDeck }: FleetTabProps)
           </p>
           <div className="ghosyn-pet__links">
             <a className="ghosyn-pet__link is-primary" href="#/workbench" onClick={onCloseDeck}>打开工作台</a>
-            <a className="ghosyn-pet__link" href="#/director" onClick={onCloseDeck}>去 SA 助手</a>
+            <a className="ghosyn-pet__link" href="#/director" onClick={onCloseDeck}>去 GY 智能体</a>
           </div>
         </div>
       </div>
@@ -378,7 +378,7 @@ export function FleetTab({ board, disabledPlugins, onCloseDeck }: FleetTabProps)
         )
       })}
 
-      {/* 2. SA 助手后台活跃思考 */}
+      {/* 2. GY 智能体后台活跃思考 */}
       {busySessions.map(sess => {
         const watching = spectateSid === sess.sessionId
         return (

@@ -1,7 +1,7 @@
 /**
  * 随身工作舱 Tab 1 — 待办与原地审批（ApprovalsTab）：
  * 聚合全平台 5 类需人工介入项，全部支持在当前页面原地一步处置（无需离开现场）：
- * 1. SA 助手高危操作确认（含倒计时）
+ * 1. GY 智能体高危操作确认（含倒计时）
  * 2. DAG 任务计划人工审批闸门
  * 3. AI 密钥申请授权（已入库一键授权；未入库时原地内联安全录入后再授权，杜绝静默空值）
  * 4. 自进化技能候选版本 / 高风险插件提案审定
@@ -75,7 +75,7 @@ export function ApprovalsTab({ board, onCloseDeck }: ApprovalsTabProps) {
         <div className="ghosyn-pet__links">
           <a className="ghosyn-pet__link" href="#/tickets" onClick={onCloseDeck}>任务列表</a>
           <a className="ghosyn-pet__link" href="#/missions" onClick={onCloseDeck}>DAG 计划</a>
-          <a className="ghosyn-pet__link" href="#/director" onClick={onCloseDeck}>SA 助手</a>
+          <a className="ghosyn-pet__link" href="#/director" onClick={onCloseDeck}>GY 智能体</a>
         </div>
       </div>
     )
@@ -83,7 +83,7 @@ export function ApprovalsTab({ board, onCloseDeck }: ApprovalsTabProps) {
 
   return (
     <div className="ghosyn-deck__list">
-      {/* 1. SA 助手高危操作确认 */}
+      {/* 1. GY 智能体高危操作确认 */}
       {directorActions.map(act => {
         const key = `act:${act.id}`
         const busy = Boolean(busyKeys[key])
@@ -107,7 +107,7 @@ export function ApprovalsTab({ board, onCloseDeck }: ApprovalsTabProps) {
                   onClick={() => void runItem(
                     key,
                     async () => { await post(`api/director/actions/${encodeURIComponent(act.id)}/decide`, { decision: 'approve' }) },
-                    '已批准 SA 助手执行该高危操作',
+                    '已批准 GY 智能体执行该高危操作',
                     '已批准',
                   )}
                 >

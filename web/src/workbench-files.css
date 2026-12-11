@@ -564,3 +564,76 @@
   padding: 24px 16px;
   gap: 10px;
 }
+
+.wb-fileview__back {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 36px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line2);
+  background: var(--elev);
+  color: var(--ink);
+  font-size: .78rem;
+  font-weight: 600;
+  cursor: pointer;
+  flex: none;
+  white-space: nowrap;
+}
+
+/* 容器查询 + 移动端两段式钻取（目录树 → 全屏源码，彻底消除竖屏挤压） */
+.wb-files {
+  container-type: inline-size;
+  container-name: wb-files;
+}
+
+@media (hover: none) {
+  .wb-ftree__row:hover,
+  .wb-files__toolbtn:hover:not(:disabled),
+  .wb-files__crumb:hover,
+  .wb-fileview__btn:hover:not(:disabled),
+  .wb-fileview__line:hover,
+  .wb-diffjump__name:hover,
+  .wb-diffjump__btn:hover {
+    background: inherit;
+    text-decoration: none;
+  }
+}
+
+@media (max-width: 959px) {
+  .wb-files__split.is-mobile-viewer .wb-files__treepane {
+    display: none;
+  }
+  .wb-files__treepane {
+    flex: 1;
+    max-height: none;
+  }
+  .wb-ftree__row {
+    min-height: 46px;
+    padding: 8px 10px;
+    font-size: .84rem;
+  }
+  .wb-ftree__name {
+    font-size: .82rem;
+  }
+  .wb-files__scopebtn,
+  .wb-files__toolbtn,
+  .wb-fileview__btn {
+    min-height: 38px;
+    padding: 0 10px;
+    font-size: .78rem;
+  }
+  .wb-fileview {
+    flex: 1;
+    min-height: 0;
+  }
+  .wb-fileview__body {
+    -webkit-overflow-scrolling: touch;
+    touch-action: pan-x pan-y;
+    overscroll-behavior: contain;
+  }
+  .wb-fileview__editor {
+    font-size: 16px;
+  }
+}

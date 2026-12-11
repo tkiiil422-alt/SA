@@ -1,7 +1,7 @@
 {
   "name": "Ghosyn · 智能工程与多引擎指挥台",
   "short_name": "Ghosyn",
-  "description": "Ghosyn 统一调度SA助手、Claude Code / Codex / OpenCode / AGY / Pi 多引擎工作台、DAG 编排、能力插件与运维监控的控制台",
+  "description": "Ghosyn 统一调度 GY 智能体、Claude Code / Codex / OpenCode / AGY / Pi 多引擎工作台、DAG 编排、能力中心与运维监控平台",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
@@ -13,7 +13,25 @@
       "src": "./favicon.svg",
       "sizes": "any",
       "type": "image/svg+xml",
-      "purpose": "any maskable"
+      "purpose": "any"
+    },
+    {
+      "src": "./icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./icons/icon-512-maskable.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
     }
   ]
 }

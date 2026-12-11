@@ -245,7 +245,7 @@ export const PetCharacterSvg = memo(function PetCharacterSvg({
         {renderMouth()}
       </g>
 
-      {/* SA 助手后台思考云 */}
+      {/* GY 智能体后台思考云 */}
       {substate === 'director_thinking' && !collapsed && (
         <g className="ghosyn-pet__thinkcloud" fill="var(--surface, #fff)" stroke="currentColor" strokeWidth="1.4">
           <circle cx="38" cy="11.5" r="1.4" />

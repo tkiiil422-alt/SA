@@ -103,7 +103,7 @@ describe('Ghosyn 品牌视觉与 GhosynPet 状态小宠物', () => {
     globalThis.EventSource = origEventSource
   })
 
-  it('品牌资源（index.html / manifest.json / favicon.svg / icons）升级为 Ghosyn 且保留 SA助手、无“总控”', () => {
+  it('品牌资源（index.html / manifest.json / favicon.svg / icons）升级为 Ghosyn 且采用 GY 智能体、无“总控 / SA助手”', () => {
     const webRoot = resolve(__dirname, '..')
     const indexHtml = readFileSync(resolve(webRoot, 'index.html'), 'utf8')
     const manifestRaw = readFileSync(resolve(webRoot, 'public/manifest.json'), 'utf8')
@@ -111,13 +111,15 @@ describe('Ghosyn 品牌视觉与 GhosynPet 状态小宠物', () => {
     const faviconSvg = readFileSync(resolve(webRoot, 'public/favicon.svg'), 'utf8')
 
     expect(indexHtml).toContain('Ghosyn')
-    expect(indexHtml).toContain('SA助手')
+    expect(indexHtml).toContain('GY 智能体')
     expect(indexHtml).not.toContain('总控')
+    expect(indexHtml).not.toContain('SA助手')
 
     expect(manifest.name).toContain('Ghosyn')
     expect(manifest.short_name).toBe('Ghosyn')
-    expect(manifest.description).toContain('SA助手')
+    expect(manifest.description).toContain('GY 智能体')
     expect(manifestRaw).not.toContain('总控')
+    expect(manifestRaw).not.toContain('SA助手')
 
     expect(faviconSvg).toContain('<svg')
     expect(faviconSvg).toContain('viewBox="0 0 32 32"')
@@ -125,16 +127,16 @@ describe('Ghosyn 品牌视觉与 GhosynPet 状态小宠物', () => {
     const { container } = render(
       <div>
         <GhosynMark size={28} />
-        <GhosynLogo size={36} heading subtitle="多引擎 AI 工程与 SA助手指挥台" />
+        <GhosynLogo size={36} heading subtitle="多引擎 AI 工程与 GY 智能体指挥台" />
         <Logo size={24} />
       </div>,
     )
     expect(container.querySelectorAll('svg.ghosyn-mark')).toHaveLength(3)
     expect(screen.getByRole('heading', { name: 'Ghosyn' })).toBeTruthy()
-    expect(container.textContent).toContain('SA助手')
+    expect(container.textContent).toContain('GY 智能体')
   })
 
-  it('AppShell 呈现 Ghosyn 品牌标、后缀标题 — Ghosyn 并挂载 GhosynPet，同时兼容 SA助手文案', async () => {
+  it('AppShell 呈现 Ghosyn 品牌标、后缀标题 — Ghosyn 并挂载 GhosynPet，采用 GY 智能体文案', async () => {
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input)
       if (url.startsWith('api/plugins')) {
@@ -150,10 +152,11 @@ describe('Ghosyn 品牌视觉与 GhosynPet 状态小宠物', () => {
     )
 
     expect(container.querySelector('.aside__brand')?.textContent).toContain('Ghosyn')
-    expect(document.title).toBe('SA助手 — Ghosyn')
+    expect(document.title).toBe('GY 智能体 — Ghosyn')
     expect(container.querySelector('[data-testid="ghosyn-pet"]')).not.toBeNull()
-    expect(container.textContent).toContain('SA助手')
+    expect(container.textContent).toContain('GY 智能体')
     expect(container.textContent).not.toContain('总控')
+    expect(container.textContent).not.toContain('SA助手')
   })
 
   it('根据 LiveBoardSnapshot 精准切换 6 种运行态（paused / alert / needs_person / multi_running / running / idle）', () => {
@@ -425,29 +428,29 @@ describe('Ghosyn 品牌视觉与 GhosynPet 状态小宠物', () => {
     dispatchPointer(window, 'pointerup', 120, 300)
     expect(pet.style.transform).toContain('translate3d(120px,')
 
+    // 375x667 属于移动端 (<960px)，点击后展开为底部 3-detent Bottom Sheet（portaled 到 body，全宽居中不越界）
     dispatchPointer(orb, 'pointerdown', 120, 300)
     dispatchPointer(window, 'pointerup', 120, 300)
-    const pop120 = container.querySelector('.ghosyn-pet__popover') as HTMLElement
-    expect(pop120).not.toBeNull()
-    const pop120Left = 120 + Number.parseFloat(pop120.style.left)
-    const pop120Width = Number.parseFloat(pop120.style.width)
-    expect(pop120Left).toBeGreaterThanOrEqual(12)
-    expect(pop120Left + pop120Width).toBeLessThanOrEqual(375 - 12)
+    const sheetHalf = document.body.querySelector('.ghosyn-deck.is-mobile-sheet') as HTMLElement
+    expect(sheetHalf).not.toBeNull()
+    expect(sheetHalf.classList.contains('is-detent-half')).toBe(true)
+    expect(document.body.querySelector('.ghosyn-sheet-mask')).not.toBeNull()
 
-    // 再从 x = 120 拖到 x = 200（dx = +80），收起后再点击展开浮卡
+    // 切换全屏档位并验证收起
+    const expandBtn = sheetHalf.querySelector('button[aria-label="展开至全屏"]') as HTMLButtonElement | null
+    expect(expandBtn).not.toBeNull()
+    fireEvent.click(expandBtn!)
+    expect(sheetHalf.classList.contains('is-detent-full')).toBe(true)
+
+    const closeBtn = sheetHalf.querySelector('button[aria-label="收起工作舱"]') as HTMLButtonElement
+    fireEvent.click(closeBtn)
+    expect(document.body.querySelector('.ghosyn-deck.is-mobile-sheet')).toBeNull()
+
+    // 再从 x = 120 拖到 x = 200（dx = +80），确认小屏仍可自由拖动停靠
     dispatchPointer(orb, 'pointerdown', 120, 300)
     dispatchPointer(window, 'pointermove', 200, 300)
     dispatchPointer(window, 'pointerup', 200, 300)
     expect(pet.style.transform).toContain('translate3d(200px,')
-
-    dispatchPointer(orb, 'pointerdown', 200, 300)
-    dispatchPointer(window, 'pointerup', 200, 300)
-    const pop200 = container.querySelector('.ghosyn-pet__popover') as HTMLElement
-    expect(pop200).not.toBeNull()
-    const pop200Left = 200 + Number.parseFloat(pop200.style.left)
-    const pop200Width = Number.parseFloat(pop200.style.width)
-    expect(pop200Left).toBeGreaterThanOrEqual(12)
-    expect(pop200Left + pop200Width).toBeLessThanOrEqual(375 - 12)
 
     unmount()
   })
@@ -750,13 +753,13 @@ describe('Ghosyn 品牌视觉与 GhosynPet 状态小宠物', () => {
     expect(detectMagneticPerch(1212, 1280, false)).toBe('right')
     expect(detectMagneticPerch(600, 1280, false)).toBe('none')
 
-    // 2. Ctrl+Shift+G 在非输入态直达「问 SA」并透传当前页面聚焦工单上下文
+    // 2. Ctrl+Shift+G 在非输入态直达「问 GY」并透传当前页面聚焦工单上下文
     const { container } = renderPetWithBoard(makeBoard(), { hash: '#/workbench/t_ctx_42', routeKey: 'workbench' })
     fireEvent.keyDown(window, { key: 'G', ctrlKey: true, shiftKey: true })
-    await waitFor(() => expect(screen.getByRole('tab', { name: '问 SA' }).getAttribute('aria-selected')).toBe('true'))
+    await waitFor(() => expect(screen.getByRole('tab', { name: '问 GY' }).getAttribute('aria-selected')).toBe('true'))
     expect(container.textContent).toContain('多引擎工作台 (#ctx_42)')
 
-    const askInput = screen.getByLabelText('向 SA 助手快问')
+    const askInput = screen.getByLabelText('向 GY 智能体快问')
     fireEvent.change(askInput, { target: { value: '帮我查这个工单的报错' } })
     fireEvent.click(screen.getByRole('button', { name: '发送' }))
 
@@ -767,7 +770,7 @@ describe('Ghosyn 品牌视觉与 GhosynPet 状态小宠物', () => {
       pageLabel: '多引擎工作台 (#ctx_42)',
     })
 
-    // 3. 拖拽文本直接喂食给小宠物，自动切至「问 SA」并回填输入框
+    // 3. 拖拽文本直接喂食给小宠物，自动切至「问 GY」并回填输入框
     const orb = container.querySelector('.ghosyn-pet__orb') as HTMLButtonElement
     fireEvent.drop(orb, {
       dataTransfer: {
@@ -776,7 +779,7 @@ describe('Ghosyn 品牌视觉与 GhosynPet 状态小宠物', () => {
       },
     })
     await waitFor(() => {
-      const inp = screen.getByLabelText('向 SA 助手快问') as HTMLInputElement
+      const inp = screen.getByLabelText('向 GY 智能体快问') as HTMLInputElement
       expect(inp.value).toContain('TypeError: Cannot read properties of undefined')
     })
   })

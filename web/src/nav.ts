@@ -26,13 +26,13 @@ export const NAV_ITEMS: readonly NavItem[] = [
   // 核心工作区
   {
     key: 'director',
-    label: 'SA助手',
-    shortLabel: 'SA助手',
-    desc: 'AI 指挥中心主对话、飞书/QQ/微信联动与实时执行态势',
+    label: 'GY 智能体',
+    shortLabel: 'GY 智能体',
+    desc: 'GY 智能体主对话、微信/QQ/飞书/网页智能体对话渠道与实时执行态势',
     icon: 'director',
     group: '核心工作区',
     domain: 'core',
-    keywords: 'director ai assistant sa 总控 助手 飞书 微信 qq 对话 指挥',
+    keywords: 'director ai assistant gy sa 智能体 总控 助手 飞书 微信 qq 网页 对话渠道 指挥',
   },
   {
     key: 'workbench',
@@ -46,13 +46,13 @@ export const NAV_ITEMS: readonly NavItem[] = [
   },
   {
     key: 'hub',
-    label: '能力与插件',
+    label: '能力中心',
     shortLabel: '能力',
-    desc: '办公/编程/规划/设计四象限预设、引擎状态与可视化自定义插件开发',
+    desc: '智能体对话渠道（微信/QQ/飞书/网页）、Skill 技能、MCP 能力与记忆自动化',
     icon: 'hub',
     group: '能力与记忆',
     domain: 'capabilities',
-    keywords: 'hub plugin preset office coding planning design 插件 能力 预设 开发 自定义 引擎',
+    keywords: 'hub channel skill mcp plugin preset 能力中心 对话渠道 微信 qq 飞书 技能 插件 预设 引擎',
   },
 
   // 任务与编排
@@ -91,7 +91,7 @@ export const NAV_ITEMS: readonly NavItem[] = [
     key: 'schedules',
     label: '定时与巡检',
     shortLabel: '定时巡检',
-    desc: 'Cron 定时派单、SA助手主动巡检与零 Token HTTP 监控',
+    desc: 'Cron 定时派单、GY 智能体主动巡检与零 Token HTTP 监控',
     icon: 'schedules',
     group: '任务与编排',
     domain: 'tasks',
@@ -249,7 +249,7 @@ export const NAV_ITEMS: readonly NavItem[] = [
     key: 'settings',
     label: '系统设置',
     shortLabel: '设置',
-    desc: 'SA助手、模型健康、外部 MCP、Webhook、通道、预算与 API Key',
+    desc: 'GY 智能体、模型健康、外部 MCP、Webhook、对话渠道、预算与 API Key',
     icon: 'settings',
     group: '基础设施与运维',
     domain: 'infra',
@@ -283,8 +283,11 @@ export const NAV_ITEMS: readonly NavItem[] = [
 
 /** 常用子设置直达入口（供 ⌘K 命令面板精准跳转）。 */
 export const EXTRA_CMD_SHORTCUTS: readonly { label: string; hint: string; href: string; keywords: string }[] = [
+  { label: '能力中心 · 智能体对话渠道', hint: '统一管理微信 / QQ / 飞书 / 网页对话渠道状态', href: '#/hub?tab=channels', keywords: 'channel wechat qq feishu web 对话渠道 微信 飞书 网页' },
+  { label: '能力中心 · Skill 技能', hint: '管理内置与自定义 Skill 技能与热开关', href: '#/hub?tab=skills', keywords: 'skill sop 技能 能力中心' },
+  { label: '能力中心 · MCP 能力', hint: '探测与开关 HTTP / SSE / stdio 外部 MCP 服务', href: '#/hub?tab=mcp', keywords: 'mcp tools server stdio http sse 外部工具' },
   { label: '设置 · 模型与熔断健康', hint: '服务商、默认模型、可用率与熔断重置', href: '#/settings/models', keywords: 'models provider health circuit 模型 健康 熔断' },
-  { label: '设置 · SA助手策略', hint: 'SA助手模型、失败重试、主动汇报与高危确认', href: '#/settings/director', keywords: 'director settings retry sa 总控 设置 重试' },
+  { label: '设置 · GY 智能体策略', hint: 'GY 智能体模型、失败重试、主动汇报与高危确认', href: '#/settings/director', keywords: 'director settings retry gy sa 智能体 总控 设置 重试' },
   { label: '设置 · 外部 MCP 工具', hint: '配置 HTTP / SSE / stdio 外部 MCP 服务', href: '#/settings/mcp', keywords: 'mcp tools server stdio http sse 外部工具' },
   { label: '设置 · Webhook 联动', hint: 'GitHub/监控告警入站触发与多平台出站推送', href: '#/settings/webhooks', keywords: 'webhook github alert dingtalk slack feishu 推送 告警' },
   { label: '设置 · 账号口令与 API Key', hint: '修改登录口令与创建分权作用域 API Key', href: '#/settings/account', keywords: 'api key token password scope auth 密钥 令牌 密码 口令' },
@@ -325,7 +328,7 @@ export function isNavVisible(item: NavItem, disabledPlugins: ReadonlySet<string>
 export function getPageLabel(key: string, isTicketDetail: boolean): string {
   if (isTicketDetail) return '任务详情'
   if (key === 'more') return '全部功能'
-  return NAV_BY_KEY[key]?.label ?? 'SA助手'
+  return NAV_BY_KEY[key]?.label ?? 'GY 智能体'
 }
 
 export function getNavPageHeading(item: NavItem): string {

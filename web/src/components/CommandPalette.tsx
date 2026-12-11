@@ -1,11 +1,11 @@
 /**
  * 商业级全局超级命令面板（⌘K / Ctrl+K）：
  * - 三大极速前缀模式：
- *   1. `>` 即时操控动作（主题切换、宠物专注/巡游、智能体检、快捷键速查、新开对话）
- *   2. `?` 直接向 Ghosyn 宠物 / SA 助手发问（回车直连随身工作舱作答）
+ *   1. `>` 即时操控动作（主题切换、宠物专注/巡游、智能体检、快捷键速查、新建智能体）
+ *   2. `?` 直接向 Ghosyn 宠物 / GY 智能体发问（回车直连随身工作舱作答）
  *   3. `!` 极速原地派单（回车直接创建工作台工单并跳转）
  * - 最近访问路由置顶记忆 + 悬停预取页面分片（0ms 切页）
- * - 全平台实时搜索（工单 / SA助手历史 / 项目 / 长期记忆 / 系统事件）
+ * - 全平台实时搜索（工单 / GY 智能体历史 / 项目 / 长期记忆 / 系统事件）
  */
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { get, post } from '../api'
@@ -145,13 +145,13 @@ export function CommandPalette({
     const out: PaletteEntry[] = []
     const needle = queryBody.toLowerCase()
 
-    // 模式 1：`?` 直接快问 Ghosyn / SA 助手
+    // 模式 1：`?` 直接快问 Ghosyn / GY 智能体
     if (prefixMode === 'ask') {
       out.push({
         id: 'ask-pet-now',
         group: '向 Ghosyn 随身副驾发问',
         icon: 'director',
-        label: queryBody ? `问 SA：${queryBody}` : '输入问题后按 Enter 直连随身工作舱',
+        label: queryBody ? `问 GY：${queryBody}` : '输入问题后按 Enter 直连随身工作舱',
         hint: '自动携带当前页面与聚焦工单上下文，实时流式作答',
         action: () => {
           onClose()
@@ -197,7 +197,7 @@ export function CommandPalette({
         id: 'act-new-chat',
         group: '快捷操作',
         icon: 'new',
-        label: '新开SA助手对话（网页 / 飞书 / QQ）',
+        label: '新建智能体（网页 / 飞书 / QQ）',
         hint: '创建独立网页对话或绑定即时通信通道 · Alt+N',
         action: () => { onClose(); onNewChat() },
       },
@@ -215,7 +215,7 @@ export function CommandPalette({
         group: '快捷操作',
         icon: 'director',
         label: '展开 Ghosyn 随身工作舱（Ctrl+Shift+G）',
-        hint: '原地审批、改向或带着当前页上下文直连 SA 助手',
+        hint: '原地审批、改向或带着当前页上下文直连 GY 智能体',
         action: () => {
           onClose()
           window.dispatchEvent(new CustomEvent('ghosyn-pet-open', { detail: { tab: 'copilot' } }))
@@ -308,7 +308,7 @@ export function CommandPalette({
       for (const d of remote.director) {
         out.push({
           id: `dir-${d.id}`,
-          group: `SA助手对话历史 (${remote.director.length})`,
+          group: `GY 智能体对话历史 (${remote.director.length})`,
           icon: 'director',
           label: d.sessionTitle || d.sessionId,
           hint: d.snippet,

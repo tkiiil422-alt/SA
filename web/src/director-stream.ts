@@ -1,5 +1,5 @@
 /**
- * SA 助手 SSE 流式进度共享解析器（供主舞台 `director.tsx` 与随身工作舱 `MiniCopilotTab` / `FleetTab` 复用）。
+ * GY 智能体 SSE 流式进度共享解析器（供主舞台 `director.tsx` 与随身工作舱 `MiniCopilotTab` / `FleetTab` 复用）。
  */
 import type { DirectorProgressEvent } from '../../src/shared/api-types.ts'
 
