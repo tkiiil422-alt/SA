@@ -2,9 +2,11 @@
  * Ghosyn 随身工作舱主壳（PetDeck 旗舰 5-Tab 版）：
  * 采用三段式稳定布局，严格保障所有历史测试契约：
  * 1. 顶部常驻态势摘要（状态灯 + 标签 + 健康评分胶囊 + 等级徽章 + live/轮询 + 宽屏切换 + summary + 活跃引擎胶囊）
- * 2. 中部 5-Tab 原地运维工作区（待办 / 工位 / 问 SA / 洞察 / 脉搏）
+ * 2. 中部 5-Tab 原地运维工作区（待办 / 工位 / 问 GY / 洞察 / 脉搏）
  * 3. 底部固定控制条（保留「停止巡游 / 开启巡游」「停靠默认角」「最小化收起」精确文案 + 专注免打扰快捷切换）
  */
+import { useRef } from 'react'
+import { createPortal } from 'react-dom'
 import { engineMeta } from '../../engine-meta'
 import type { LiveBoardSnapshot } from '../../../../src/shared/api-types.ts'
 import { computePetLevel } from './intelligence'
@@ -57,6 +59,9 @@ export interface PetDeckProps {
   onCollapse: () => void
   onOpenCommandPalette?: () => void
   onNewChat?: () => void
+  isMobileSheet?: boolean
+  sheetDetent?: 'half' | 'full'
+  onChangeSheetDetent?: (detent: 'half' | 'full') => void
   onClose: () => void
 }
 
@@ -96,8 +101,12 @@ export function PetDeck({
   onCollapse,
   onOpenCommandPalette,
   onNewChat,
+  isMobileSheet = false,
+  sheetDetent = 'half',
+  onChangeSheetDetent,
   onClose,
 }: PetDeckProps) {
+  const dragStartYRef = useRef<number | null>(null)
   const pendingCount = status.approvalsCount + status.needsPersonCount
   const runningCount = (board?.tickets?.running ?? 0) + status.directorBusyCount
   const pulseWarn = status.openCircuitsCount > 0 || status.state === 'alert' || Boolean(board?.paused)
@@ -116,19 +125,76 @@ export function PetDeck({
     }
   }
 
-  return (
-    <section
-      className={`ghosyn-pet__popover ghosyn-deck ${layout.vertClass}${deckExpanded ? ' is-expanded' : ''}`}
-      style={{
-        width: `${layout.width}px`,
-        left: `${layout.leftOffset}px`,
-        maxHeight: `${layout.maxHeight}px`,
-      }}
-      role="region"
-      aria-label="Ghosyn 随身工作舱"
-      onPointerDown={e => e.stopPropagation()}
-    >
-      {/* 第一段：常驻态势头（切换任意 Tab 均完整展示状态、健康分、摘要与活跃引擎） */}
+  const onHandleTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
+    dragStartYRef.current = e.touches[0]?.clientY ?? null
+  }
+  const onHandleTouchEnd = (e: React.TouchEvent<HTMLDivElement>) => {
+    const startY = dragStartYRef.current
+    dragStartYRef.current = null
+    if (startY === null) return
+    const endY = e.changedTouches[0]?.clientY ?? startY
+    const dy = endY - startY
+    if (dy < -44) {
+      onChangeSheetDetent?.('full')
+    } else if (dy > 56) {
+      if (sheetDetent === 'full') onChangeSheetDetent?.('half')
+      else onClose()
+    }
+  }
+
+  const content = (
+    <>
+      {isMobileSheet && (
+        <div
+          className="ghosyn-sheet-mask"
+          aria-hidden="true"
+          onClick={onClose}
+          onPointerDown={e => e.stopPropagation()}
+        />
+      )}
+      <section
+        className={`ghosyn-pet__popover ghosyn-deck ${isMobileSheet ? `is-mobile-sheet is-detent-${sheetDetent}` : layout.vertClass}${deckExpanded && !isMobileSheet ? ' is-expanded' : ''}`}
+        style={isMobileSheet ? undefined : {
+          width: `${layout.width}px`,
+          left: `${layout.leftOffset}px`,
+          maxHeight: `${layout.maxHeight}px`,
+        }}
+        role={isMobileSheet ? 'dialog' : 'region'}
+        aria-modal={isMobileSheet ? true : undefined}
+        aria-label="Ghosyn 随身工作舱"
+        onPointerDown={e => e.stopPropagation()}
+      >
+        {isMobileSheet && (
+          <div
+            className="ghosyn-sheet__handlebar"
+            onTouchStart={onHandleTouchStart}
+            onTouchEnd={onHandleTouchEnd}
+          >
+            <button
+              type="button"
+              className="ghosyn-sheet__grabber"
+              aria-label={sheetDetent === 'half' ? '展开至全屏' : '收起至半屏'}
+              onClick={() => onChangeSheetDetent?.(sheetDetent === 'half' ? 'full' : 'half')}
+            />
+            <div className="ghosyn-sheet__detents" role="group" aria-label="抽屉高度档位">
+              <button
+                type="button"
+                className={sheetDetent === 'half' ? 'is-active' : undefined}
+                onClick={() => onChangeSheetDetent?.('half')}
+              >
+                半屏
+              </button>
+              <button
+                type="button"
+                className={sheetDetent === 'full' ? 'is-active' : undefined}
+                onClick={() => onChangeSheetDetent?.('full')}
+              >
+                全屏
+              </button>
+            </div>
+          </div>
+        )}
+        {/* 第一段：常驻态势头（切换任意 Tab 均完整展示状态、健康分、摘要与活跃引擎） */}
       <div className="ghosyn-deck__head">
         <div className="ghosyn-pet__pophead">
           <span className="ghosyn-pet__statechip">
@@ -220,7 +286,7 @@ export function PetDeck({
           className={activeTab === 'copilot' ? 'ghosyn-deck__tab is-active' : 'ghosyn-deck__tab'}
           onClick={() => onSelectTab('copilot')}
         >
-          <span>问 SA</span>
+          <span>问 GY</span>
         </button>
         <button
           type="button"
@@ -315,6 +381,12 @@ export function PetDeck({
           {mode === 'focus' ? '退出专注' : '专注'}
         </button>
       </div>
-    </section>
+      </section>
+    </>
   )
+
+  if (isMobileSheet && typeof document !== 'undefined') {
+    return createPortal(content, document.body)
+  }
+  return content
 }

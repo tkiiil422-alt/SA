@@ -3095,28 +3095,39 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
               <button type="button" className="primary small" onClick={() => startNewChat()}>+ 新对话</button>
             </div>
           </div>
-          {!composingNew && activeId && (
-            <div className="wb-mtabs is-5tabs" role="tablist" aria-label="移动视图切换">
-              {([
-                ['stream', '对话流'],
-                ['terminal', '终端'],
-                ['diff', 'Diff'],
-                ['files', '文件'],
-                ['preview', previews.length > 0 ? `预览 (${previews.length})` : '预览'],
-              ] as const).map(([k, label]) => (
-                <button
-                  key={k}
-                  type="button"
-                  role="tab"
-                  className="wb-tabbtn"
-                  aria-pressed={mobilePane === k}
-                  onClick={() => setMobilePane(k)}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-          )}
+          {!composingNew && activeId && (() => {
+            const mobileTabs = [
+              ['stream', '对话流'],
+              ['terminal', '终端'],
+              ['diff', 'Diff'],
+              ['files', '文件'],
+              ['preview', previews.length > 0 ? `预览 (${previews.length})` : '预览'],
+            ] as const
+            const activeIdx = Math.max(0, mobileTabs.findIndex(([k]) => k === mobilePane))
+            return (
+              <div
+                className="wb-mtabs is-5tabs seg-track"
+                role="tablist"
+                aria-label="移动视图切换"
+                style={{ ['--seg-index' as string]: activeIdx, ['--seg-count' as string]: mobileTabs.length }}
+              >
+                <span className="seg-pill" aria-hidden="true" />
+                {mobileTabs.map(([k, label]) => (
+                  <button
+                    key={k}
+                    type="button"
+                    role="tab"
+                    className="wb-tabbtn seg-btn"
+                    aria-selected={mobilePane === k}
+                    aria-pressed={mobilePane === k}
+                    onClick={() => setMobilePane(k)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            )
+          })()}
         </div>
       )}
 
@@ -3159,7 +3170,7 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
               {engineFilterChips}
               <div className="wb-fleet__stat mono">
                 <i className="lp__livedot" data-on={boardLive && (stepLive || composingNew || !activeId)} />
-                <span>运行槽位 {fleetPoll.d?.slots.used ?? board?.slots.used ?? 0}/{fleetPoll.d?.slots.max ?? board?.slots.max ?? 0}</span>
+                <span>运行槽位 {fleetPoll.d?.slots?.used ?? board?.slots?.used ?? 0}/{fleetPoll.d?.slots?.max ?? board?.slots?.max ?? 0}</span>
               </div>
             </div>
             {FleetList}

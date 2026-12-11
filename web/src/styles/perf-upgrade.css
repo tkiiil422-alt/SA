@@ -332,7 +332,7 @@
   transition: width .3s var(--ease);
 }
 
-/* 问 SA 流式回复与斜杠补全浮层 */
+/* 问 GY 流式回复与斜杠补全浮层 */
 .ghosyn-copilot__slash {
   display: flex;
   flex-direction: column;

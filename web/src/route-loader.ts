@@ -122,14 +122,23 @@ function prefersReducedMotion(): boolean {
  */
 export function runWithViewTransition(update: () => void): void {
   const doc = typeof document !== 'undefined'
-    ? (document as Document & { startViewTransition?: (cb: () => void) => { finished?: Promise<void> } })
+    ? (document as Document & {
+      startViewTransition?: (cb: () => void) => {
+        ready?: Promise<void>
+        finished?: Promise<void>
+        updateCallbackDone?: Promise<void>
+      }
+    })
     : undefined
   if (!doc || typeof doc.startViewTransition !== 'function' || prefersReducedMotion()) {
     update()
     return
   }
   try {
-    doc.startViewTransition(update)
+    const vt = doc.startViewTransition(update)
+    vt?.ready?.catch(() => {})
+    vt?.finished?.catch(() => {})
+    vt?.updateCallbackDone?.catch(() => {})
   } catch {
     update()
   }

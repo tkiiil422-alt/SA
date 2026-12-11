@@ -9,6 +9,7 @@ import { createContext, useContext, useEffect, useMemo, useRef, useState, type R
 import { put } from '../api'
 import { usePoll } from '../hooks'
 import { GhosynMark, Icon } from '../icons'
+import { pushOverlayBackState } from '../platform'
 import {
   NAV_BY_KEY,
   NAV_GROUPS_ORDER,
@@ -189,6 +190,38 @@ export function AppShell({ hash, routeKey, isTicketDetail, onLogout, children }:
   const [drawerOpen, setDrawerOpen] = useState(false)
   const [themePopOpen, setThemePopOpen] = useState(false)
   const [shortcutsOpen, setShortcutsOpen] = useState(false)
+  const [petSheetOpen, setPetSheetOpen] = useState(false)
+
+  // 监听移动端随身工作舱 Bottom Sheet 开合，联动底层景深微缩
+  useEffect(() => {
+    const onPetSheet = (ev: Event) => {
+      const open = Boolean((ev as CustomEvent<{ open?: boolean }>).detail?.open)
+      setPetSheetOpen(open)
+    }
+    window.addEventListener('ghosyn-pet-sheet-change', onPetSheet)
+    return () => window.removeEventListener('ghosyn-pet-sheet-change', onPetSheet)
+  }, [])
+
+  // 移动端弹层/抽屉接入轻量 history.pushState 返回栈，支持 Android 返回键逐层关闭
+  useEffect(() => {
+    if (!isMobile || !drawerOpen) return
+    return pushOverlayBackState('app-drawer', () => setDrawerOpen(false))
+  }, [isMobile, drawerOpen])
+
+  useEffect(() => {
+    if (!isMobile || !cmdOpen) return
+    return pushOverlayBackState('app-cmd', () => setCmdOpen(false))
+  }, [isMobile, cmdOpen])
+
+  useEffect(() => {
+    if (!isMobile || !toolsOpen) return
+    return pushOverlayBackState('app-tools', () => setToolsOpen(false))
+  }, [isMobile, toolsOpen])
+
+  useEffect(() => {
+    if (!isMobile || !shortcutsOpen) return
+    return pushOverlayBackState('app-shortcuts', () => setShortcutsOpen(false))
+  }, [isMobile, shortcutsOpen])
 
   // 记录最近访问路由供 ⌘K 置顶
   useEffect(() => {
@@ -366,6 +399,7 @@ export function AppShell({ hash, routeKey, isTicketDetail, onLogout, children }:
   ].filter(Boolean).join(' ')
 
   const anyOverlayOpen = toolsOpen || drawerOpen || cmdOpen || themePopOpen || shortcutsOpen
+  const mobileReceded = isMobile && (drawerOpen || petSheetOpen || cmdOpen || toolsOpen)
   const petBtnTone = health.tone === 'bad' ? 'is-bad' : health.tone === 'warn' || need > 0 ? 'is-warn' : ''
   const petScoreTone = health.tone === 'bad' ? 'is-bad' : health.tone === 'warn' ? 'is-warn' : ''
 
@@ -408,12 +442,12 @@ export function AppShell({ hash, routeKey, isTicketDetail, onLogout, children }:
             <button
               type="button"
               className="aside__newbtn"
-              title="新开对话（网页 / 飞书 / QQ · Alt+N）"
-              aria-label="新开对话"
+              title="新建智能体（网页 / 飞书 / QQ · Alt+N）"
+              aria-label="新建智能体"
               onClick={triggerNewChat}
             >
               <Icon name="new" size={16} stroke={2.1} />
-              {!collapsed && <span>新开对话</span>}
+              {!collapsed && <span>新建智能体</span>}
             </button>
             {!collapsed && (
               <button
@@ -553,7 +587,7 @@ export function AppShell({ hash, routeKey, isTicketDetail, onLogout, children }:
         </aside>
 
         {/* ============ 主应用视口 ============ */}
-        <div className="app-viewport">
+        <div className={mobileReceded ? 'app-viewport is-receded' : 'app-viewport'}>
           {/* 移动端精简顶栏（48px） */}
           <header className="mbar only-mobile">
             <div className="mbar__left">
@@ -562,7 +596,7 @@ export function AppShell({ hash, routeKey, isTicketDetail, onLogout, children }:
                   <Icon name="back" size={19} />
                 </a>
               ) : (
-                <a className="mbar__brand" href="#/director" aria-label="回到SA助手首页">
+                <a className="mbar__brand" href="#/director" aria-label="回到 GY 智能体首页">
                   <GhosynMark size={24} />
                 </a>
               )}
@@ -572,6 +606,25 @@ export function AppShell({ hash, routeKey, isTicketDetail, onLogout, children }:
               </div>
             </div>
             <div className="mbar__tools">
+              {isDirector ? (
+                <button
+                  type="button"
+                  className="mbar__cta"
+                  aria-label="新建智能体"
+                  onClick={triggerNewChat}
+                >
+                  + 新建智能体
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className={`mbar__cta ${petBtnTone}`}
+                  aria-label="打开 GY 随身舱"
+                  onClick={() => summonPetDeck()}
+                >
+                  随身舱{b ? ` ${health.score}` : ''}
+                </button>
+              )}
               <button type="button" className="mbar__btn" aria-label="全局搜索" onClick={() => setCmdOpen(true)}>
                 <Icon name="search" size={18} />
               </button>
@@ -585,6 +638,14 @@ export function AppShell({ hash, routeKey, isTicketDetail, onLogout, children }:
               </button>
             </div>
           </header>
+
+          {/* 后台切回 / 断流重连补偿提示条 */}
+          {live.resyncing && (
+            <div className="sse-resync-bar" role="status" aria-live="polite">
+              <span className="sse-resync-bar__dot" aria-hidden="true" />
+              <span>网络已恢复 · 正在同步后台期间的最新态势…</span>
+            </div>
+          )}
 
           {/* 移动端同域快速切换条（仅多子页域显示） */}
           {isMobile && domainTabs.length > 1 && !isTicketDetail && (
@@ -603,7 +664,7 @@ export function AppShell({ hash, routeKey, isTicketDetail, onLogout, children }:
             </nav>
           )}
 
-          {/* PC 端上下文顶栏（非SA助手页面展示子域导航 + 实时态势 + 智能健康直达 + 搜索） */}
+          {/* PC 端上下文顶栏（非 GY 智能体页面展示子域导航 + 实时态势 + 智能健康直达 + 搜索） */}
           {!isDirector && (
             <header className="subbar only-desktop" role="banner">
               <div className="subbar__left">
@@ -688,7 +749,7 @@ export function AppShell({ hash, routeKey, isTicketDetail, onLogout, children }:
                 <Icon name="director" size={20} />
                 {need > 0 && <i className="mtabbar__badge is-warn">{need > 9 ? '9+' : need}</i>}
               </span>
-              <span>SA助手</span>
+              <span>GY 智能体</span>
             </a>
             <a
               href="#/workbench"
@@ -788,7 +849,7 @@ export function AppShell({ hash, routeKey, isTicketDetail, onLogout, children }:
 
               <div className="sdrawer__quick">
                 <button type="button" className="primary wide" onClick={triggerNewChat}>
-                  <Icon name="new" size={15} />新开SA助手对话
+                  <Icon name="new" size={15} />新建智能体
                 </button>
                 <a className="btn wide" href="#/new" onClick={() => setDrawerOpen(false)}>
                   <Icon name="tickets" size={15} />直接派发工单

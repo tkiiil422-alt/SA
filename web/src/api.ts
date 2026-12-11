@@ -1,5 +1,7 @@
-/** 接口路径保持相对地址（"api/..."），兼容根路径、/next/ 以及 /sa/ 反向代理前缀。 */
-export const API = (path: string) => path
+import { getFetchCredentials, resolveApiUrl, withPlatformAuthHeaders } from './platform'
+
+/** 接口路径默认保持相对地址（"api/..."），同时预留 Capacitor / 独立端 baseUrl 抽象层。 */
+export const API = (path: string) => resolveApiUrl(path)
 
 export interface ApiRequestOptions {
   signal?: AbortSignal
@@ -82,7 +84,8 @@ async function requestJson<T>(
   try {
     const r = await fetch(API(path), {
       ...init,
-      credentials: 'same-origin',
+      headers: withPlatformAuthHeaders(init.headers),
+      credentials: getFetchCredentials(),
       ...(signal ? { signal } : {}),
     })
     if (!r.ok) return fail(r)
@@ -171,7 +174,7 @@ export async function uploadProject(file: File, name: string, onProgress: (done:
   let offset = 0
   while (offset < file.size) {
     const chunk = file.slice(offset, Math.min(file.size, offset + size))
-    const r = await fetch(API(`api/uploads/${encodeURIComponent(id)}?offset=${offset}`), { method: 'PUT', credentials: 'same-origin', headers: { 'content-type': 'application/octet-stream', 'x-sa-request': '1' }, body: chunk })
+    const r = await fetch(API(`api/uploads/${encodeURIComponent(id)}?offset=${offset}`), { method: 'PUT', credentials: getFetchCredentials(), headers: withPlatformAuthHeaders({ 'content-type': 'application/octet-stream', 'x-sa-request': '1' }), body: chunk })
     if (r.status === 409) { const j = await r.json().catch(() => ({})); offset = Number(j.received) || 0; continue }
     if (!r.ok) return fail(r)
     const j = await r.json(); offset = Number(j.received) || offset + chunk.size
@@ -196,11 +199,11 @@ export async function uploadWorkbenchAttachment(
   if (ticketId) params.set('ticketId', ticketId)
   const r = await fetch(API(`api/workbench/attachments?${params.toString()}`), {
     method: 'POST',
-    credentials: 'same-origin',
-    headers: {
+    credentials: getFetchCredentials(),
+    headers: withPlatformAuthHeaders({
       'content-type': 'application/octet-stream',
       'x-sa-request': '1',
-    },
+    }),
     body: file,
   })
   if (!r.ok) return fail(r)

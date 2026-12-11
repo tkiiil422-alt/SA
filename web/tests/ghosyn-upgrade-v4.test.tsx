@@ -231,11 +231,11 @@ describe('Ghosyn V4 流畅度 × 宠物智能化 × 便捷交互 × Chrome 扩�
     fireEvent.click(screen.getByRole('button', { name: '立即派发' }))
     await waitFor(() => expect(calls.some(c => c.url === 'api/tickets' && (c.body as any)?.runnerId === 'codex')).toBe(true))
 
-    // 4. 再次打开并切「问 SA」-> 测试 `/` 斜杠补全与 `/诊断` 零 Token 执行，再测真实流式回复
+    // 4. 再次打开并切「问 GY」-> 测试 `/` 斜杠补全与 `/诊断` 零 Token 执行，再测真实流式回复
     dispatchPointer(orb, 'pointerdown', 100, 100)
     dispatchPointer(window, 'pointerup', 100, 100)
-    fireEvent.click(screen.getByRole('tab', { name: '问 SA' }))
-    const inp = screen.getByLabelText('向 SA 助手快问')
+    fireEvent.click(screen.getByRole('tab', { name: '问 GY' }))
+    const inp = screen.getByLabelText('向 GY 智能体快问')
     fireEvent.change(inp, { target: { value: '/' } })
     expect(screen.getByRole('listbox', { name: '快捷斜杠指令' })).toBeTruthy()
 

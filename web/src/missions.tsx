@@ -158,7 +158,7 @@ const NODE_STATUS: Record<string, { label: string; color: string; bg: string }> 
 const KIND_LABEL: Record<string, string> = {
   ticket: '工单',
   council: '会商',
-  director: 'SA助手',
+  director: 'GY 智能体',
   approval: '审批闸门',
 }
 
@@ -389,7 +389,7 @@ function CreateMissionSheet({ onClose, onCreated }: { onClose: () => void; onCre
             <select value={n.kind} onChange={e => updateNode(idx, { kind: e.target.value as DraftNode['kind'] })}>
               <option value="ticket">工单执行</option>
               <option value="council">智囊会商</option>
-              <option value="director">SA助手推理</option>
+              <option value="director">GY 智能体推理</option>
               <option value="approval">人工审批闸门</option>
             </select>
             {nodes.length > 1 && <button className="btn btn--sm btn--ghost" type="button" onClick={() => removeNode(idx)}>移除</button>}
@@ -643,7 +643,7 @@ export function MissionsPage() {
       {err && <div className="banner banner--bad">{err}</div>}
       {!d && !err ? <Skeleton rows={5} /> : items.length === 0 ? (
         <Empty>
-          还没有 DAG 任务计划。点击右上角「+ 新建计划」，或在SA助手中让 AI 自动拆解并启动多步 DAG 计划。
+          还没有 DAG 任务计划。点击右上角「+ 新建计划」，或在GY 智能体中让 AI 自动拆解并启动多步 DAG 计划。
         </Empty>
       ) : (
         <div className="dag-layout">

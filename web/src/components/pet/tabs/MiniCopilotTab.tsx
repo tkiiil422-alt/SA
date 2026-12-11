@@ -1,5 +1,5 @@
 /**
- * 随身工作舱 Tab 3 — 智能上下文感知随身 SA 助手（MiniCopilotTab）：
+ * 随身工作舱 Tab 3 — 智能上下文感知随身 GY 智能体（MiniCopilotTab）：
  * - 真正实时流式渲染 SSE `text_delta`（rAF 合批 + Markdown 排版 + 复制/转派工单快捷操作）；
  * - 本地零 Token 自然语言与斜杠命令路由（`/诊断` `/派单` `/审批` `/工作台` `/专注` `/清屏` `"切暗夜"` 等毫秒响应）；
  * - 斜杠命令 `/` 实时键盘可导航补全菜单；
@@ -328,7 +328,7 @@ export function MiniCopilotTab({
     streamBufRef.current = ''
     const userMsgId = `u_${++msgSeqRef.current}`
     setMessages(prev => [...prev.slice(-10), { id: userMsgId, role: 'user', text }])
-    recordPetBrainEvent('ask', `快问 SA：${text.slice(0, 26)}`, 10)
+    recordPetBrainEvent('ask', `快问 GY：${text.slice(0, 26)}`, 10)
 
     const ctl = new AbortController()
     abortRef.current = ctl
@@ -669,7 +669,7 @@ export function MiniCopilotTab({
           {sending && (
             <div className="ghosyn-deck__trace">
               {steps.length === 0 ? (
-                <div className="ghosyn-deck__tracenote">SA 助手正在流式推理…</div>
+                <div className="ghosyn-deck__tracenote">GY 智能体正在流式推理…</div>
               ) : (
                 steps.slice(-5).map(st => (
                   <div key={st.id} className={`ghosyn-deck__step is-${st.status}`}>
@@ -715,8 +715,8 @@ export function MiniCopilotTab({
           ref={inputRef}
           type="text"
           className="ghosyn-deck__input"
-          placeholder={shouldSpectateMain ? '主会话忙碌中，可点上方「切换独立快问」或输 /诊断…' : '问 SA，或输入 /诊断 /派单 /工作台 /专注…'}
-          aria-label="向 SA 助手快问"
+          placeholder={shouldSpectateMain ? '主会话忙碌中，可点上方「切换独立快问」或输 /诊断…' : '问 GY，或输入 /诊断 /派单 /工作台 /专注…'}
+          aria-label="向 GY 智能体快问"
           disabled={shouldSpectateMain && !draft.startsWith('/')}
           value={draft}
           onChange={e => setDraft(e.target.value)}

@@ -2,7 +2,7 @@
  * 实时任务执行与进度面板（PC 右侧 38% 常驻分屏 / 手机端顶部可展开抽屉）：
  * - 单行等宽数字态势汇总（工位 / 待拍板 / 今日花费）
  * - 待你拍板（行内直接回复 / 一键批准继续）
- * - 实时执行中工位（真实命令步骤、平滑细进度线、计时、花费、一键「让SA助手介入」）
+ * - 实时执行中工位（真实命令步骤、平滑细进度线、计时、花费、一键「让GY 智能体介入」）
  * - 活跃 DAG 任务计划（保留全部开工/暂停/恢复/取消/节点批准/局部重试能力）
  * - 最近交付清单
  */
@@ -88,7 +88,7 @@ function InlineTicketDecision({
           className="lp__linkbtn"
           onClick={() => onIntervene(`工单 ${ticket.id}「${ticket.title}」正在等待拍板（${ticket.question || ticket.stageLabel || '需要人工决策'}），请帮我分析利弊并给出建议方案。`)}
         >
-          问SA助手
+          问 GY 智能体
         </button>
       )}
     </div>
@@ -202,7 +202,7 @@ function LiveProgressPanelInner({
         {running.length === 0 ? (
           <div className="lp__idle">
             <p>当前 {slotsMax || 3} 个工位全部待命</p>
-            <span className="meta">在左侧向SA助手交代目标，或直接 <a href="#/new">派发新工单</a></span>
+            <span className="meta">在左侧向GY 智能体交代目标，或直接 <a href="#/new">派发新工单</a></span>
           </div>
         ) : (
           <div className="lp__lanes">
@@ -250,7 +250,7 @@ function LiveProgressPanelInner({
                         className="lp__linkbtn"
                         onClick={() => onIntervene(`请帮我查看并跟进正在执行的工单 ${t.id}「${t.title}」（当前步骤：${stepText}），如有阻塞请直接给出处理建议。`)}
                       >
-                        让SA助手介入
+                        让GY 智能体介入
                       </button>
                     )}
                   </div>

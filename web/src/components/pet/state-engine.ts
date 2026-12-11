@@ -1,7 +1,7 @@
 /**
  * Ghosyn 悬浮宠物态势感知引擎：
  * 1. 修复旧状态机 3 处缺陷（auth.generated 误锁死告警、ticket.blocked 误进 alert、失败/停止工单误庆祝）；
- * 2. 融合全平台扩展态势（SA 助手后台思考、多类待审批聚合、DAG、定时巡检、模型熔断、宿主机健康、通道异常）；
+ * 2. 融合全平台扩展态势（GY 智能体后台思考、多类待审批聚合、DAG、定时巡检、模型熔断、宿主机健康、通道异常）；
  * 3. 本地零 Token 差分事件引擎 `diffBoardEvents()`，将关键变化转化为带冷却去重的可点击行动气泡；
  * 4. 页面路由上下文解析器 `resolvePageContext()`，自动提取当前聚焦工单与动态快捷提问。
  */
@@ -45,7 +45,7 @@ export function derivePetStatus(board?: LiveBoardSnapshot): PetStatusView {
       engines: [],
       engineIds: [],
       primaryHref: '#/director',
-      primaryLabel: 'SA助手',
+      primaryLabel: 'GY 智能体',
       approvalsCount: 0,
       needsPersonCount: 0,
       directorBusyCount: 0,
@@ -176,7 +176,7 @@ export function derivePetStatus(board?: LiveBoardSnapshot): PetStatusView {
       primaryHref = '#/secrets'
     } else if ((approvals?.directorActions?.length ?? 0) > 0) {
       substate = 'approval_high_risk'
-      summary = `SA 助手有高危操作待确认：${approvals!.directorActions[0]!.summary.slice(0, 60)}`
+      summary = `GY 智能体有高危操作待确认：${approvals!.directorActions[0]!.summary.slice(0, 60)}`
       primaryHref = '#/director'
     } else if ((approvals?.missionNodes?.length ?? 0) > 0) {
       substate = 'approval_mission'
@@ -234,19 +234,19 @@ export function derivePetStatus(board?: LiveBoardSnapshot): PetStatusView {
     }
   }
 
-  // 5. 单任务运行中 或 SA 助手正在后台深度思考
+  // 5. 单任务运行中 或 GY 智能体正在后台深度思考
   if (runningTickets === 1 || runningSteps.length > 0 || directorBusyCount > 0) {
     const directorOnly = runningTickets === 0 && runningSteps.length === 0 && directorBusyCount > 0
     const stepSummary = firstStep?.summary
       ? `${firstStep.tool ? `[${classifyTool(firstStep.tool).label}] ` : ''}${firstStep.summary}`
       : directorOnly
-        ? `SA 助手正在后台思考：${board.director?.busySessions?.[0]?.title || '处理对话中'}`
+        ? `GY 智能体正在后台思考：${board.director?.busySessions?.[0]?.title || '处理对话中'}`
         : '工位执行中，随时可打开随身舱实时改向'
     const engText = engineLabels.length > 0 ? ` · ${engineLabels[0]}` : ''
     return {
       state: 'running',
       substate: directorOnly ? 'director_thinking' : toolCatToSubstate(activeToolInfo?.cat),
-      label: directorOnly ? 'SA助手思考中' : `任务执行中${engText}`,
+      label: directorOnly ? 'GY 智能体思考中' : `任务执行中${engText}`,
       summary: stepSummary.slice(0, 96),
       badge: String(Math.max(1, runningTickets || runningSteps.length || directorBusyCount)),
       engines: engineLabels,
@@ -278,7 +278,7 @@ export function derivePetStatus(board?: LiveBoardSnapshot): PetStatusView {
     engines: engineLabels,
     engineIds,
     primaryHref: '#/director',
-    primaryLabel: '吩咐 SA助手',
+    primaryLabel: '吩咐 GY 智能体',
     approvalsCount: 0,
     needsPersonCount: 0,
     directorBusyCount: 0,
@@ -339,7 +339,7 @@ export function resolvePageContext(params: {
   }
 
   const ROUTE_LABELS: Record<string, string> = {
-    director: 'SA 助手主舞台',
+    director: 'GY 智能体主舞台',
     workbench: focusedTicketId ? `多引擎工作台 (#${focusedTicketId.slice(-6)})` : '多引擎工作台',
     tickets: focusedTicketId ? `工单详情 (#${focusedTicketId.slice(-6)})` : '任务列表',
     missions: 'DAG 任务计划',
@@ -577,13 +577,13 @@ export function diffBoardEvents(
     break // 单帧最多推 1 条审批气泡防刷屏
   }
 
-  // 3. SA 助手后台长思考刚完成（且当前不在主舞台）
+  // 3. GY 智能体后台长思考刚完成（且当前不在主舞台）
   for (const prevSid of prev.directorBusyIds) {
     if (!next.directorBusyIds.has(prevSid) && !pageCtx.isDirectorPage) {
       bubbles.push({
         id: nextBubbleId(),
         eventKey: `dir:done:${prevSid}`,
-        text: 'SA 助手后台思考已完成',
+        text: 'GY 智能体后台思考已完成',
         tone: 'success',
         interactive: true,
         actionLabel: '看回复',

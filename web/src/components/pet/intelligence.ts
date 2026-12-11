@@ -290,7 +290,7 @@ export function evaluateSystemHealth(
       severity: 'warn',
       category: 'ticket',
       title: `近期有 ${failedTickets.length} 条工单执行失败`,
-      detail: `最近失败：「${latest.title.slice(0, 28)}」，可一键重跑或让 SA 助手分析报错根因。`,
+      detail: `最近失败：「${latest.title.slice(0, 28)}」，可一键重跑或让 GY 智能体分析报错根因。`,
       actionLabel: 'SA 诊断失败',
       actionKind: 'ask_copilot',
       actionPayload: `请帮我排查失败工单 ${latest.id}（${latest.title}）的失败根因，并给出最小修复建议。`,
@@ -358,7 +358,7 @@ export function evaluateSystemHealth(
       category: 'ops',
       title: used > 0 ? `全系统高速运转中（${used}/${max} 工位）` : '平台运行丝滑健康（无告警积压）',
       detail: '小技巧：在页面划选任意报错日志即可浮现「问 Ghosyn」快捷条，或右键宠物呼出极速指挥环。',
-      actionLabel: '快问 SA',
+      actionLabel: '快问 GY',
       actionKind: 'open_tab',
       actionPayload: 'copilot',
     })
@@ -449,8 +449,8 @@ export function parseLocalPetIntent(raw: string): PetLocalIntent | null {
   if (/^(系统体检|健康检查|帮我体检|诊断一下)/.test(low)) {
     return { kind: 'briefing', label: '生成实时系统健康体检' }
   }
-  if (/^(新开对话|新建对话|开新聊天)/.test(low)) {
-    return { kind: 'new_chat', label: '新开 SA 助手对话' }
+  if (/^(新建智能体|新建对话|开新聊天)/.test(low)) {
+    return { kind: 'new_chat', label: '新建智能体' }
   }
   if (/^(命令面板|全局搜索|打开搜索)/.test(low)) {
     return { kind: 'open_cmd', label: '打开全局命令面板' }

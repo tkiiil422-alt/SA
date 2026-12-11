@@ -814,7 +814,7 @@
 .ghosyn-deck__step.is-done .ghosyn-deck__stepdot { background: var(--accent); }
 .ghosyn-deck__step.is-error .ghosyn-deck__stepdot { background: var(--bad); }
 
-/* 问 SA 迷你副驾区 */
+/* 问 GY 迷你副驾区 */
 .ghosyn-copilot {
   display: flex;
   flex-direction: column;
@@ -1114,6 +1114,112 @@
   100% { box-shadow: 0 0 0 0 rgba(235, 87, 87, 0), 0 6px 18px rgba(0, 0, 0, .2); }
 }
 
+/* ==========================================================================
+   移动端 3 档态随身工作舱 Bottom Sheet（收起微胶囊 / 58% 半屏 / 90% 全屏）
+   ========================================================================== */
+.ghosyn-sheet-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 84;
+  background: rgba(0, 0, 0, .52);
+  -webkit-backdrop-filter: blur(4px);
+  backdrop-filter: blur(4px);
+  animation: ghosynSheetFadeIn .2s var(--ease);
+}
+
+.ghosyn-deck.is-mobile-sheet {
+  position: fixed !important;
+  left: 0 !important;
+  right: 0 !important;
+  bottom: 0 !important;
+  top: auto !important;
+  width: 100% !important;
+  max-width: 100% !important;
+  z-index: 86;
+  border-radius: 20px 20px 0 0;
+  border-left: 0;
+  border-right: 0;
+  border-bottom: 0;
+  padding: 6px 14px calc(12px + env(safe-area-inset-bottom));
+  box-shadow: inset 0 1px 0 var(--spec, rgba(255, 255, 255, .08)), 0 -16px 48px rgba(0, 0, 0, .5);
+  transition: height .3s var(--ease), max-height .3s var(--ease);
+  animation: ghosynSheetUp .26s var(--ease);
+}
+
+.ghosyn-deck.is-mobile-sheet.is-detent-half {
+  height: min(58dvh, calc(var(--app-vh, 100dvh) * 0.58));
+  max-height: min(58dvh, calc(var(--app-vh, 100dvh) * 0.58));
+}
+
+.ghosyn-deck.is-mobile-sheet.is-detent-full {
+  height: min(90dvh, calc(var(--app-vh, 100dvh) * 0.9));
+  max-height: min(90dvh, calc(var(--app-vh, 100dvh) * 0.9));
+}
+
+.ghosyn-sheet__handlebar {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 0 6px;
+  touch-action: none;
+}
+
+.ghosyn-sheet__grabber {
+  width: 40px;
+  height: 4px;
+  border: 0;
+  padding: 0;
+  border-radius: 999px;
+  background: var(--line2);
+  cursor: pointer;
+}
+
+.ghosyn-sheet__detents {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px;
+  border-radius: 999px;
+  background: var(--sunk);
+  border: 1px solid var(--line);
+}
+
+.ghosyn-sheet__detents > button {
+  border: 0;
+  background: transparent;
+  color: var(--mute);
+  font-size: .72rem;
+  font-weight: 600;
+  min-height: 28px;
+  padding: 0 12px;
+  border-radius: 999px;
+  cursor: pointer;
+}
+
+.ghosyn-sheet__detents > button.is-active {
+  background: var(--elev);
+  color: var(--ink);
+  box-shadow: inset 0 1px 0 var(--spec, transparent);
+}
+
+.ghosyn-deck.is-mobile-sheet .ghosyn-deck__tab {
+  min-height: 40px;
+}
+
+.ghosyn-deck.is-mobile-sheet .ghosyn-pet__ctrlbtn {
+  min-height: 40px;
+}
+
+@keyframes ghosynSheetFadeIn {
+  from { opacity: 0; }
+}
+
+@keyframes ghosynSheetUp {
+  from { transform: translateY(28px); opacity: .7; }
+}
+
 /* 无障碍：减弱动效偏好 */
 @media (prefers-reduced-motion: reduce) {
   .ghosyn-pet__body,
@@ -1130,11 +1236,14 @@
   .ghosyn-pet__zzz,
   .ghosyn-pet__bubble,
   .ghosyn-pet[data-pet-state="alert"] .ghosyn-pet__orb,
-  .ghosyn-pet__popover {
+  .ghosyn-pet__popover,
+  .ghosyn-sheet-mask,
+  .ghosyn-deck.is-mobile-sheet {
     animation: none !important;
   }
   .ghosyn-pet,
-  .ghosyn-pet__orb {
+  .ghosyn-pet__orb,
+  .ghosyn-deck.is-mobile-sheet {
     transition: none !important;
   }
 }

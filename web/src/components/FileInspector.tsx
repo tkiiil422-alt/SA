@@ -12,7 +12,8 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { API, HttpError, get, put } from '../api'
 import { Icon } from '../icons'
-import { Empty, Markdown, bytes, copyText, toast } from '../ui'
+import { pushOverlayBackState } from '../platform'
+import { Empty, Markdown, bytes, copyText, toast, useMediaQuery } from '../ui'
 import type {
   TicketFileContentResponse,
   TicketFileSaveResponse,
@@ -118,6 +119,23 @@ export function FileInspector({
   const [saving, setSaving] = useState<boolean>(false)
   const [saveConflict, setSaveConflict] = useState<string>('')
   const [dirtyHint, setDirtyHint] = useState<boolean>(false)
+
+  const isMobile = useMediaQuery('(max-width: 959px)')
+  const mobileViewerOpen = isMobile && Boolean(selectedFile || fileLoading || fileError)
+
+  const closeMobileFileViewer = useCallback(() => {
+    setSelectedFile('')
+    setFileContent(null)
+    setFileError('')
+    setEditing(false)
+    setSaveConflict('')
+  }, [])
+
+  // 移动端打开文件源码时压入返回栈，按 Android 返回键平滑退回目录树
+  useEffect(() => {
+    if (!mobileViewerOpen) return
+    return pushOverlayBackState('file-inspector-viewer', closeMobileFileViewer)
+  }, [mobileViewerOpen, closeMobileFileViewer])
 
   const reqTokenRef = useRef(0)
   const currentDirRef = useRef(currentDir)
@@ -525,11 +543,11 @@ export function FileInspector({
         )}
       </div>
 
-      <div className="wb-files__split">
+      <div className={`wb-files__split${mobileViewerOpen ? ' is-mobile-viewer' : ''}`}>
         <div className={`wb-files__treepane${!selectedFile && !fileLoading && !fileError ? ' is-full' : ''}${treeCollapsed ? ' is-collapsed' : ''}`}>
           <div className="wb-files__panehead">
             <span>{currentDir ? `目录：/${currentDir}` : '项目目录树'}</span>
-            {(selectedFile || fileLoading || fileError) && (
+            {(selectedFile || fileLoading || fileError) && !isMobile && (
               <button
                 type="button"
                 className="wb-files__crumb"
@@ -550,6 +568,15 @@ export function FileInspector({
           <section className="wb-fileview" aria-label="文件内容视图">
             <div className="wb-fileview__head">
               <div className="wb-fileview__title">
+                {isMobile && (
+                  <button
+                    type="button"
+                    className="wb-fileview__back"
+                    onClick={closeMobileFileViewer}
+                  >
+                    ← 返回目录
+                  </button>
+                )}
                 <span className="wb-fileview__path" title={selectedFile}>{selectedFile}</span>
                 {fileContent && (
                   <span className="wb-fileview__meta">

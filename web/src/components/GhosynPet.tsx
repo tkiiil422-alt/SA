@@ -3,13 +3,14 @@
  * - 消费 `useLive()` 实时态势，结合智能大脑引擎输出 6 主态 + 细分工具子态 + 0-100 系统健康评估与一键自愈剧本；
  * - 巡游、滑行避让、拖拽与 120Hz 鼠标眼动追踪全部走 GPU 合成层直接 DOM/CSS 变量驱动，彻底消除逐帧 React 重渲染；
  * - 零开销覆盖层感知（事件驱动 + 顶层节点监听），根治流式输出期间全树 MutationObserver 掉帧；
- * - 右键 / 长按唤出 6 格快捷指挥环；单击展开 5-Tab 随身工作舱；双击或 Ctrl/Cmd+Shift+G 直达「问 SA」；支持拖入文本与划词喂食；
+ * - 右键 / 长按唤出 6 格快捷指挥环；单击展开 5-Tab 随身工作舱；双击或 Ctrl/Cmd+Shift+G 直达「问 GY」；支持拖入文本与划词喂食；
  * - 层级严格设为 z-index: 60，低于所有抽屉/遮罩，保持既有导出与本地存储契约 100% 向后兼容。
  */
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useLive } from '../useLive'
 import { playGentleChime } from '../sound'
 import { hasOpenSheet, toast } from '../ui'
+import { pushOverlayBackState } from '../platform'
 import {
   PET_DRAG_THRESHOLD_PX,
   PET_PERCH_SNAP_PX,
@@ -210,7 +211,7 @@ export function buildPetBubbleText(
     case 'multi_running':
       return `${status.badge || '多'} 路引擎并行冲刺中`
     case 'running':
-      if (status.substate === 'director_thinking') return 'SA 助手正在后台深度思考…'
+      if (status.substate === 'director_thinking') return 'GY 智能体正在后台深度思考…'
       if (status.activeTool) return `执行 ${status.activeTool} 中…`
       if (status.engines[0]) return `${status.engines[0]} 专注工作中…`
       return '正在处理工作台任务…'
@@ -228,7 +229,7 @@ function hasBlockingOverlay(): boolean {
   if (hasOpenSheet()) return true
   return Boolean(
     document.querySelector(
-      '.sheet, .sheet-backdrop, .cmdk-overlay, .sdrawer-mask, .app-shell.is-kb-open, [role="dialog"][aria-modal="true"]',
+      '.sheet, .sheet-backdrop, .cmdk-overlay, .sdrawer-mask, .app-shell.is-kb-open, [role="dialog"][aria-modal="true"]:not(.ghosyn-deck)',
     ),
   )
 }
@@ -278,6 +279,8 @@ export const GhosynPet = memo(function GhosynPet({
   const [dragFeedOver, setDragFeedOver] = useState(false)
   const [overlayBlocked, setOverlayBlocked] = useState(() => hasBlockingOverlay())
   const [seedPrompt, setSeedPrompt] = useState<{ id: number; text: string; autoSend?: boolean } | null>(null)
+  const [isMobileViewport, setIsMobileViewport] = useState(() => (typeof window !== 'undefined' ? window.innerWidth < 960 : false))
+  const [sheetDetent, setSheetDetent] = useState<'half' | 'full'>('half')
 
   const mode: PetMode = petState.mode ?? (petState.roaming === false ? 'docked' : 'smart_roam')
   const roaming = mode === 'smart_roam' && petState.roaming !== false
@@ -498,6 +501,30 @@ export const GhosynPet = memo(function GhosynPet({
   }, [])
 
   const isHidden = Boolean(kbOpen || modalOpen || overlayBlocked)
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const onResize = () => setIsMobileViewport(window.innerWidth < 960)
+    window.addEventListener('resize', onResize, { passive: true })
+    return () => window.removeEventListener('resize', onResize)
+  }, [])
+
+  // 移动端 3 档 Bottom Sheet：联动主视口景深退景 + Android 物理返回键关闭
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const active = popOpen && !isHidden && isMobileViewport
+    window.dispatchEvent(new CustomEvent('ghosyn-pet-sheet-change', {
+      detail: { open: active, detent: sheetDetent },
+    }))
+    if (!active) return
+    const releaseBack = pushOverlayBackState('pet-deck-sheet', () => setPopOpen(false))
+    return () => {
+      releaseBack()
+      window.dispatchEvent(new CustomEvent('ghosyn-pet-sheet-change', {
+        detail: { open: false, detent: sheetDetent },
+      }))
+    }
+  }, [popOpen, isHidden, isMobileViewport, sheetDetent])
 
   useEffect(() => {
     if (isHidden) {
@@ -1125,7 +1152,7 @@ export const GhosynPet = memo(function GhosynPet({
     }
   }, [openDeck, popOpen])
 
-  // 支持将页面选中的报错或代码直接拖到宠物身上喂食给「问 SA」
+  // 支持将页面选中的报错或代码直接拖到宠物身上喂食给「问 GY」
   const onOrbDragOver = useCallback((e: React.DragEvent<HTMLButtonElement>) => {
     if (e.dataTransfer?.types && Array.from(e.dataTransfer.types).includes('text/plain')) {
       e.preventDefault()
@@ -1309,7 +1336,7 @@ export const GhosynPet = memo(function GhosynPet({
         className="ghosyn-pet__orb"
         aria-label={petState.collapsed ? `展开 Ghosyn 随身工作舱（${status.label}）` : `Ghosyn 随身工作舱：${status.label}`}
         aria-expanded={popOpen}
-        title={`${status.label}（健康 ${health.score} 分 · Lv.${levelInfo.level}）· 单击工作舱 · 双击或 Ctrl+Shift+G 快问 SA · 右键快捷指挥环 · 拖入文字直接喂食`}
+        title={`${status.label}（健康 ${health.score} 分 · Lv.${levelInfo.level}）· 单击工作舱 · 双击或 Ctrl+Shift+G 快问 GY · 右键快捷指挥环 · 拖入文字直接喂食`}
         onPointerDown={onOrbPointerDown}
         onContextMenu={onOrbContextMenu}
         onKeyDown={onOrbKeyDown}
@@ -1357,7 +1384,7 @@ export const GhosynPet = memo(function GhosynPet({
                 else openDeck('copilot')
               }}
             >
-              <b>快问 SA</b>
+              <b>快问 GY</b>
               <small>Ctrl+Shift+G</small>
             </button>
             <button
@@ -1447,6 +1474,9 @@ export const GhosynPet = memo(function GhosynPet({
           onCollapse={toggleCollapse}
           onOpenCommandPalette={onOpenCommandPalette}
           onNewChat={onNewChat}
+          isMobileSheet={isMobileViewport}
+          sheetDetent={sheetDetent}
+          onChangeSheetDetent={setSheetDetent}
           onClose={() => setPopOpen(false)}
         />
       )}

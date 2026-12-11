@@ -5,9 +5,9 @@ import { Sheet } from '../ui'
 
 const SHORTCUTS: ReadonlyArray<{ key: string; title: string; desc: string }> = [
   { key: '⌘K / Ctrl+K', title: '全局超级命令面板', desc: '全站检索；支持 > 动作、? 快问、! 极速派单' },
-  { key: 'Ctrl+Shift+G', title: '展开 Ghosyn 问 SA', desc: '携带当前页面与工单上下文直连随身副驾' },
-  { key: 'Alt + 1..5', title: '瞬切五大高频区', desc: '1 SA助手 · 2 工作台 · 3 全部任务 · 4 能力 · 5 设置' },
-  { key: 'Alt + N', title: '新开 SA 助手对话', desc: '任意页面一键发起独立新对话' },
+  { key: 'Ctrl+Shift+G', title: '展开 Ghosyn 问 GY', desc: '携带当前页面与工单上下文直连随身副驾' },
+  { key: 'Alt + 1..5', title: '瞬切五大高频区', desc: '1 GY 智能体 · 2 工作台 · 3 全部任务 · 4 能力 · 5 设置' },
+  { key: 'Alt + N', title: '新建智能体', desc: '任意页面一键发起独立新对话' },
   { key: 'Alt + F', title: '切换宠物专注免打扰', desc: '屏蔽非紧急气泡与巡游，保持极简专注' },
   { key: 'Shift + ?', title: '快捷键与手势速查', desc: '随时呼出本速查面板' },
   { key: '右键 / 长按宠物', title: '呼出 6 格快捷指挥环', desc: '一步直达审批、派单、体检、专注与摸头互动' },

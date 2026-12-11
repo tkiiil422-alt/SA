@@ -300,7 +300,7 @@ describe('Director (SA助手 Grok Bot 级交互体验)', () => {
     expect(await screen.findByText('先看概览再查工单日志')).toBeTruthy()
 
     // 3. 验证斜杠命令菜单
-    const input = screen.getByPlaceholderText(/向 SA助手 下达目标/)
+    const input = screen.getByPlaceholderText(/向 GY 智能体 下达目标/)
     fireEvent.change(input, { target: { value: '/' } })
     const slashList = await screen.findByRole('listbox', { name: '斜杠命令补全' })
     expect(within(slashList).getByText('/状态')).toBeTruthy()
@@ -387,7 +387,7 @@ describe('Director (SA助手 Grok Bot 级交互体验)', () => {
     expect(saved.permissionMode).toBe('bypassPermissions')
 
     // 2. 发送消息时自动携带 context.permissionMode = 'bypassPermissions'
-    const input = screen.getByPlaceholderText(/向 SA助手 下达目标/)
+    const input = screen.getByPlaceholderText(/向 GY 智能体 下达目标/)
     fireEvent.change(input, { target: { value: '用 AGY 完全权限修复问题' } })
     fireEvent.click(screen.getByRole('button', { name: '发送消息' }))
 
@@ -556,7 +556,7 @@ describe('Director (SA助手 Grok Bot 级交互体验)', () => {
     })
 
     // 4. 验证斜杠命令菜单包含 /压缩
-    const input = screen.getByPlaceholderText(/向 SA助手 下达目标/)
+    const input = screen.getByPlaceholderText(/向 GY 智能体 下达目标/)
     fireEvent.change(input, { target: { value: '/压缩' } })
     const slashList = await screen.findByRole('listbox', { name: '斜杠命令补全' })
     expect(within(slashList).getByText('/压缩')).toBeTruthy()
@@ -595,7 +595,7 @@ describe('Director (SA助手 Grok Bot 级交互体验)', () => {
     await screen.findByText('帮我检查支付接口')
     const detailCallsBefore = calls.filter(c => c.url.startsWith('api/director/sessions/sess_web_1') && c.method === 'GET').length
 
-    const input = screen.getByPlaceholderText(/向 SA助手 下达目标/)
+    const input = screen.getByPlaceholderText(/向 GY 智能体 下达目标/)
     fireEvent.change(input, { target: { value: '测试Claude多智能体模式是否正常' } })
     fireEvent.click(screen.getByRole('button', { name: '发送消息' }))
 
