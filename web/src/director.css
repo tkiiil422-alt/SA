@@ -699,8 +699,8 @@
     -webkit-overflow-scrolling: touch;
   }
   .dir-bar {
-    min-height: 44px;
-    padding: 4px 10px;
+    min-height: 38px;
+    padding: 2px 10px;
     gap: 6px;
   }
   .dir-bar__right {

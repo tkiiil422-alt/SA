@@ -38,29 +38,57 @@ export function installMobileViewportLock(): () => void {
   const isMobileWidth = () => window.innerWidth <= 959
   let lastVh = ''
   let lastVtop = ''
+  let lastKb = false
+  let lastWidth = window.innerWidth
+  let maxLayoutHeight = Math.max(window.innerHeight || 0, window.visualViewport?.height || 0)
 
   const syncViewport = () => {
     const vv = window.visualViewport
-    const height = Math.round(vv?.height || window.innerHeight || 0)
-    const offsetTop = Math.max(0, Math.round(vv?.offsetTop || 0))
-    if (height > 0) {
-      const nextVh = `${height}px`
+    const mobile = isMobileWidth()
+    if (Math.abs(window.innerWidth - lastWidth) > 40) {
+      lastWidth = window.innerWidth
+      maxLayoutHeight = Math.max(window.innerHeight || 0, vv?.height || 0)
+    } else {
+      const curMax = Math.max(window.innerHeight || 0, vv?.height || 0)
+      if (curMax > maxLayoutHeight) maxLayoutHeight = curMax
+    }
+    const vvHeight = Math.round(vv?.height || 0)
+    const kbOpen = mobile && vvHeight > 0 && (maxLayoutHeight - vvHeight) > 100
+    if (kbOpen !== lastKb) {
+      lastKb = kbOpen
+      if (kbOpen) root.setAttribute('data-vv-kb', '1')
+      else root.removeAttribute('data-vv-kb')
+    }
+    if (kbOpen) {
+      const nextVh = `${vvHeight}px`
       if (nextVh !== lastVh) {
         lastVh = nextVh
         root.style.setProperty('--app-vh', nextVh)
       }
+      const nextVtop = `${Math.max(0, Math.round(vv?.offsetTop || 0))}px`
+      if (nextVtop !== lastVtop) {
+        lastVtop = nextVtop
+        root.style.setProperty('--app-vtop', nextVtop)
+      }
+    } else {
+      if (lastVh !== '') {
+        lastVh = ''
+        root.style.removeProperty('--app-vh')
+      }
+      if (lastVtop !== '0px') {
+        lastVtop = '0px'
+        root.style.setProperty('--app-vtop', '0px')
+      }
     }
-    const nextVtop = isMobileWidth() ? `${offsetTop}px` : '0px'
-    if (nextVtop !== lastVtop) {
-      lastVtop = nextVtop
-      root.style.setProperty('--app-vtop', nextVtop)
-    }
-    if (isMobileWidth() && (window.scrollX !== 0 || window.scrollY !== 0)) {
+    if (mobile && (window.scrollX !== 0 || window.scrollY !== 0)) {
       window.scrollTo(0, 0)
     }
   }
 
-  const onOrientation = () => window.setTimeout(syncViewport, 80)
+  const onOrientation = () => {
+    maxLayoutHeight = 0
+    window.setTimeout(syncViewport, 80)
+  }
   // 阻止 iOS Safari 双指捏合缩放手势（Safari 10+ 默认忽略 viewport user-scalable=no）
   const blockGesture = (e: Event) => {
     if (isMobileWidth()) e.preventDefault()

@@ -3154,7 +3154,7 @@ export function Director() {
           </button>
           <button type="button" className="dir-newbtn" onClick={openNewChatModal}>
             <Icon name="new" size={14} />
-            <span>新对话</span>
+            <span>新建</span>
           </button>
           <button
             type="button"

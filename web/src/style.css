@@ -3655,27 +3655,51 @@ a.pt-card:hover { border-color: var(--line2); background: var(--elev); color: in
     overscroll-behavior: none;
     touch-action: pan-x pan-y;
   }
+  :root {
+    --mtab-h: 50px;
+  }
   body {
     position: fixed;
-    top: var(--app-vtop, 0px);
-    left: 0;
-    right: 0;
-    bottom: auto;
+    inset: 0;
     width: 100%;
-    height: var(--app-vh, 100dvh);
+    height: 100%;
     overflow: hidden;
     overscroll-behavior: none;
     touch-action: pan-x pan-y;
   }
+  html[data-vv-kb="1"] body {
+    top: var(--app-vtop, 0px);
+    bottom: auto;
+    height: var(--app-vh, 100dvh);
+  }
   #root, .app-shell {
     height: 100%;
-    max-height: var(--app-vh, 100dvh);
     width: 100%;
     overflow: hidden;
   }
+  .mbar {
+    min-height: calc(44px + env(safe-area-inset-top));
+  }
+  .mtabbar {
+    padding: 3px 4px env(safe-area-inset-bottom);
+  }
+  .dir-mstrip__btn {
+    min-height: 32px;
+    font-size: .76rem;
+  }
+  .dir-box textarea {
+    padding: 8px 12px 4px;
+  }
+  .dir-box__bar {
+    padding: 2px 8px 6px 10px;
+  }
+  .dir-box__chips {
+    padding-right: 14px;
+    -webkit-mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 16px), transparent 100%);
+    mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 16px), transparent 100%);
+  }
   main.login {
     height: 100%;
-    max-height: var(--app-vh, 100dvh);
     overflow-y: auto;
     overscroll-behavior: contain;
     touch-action: pan-y;
