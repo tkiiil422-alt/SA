@@ -1517,6 +1517,18 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
   const [newThinkingLevel, setNewThinkingLevel] = useState<ThinkingLevel | ''>(initialPrefs.thinkingLevel)
   const [newPermissionMode, setNewPermissionMode] = useState<RunnerPermissionMode | ''>(initialPrefs.permissionMode)
   const [steerMode, setSteerMode] = useState<'steer' | 'follow_up'>(initialPrefs.steerMode)
+  const [quickMenuOpen, setQuickMenuOpen] = useState(false)
+  const quickMenuRef = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (!quickMenuOpen) return
+    const onDown = (e: globalThis.MouseEvent) => {
+      if (quickMenuRef.current && !quickMenuRef.current.contains(e.target as Node)) setQuickMenuOpen(false)
+    }
+    const onKey = (e: globalThis.KeyboardEvent) => { if (e.key === 'Escape') setQuickMenuOpen(false) }
+    document.addEventListener('mousedown', onDown)
+    document.addEventListener('keydown', onKey)
+    return () => { document.removeEventListener('mousedown', onDown); document.removeEventListener('keydown', onKey) }
+  }, [quickMenuOpen])
   const [newPrompt, setNewPrompt] = useState('')
   const [newAttachments, setNewAttachments] = useState<WorkbenchAttachmentDraft[]>([])
   const [newDragging, setNewDragging] = useState(false)
@@ -3048,65 +3060,29 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
         )}
       </div>
 
-      {/* 手机端网页预览就绪快捷直达栏 */}
-      {isMobile && previews.length > 0 && mobilePane === 'stream' && (
-        <button
-          type="button"
-          className="wb-mpreview"
-          onClick={() => setMobilePane('preview')}
-        >
-          <span>🌐 网页预览已就绪：{currentPreview?.title || '点击查看'}</span>
-          <b>查看预览 →</b>
-        </button>
-      )}
-
-      {/* Claude 桌面版底部悬浮输入舱 */}
+      {/* Claude 桌面版底部悬浮输入舱（零顶部堆叠行，最大化对话视口） */}
       <footer className="wb-dock">
-        <div className="wb-dock__inner">
-          {(!isMobile || isActiveRunning || !steerText.trim()) && (
-            <div className="wb-dock__top">
-              {isActiveRunning ? (
-                <div className="wb-modeseg" role="group" aria-label="指令投递方式">
-                  <button
-                    type="button"
-                    className="wb-modebtn"
-                    aria-pressed={steerMode === 'steer'}
-                    onClick={() => setSteerMode('steer')}
-                  >
-                    实时改向
-                  </button>
-                  <button
-                    type="button"
-                    className="wb-modebtn"
-                    aria-pressed={steerMode === 'follow_up'}
-                    onClick={() => setSteerMode('follow_up')}
-                  >
-                    排队追问
-                  </button>
-                </div>
-              ) : (
-                !isMobile && <span className="wb-dock__hint">继续与 {curRunner.label} 对话（保留原工作区与上下文）</span>
-              )}
-              {(!isMobile || !steerText.trim()) && (
-                <div className="wb-quickchips">
-                  {['先跑测试验收', '总结修改清单与验证结果', '继续完成剩余项'].map(q => (
-                    <button
-                      key={q}
-                      type="button"
-                      className="wb-chip"
-                      onClick={() => {
-                        setSteerText(q)
-                        setTimeout(() => {
-                          syncTextareaHeight(steerTextareaRef.current)
-                          steerTextareaRef.current?.focus()
-                        }, 0)
-                      }}
-                    >
-                      {q}
-                    </button>
-                  ))}
-                </div>
-              )}
+        <div className="wb-dock__inner" ref={quickMenuRef}>
+          {quickMenuOpen && (
+            <div className="wb-quickpop" role="menu" aria-label="常用快捷指令">
+              {['先跑测试验收', '总结修改清单与验证结果', '继续完成剩余项'].map(q => (
+                <button
+                  key={q}
+                  type="button"
+                  role="menuitem"
+                  className="wb-quickpop__item"
+                  onClick={() => {
+                    setQuickMenuOpen(false)
+                    setSteerText(q)
+                    setTimeout(() => {
+                      syncTextareaHeight(steerTextareaRef.current)
+                      steerTextareaRef.current?.focus()
+                    }, 0)
+                  }}
+                >
+                  {q}
+                </button>
+              ))}
             </div>
           )}
 
@@ -3182,11 +3158,33 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
                       className="wb-chip"
                       disabled={busy}
                       title="添加文本、日志或图片附件（也可直接粘贴或拖拽）"
+                      aria-label="添加附件"
                       onClick={() => steerFileRef.current?.click()}
                     >
                       <Icon name="paperclip" size={13} />
-                      <span>附件{steerAttachments.length > 0 ? `(${steerAttachments.length})` : ''}</span>
+                      {steerAttachments.length > 0 && <span>{steerAttachments.length}</span>}
                     </button>
+                    <button
+                      type="button"
+                      className={`wb-chip${quickMenuOpen ? ' is-active' : ''}`}
+                      aria-expanded={quickMenuOpen}
+                      aria-haspopup="menu"
+                      title="常用快捷指令"
+                      onClick={() => setQuickMenuOpen(v => !v)}
+                    >
+                      <span>快捷</span>
+                    </button>
+                    {previews.length > 0 && (
+                      <button
+                        type="button"
+                        className="wb-chip wb-previewchip"
+                        title={`查看网页预览：${currentPreview?.title || '已就绪'}`}
+                        onClick={() => setMobilePane('preview')}
+                      >
+                        <Icon name="globe" size={13} />
+                        <span>预览</span>
+                      </button>
+                    )}
                     {activeRunnerId === 'script' ? (
                       <button type="button" className="wb-chip" onClick={() => setHandoffOpen(true)}>
                         {curRunner.short} ▾
@@ -3220,16 +3218,61 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
                       <Icon name="paperclip" size={13} />
                       <span>附件{steerAttachments.length > 0 ? ` (${steerAttachments.length})` : ''}</span>
                     </button>
+                    <button
+                      type="button"
+                      className={`wb-chip${quickMenuOpen ? ' is-active' : ''}`}
+                      aria-expanded={quickMenuOpen}
+                      aria-haspopup="menu"
+                      title="插入常用快捷指令"
+                      onClick={() => setQuickMenuOpen(v => !v)}
+                    >
+                      <span>快捷指令</span>
+                    </button>
                     <button type="button" className="wb-chip" onClick={() => openInspectorTab('terminal')}>
                       终端日志
                     </button>
                     <button type="button" className="wb-chip" onClick={() => openInspectorTab('files')}>
                       项目文件
                     </button>
+                    {previews.length > 0 && (
+                      <button type="button" className="wb-chip wb-previewchip" onClick={() => openInspectorTab('preview')}>
+                        <Icon name="globe" size={13} />
+                        <span>预览 ({previews.length})</span>
+                      </button>
+                    )}
                   </>
                 )}
               </div>
               <div className="wb-composebox__right">
+                {isActiveRunning && (isMobile ? (
+                  <button
+                    type="button"
+                    className="wb-modepill"
+                    title={steerMode === 'steer' ? '当前：实时改向（点击切为排队追问）' : '当前：排队追问（点击切为实时改向）'}
+                    onClick={() => setSteerMode(m => m === 'steer' ? 'follow_up' : 'steer')}
+                  >
+                    {steerMode === 'steer' ? '改向' : '排队'}
+                  </button>
+                ) : (
+                  <div className="wb-modeseg" role="group" aria-label="指令投递方式">
+                    <button
+                      type="button"
+                      className="wb-modebtn"
+                      aria-pressed={steerMode === 'steer'}
+                      onClick={() => setSteerMode('steer')}
+                    >
+                      实时改向
+                    </button>
+                    <button
+                      type="button"
+                      className="wb-modebtn"
+                      aria-pressed={steerMode === 'follow_up'}
+                      onClick={() => setSteerMode('follow_up')}
+                    >
+                      排队追问
+                    </button>
+                  </div>
+                ))}
                 {isActiveRunning && (
                   <button
                     type="button"
@@ -3238,7 +3281,7 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
                     title="停止当前执行"
                     onClick={() => run(() => post(`api/tickets/${encodeURIComponent(activeId)}/stop`, { reason: '工作台人工停止' }), '已停止', fleetPoll.reload)}
                   >
-                    ■ 停止
+                    {isMobile ? '■' : '■ 停止'}
                   </button>
                 )}
                 <button

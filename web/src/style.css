@@ -269,7 +269,7 @@ select, button, input, textarea { font: inherit; color: inherit; }
 .btn--primary:disabled { opacity: .4; cursor: default; }
 
 .btn,
-main :where(button:not(.primary,.btn--primary,[aria-pressed],.ghost,.btn--ghost,.row,.addbtn,.menu__item,.dir-sessbtn,.dir-newbtn,.dir-chip,.dir-choice,.dir-send,.dir-starter,.dir-copy,.dir-jump,.dir-mstrip__btn,.dir-chancard,.dir-sessrow,.lp__linkbtn,.cmd-theme,.cmd-row,.aside__item,.aside__tool,.aside__newbtn,.aside__kbtn,.aside__collapse,.theme-pop__opt,.wb-card,.wb-pill,.wb-chip,.wb-modebtn,.wb-toolhead,.wb-mpick,.wb-tabbtn,.wb-tpl,.hub-tab,.dag-list__item,.dag-node,.df-mode-opt,.pt-subtabs button,.pt-view-toggle button,.pt-task-strip button,.dir-att__rm,.mtabbar__item,.wb-sendcircle,.wb-stopbtn,.wb-clearbtn,.wb-copybtn,.wb-trace__head,.wb-trow__btn,.wb-difflink,.wb-starter,.wb-engselect,.wb-thinkbtn,.wb-inspclose,.wb-diritem__nav,.wb-card__actbtn,.wb-mhud__btn,.wb-cfgpill,.wb-histbar__btn,.wb-histturn,.wb-histfold,.dir-tl-row,.dir-slashitem,.dir-ctxchip__x,.dir-track__head,.dir-dirrow)) {
+main :where(button:not(.primary,.btn--primary,[aria-pressed],.ghost,.btn--ghost,.row,.addbtn,.menu__item,.dir-sessbtn,.dir-newbtn,.dir-chip,.dir-choice,.dir-send,.dir-starter,.dir-copy,.dir-jump,.dir-mstrip__btn,.dir-chancard,.dir-sessrow,.lp__linkbtn,.cmd-theme,.cmd-row,.aside__item,.aside__tool,.aside__newbtn,.aside__kbtn,.aside__collapse,.theme-pop__opt,.wb-card,.wb-pill,.wb-chip,.wb-modebtn,.wb-modepill,.wb-quickpop__item,.wb-toolhead,.wb-mpick,.wb-tabbtn,.wb-tpl,.hub-tab,.dag-list__item,.dag-node,.df-mode-opt,.pt-subtabs button,.pt-view-toggle button,.pt-task-strip button,.dir-att__rm,.mtabbar__item,.wb-sendcircle,.wb-stopbtn,.wb-clearbtn,.wb-copybtn,.wb-trace__head,.wb-trow__btn,.wb-difflink,.wb-starter,.wb-engselect,.wb-thinkbtn,.wb-inspclose,.wb-diritem__nav,.wb-card__actbtn,.wb-mhud__btn,.wb-cfgpill,.wb-histbar__btn,.wb-histturn,.wb-histfold,.dir-tl-row,.dir-slashitem,.dir-ctxchip__x,.dir-track__head,.dir-dirrow)) {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -288,7 +288,7 @@ main :where(button:not(.primary,.btn--primary,[aria-pressed],.ghost,.btn--ghost,
   transition: border-color .15s, background .15s, color .15s;
 }
 .btn:hover:not(:disabled),
-main :where(button:not(.primary,.btn--primary,[aria-pressed],.ghost,.btn--ghost,.row,.addbtn,.menu__item,.dir-sessbtn,.dir-newbtn,.dir-chip,.dir-choice,.dir-send,.dir-starter,.dir-copy,.dir-jump,.dir-mstrip__btn,.dir-chancard,.dir-sessrow,.lp__linkbtn,.cmd-theme,.cmd-row,.aside__item,.aside__tool,.aside__newbtn,.aside__kbtn,.aside__collapse,.theme-pop__opt,.wb-card,.wb-pill,.wb-chip,.wb-modebtn,.wb-toolhead,.wb-mpick,.wb-tabbtn,.wb-tpl,.hub-tab,.dag-list__item,.dag-node,.df-mode-opt,.pt-subtabs button,.pt-view-toggle button,.pt-task-strip button,.dir-att__rm,.mtabbar__item,.wb-sendcircle,.wb-stopbtn,.wb-clearbtn,.wb-copybtn,.wb-trace__head,.wb-trow__btn,.wb-difflink,.wb-starter,.wb-engselect,.wb-thinkbtn,.wb-inspclose,.wb-diritem__nav,.wb-card__actbtn,.wb-mhud__btn,.wb-cfgpill,.wb-histbar__btn,.wb-histturn,.wb-histfold,.dir-tl-row,.dir-slashitem,.dir-ctxchip__x,.dir-track__head,.dir-dirrow)):hover:not(:disabled) {
+main :where(button:not(.primary,.btn--primary,[aria-pressed],.ghost,.btn--ghost,.row,.addbtn,.menu__item,.dir-sessbtn,.dir-newbtn,.dir-chip,.dir-choice,.dir-send,.dir-starter,.dir-copy,.dir-jump,.dir-mstrip__btn,.dir-chancard,.dir-sessrow,.lp__linkbtn,.cmd-theme,.cmd-row,.aside__item,.aside__tool,.aside__newbtn,.aside__kbtn,.aside__collapse,.theme-pop__opt,.wb-card,.wb-pill,.wb-chip,.wb-modebtn,.wb-modepill,.wb-quickpop__item,.wb-toolhead,.wb-mpick,.wb-tabbtn,.wb-tpl,.hub-tab,.dag-list__item,.dag-node,.df-mode-opt,.pt-subtabs button,.pt-view-toggle button,.pt-task-strip button,.dir-att__rm,.mtabbar__item,.wb-sendcircle,.wb-stopbtn,.wb-clearbtn,.wb-copybtn,.wb-trace__head,.wb-trow__btn,.wb-difflink,.wb-starter,.wb-engselect,.wb-thinkbtn,.wb-inspclose,.wb-diritem__nav,.wb-card__actbtn,.wb-mhud__btn,.wb-cfgpill,.wb-histbar__btn,.wb-histturn,.wb-histfold,.dir-tl-row,.dir-slashitem,.dir-ctxchip__x,.dir-track__head,.dir-dirrow)):hover:not(:disabled) {
   background: var(--elev);
   border-color: var(--mute);
   color: var(--ink);
@@ -2595,14 +2595,63 @@ html[data-vv-kb="1"] .mtabbar { display: none !important; }
 .wb-starter b { font-size: .86rem; }
 .wb-starter small { font-size: .75rem; color: var(--mute); line-height: 1.4; }
 
-/* 底部悬浮 Claude 桌面版输入舱 */
-.wb-dock { flex: none; padding: 8px 16px 12px; background: var(--canvas); border-top: 1px solid var(--line); }
-.wb-dock__inner { max-width: 820px; margin: 0 auto; display: flex; flex-direction: column; gap: 7px; }
-.wb-dock__top { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
-.wb-dock__hint { font-size: .74rem; color: var(--mute); }
+/* 底部悬浮 Claude 桌面版输入舱（紧凑零顶部冗余行） */
+.wb-dock { flex: none; padding: 6px 16px 10px; background: var(--canvas); border-top: 1px solid var(--line); }
+.wb-dock__inner { position: relative; max-width: 820px; margin: 0 auto; display: flex; flex-direction: column; gap: 0; }
 .wb-modeseg { display: inline-flex; padding: 2px; border-radius: 8px; background: var(--surface); border: 1px solid var(--line); }
-.wb-modebtn { border: 0; background: transparent; color: var(--mute); padding: 3px 10px; border-radius: 6px; font-size: .75rem; font-weight: 500; cursor: pointer; }
+.wb-modebtn { border: 0; background: transparent; color: var(--mute); padding: 3px 9px; border-radius: 6px; font-size: .73rem; font-weight: 500; cursor: pointer; white-space: nowrap; }
 .wb-modebtn[aria-pressed="true"] { background: var(--elev); color: var(--ink); font-weight: 600; }
+.wb-modepill {
+  min-height: 28px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line2);
+  background: var(--surface);
+  color: var(--ink2);
+  font-size: .73rem;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.wb-previewchip {
+  color: var(--accent-hi) !important;
+  border-color: var(--accent-border) !important;
+  background: var(--accent-bg) !important;
+}
+.wb-chip.is-active {
+  color: var(--ink);
+  border-color: var(--accent-border);
+  background: var(--accent-bg);
+}
+.wb-quickpop {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 6px);
+  z-index: 30;
+  min-width: 210px;
+  max-width: min(320px, 100%);
+  padding: 5px;
+  border-radius: 12px;
+  border: 1px solid var(--line2);
+  background: var(--elev);
+  box-shadow: var(--shadow-sheet);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.wb-quickpop__item {
+  width: 100%;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--ink);
+  padding: 8px 10px;
+  font-size: .8rem;
+  text-align: left;
+  cursor: pointer;
+  transition: background .12s;
+}
+.wb-quickpop__item:hover { background: var(--accent-bg); color: var(--accent-hi); }
 .wb-quickchips { display: flex; gap: 5px; flex-wrap: wrap; max-width: 100%; }
 .wb-composebox__left, .wb-composebox__right { display: inline-flex; align-items: center; gap: 6px; }
 .wb-stopbtn {
@@ -3800,9 +3849,9 @@ a.pt-card:hover { border-color: var(--line2); background: var(--elev); color: in
   .wb-feed { padding: 10px 10px 16px; }
   .wb-userbubble { max-width: 90%; font-size: .9rem; padding: 9px 12px; }
   .wb-trace__stats { display: none; }
-  .wb-dock { padding: 5px 8px 8px; }
-  .wb-dock__top { gap: 5px; }
-  .wb-composebox__bar { flex-wrap: nowrap; gap: 6px; padding: 4px 8px 7px; }
+  .wb-dock { padding: 4px 8px 6px; }
+  .wb-composebox textarea { padding: 8px 11px 4px; }
+  .wb-composebox__bar { flex-wrap: nowrap; gap: 5px; padding: 2px 7px 6px; }
   .wb-composebox__left { flex: 1; min-width: 0; overflow: hidden; gap: 5px; }
   .wb-composebox__right { flex: none; gap: 6px; }
 
