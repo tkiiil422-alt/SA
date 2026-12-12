@@ -17,10 +17,10 @@
   overscroll-behavior: contain;
 }
 
-/* 长列表、历史对话流、工单卡片与审计日志启用 content-visibility: auto 显著降低 INP */
+/* 长列表、历史对话流、工单卡片与审计日志启用 content-visibility: auto 显著降低 INP
+   注：.wb-turn / .wb-turngroup 已有默认历史折叠机制，不能叠加 content-visibility: auto，
+   否则工作台首次直达底部时会因离屏 78px 估算高度被截断在半截。 */
 .row.tk,
-.wb-turn,
-.wb-turngroup,
 .dir-msg,
 .dir-row,
 .ev-row,
@@ -31,8 +31,6 @@
 
 @supports not (content-visibility: auto) {
   .row.tk,
-  .wb-turn,
-  .wb-turngroup,
   .dir-msg,
   .dir-row,
   .ev-row,

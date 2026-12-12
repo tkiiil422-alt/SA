@@ -199,12 +199,53 @@ interface TicketLog {
   lastTouchAt?: string
 }
 
-const MAX_TERMINAL_CHARS = 96_000
+const MAX_TERMINAL_BYTES = 256 * 1024
+const DEFAULT_TERMINAL_TAIL_BYTES = 32 * 1024
+const MAX_TERMINAL_CHUNK_BYTES = 128 * 1024
+
+export interface TerminalChunkView {
+  text: string
+  startOffset: number
+  endOffset: number
+  totalBytes: number
+  hasMore: boolean
+  updatedAt?: string
+}
+
+export interface TerminalQuery {
+  tailBytes?: number
+  limit?: number
+  before?: number
+  after?: number
+}
+
+function alignUtf8Start(buf: Buffer, pos: number): number {
+  let i = Math.max(0, Math.min(buf.length, pos))
+  while (i < buf.length && (buf[i]! & 0xc0) === 0x80) i += 1
+  return i
+}
+
+function alignUtf8End(buf: Buffer, pos: number): number {
+  let i = Math.max(0, Math.min(buf.length, pos))
+  if (i < buf.length && (buf[i]! & 0xc0) === 0x80) {
+    while (i > 0 && (buf[i]! & 0xc0) === 0x80) i -= 1
+  }
+  return i
+}
+
+function snapToNextLine(buf: Buffer, start: number, end: number): number {
+  if (start <= 0 || start >= end) return start
+  const maxScan = Math.min(end, start + 256)
+  for (let i = start; i < maxScan; i += 1) {
+    if (buf[i] === 0x0a && i + 1 < end) return i + 1
+  }
+  return start
+}
 
 export class ActivityLog {
   private readonly logs = new Map<string, TicketLog>()
   private readonly listeners = new Map<string, Set<(ev: ActivityBusEvent) => void>>()
-  private readonly terminalBuffers = new Map<string, { text: string; updatedAt?: string }>()
+  private readonly terminalBuffers = new Map<string, { buf: Buffer; baseOffset: number; updatedAt?: string }>()
   private seq = 0
   private deltaSeq = 0
   private saveCounter = 0
@@ -282,17 +323,74 @@ export class ActivityLog {
   appendTerminal(ticketId: string, chunk: string, stream: 'stdout' | 'stderr' | 'system' = 'stdout'): void {
     if (!chunk) return
     const text = stream === 'stderr' && !chunk.endsWith('\n') ? `[stderr] ${chunk}\n` : chunk
-    const cur = this.terminalBuffers.get(ticketId) ?? { text: '' }
-    const combined = cur.text + text
-    const trimmed = combined.length > MAX_TERMINAL_CHARS ? combined.slice(-MAX_TERMINAL_CHARS) : combined
+    const addBuf = Buffer.from(text, 'utf8')
+    const cur = this.terminalBuffers.get(ticketId) ?? { buf: Buffer.alloc(0), baseOffset: 0 }
+    let combined = cur.buf.length > 0 ? Buffer.concat([cur.buf, addBuf]) : addBuf
+    let baseOffset = cur.baseOffset
+    if (combined.length > MAX_TERMINAL_BYTES) {
+      const drop = alignUtf8Start(combined, combined.length - MAX_TERMINAL_BYTES)
+      combined = combined.subarray(drop)
+      baseOffset += drop
+    }
     const at = this.now().toISOString()
-    this.terminalBuffers.set(ticketId, { text: trimmed, updatedAt: at })
+    this.terminalBuffers.set(ticketId, { buf: combined, baseOffset, updatedAt: at })
     this.touch(ticketId, at)
   }
 
-  getTerminal(ticketId: string): { text: string; updatedAt?: string } {
+  getTerminal(ticketId: string, query?: TerminalQuery): TerminalChunkView {
     const cur = this.terminalBuffers.get(ticketId)
-    return cur ? { ...cur } : { text: '' }
+    if (!cur || cur.buf.length === 0) {
+      return { text: '', startOffset: cur?.baseOffset ?? 0, endOffset: cur?.baseOffset ?? 0, totalBytes: cur?.baseOffset ?? 0, hasMore: false, ...(cur?.updatedAt ? { updatedAt: cur.updatedAt } : {}) }
+    }
+    const { buf, baseOffset, updatedAt } = cur
+    const totalBytes = baseOffset + buf.length
+    const clampChunk = (raw: number | undefined, fallback: number) =>
+      Math.max(1024, Math.min(MAX_TERMINAL_CHUNK_BYTES, Number.isFinite(raw) ? Math.floor(raw!) : fallback))
+
+    if (query?.after !== undefined && Number.isFinite(query.after)) {
+      const maxBytes = clampChunk(query.limit ?? query.tailBytes, 64 * 1024)
+      const relStart = alignUtf8Start(buf, Math.max(0, Math.min(buf.length, Math.floor(query.after) - baseOffset)))
+      const relEnd = alignUtf8End(buf, Math.min(buf.length, relStart + maxBytes))
+      const text = relEnd > relStart ? buf.subarray(relStart, relEnd).toString('utf8') : ''
+      return {
+        text,
+        startOffset: baseOffset + relStart,
+        endOffset: baseOffset + relEnd,
+        totalBytes,
+        hasMore: relStart > 0,
+        ...(updatedAt ? { updatedAt } : {}),
+      }
+    }
+
+    if (query?.before !== undefined && Number.isFinite(query.before)) {
+      const chunkBytes = clampChunk(query.limit ?? query.tailBytes, DEFAULT_TERMINAL_TAIL_BYTES)
+      const relEnd = alignUtf8End(buf, Math.max(0, Math.min(buf.length, Math.floor(query.before) - baseOffset)))
+      let relStart = alignUtf8Start(buf, Math.max(0, relEnd - chunkBytes))
+      if (relStart > 0) relStart = snapToNextLine(buf, relStart, relEnd)
+      const text = relEnd > relStart ? buf.subarray(relStart, relEnd).toString('utf8') : ''
+      return {
+        text,
+        startOffset: baseOffset + relStart,
+        endOffset: baseOffset + relEnd,
+        totalBytes,
+        hasMore: relStart > 0,
+        ...(updatedAt ? { updatedAt } : {}),
+      }
+    }
+
+    const chunkBytes = clampChunk(query?.tailBytes ?? query?.limit, DEFAULT_TERMINAL_TAIL_BYTES)
+    const relEnd = buf.length
+    let relStart = alignUtf8Start(buf, Math.max(0, relEnd - chunkBytes))
+    if (relStart > 0) relStart = snapToNextLine(buf, relStart, relEnd)
+    const text = relEnd > relStart ? buf.subarray(relStart, relEnd).toString('utf8') : ''
+    return {
+      text,
+      startOffset: baseOffset + relStart,
+      endOffset: baseOffset + relEnd,
+      totalBytes,
+      hasMore: relStart > 0,
+      ...(updatedAt ? { updatedAt } : {}),
+    }
   }
 
   private save(ticketId: string, e: ActivityEntry): void {

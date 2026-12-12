@@ -41,6 +41,33 @@ export function installMobileViewportLock(): () => void {
   let lastKb = false
   let lastWidth = window.innerWidth
   let maxLayoutHeight = Math.max(window.innerHeight || 0, window.visualViewport?.height || 0)
+  let focusTimers: number[] = []
+
+  const isTextInputEl = (el: EventTarget | null): el is HTMLElement => {
+    if (!(el instanceof HTMLElement)) return false
+    if (el.tagName === 'TEXTAREA') return true
+    if (el.tagName === 'INPUT') {
+      const t = (el as HTMLInputElement).type
+      return !['checkbox', 'radio', 'button', 'submit', 'file', 'range', 'color'].includes(t)
+    }
+    return el.isContentEditable
+  }
+
+  const keepFocusedInputVisible = () => {
+    if (!isMobileWidth()) return
+    const active = document.activeElement
+    if (!isTextInputEl(active)) return
+    const composer = active.closest('.dir-dock, .wb-dock, .sheet__body, .ghosyn-deck__body') as HTMLElement | null
+    const target = composer ?? active
+    try {
+      target.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+    } catch { /* ignore */ }
+    // 对话主舞台输入时同步把消息流贴到底部，避免最新回复被键盘遮挡
+    const feed = document.querySelector('.dir-feed, .wb-feed') as HTMLElement | null
+    if (feed && feed.scrollHeight - feed.scrollTop - feed.clientHeight < 260) {
+      feed.scrollTop = feed.scrollHeight
+    }
+  }
 
   const syncViewport = () => {
     const vv = window.visualViewport
@@ -53,7 +80,10 @@ export function installMobileViewportLock(): () => void {
       if (curMax > maxLayoutHeight) maxLayoutHeight = curMax
     }
     const vvHeight = Math.round(vv?.height || 0)
-    const kbOpen = mobile && vvHeight > 0 && (maxLayoutHeight - vvHeight) > 100
+    const focusedInput = isTextInputEl(document.activeElement)
+    const shrunk = vvHeight > 0 && (maxLayoutHeight - vvHeight) > 80
+    const kbOpen = mobile && (shrunk || (focusedInput && vvHeight > 0 && vvHeight < maxLayoutHeight))
+    const becameOpen = kbOpen && !lastKb
     if (kbOpen !== lastKb) {
       lastKb = kbOpen
       if (kbOpen) root.setAttribute('data-vv-kb', '1')
@@ -70,6 +100,9 @@ export function installMobileViewportLock(): () => void {
         lastVtop = nextVtop
         root.style.setProperty('--app-vtop', nextVtop)
       }
+      if (becameOpen || focusedInput) {
+        window.requestAnimationFrame?.(keepFocusedInputVisible)
+      }
     } else {
       if (lastVh !== '') {
         lastVh = ''
@@ -83,6 +116,30 @@ export function installMobileViewportLock(): () => void {
     if (mobile && (window.scrollX !== 0 || window.scrollY !== 0)) {
       window.scrollTo(0, 0)
     }
+  }
+
+  const clearFocusTimers = () => {
+    for (const id of focusTimers) window.clearTimeout(id)
+    focusTimers = []
+  }
+
+  const onFocusIn = (e: FocusEvent) => {
+    if (!isMobileWidth() || !isTextInputEl(e.target)) return
+    clearFocusTimers()
+    // iOS 软键盘动画通常持续 250~350ms，分阶段同步视口并确保输入舱贴合键盘上方
+    for (const delay of [60, 180, 340]) {
+      focusTimers.push(window.setTimeout(() => {
+        syncViewport()
+        keepFocusedInputVisible()
+      }, delay))
+    }
+  }
+
+  const onFocusOut = () => {
+    if (!isMobileWidth()) return
+    clearFocusTimers()
+    focusTimers.push(window.setTimeout(syncViewport, 120))
+    focusTimers.push(window.setTimeout(syncViewport, 320))
   }
 
   const onOrientation = () => {
@@ -105,16 +162,21 @@ export function installMobileViewportLock(): () => void {
   const vv = window.visualViewport
   vv?.addEventListener('resize', syncViewport, { passive: true })
   vv?.addEventListener('scroll', syncViewport, { passive: true })
+  document.addEventListener('focusin', onFocusIn)
+  document.addEventListener('focusout', onFocusOut)
   document.addEventListener('gesturestart', blockGesture, { passive: false })
   document.addEventListener('gesturechange', blockGesture, { passive: false })
   document.addEventListener('gestureend', blockGesture, { passive: false })
   document.addEventListener('touchmove', blockPinchTouchMove, { passive: false })
 
   return () => {
+    clearFocusTimers()
     window.removeEventListener('resize', syncViewport)
     window.removeEventListener('orientationchange', onOrientation)
     vv?.removeEventListener('resize', syncViewport)
     vv?.removeEventListener('scroll', syncViewport)
+    document.removeEventListener('focusin', onFocusIn)
+    document.removeEventListener('focusout', onFocusOut)
     document.removeEventListener('gesturestart', blockGesture)
     document.removeEventListener('gesturechange', blockGesture)
     document.removeEventListener('gestureend', blockGesture)

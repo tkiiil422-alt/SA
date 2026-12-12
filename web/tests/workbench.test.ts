@@ -930,4 +930,108 @@ describe('WorkbenchPage 交互升级：模型选择、思考等级、自定义�
 
     view.unmount()
   })
+
+  it('工作台对话加载默认直达最底部，终端日志按 tailBytes 分段拉取最新段并支持 before 向上翻页', async () => {
+    const baseFetch = globalThis.fetch
+    const termUrls: string[] = []
+    fleetItems = [{
+      ticketId: 'tk_term_seg',
+      title: '终端分段与贴底测试工单',
+      status: 'ended',
+      stage: 'completed',
+      outcome: 'completed',
+      needsPerson: false,
+      runnerId: 'claude-code',
+      createdAt: '2026-12-12T08:00:00.000Z',
+      updatedAt: '2026-12-12T08:05:00.000Z',
+      costUsd: 0.05,
+    }]
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      const jsonRes = (data: unknown) => new Response(JSON.stringify(data), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+      if (url.startsWith('api/tickets/tk_term_seg/activity')) {
+        return jsonRes({
+          items: [
+            { id: 1, seq: 1, at: '2026-12-12T08:00:00.000Z', kind: 'user', tool: 'initial', summary: '测试贴底滚动', detail: '测试贴底滚动', status: 'done' },
+            { id: 2, seq: 2, at: '2026-12-12T08:00:05.000Z', kind: 'say', summary: '最新一条工作台回复', detail: '最新一条工作台回复', status: 'done' },
+          ],
+          last: 2,
+        })
+      }
+      if (url.startsWith('api/tickets/tk_term_seg/terminal')) {
+        termUrls.push(url)
+        if (url.includes('before=4096')) {
+          return jsonRes({
+            ticketId: 'tk_term_seg',
+            text: '[older-chunk] 更早的终端日志行 001\n',
+            startOffset: 0,
+            endOffset: 4096,
+            totalBytes: 8192,
+            hasMore: false,
+            updatedAt: '2026-12-12T08:05:00.000Z',
+          })
+        }
+        return jsonRes({
+          ticketId: 'tk_term_seg',
+          text: '[tail-chunk] 最新的终端日志行 999\n',
+          startOffset: 4096,
+          endOffset: 8192,
+          totalBytes: 8192,
+          hasMore: true,
+          updatedAt: '2026-12-12T08:05:00.000Z',
+        })
+      }
+      if (url.startsWith('api/tickets/tk_term_seg')) {
+        return jsonRes({
+          id: 'tk_term_seg',
+          title: '终端分段与贴底测试工单',
+          status: 'ended',
+          runnerId: 'claude-code',
+          deliverables: [],
+          previews: [],
+        })
+      }
+      return await baseFetch(input, init)
+    }) as typeof fetch
+
+    render(
+      React.createElement(
+        LiveContext.Provider,
+        { value: { live: true, err: '', skew: 0 } },
+        React.createElement(WorkbenchPage, { ticketId: 'tk_term_seg' }),
+      ),
+    )
+
+    // 1. 验证对话流渲染后，未打开终端检查器时不会预先拉取终端日志
+    expect(await screen.findByText('最新一条工作台回复')).toBeTruthy()
+    expect(termUrls).toHaveLength(0)
+
+    // 模拟可滚动高度并验证默认贴底逻辑将 scrollTop 置为 scrollHeight
+    const feedEl = document.querySelector('.wb-feed') as HTMLDivElement
+    expect(feedEl).not.toBeNull()
+    Object.defineProperty(feedEl, 'scrollHeight', { configurable: true, value: 1200 })
+    Object.defineProperty(feedEl, 'clientHeight', { configurable: true, value: 400 })
+    fireEvent.scroll(feedEl, { target: { scrollTop: 0 } })
+    const jumpBtn = await screen.findByRole('button', { name: /回到底部/ })
+    fireEvent.click(jumpBtn)
+    expect(feedEl.scrollTop).toBe(1200)
+
+    // 2. 打开检查器终端 Tab -> 按 tailBytes=32768 拉取最新一段并显示「加载更早日志」
+    fireEvent.click(screen.getByRole('button', { name: '检查器' }))
+    expect(await screen.findByText(/\[tail-chunk\] 最新的终端日志行 999/)).toBeTruthy()
+    expect(termUrls.some(u => u.includes('tailBytes=32768'))).toBe(true)
+
+    const olderBtn = await screen.findByRole('button', { name: /加载更早日志/ })
+    fireEvent.click(olderBtn)
+    expect(await screen.findByText(/\[older-chunk\] 更早的终端日志行 001/)).toBeTruthy()
+    expect(termUrls.some(u => u.includes('before=4096'))).toBe(true)
+    // 加载完开头后按钮自动消失
+    await waitFor(() => {
+      expect(screen.queryByRole('button', { name: /加载更早日志/ })).toBeNull()
+    })
+  })
 })

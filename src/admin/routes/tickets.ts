@@ -414,9 +414,27 @@ export async function handleTicketsAndAuditRoutes(deps: AdminRouteDeps, { req, r
     const id = decodeSegment(terminalMatch[1] ?? '')
     if (id === undefined) { sendJson(res, 400, { error: 'invalid_path', message: '任务票编号不合法。' }); return true }
     if (host.ticket(id) === undefined) { sendJson(res, 404, { error: 'not_found', message: '找不到这张任务票。' }); return true }
-    const buf = activity?.getTerminal?.(id) ?? { text: '' }
+    const rawTail = url.searchParams.get('tailBytes')
+    const rawLimit = url.searchParams.get('limit')
+    const rawBefore = url.searchParams.get('before')
+    const rawAfter = url.searchParams.get('after')
+    const query = {
+      ...(rawTail !== null ? { tailBytes: clampInt(rawTail, 32 * 1024, 1024, 128 * 1024) } : {}),
+      ...(rawLimit !== null ? { limit: clampInt(rawLimit, 32 * 1024, 1024, 128 * 1024) } : {}),
+      ...(rawBefore !== null ? { before: clampInt(rawBefore, 0, 0, Number.MAX_SAFE_INTEGER) } : {}),
+      ...(rawAfter !== null ? { after: clampInt(rawAfter, 0, 0, Number.MAX_SAFE_INTEGER) } : {}),
+    }
+    const buf = activity?.getTerminal?.(id, query) ?? { text: '', startOffset: 0, endOffset: 0, totalBytes: 0, hasMore: false }
     const text = redact ? redact(buf.text) : buf.text
-    sendJson(res, 200, { ticketId: id, text, ...(buf.updatedAt ? { updatedAt: buf.updatedAt } : {}) })
+    sendJson(res, 200, {
+      ticketId: id,
+      text,
+      startOffset: buf.startOffset,
+      endOffset: buf.endOffset,
+      totalBytes: buf.totalBytes,
+      hasMore: buf.hasMore,
+      ...(buf.updatedAt ? { updatedAt: buf.updatedAt } : {}),
+    })
     return true
   }
 

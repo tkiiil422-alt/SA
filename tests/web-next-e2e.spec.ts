@@ -35,7 +35,7 @@ describe('unified React console mount', () => {
     expect(root.headers.get('cache-control')).toContain('no-store')
     const html = await root.text()
     expect(html).toContain('id="root"')
-    expect(html).toContain('SA助手')
+    expect(html).toContain('GY 智能体')
     expect(html).not.toContain('总控')
     const asset = /src="\.\/(assets\/[^"]+\.js)"/.exec(html)?.[1]
     expect(asset).toBeDefined()
@@ -45,7 +45,7 @@ describe('unified React console mount', () => {
     expect((await fetch(`${base}/next/${asset}`)).status).toBe(200)
     // 校验已构建产物包含最新工作台与 SA助手 关键文本，且保留 #/tools 中心入口
     const manifestJson = await (await fetch(`${base}/manifest.json`)).text()
-    expect(manifestJson).toContain('SA助手')
+    expect(manifestJson).toContain('GY 智能体')
     expect(manifestJson).not.toContain('总控')
     expect((await fetch(`${base}/next/`, { redirect: 'manual' })).status).toBe(302)
     expect((await fetch(`${base}/legacy`, { redirect: 'manual' })).status).toBe(302)
@@ -169,7 +169,7 @@ describe('unified React console mount', () => {
     const assetsDir = join(webNextDir, 'assets')
     const bundleJoined = readFileSync(join(webNextDir, 'index.html'), 'utf8')
       + [...new Set(html.match(/assets\/[^"']+\.js/g) ?? [])].map(rel => readFileSync(join(webNextDir, rel), 'utf8')).join('\n')
-    expect(bundleJoined).toContain('SA助手')
+    expect(bundleJoined).toContain('GY 智能体')
     expect(assetsDir).toBeTruthy()
 
     const ctl = new AbortController()

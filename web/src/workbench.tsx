@@ -8,7 +8,7 @@
  * - Claude 桌面版宽幅正文 + 居中零弹窗直聊开局页 + 悬浮圆角多行输入舱（Enter 发送 / Shift+Enter 换行 / 输入法防误触）；
  * - 桌面端可折叠右侧检查器抽屉（默认收起释放阅读宽度，随时展开终端、Diff 审查与预览），手机端全屏零横向溢出适配。
  */
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import { API, del, get, post, uploadWorkbenchAttachment } from './api'
 import { FileInspector, type FileJumpTarget } from './components/FileInspector'
 import { ago, money, usePoll } from './hooks'
@@ -275,10 +275,214 @@ const syncTextareaHeight = (el: HTMLTextAreaElement | null) => {
   el.style.height = `${Math.min(Math.max(el.scrollHeight, 44), 184)}px`
 }
 
-interface TerminalBufferRes {
+export interface TerminalBufferRes {
   ticketId: string
   text: string
+  startOffset?: number
+  endOffset?: number
+  totalBytes?: number
+  hasMore?: boolean
   updatedAt?: string
+}
+
+export interface TerminalChunk {
+  id: string
+  startOffset: number
+  endOffset: number
+  text: string
+}
+
+const TERM_TAIL_BYTES = 32768
+const TERM_OLDER_BYTES = 32768
+
+const TerminalChunkBlock = memo(function TerminalChunkBlock({ text }: { text: string }) {
+  return <div className="wb-termchunk">{text}</div>
+})
+
+export function useSegmentedTerminal(ticketId: string, enabled: boolean, isRunning: boolean) {
+  const [chunks, setChunks] = useState<TerminalChunk[]>([])
+  const [startOffset, setStartOffset] = useState(0)
+  const [endOffset, setEndOffset] = useState(0)
+  const [totalBytes, setTotalBytes] = useState(0)
+  const [hasMore, setHasMore] = useState(false)
+  const [loading, setLoading] = useState(false)
+  const [loadingOlder, setLoadingOlder] = useState(false)
+  const [updatedAt, setUpdatedAt] = useState('')
+  const [initialVersion, setInitialVersion] = useState(0)
+
+  const loadedTicketRef = useRef('')
+  const startOffsetRef = useRef(0)
+  const endOffsetRef = useRef(0)
+  const hasMoreRef = useRef(false)
+  const loadingOlderRef = useRef(false)
+  const seqRef = useRef(0)
+
+  useEffect(() => {
+    if (!ticketId) {
+      loadedTicketRef.current = ''
+      startOffsetRef.current = 0
+      endOffsetRef.current = 0
+      hasMoreRef.current = false
+      loadingOlderRef.current = false
+      setChunks([])
+      setStartOffset(0)
+      setEndOffset(0)
+      setTotalBytes(0)
+      setHasMore(false)
+      setLoading(false)
+      setLoadingOlder(false)
+      setUpdatedAt('')
+      return
+    }
+    if (loadedTicketRef.current && loadedTicketRef.current !== ticketId) {
+      loadedTicketRef.current = ''
+      startOffsetRef.current = 0
+      endOffsetRef.current = 0
+      hasMoreRef.current = false
+      loadingOlderRef.current = false
+      setChunks([])
+      setStartOffset(0)
+      setEndOffset(0)
+      setTotalBytes(0)
+      setHasMore(false)
+      setUpdatedAt('')
+    }
+  }, [ticketId])
+
+  useEffect(() => {
+    if (!ticketId || !enabled) return
+    if (loadedTicketRef.current === ticketId) return
+
+    let cancelled = false
+    const reqSeq = ++seqRef.current
+    setLoading(true)
+
+    get<TerminalBufferRes>(`api/tickets/${encodeURIComponent(ticketId)}/terminal?tailBytes=${TERM_TAIL_BYTES}`)
+      .then(res => {
+        if (cancelled || reqSeq !== seqRef.current) return
+        if (res.ticketId && res.ticketId !== ticketId) return
+        const text = res.text ?? ''
+        const nextStart = typeof res.startOffset === 'number' ? res.startOffset : 0
+        const nextEnd = typeof res.endOffset === 'number' ? res.endOffset : text.length
+        const nextTotal = typeof res.totalBytes === 'number' ? res.totalBytes : nextEnd
+        const nextHasMore = Boolean(res.hasMore)
+
+        loadedTicketRef.current = ticketId
+        startOffsetRef.current = nextStart
+        endOffsetRef.current = nextEnd
+        hasMoreRef.current = nextHasMore
+
+        setChunks(text ? [{ id: `tail-${nextStart}-${nextEnd}`, startOffset: nextStart, endOffset: nextEnd, text }] : [])
+        setStartOffset(nextStart)
+        setEndOffset(nextEnd)
+        setTotalBytes(nextTotal)
+        setHasMore(nextHasMore)
+        setUpdatedAt(res.updatedAt ?? '')
+        setInitialVersion(v => v + 1)
+      })
+      .catch(() => {
+        // 静默容错，避免打断工作台主流程
+      })
+      .finally(() => {
+        if (!cancelled && reqSeq === seqRef.current) setLoading(false)
+      })
+
+    return () => { cancelled = true }
+  }, [ticketId, enabled])
+
+  useEffect(() => {
+    if (!ticketId || !enabled) return
+    const intervalMs = isRunning ? 2500 : 12000
+    let cancelled = false
+
+    const timer = window.setInterval(() => {
+      if (cancelled || loadedTicketRef.current !== ticketId) return
+      const cursor = endOffsetRef.current
+      get<TerminalBufferRes>(`api/tickets/${encodeURIComponent(ticketId)}/terminal?after=${cursor}`)
+        .then(res => {
+          if (cancelled || loadedTicketRef.current !== ticketId) return
+          if (res.ticketId && res.ticketId !== ticketId) return
+          const text = res.text ?? ''
+          const nextEnd = typeof res.endOffset === 'number' ? res.endOffset : cursor + text.length
+          const nextTotal = typeof res.totalBytes === 'number' ? res.totalBytes : nextEnd
+          const nextStart = typeof res.startOffset === 'number' ? res.startOffset : cursor
+
+          if (text && nextEnd > endOffsetRef.current) {
+            endOffsetRef.current = nextEnd
+            setChunks(prev => [...prev, { id: `inc-${nextStart}-${nextEnd}`, startOffset: nextStart, endOffset: nextEnd, text }])
+            setEndOffset(nextEnd)
+          } else if (nextEnd > endOffsetRef.current) {
+            endOffsetRef.current = nextEnd
+            setEndOffset(nextEnd)
+          }
+          if (nextTotal > 0) setTotalBytes(prev => Math.max(prev, nextTotal))
+          if (res.updatedAt) setUpdatedAt(res.updatedAt)
+        })
+        .catch(() => {})
+    }, intervalMs)
+
+    return () => {
+      cancelled = true
+      window.clearInterval(timer)
+    }
+  }, [ticketId, enabled, isRunning])
+
+  const loadOlder = useCallback(async () => {
+    if (!ticketId || !enabled) return false
+    if (loadingOlderRef.current || !hasMoreRef.current) return false
+    const cursor = startOffsetRef.current
+    if (cursor <= 0) {
+      hasMoreRef.current = false
+      setHasMore(false)
+      return false
+    }
+
+    loadingOlderRef.current = true
+    setLoadingOlder(true)
+    const reqTicket = ticketId
+
+    try {
+      const res = await get<TerminalBufferRes>(
+        `api/tickets/${encodeURIComponent(reqTicket)}/terminal?before=${cursor}&limit=${TERM_OLDER_BYTES}`,
+      )
+      if (loadedTicketRef.current !== reqTicket) return false
+      if (res.ticketId && res.ticketId !== reqTicket) return false
+      const text = res.text ?? ''
+      const nextStart = typeof res.startOffset === 'number' ? res.startOffset : 0
+      const nextEnd = typeof res.endOffset === 'number' ? res.endOffset : cursor
+      const nextTotal = typeof res.totalBytes === 'number' ? res.totalBytes : nextEnd
+      const nextHasMore = Boolean(res.hasMore) && nextStart < cursor
+
+      startOffsetRef.current = nextStart
+      hasMoreRef.current = nextHasMore
+      setStartOffset(nextStart)
+      setHasMore(nextHasMore)
+      if (nextTotal > 0) setTotalBytes(prev => Math.max(prev, nextTotal))
+      if (text) {
+        setChunks(prev => [{ id: `old-${nextStart}-${nextEnd}`, startOffset: nextStart, endOffset: nextEnd, text }, ...prev])
+        return true
+      }
+      return false
+    } catch {
+      return false
+    } finally {
+      loadingOlderRef.current = false
+      setLoadingOlder(false)
+    }
+  }, [ticketId, enabled])
+
+  return {
+    chunks,
+    startOffset,
+    endOffset,
+    totalBytes,
+    hasMore,
+    loading,
+    loadingOlder,
+    updatedAt,
+    initialVersion,
+    loadOlder,
+  }
 }
 
 export interface TicketInputView {
@@ -1442,14 +1646,24 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
   } = useSteps(activeId)
   const ticketPoll = usePoll<any>(activeId ? `api/tickets/${encodeURIComponent(activeId)}` : '', 6000)
   const isActiveRunning = Boolean(activeItem && activeItem.status === 'open' && !activeItem.needsPerson)
-  const termPoll = usePoll<TerminalBufferRes>(
-    activeId ? `api/tickets/${encodeURIComponent(activeId)}/terminal` : '',
-    isActiveRunning ? 2500 : 12000,
+  const terminalVisible = Boolean(
+    activeId && !composingNew && (isMobile ? mobilePane === 'terminal' : (inspectorOpen && inspectorTab === 'terminal')),
   )
+  const term = useSegmentedTerminal(activeId, terminalVisible, isActiveRunning)
+  const termScreenRef = useRef<HTMLDivElement>(null)
+  const termOlderAnchorRef = useRef<{ scrollHeight: number; scrollTop: number } | null>(null)
+  const [termAutoScroll, setTermAutoScroll] = useState(true)
 
   const timelineEndRef = useRef<HTMLDivElement>(null)
   const streamScrollRef = useRef<HTMLDivElement>(null)
+  const streamInnerRef = useRef<HTMLDivElement>(null)
+  const streamOlderAnchorRef = useRef<{ scrollHeight: number; scrollTop: number } | null>(null)
+  const needInstantBottomRef = useRef(true)
+  const streamProgrammaticScrollRef = useRef(false)
+  const streamLastTopRef = useRef(0)
   const [autoScroll, setAutoScroll] = useState(true)
+  const autoScrollRef = useRef(true)
+  autoScrollRef.current = autoScroll
   const [expandedTurnIds, setExpandedTurnIds] = useState<string[]>([])
   const [expandAllHistory, setExpandAllHistory] = useState(false)
 
@@ -1457,7 +1671,22 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
     setExpandedTurnIds([])
     setExpandAllHistory(false)
     setAutoScroll(true)
+    setTermAutoScroll(true)
+    needInstantBottomRef.current = true
+    streamOlderAnchorRef.current = null
+    termOlderAnchorRef.current = null
   }, [activeId])
+
+  useEffect(() => {
+    if (isMobile && mobilePane === 'stream') {
+      needInstantBottomRef.current = true
+      setAutoScroll(true)
+    }
+  }, [isMobile, mobilePane])
+
+  useEffect(() => {
+    if (terminalVisible) setTermAutoScroll(true)
+  }, [terminalVisible])
 
   const expandedTurnSet = useMemo(() => new Set(expandedTurnIds), [expandedTurnIds])
   const toggleHistoryTurn = useCallback((turnId: string, needLoadOlder: boolean) => {
@@ -1466,9 +1695,24 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
   }, [loadOlderSteps])
 
   const handleLoadOlderSteps = useCallback(() => {
+    const el = streamScrollRef.current
+    if (el) {
+      streamOlderAnchorRef.current = { scrollHeight: el.scrollHeight, scrollTop: el.scrollTop }
+    }
+    needInstantBottomRef.current = false
     setAutoScroll(false)
     void loadOlderSteps()
   }, [loadOlderSteps])
+
+  const handleLoadOlderTerminal = useCallback(() => {
+    if (!term.hasMore || term.loadingOlder) return
+    const el = termScreenRef.current
+    if (el) {
+      termOlderAnchorRef.current = { scrollHeight: el.scrollHeight, scrollTop: el.scrollTop }
+    }
+    setTermAutoScroll(false)
+    void term.loadOlder()
+  }, [term.hasMore, term.loadingOlder, term.loadOlder])
 
   const activeOptimistics = useMemo(
     () => optimisticMsgs.filter(m => m.ticketId === activeId),
@@ -1520,11 +1764,52 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
     if (remaining.length !== optimisticMsgs.length) setOptimisticMsgs(remaining)
   }, [activeId, activeOptimistics.length, optimisticMsgs, steps, detail?.prompt?.text, detail?.inputs])
 
-  useEffect(() => {
-    if (autoScroll && timelineEndRef.current) {
-      timelineEndRef.current.scrollIntoView?.({ behavior: 'smooth', block: 'end' })
+  const scrollStreamToBottom = useCallback((instant = true) => {
+    const el = streamScrollRef.current
+    if (el) {
+      streamProgrammaticScrollRef.current = true
+      el.scrollTop = el.scrollHeight
+      streamLastTopRef.current = el.scrollTop
+      window.requestAnimationFrame?.(() => {
+        streamProgrammaticScrollRef.current = false
+      })
+    } else {
+      timelineEndRef.current?.scrollIntoView?.({ behavior: instant ? 'auto' : 'smooth', block: 'end' })
     }
-  }, [conversationBlocks.length, streamingText, streamingThought, autoScroll])
+  }, [])
+
+  useLayoutEffect(() => {
+    const el = streamScrollRef.current
+    if (streamOlderAnchorRef.current && !loadingOlderSteps && el) {
+      const anchor = streamOlderAnchorRef.current
+      streamOlderAnchorRef.current = null
+      const delta = el.scrollHeight - anchor.scrollHeight
+      if (delta > 0) el.scrollTop = anchor.scrollTop + delta
+      return
+    }
+    if (!autoScroll && !needInstantBottomRef.current) return
+    scrollStreamToBottom(true)
+    const rafId = window.requestAnimationFrame?.(() => {
+      if (autoScrollRef.current || needInstantBottomRef.current) scrollStreamToBottom(true)
+      if (steps.length > 0 || detail) needInstantBottomRef.current = false
+    })
+    return () => {
+      if (typeof rafId === 'number') window.cancelAnimationFrame?.(rafId)
+    }
+  }, [activeId, mobilePane, conversationBlocks.length, steps.length, loadingOlderSteps, detail?.id, streamingText, streamingThought, autoScroll, scrollStreamToBottom])
+
+  useEffect(() => {
+    const inner = streamInnerRef.current
+    if (!inner || typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver(() => {
+      if (streamOlderAnchorRef.current) return
+      if (autoScrollRef.current || needInstantBottomRef.current) {
+        scrollStreamToBottom(true)
+      }
+    })
+    ro.observe(inner)
+    return () => ro.disconnect()
+  }, [activeId, mobilePane, scrollStreamToBottom])
 
   // Composer (Steer / Follow-up) + 运行中/追问实时模型与思考等级切换
   const [steerText, setSteerText] = useState('')
@@ -1979,13 +2264,34 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
     }
   }, [newPermissionMode, newSupportedPermissions])
 
+  const liveTerminalTail = useMemo(() => {
+    if (!isActiveRunning || !liveToolOutput?.text) return ''
+    const lastChunkText = term.chunks[term.chunks.length - 1]?.text ?? ''
+    if (lastChunkText.endsWith(liveToolOutput.text)) return ''
+    return liveToolOutput.text
+  }, [term.chunks, isActiveRunning, liveToolOutput?.text])
+
   const mergedTerminalText = useMemo(() => {
-    const ownedTerm = !termPoll.d?.ticketId || termPoll.d.ticketId === activeId ? termPoll.d : undefined
-    const base = ownedTerm?.text ?? ''
-    if (!isActiveRunning || !liveToolOutput?.text) return base
-    if (base.endsWith(liveToolOutput.text)) return base
-    return `${base}${base && !base.endsWith('\n') ? '\n' : ''}${liveToolOutput.text}`
-  }, [termPoll.d, activeId, isActiveRunning, liveToolOutput?.text])
+    const base = term.chunks.map(c => c.text).join('')
+    if (!liveTerminalTail) return base
+    return `${base}${base && !base.endsWith('\n') ? '\n' : ''}${liveTerminalTail}`
+  }, [term.chunks, liveTerminalTail])
+
+  useLayoutEffect(() => {
+    if (!terminalVisible) return
+    const el = termScreenRef.current
+    if (!el) return
+    if (termOlderAnchorRef.current && !term.loadingOlder) {
+      const anchor = termOlderAnchorRef.current
+      termOlderAnchorRef.current = null
+      const delta = el.scrollHeight - anchor.scrollHeight
+      if (delta > 0) el.scrollTop = anchor.scrollTop + delta
+      return
+    }
+    if (termAutoScroll) {
+      el.scrollTop = el.scrollHeight
+    }
+  }, [terminalVisible, term.initialVersion, term.chunks.length, term.loadingOlder, liveTerminalTail, termAutoScroll])
 
   const FleetList = (
     <div className="wb-fleet__list">
@@ -2550,10 +2856,14 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
           onScroll={e => {
             const el = e.currentTarget
             const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 90
+            if (streamProgrammaticScrollRef.current && (nearBottom || (el.scrollTop > 0 && el.scrollTop === streamLastTopRef.current))) {
+              return
+            }
+            streamProgrammaticScrollRef.current = false
             if (autoScroll !== nearBottom) setAutoScroll(nearBottom)
           }}
         >
-          <div className="wb-feed__inner">
+          <div ref={streamInnerRef} className="wb-feed__inner">
             {(hasOlderSteps || olderTurnCount > 0) && (
               <div className="wb-histbar" role="region" aria-label="历史对话控制栏">
                 <div className="wb-histbar__info">
@@ -2730,7 +3040,7 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
             className="dir-jump"
             onClick={() => {
               setAutoScroll(true)
-              timelineEndRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'end' })
+              scrollStreamToBottom(true)
             }}
           >
             回到底部 ↓
@@ -2951,19 +3261,84 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
   const renderInspectorContent = (tab: 'terminal' | 'diff' | 'files' | 'preview') => {
     if (!activeId) return <Empty>尚未选定对话。</Empty>
     if (tab === 'terminal') {
+      const loadedBytes = Math.max(0, term.endOffset - term.startOffset)
+      const olderRemainBytes = Math.max(0, term.startOffset)
       return (
         <div className="wb-termwrap">
           <div className="wb-termbar">
-            <span className="meta">{isActiveRunning ? '实时流式输出中' : '最新执行终端输出'}</span>
+            <div className="wb-termbar__info">
+              <span className="meta">{isActiveRunning ? '实时增量输出中' : '最新执行终端输出'}</span>
+              {term.totalBytes > 0 && (
+                <span className="wb-chip mono">
+                  已载入 {bytes(loadedBytes)} / {bytes(term.totalBytes)}
+                </span>
+              )}
+            </div>
             <button
               type="button"
               className="ghost small"
+              disabled={!mergedTerminalText}
               onClick={() => copyText(mergedTerminalText, '已复制终端内容')}
             >
               复制日志
             </button>
           </div>
-          <pre className="wb-termscreen">{mergedTerminalText || '暂无 stdout / stderr 终端输出。'}</pre>
+          <div
+            ref={termScreenRef}
+            className="wb-termscreen"
+            role="log"
+            aria-label="终端日志输出"
+            onScroll={e => {
+              const el = e.currentTarget
+              const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 64
+              if (termAutoScroll !== nearBottom) setTermAutoScroll(nearBottom)
+              if (el.scrollTop <= 24 && term.hasMore && !term.loadingOlder) {
+                handleLoadOlderTerminal()
+              }
+            }}
+          >
+            {term.hasMore && (
+              <div className="wb-termolder">
+                <button
+                  type="button"
+                  className="wb-termolder__btn"
+                  disabled={term.loadingOlder}
+                  onClick={handleLoadOlderTerminal}
+                >
+                  {term.loadingOlder
+                    ? '正在加载更早日志…'
+                    : olderRemainBytes > 0
+                      ? `↑ 加载更早日志（还有约 ${bytes(olderRemainBytes)}）`
+                      : '↑ 加载更早日志'}
+                </button>
+              </div>
+            )}
+            {term.loading && term.chunks.length === 0 ? (
+              <div className="wb-termempty">正在加载最新终端日志…</div>
+            ) : term.chunks.length === 0 && !liveTerminalTail ? (
+              <div className="wb-termempty">暂无 stdout / stderr 终端输出。</div>
+            ) : (
+              <>
+                {term.chunks.map(c => (
+                  <TerminalChunkBlock key={c.id} text={c.text} />
+                ))}
+                {liveTerminalTail && <div className="wb-termchunk is-live">{liveTerminalTail}</div>}
+              </>
+            )}
+          </div>
+          {!termAutoScroll && (
+            <button
+              type="button"
+              className="wb-termjump"
+              onClick={() => {
+                setTermAutoScroll(true)
+                const el = termScreenRef.current
+                if (el) el.scrollTop = el.scrollHeight
+              }}
+            >
+              回到底部 · 继续跟随 ↓
+            </button>
+          )}
         </div>
       )
     }

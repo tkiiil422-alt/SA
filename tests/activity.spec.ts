@@ -87,3 +87,76 @@ describe('ActivityLog persistence', () => {
     expect(reloaded.find(i => i.kind === 'say')?.detail?.length).toBeGreaterThan(3_000)
   })
 })
+
+describe('ActivityLog segmented terminal', () => {
+  it('returns default tail chunk, supports before pagination and after incremental polling, and keeps UTF-8 intact', () => {
+    const log = new ActivityLog()
+    for (let i = 0; i < 60; i += 1) {
+      log.appendTerminal('t_seg', `行号-${String(i).padStart(3, '0')}: 中文日志内容用于测试多字节边界对齐\n`)
+    }
+
+    // 1. 默认 tailBytes 分段拉取最新日志
+    const tail = log.getTerminal('t_seg', { tailBytes: 1024 })
+    expect(tail.endOffset).toBe(tail.totalBytes)
+    expect(tail.startOffset).toBeGreaterThan(0)
+    expect(tail.hasMore).toBe(true)
+    expect(tail.text).toContain('行号-059')
+    expect(tail.text).not.toContain('�')
+
+    // 2. 向上加载更早分段（before=startOffset）
+    const older = log.getTerminal('t_seg', { before: tail.startOffset, limit: 1024 })
+    expect(older.endOffset).toBe(tail.startOffset)
+    expect(older.startOffset).toBeLessThan(older.endOffset)
+    expect(older.text).not.toContain('�')
+    expect(older.text.length).toBeGreaterThan(0)
+
+    // 3. 持续拉取直到开头
+    let cursor = older.startOffset
+    let hasMore = older.hasMore
+    const chunks = [older.text, tail.text]
+    while (hasMore && cursor > 0) {
+      const prev = log.getTerminal('t_seg', { before: cursor, limit: 1024 })
+      expect(prev.endOffset).toBe(cursor)
+      expect(prev.text).not.toContain('�')
+      chunks.unshift(prev.text)
+      cursor = prev.startOffset
+      hasMore = prev.hasMore
+    }
+    expect(hasMore).toBe(false)
+    expect(cursor).toBe(0)
+    const reconstructed = chunks.join('')
+    expect(reconstructed).toContain('行号-000')
+    expect(reconstructed).toContain('行号-059')
+
+    // 4. 运行中增量轮询（after=endOffset）
+    const idle = log.getTerminal('t_seg', { after: tail.endOffset })
+    expect(idle.text).toBe('')
+    expect(idle.startOffset).toBe(tail.endOffset)
+    expect(idle.endOffset).toBe(tail.endOffset)
+
+    log.appendTerminal('t_seg', '行号-060: 增量新增输出\n')
+    const delta = log.getTerminal('t_seg', { after: tail.endOffset })
+    expect(delta.text).toBe('行号-060: 增量新增输出\n')
+    expect(delta.startOffset).toBe(tail.endOffset)
+    expect(delta.endOffset).toBeGreaterThan(tail.endOffset)
+    expect(delta.totalBytes).toBe(delta.endOffset)
+  })
+
+  it('trims oldest bytes cleanly when exceeding ring buffer cap and tracks baseOffset', () => {
+    const log = new ActivityLog()
+    const line = `${'A'.repeat(1000)}\n`
+    for (let i = 0; i < 300; i += 1) {
+      log.appendTerminal('t_big', `${String(i).padStart(4, '0')}:${line}`)
+    }
+    const view = log.getTerminal('t_big', { tailBytes: 4096 })
+    expect(view.totalBytes).toBeGreaterThan(256 * 1024)
+    expect(view.endOffset).toBe(view.totalBytes)
+    expect(view.text).toContain('0299:')
+    expect(view.hasMore).toBe(true)
+
+    // 读取超过被裁剪基准之前的 offset 不会报错且返回 hasMore=false
+    const oldest = log.getTerminal('t_big', { before: 10, limit: 1024 })
+    expect(oldest.text).toBe('')
+    expect(oldest.hasMore).toBe(false)
+  })
+})
