@@ -19,8 +19,8 @@ import { materializeProject, writeAgentsFile } from './materialize.ts'
 import { buildProfile, type ProjectProfile } from './profile.ts'
 import { ProjectStore, type ProjectMode, type ProjectRecord, type ProjectSourceType, type ProjectStatus } from './store.ts'
 import { TicketReviewStore } from './review-store.ts'
-import { commitWorktreeChanges, inspectTicketDiff, mergeWorktreeBranch, prepareWorktree, pushWorktreeBranch } from './worktree.ts'
-import type { TicketDiffResponse, TicketReviewComment, TicketReviewState } from '../shared/api-types.ts'
+import { commitWorktreeChanges, fetchWorktreePrFeedback, inspectTicketDiff, inspectTicketFileDiff, mergeWorktreeBranch, prepareWorktree, pushWorktreeBranch } from './worktree.ts'
+import type { TicketDiffResponse, TicketFileDiffResponse, TicketReviewComment, TicketReviewState } from '../shared/api-types.ts'
 
 export type { ProjectMode, ProjectSourceType } from './store.ts'
 export type { ChangeSummary, DeleteSnapshotResult, Snapshot } from './history.ts'
@@ -1463,8 +1463,41 @@ export class ProjectService {
     }
   }
 
-  /** 为工单的指定文件与行号添加审查批注（自动绑定当前 commit SHA 与工作区内容指纹）。 */
-  async addReviewComment(ticketId: string, input: { file: string; line: number; comment: string }): Promise<TicketReviewComment> {
+  /** 按单文件路径按需读取完整 Unified Diff（解除 160KB 全局硬截断）。 */
+  async ticketFileDiff(ticketId: string, filePath: string): Promise<TicketFileDiffResponse> {
+    const entry = this.store.ticketEntry(ticketId)
+    const record = entry ? this.store.get(entry.projectId) : undefined
+    const projectDir = record ? this.treeRoot(record.id) : undefined
+    return inspectTicketFileDiff({
+      workspace: join(this.workspaceRoot, ticketId),
+      filePath,
+      ...(projectDir ? { projectDir } : {}),
+      ...(entry?.mode ? { mode: entry.mode } : {}),
+    })
+  }
+
+  /** 拉取工单分支关联 GitHub PR 的审查意见与失败 CI 检查。 */
+  async fetchTicketPrFeedback(ticketId: string) {
+    const entry = this.store.ticketEntry(ticketId)
+    const record = entry ? this.store.get(entry.projectId) : undefined
+    const projectDir = record ? this.treeRoot(record.id) : undefined
+    return fetchWorktreePrFeedback({
+      workspace: join(this.workspaceRoot, ticketId),
+      ...(projectDir ? { projectDir } : {}),
+      ...(entry?.mode ? { mode: entry.mode } : {}),
+    })
+  }
+
+  /** 为工单的指定文件与行号添加审查批注（自动绑定当前 commit SHA 与工作区内容指纹，支持内联线程回复）。 */
+  async addReviewComment(ticketId: string, input: {
+    file: string
+    line: number
+    comment: string
+    threadId?: string
+    parentId?: string
+    side?: 'old' | 'new'
+    author?: 'human' | 'agent' | 'pr'
+  }): Promise<TicketReviewComment> {
     const diff = await this.ticketDiff(ticketId)
     if (!diff.available) throw new AdminError('invalid', diff.reason ?? '当前工单无法添加代码批注。', 400)
     return this.reviews.addComment({
@@ -1474,7 +1507,27 @@ export class ProjectService {
       commitSha: diff.headSha ?? 'HEAD',
       treeFingerprint: diff.treeFingerprint ?? '',
       comment: input.comment,
+      ...(input.threadId ? { threadId: input.threadId } : {}),
+      ...(input.parentId ? { parentId: input.parentId } : {}),
+      ...(input.side ? { side: input.side } : {}),
+      ...(input.author ? { author: input.author } : {}),
     }, this.now())
+  }
+
+  resolveReviewComments(ticketId: string, ids?: readonly string[]): number {
+    return this.reviews.resolveComments(ticketId, ids)
+  }
+
+  reopenReviewComments(ticketId: string, ids: readonly string[]): number {
+    return this.reviews.reopenComments(ticketId, ids)
+  }
+
+  deleteReviewComment(ticketId: string, commentId: string): boolean {
+    return this.reviews.deleteComment(ticketId, commentId)
+  }
+
+  updateReviewComment(ticketId: string, commentId: string, comment: string): TicketReviewComment | null {
+    return this.reviews.updateComment(ticketId, commentId, comment)
   }
 
   /** 签核当前版本通过审查（绑定当前 commit SHA + 内容指纹；之后一旦代码再改动会自动触发重新校验）。 */

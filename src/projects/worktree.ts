@@ -9,14 +9,38 @@
  */
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs'
-import { join } from 'node:path'
+import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync } from 'node:fs'
+import { dirname, join, resolve, sep } from 'node:path'
 import type { ProjectHistory } from './history.ts'
-import type { ProjectWorkspaceMode, TicketDiffFile, TicketDiffResponse } from '../shared/api-types.ts'
+import type { ProjectWorkspaceMode, TicketDiffFile, TicketDiffResponse, TicketFileDiffResponse } from '../shared/api-types.ts'
 
 const MAX_DIFF_CHARS = 160_000
+const MAX_SINGLE_FILE_DIFF_CHARS = 1_500_000
 const MAX_UNTRACKED_FILE_BYTES = 128 * 1024
+const MAX_SINGLE_UNTRACKED_BYTES = 1024 * 1024
 const GIT_TIMEOUT_MS = 60_000
+const BOOTSTRAP_CMD_TIMEOUT_MS = 120_000
+
+/** 项目根目录 `sa.worktree.json` 冷启动自动化配置（对标 Orca `orca.yaml` / Conductor scripts）。 */
+export interface WorktreeBootstrapConfig {
+  /** 创建 Worktree 时自动复用（默认软链）的大目录列表，如 `["node_modules", ".pnpm-store"]`。 */
+  sharedDirectories?: string[]
+  /** 目录复用策略：`symlink`（默认，零复制秒开）或 `copy`。 */
+  copyStrategy?: 'symlink' | 'copy'
+  /** Worktree 创建后自动运行的初始化命令。 */
+  setupCommand?: string
+  /** Worktree 移除前自动运行的清理命令。 */
+  teardownCommand?: string
+}
+
+export interface PrepareWorktreeOptions {
+  /** 指定派生基线（默认 `HEAD`，支持已有本地分支用于 Stacked PR 或指定 Commit SHA）。 */
+  baseRef?: string
+  /** 注入给 setupCommand 的额外环境变量（如 `SA_PORT_BASE`、`SA_PREVIEW_PORTS`）。 */
+  env?: Record<string, string>
+  /** 跳过 `.worktreeinclude` / `sa.worktree.json` 冷启动钩子。 */
+  skipBootstrap?: boolean
+}
 
 interface ExecResult {
   code: number
@@ -55,17 +79,162 @@ export async function isUsableGitRepo(dir: string): Promise<boolean> {
   return rev.code === 0
 }
 
+function runShell(cmd: string, cwd: string, extraEnv?: Record<string, string>): Promise<ExecResult> {
+  const isWin = process.platform === 'win32'
+  const bin = isWin ? (process.env.ComSpec || 'cmd.exe') : 'sh'
+  const args = isWin ? ['/d', '/s', '/c', cmd] : ['-lc', cmd]
+  return new Promise(resolve => {
+    execFile(
+      bin,
+      args,
+      {
+        cwd,
+        env: { ...process.env, ...(extraEnv ?? {}) },
+        windowsHide: true,
+        timeout: BOOTSTRAP_CMD_TIMEOUT_MS,
+        maxBuffer: 4 * 1024 * 1024,
+      },
+      (error, stdout, stderr) => {
+        if (!error) {
+          resolve({ code: 0, stdout: String(stdout ?? ''), stderr: String(stderr ?? '') })
+          return
+        }
+        const errCode = typeof (error as { code?: unknown }).code === 'number' ? Number((error as { code: number }).code) : 1
+        resolve({ code: errCode, stdout: String(stdout ?? ''), stderr: String(stderr ?? error.message) })
+      },
+    )
+  })
+}
+
+function isSafeRelPath(rel: string): boolean {
+  const trimmed = rel.trim().replace(/\\/g, '/').replace(/^\.\//, '')
+  if (!trimmed || trimmed.startsWith('/') || trimmed.includes('\0')) return false
+  const parts = trimmed.split('/')
+  return !parts.some(p => p === '..' || p === '.git')
+}
+
+function isInsideDir(base: string, target: string): boolean {
+  const b = resolve(base)
+  const t = resolve(target)
+  return t === b || t.startsWith(b + sep)
+}
+
+/** 读取项目根目录 `sa.worktree.json` 冷启动配置。 */
+export function loadWorktreeBootstrapConfig(treeDir: string): WorktreeBootstrapConfig | null {
+  const cfgPath = join(treeDir, 'sa.worktree.json')
+  if (!existsSync(cfgPath)) return null
+  try {
+    const raw = JSON.parse(readFileSync(cfgPath, 'utf8')) as Record<string, unknown>
+    if (!raw || typeof raw !== 'object') return null
+    const sharedDirectories = Array.isArray(raw.sharedDirectories)
+      ? raw.sharedDirectories.filter((s): s is string => typeof s === 'string' && isSafeRelPath(s)).slice(0, 32)
+      : undefined
+    const copyStrategy = raw.copyStrategy === 'copy' ? 'copy' : 'symlink'
+    const setupCommand = typeof raw.setupCommand === 'string' && raw.setupCommand.trim() ? raw.setupCommand.trim().slice(0, 2000) : undefined
+    const teardownCommand = typeof raw.teardownCommand === 'string' && raw.teardownCommand.trim() ? raw.teardownCommand.trim().slice(0, 2000) : undefined
+    return {
+      ...(sharedDirectories ? { sharedDirectories } : {}),
+      copyStrategy,
+      ...(setupCommand ? { setupCommand } : {}),
+      ...(teardownCommand ? { teardownCommand } : {}),
+    }
+  } catch {
+    return null
+  }
+}
+
+/**
+ * 执行 Worktree 冷启动自动化：
+ * 1. 读取 `.worktreeinclude` 拷贝 `.env*` 等 gitignored 独立配置；
+ * 2. 读取 `sa.worktree.json` 的 `sharedDirectories` 软链/复用大目录（如 `node_modules`）；
+ * 3. 执行 `setupCommand`（注入 `SA_WORKTREE_DIR`、`SA_PROJECT_DIR` 及端口段变量）。
+ */
+export async function applyWorktreeBootstrap(
+  treeDir: string,
+  workDir: string,
+  opts: PrepareWorktreeOptions = {},
+): Promise<{ copied: string[]; linked: string[]; warnings: string[] }> {
+  const copied: string[] = []
+  const linked: string[] = []
+  const warnings: string[] = []
+
+  // 1. `.worktreeinclude`
+  const includePath = join(treeDir, '.worktreeinclude')
+  if (existsSync(includePath)) {
+    try {
+      const lines = readFileSync(includePath, 'utf8').split(/\r?\n/)
+      for (const rawLine of lines) {
+        const line = rawLine.trim()
+        if (!line || line.startsWith('#')) continue
+        if (!isSafeRelPath(line)) {
+          warnings.push(`.worktreeinclude 忽略不安全路径：${line}`)
+          continue
+        }
+        const src = resolve(treeDir, line)
+        const dst = resolve(workDir, line)
+        if (!isInsideDir(treeDir, src) || !isInsideDir(workDir, dst)) continue
+        if (!existsSync(src) || existsSync(dst)) continue
+        mkdirSync(dirname(dst), { recursive: true })
+        cpSync(src, dst, { recursive: true, force: false })
+        copied.push(line)
+      }
+    } catch (err) {
+      warnings.push(`.worktreeinclude 处理失败：${err instanceof Error ? err.message : String(err)}`)
+    }
+  }
+
+  // 2. `sa.worktree.json`
+  const cfg = loadWorktreeBootstrapConfig(treeDir)
+  if (cfg?.sharedDirectories?.length) {
+    for (const rel of cfg.sharedDirectories) {
+      const src = resolve(treeDir, rel)
+      const dst = resolve(workDir, rel)
+      if (!isInsideDir(treeDir, src) || !isInsideDir(workDir, dst)) continue
+      if (!existsSync(src)) continue
+      try {
+        if (existsSync(dst)) continue
+        mkdirSync(dirname(dst), { recursive: true })
+        if (cfg.copyStrategy === 'copy') {
+          cpSync(src, dst, { recursive: true, force: false })
+          copied.push(rel)
+        } else {
+          const st = lstatSync(src)
+          symlinkSync(src, dst, st.isDirectory() ? 'dir' : 'file')
+          linked.push(rel)
+        }
+      } catch (err) {
+        warnings.push(`共享目录 ${rel} 复用失败：${err instanceof Error ? err.message : String(err)}`)
+      }
+    }
+  }
+
+  // 3. `setupCommand`
+  if (cfg?.setupCommand) {
+    const res = await runShell(cfg.setupCommand, workDir, {
+      SA_WORKTREE_DIR: workDir,
+      SA_PROJECT_DIR: treeDir,
+      ...(opts.env ?? {}),
+    })
+    if (res.code !== 0) {
+      warnings.push(`setupCommand 退出码 ${res.code}：${(res.stderr || res.stdout).trim().slice(0, 200)}`)
+    }
+  }
+
+  return { copied, linked, warnings }
+}
+
 /**
  * 为工单创建独立 Git Worktree：
  * - 若目标 `<workspace>/project` 已存在，直接复用（支持重启/恢复）；
- * - 若 `treeDir` 是可用 Git 仓，执行 `git worktree add -b sa/<ticketId>`；
+ * - 若 `treeDir` 是可用 Git 仓，执行 `git worktree add -b sa/<ticketId> <target> <baseRef>`；
  * - 若 `treeDir` 不是 Git 仓，返回 `{ usedWorktree: false }` 由调用方自动降级为副本并初始化基线。
  */
 export async function prepareWorktree(
   treeDir: string,
   workspace: string,
   ticketId: string,
-): Promise<{ usedWorktree: boolean; branch?: string; warning?: string }> {
+  opts: PrepareWorktreeOptions = {},
+): Promise<{ usedWorktree: boolean; branch?: string; warning?: string; copied?: string[]; linked?: string[] }> {
   const target = join(workspace, 'project')
   const branch = worktreeBranchName(ticketId)
   if (existsSync(target)) {
@@ -78,16 +247,29 @@ export async function prepareWorktree(
   mkdirSync(workspace, { recursive: true, mode: 0o700 })
   await runGit(['worktree', 'prune'], treeDir)
 
+  const rawBase = (opts.baseRef ?? 'HEAD').trim()
+  const baseRef = rawBase && !rawBase.startsWith('-') ? rawBase : 'HEAD'
   const branchExists = (await runGit(['show-ref', '--verify', `refs/heads/${branch}`], treeDir)).code === 0
   const addArgs = branchExists
     ? ['worktree', 'add', target, branch]
-    : ['worktree', 'add', '-b', branch, target, 'HEAD']
+    : ['worktree', 'add', '-b', branch, target, baseRef]
   const res = await runGit(addArgs, treeDir)
   if (res.code !== 0) {
     rmSync(target, { recursive: true, force: true })
     return {
       usedWorktree: false,
       warning: `创建 Git Worktree 失败（${res.stderr.trim().slice(0, 140)}），已自动降级为副本模式。`,
+    }
+  }
+
+  if (!opts.skipBootstrap) {
+    const boot = await applyWorktreeBootstrap(treeDir, target, opts)
+    return {
+      usedWorktree: true,
+      branch,
+      ...(boot.copied.length > 0 ? { copied: boot.copied } : {}),
+      ...(boot.linked.length > 0 ? { linked: boot.linked } : {}),
+      ...(boot.warnings.length > 0 ? { warning: boot.warnings.join('；') } : {}),
     }
   }
   return { usedWorktree: true, branch }
@@ -97,17 +279,23 @@ export async function prepareWorktree(
 export async function removeWorktree(treeDir: string, workspace: string): Promise<void> {
   const target = join(workspace, 'project')
   if (!(await isUsableGitRepo(treeDir))) return
+  if (existsSync(target)) {
+    const cfg = loadWorktreeBootstrapConfig(treeDir)
+    if (cfg?.teardownCommand) {
+      await runShell(cfg.teardownCommand, target, { SA_WORKTREE_DIR: target, SA_PROJECT_DIR: treeDir }).catch(() => undefined)
+    }
+  }
   await runGit(['worktree', 'remove', '--force', target], treeDir)
   await runGit(['worktree', 'prune'], treeDir)
 }
 
 /** 为未追踪的新文件合成标准 Unified Diff，确保新增文件也能完整行级审查。 */
-function synthesizeUntrackedDiff(repoDir: string, relPath: string): { diff: string; additions: number } {
+function synthesizeUntrackedDiff(repoDir: string, relPath: string, maxBytes = MAX_UNTRACKED_FILE_BYTES): { diff: string; additions: number } {
   const absPath = join(repoDir, relPath)
   try {
     const st = statSync(absPath)
     if (!st.isFile()) return { diff: '', additions: 0 }
-    if (st.size > MAX_UNTRACKED_FILE_BYTES) {
+    if (st.size > maxBytes) {
       return {
         diff: [
           `diff --git a/${relPath} b/${relPath}`,
@@ -259,6 +447,147 @@ export async function inspectTicketDiff(opts: {
     files,
     diff,
     truncated,
+  }
+}
+
+/** 按单文件路径按需拉取完整 Unified Diff（解除 160KB 全局硬截断，单文件上限 1.5MB）。 */
+export async function inspectTicketFileDiff(opts: {
+  workspace: string
+  projectDir?: string
+  mode?: ProjectWorkspaceMode
+  filePath: string
+}): Promise<TicketFileDiffResponse> {
+  const relPath = opts.filePath.trim().replace(/\\/g, '/').replace(/^\.\//, '')
+  if (!isSafeRelPath(relPath)) {
+    return { available: false, path: relPath, diff: '', truncated: false, reason: '文件路径不合法。' }
+  }
+  const repoDir = opts.mode === 'direct' && opts.projectDir ? opts.projectDir : join(opts.workspace, 'project')
+  if (!existsSync(repoDir) || !(await isUsableGitRepo(repoDir))) {
+    return { available: false, path: relPath, diff: '', truncated: false, reason: '工作区不是有效的 Git 仓库。' }
+  }
+
+  let baseRef = 'HEAD'
+  if (opts.mode === 'worktree' && opts.projectDir && (await isUsableGitRepo(opts.projectDir))) {
+    const mainHead = await runGit(['rev-parse', 'HEAD'], opts.projectDir)
+    if (mainHead.code === 0 && mainHead.stdout.trim()) {
+      const mb = await runGit(['merge-base', mainHead.stdout.trim(), 'HEAD'], repoDir)
+      baseRef = mb.code === 0 && mb.stdout.trim() ? mb.stdout.trim() : mainHead.stdout.trim()
+    }
+  }
+
+  const diffRes = await runGit(['diff', '--no-color', baseRef, '--', relPath], repoDir)
+  let raw = diffRes.stdout.trimEnd()
+  if (!raw) {
+    const statusRes = await runGit(['status', '--porcelain', '--', relPath], repoDir)
+    if (statusRes.stdout.trim().startsWith('??')) {
+      raw = synthesizeUntrackedDiff(repoDir, relPath, MAX_SINGLE_UNTRACKED_BYTES).diff
+    }
+  }
+  const truncated = raw.length > MAX_SINGLE_FILE_DIFF_CHARS
+  const diff = truncated
+    ? `${raw.slice(0, MAX_SINGLE_FILE_DIFF_CHARS)}\n\n...（单文件 Diff 超过 ${MAX_SINGLE_FILE_DIFF_CHARS} 字符已截断）`
+    : raw
+  return { available: true, path: relPath, diff, truncated }
+}
+
+/** 通过 `gh` CLI 拉取当前工单分支关联 PR 的审查意见与失败 CI 检查，供一键回灌工单修复。 */
+export async function fetchWorktreePrFeedback(opts: {
+  workspace: string
+  projectDir?: string
+  mode?: ProjectWorkspaceMode
+  branch?: string
+}): Promise<{
+  ok: true
+  prUrl?: string
+  prNumber?: number
+  reviewComments: Array<{ path?: string; line?: number; author: string; body: string }>
+  failedChecks: Array<{ name: string; state: string; link?: string }>
+  prompt: string
+} | { ok: false; message: string }> {
+  const repoDir = opts.mode === 'direct' && opts.projectDir ? opts.projectDir : join(opts.workspace, 'project')
+  if (!existsSync(repoDir) || !(await isUsableGitRepo(repoDir))) {
+    return { ok: false, message: '工作区不是有效的 Git 仓库。' }
+  }
+  const branch = opts.branch?.trim() || (await runGit(['rev-parse', '--abbrev-ref', 'HEAD'], repoDir)).stdout.trim()
+  if (!branch || branch === 'HEAD') return { ok: false, message: '无法确定当前工作区分支名。' }
+
+  const viewOut = await new Promise<ExecResult>(resolveExec => {
+    execFile(
+      'gh',
+      ['pr', 'view', branch, '--json', 'number,url,title,reviews,comments,statusCheckRollup'],
+      { cwd: repoDir, windowsHide: true, timeout: 25_000, maxBuffer: 4 * 1024 * 1024 },
+      (error, stdout, stderr) => {
+        if (!error) {
+          resolveExec({ code: 0, stdout: String(stdout ?? ''), stderr: String(stderr ?? '') })
+          return
+        }
+        resolveExec({ code: 1, stdout: String(stdout ?? ''), stderr: String(stderr ?? error.message) })
+      },
+    )
+  })
+  if (viewOut.code !== 0) {
+    return { ok: false, message: `未找到分支 ${branch} 关联的 GitHub PR 或 gh 未登录：${(viewOut.stderr || viewOut.stdout).trim().slice(0, 200)}` }
+  }
+
+  try {
+    const data = JSON.parse(viewOut.stdout) as {
+      number?: number
+      url?: string
+      title?: string
+      reviews?: Array<{ author?: { login?: string }; state?: string; body?: string }>
+      comments?: Array<{ author?: { login?: string }; body?: string }>
+      statusCheckRollup?: Array<{ name?: string; context?: string; conclusion?: string; state?: string; detailsUrl?: string; targetUrl?: string }>
+    }
+    const reviewComments: Array<{ path?: string; line?: number; author: string; body: string }> = []
+    for (const r of data.reviews ?? []) {
+      const body = (r.body ?? '').trim()
+      if (!body) continue
+      reviewComments.push({ author: r.author?.login || 'reviewer', body: `[${r.state || 'REVIEW'}] ${body.slice(0, 800)}` })
+    }
+    for (const c of data.comments ?? []) {
+      const body = (c.body ?? '').trim()
+      if (!body) continue
+      reviewComments.push({ author: c.author?.login || 'commenter', body: body.slice(0, 800) })
+    }
+    const failedChecks: Array<{ name: string; state: string; link?: string }> = []
+    for (const chk of data.statusCheckRollup ?? []) {
+      const st = String(chk.conclusion || chk.state || '').toUpperCase()
+      if (st === 'FAILURE' || st === 'ERROR' || st === 'TIMED_OUT' || st === 'ACTION_REQUIRED') {
+        failedChecks.push({
+          name: chk.name || chk.context || 'check',
+          state: st,
+          ...(chk.detailsUrl || chk.targetUrl ? { link: chk.detailsUrl || chk.targetUrl } : {}),
+        })
+      }
+    }
+    const lines: string[] = [
+      `【PR / CI 反馈回灌】请针对分支 ${branch}${data.number ? ` (PR #${data.number})` : ''} 的以下问题逐条修复并重新验证：`,
+    ]
+    if (failedChecks.length > 0) {
+      lines.push('', '### 失败的 CI Checks')
+      for (const f of failedChecks) {
+        lines.push(`- ${f.name} (${f.state})${f.link ? ` ${f.link}` : ''}`)
+      }
+    }
+    if (reviewComments.length > 0) {
+      lines.push('', '### PR 审查意见')
+      for (const rc of reviewComments.slice(-15)) {
+        lines.push(`- @${rc.author}：${rc.body}`)
+      }
+    }
+    if (failedChecks.length === 0 && reviewComments.length === 0) {
+      lines.push('', '当前 PR 暂无失败的 CI 检查或未处理评论。')
+    }
+    return {
+      ok: true,
+      ...(data.url ? { prUrl: data.url } : {}),
+      ...(data.number ? { prNumber: data.number } : {}),
+      reviewComments,
+      failedChecks,
+      prompt: lines.join('\n'),
+    }
+  } catch (err) {
+    return { ok: false, message: `解析 gh pr view 输出失败：${err instanceof Error ? err.message : String(err)}` }
   }
 }
 

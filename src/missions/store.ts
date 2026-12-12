@@ -394,6 +394,10 @@ export class MissionStore {
     missionId: string,
     nodeKey: string,
     patch: {
+      title?: string
+      prompt?: string
+      dependsOn?: string[]
+      config?: MissionNodeConfig
       status?: MissionNodeStatus
       executionId?: string | null
       ticketId?: string | null
@@ -416,6 +420,10 @@ export class MissionStore {
     const row = this.db.prepare('SELECT * FROM mission_nodes WHERE mission_id = ? AND node_key = ?').get(missionId, nodeKey) as NodeRow | undefined
     if (!row) return undefined
     const cur = rowToNode(row)
+    const title = patch.title !== undefined ? patch.title.trim().slice(0, 160) || cur.title : cur.title
+    const prompt = patch.prompt !== undefined ? patch.prompt.slice(0, 8_000) : cur.prompt
+    const dependsOn = patch.dependsOn !== undefined ? [...new Set(patch.dependsOn.map(d => d.trim()).filter(Boolean))] : cur.dependsOn
+    const config = patch.config !== undefined ? patch.config : cur.config
     const status = patch.status ?? cur.status
     const executionId = patch.executionId !== undefined ? patch.executionId : cur.executionId
     const ticketId = patch.ticketId !== undefined ? patch.ticketId : cur.ticketId
@@ -437,12 +445,17 @@ export class MissionStore {
 
     this.db.prepare(`
       UPDATE mission_nodes
-      SET status = ?, execution_id = ?, ticket_id = ?, council_id = ?, artifacts_json = ?, commit_sha = ?,
+      SET title = ?, prompt = ?, depends_on_json = ?, config_json = ?,
+          status = ?, execution_id = ?, ticket_id = ?, council_id = ?, artifacts_json = ?, commit_sha = ?,
           runner_id = ?, cwd = ?,
           approved_by = ?, approved_plan_version = ?, approval_idempotency_key = ?,
           output_summary = ?, error = ?, retries = ?, started_at = ?, finished_at = ?
       WHERE id = ?
     `).run(
+      title,
+      prompt,
+      JSON.stringify(dependsOn),
+      JSON.stringify(config ?? {}),
       status,
       executionId,
       ticketId,
@@ -465,6 +478,52 @@ export class MissionStore {
 
     const updated = this.db.prepare('SELECT * FROM mission_nodes WHERE id = ?').get(cur.id) as NodeRow | undefined
     return updated ? rowToNode(updated) : undefined
+  }
+
+  /** 向已有计划热插入一个新节点并递增 plan_version。 */
+  insertNode(missionId: string, input: MissionNodeInput, now = new Date()): MissionNodeRecord {
+    const cur = this.get(missionId)
+    if (!cur) throw new Error(`找不到任务计划 ${missionId}`)
+    const nextInputs: MissionNodeInput[] = [
+      ...cur.nodes.map(n => ({
+        key: n.key,
+        title: n.title,
+        kind: n.kind,
+        prompt: n.prompt,
+        dependsOn: n.dependsOn,
+        config: n.config,
+      })),
+      input,
+    ]
+    validateMissionDag(nextInputs)
+    const kind: MissionNodeKind = input.kind === 'council' || input.kind === 'director' || input.kind === 'approval' ? input.kind : 'ticket'
+    const deps = [...new Set((input.dependsOn ?? []).map(d => d.trim()).filter(Boolean))]
+    const orderIndex = cur.nodes.length
+    const id = makeId('mn')
+    const runnerId = normalizeRunnerId(input.config?.runnerId) ?? null
+    this.db.prepare(`
+      INSERT INTO mission_nodes (
+        id, mission_id, node_key, title, kind, prompt, depends_on_json, config_json,
+        status, execution_id, ticket_id, council_id, artifacts_json, commit_sha, runner_id, cwd,
+        approved_by, approved_plan_version, approval_idempotency_key,
+        output_summary, error, retries, started_at, finished_at, order_index
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, NULL, '[]', NULL, ?, NULL, NULL, NULL, NULL, '', NULL, 0, NULL, NULL, ?)
+    `).run(
+      id,
+      missionId,
+      input.key.trim().slice(0, 60),
+      input.title.trim().slice(0, 160),
+      kind,
+      input.prompt.slice(0, 8_000),
+      JSON.stringify(deps),
+      JSON.stringify(input.config ?? {}),
+      runnerId,
+      orderIndex,
+    )
+    this.db.prepare('UPDATE missions SET plan_version = plan_version + 1, updated_at = ? WHERE id = ?')
+      .run(now.toISOString(), missionId)
+    const inserted = this.db.prepare('SELECT * FROM mission_nodes WHERE id = ?').get(id) as unknown as NodeRow
+    return rowToNode(inserted)
   }
 
   /** 读取节点持久化的执行器标识与运行目录（供跨工具下游交接使用）。 */

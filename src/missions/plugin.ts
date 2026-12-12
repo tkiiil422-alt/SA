@@ -263,6 +263,79 @@ export function createMissionsPlugin(deps: MissionPluginDeps): SubsystemPlugin {
         return true
       }
 
+      const nodeEditMatch = /^\/missions\/([^/]+)\/nodes\/([^/]+)$/.exec(route)
+      if (nodeEditMatch !== null && method === 'PATCH') {
+        const id = decodeSegment(nodeEditMatch[1] ?? '')
+        const key = decodeSegment(nodeEditMatch[2] ?? '')
+        if (!id || !key) { sendJson(res, 400, { error: 'invalid_path', message: '参数不合法。' }); return true }
+        const body = (await parseJsonBody(req).catch(() => ({}))) as Record<string, unknown>
+        try {
+          const item = missions.editNode(id, key, {
+            ...(typeof body?.title === 'string' ? { title: body.title } : {}),
+            ...(typeof body?.prompt === 'string' ? { prompt: body.prompt } : {}),
+            ...(body?.runnerId !== undefined ? { runnerId: typeof body.runnerId === 'string' ? body.runnerId : null } : {}),
+            ...(body?.model !== undefined ? { model: typeof body.model === 'string' ? body.model : null } : {}),
+            ...(typeof body?.planVersion === 'number' ? { planVersion: body.planVersion } : {}),
+          })
+          sendJson(res, 200, { ok: true, item: hydrateMission(item) })
+        } catch (error) {
+          sendJson(res, 400, { error: 'invalid', message: error instanceof Error ? error.message : String(error) })
+        }
+        return true
+      }
+
+      const nodeOverrideMatch = /^\/missions\/([^/]+)\/nodes\/([^/]+)\/override-output$/.exec(route)
+      if (nodeOverrideMatch !== null && method === 'POST') {
+        const id = decodeSegment(nodeOverrideMatch[1] ?? '')
+        const key = decodeSegment(nodeOverrideMatch[2] ?? '')
+        if (!id || !key) { sendJson(res, 400, { error: 'invalid_path', message: '参数不合法。' }); return true }
+        const body = (await parseJsonBody(req).catch(() => ({}))) as Record<string, unknown>
+        try {
+          const artifacts = Array.isArray(body?.artifacts)
+            ? body.artifacts.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+            : undefined
+          const item = await missions.overrideNodeOutput(id, key, {
+            outputSummary: typeof body?.outputSummary === 'string' ? body.outputSummary : '',
+            ...(artifacts ? { artifacts } : {}),
+            ...(typeof body?.planVersion === 'number' ? { planVersion: body.planVersion } : {}),
+            ...(typeof body?.resumeMission === 'boolean' ? { resumeMission: body.resumeMission } : {}),
+          })
+          sendJson(res, 200, { ok: true, item: hydrateMission(item) })
+        } catch (error) {
+          sendJson(res, 400, { error: 'invalid', message: error instanceof Error ? error.message : String(error) })
+        }
+        return true
+      }
+
+      const nodeInsertMatch = /^\/missions\/([^/]+)\/nodes\/insert$/.exec(route)
+      if (nodeInsertMatch !== null && method === 'POST') {
+        const id = decodeSegment(nodeInsertMatch[1] ?? '')
+        if (!id) { sendJson(res, 400, { error: 'invalid_path', message: '计划编号不合法。' }); return true }
+        const body = (await parseJsonBody(req).catch(() => ({}))) as Record<string, unknown>
+        const key = str(body?.key)
+        const title = str(body?.title)
+        const kindRaw = str(body?.kind)
+        const kind = kindRaw === 'council' || kindRaw === 'director' || kindRaw === 'approval' ? kindRaw : 'ticket'
+        if (!key || !title) { sendJson(res, 400, { error: 'invalid', message: '热插入节点必须填写 key 和 title。' }); return true }
+        try {
+          const item = await missions.insertNodeAfter(id, {
+            key,
+            title,
+            kind,
+            prompt: typeof body?.prompt === 'string' ? body.prompt : '',
+            ...(str(body?.afterNodeKey) ? { afterNodeKey: str(body?.afterNodeKey) } : {}),
+            ...(str(body?.runnerId) ? { runnerId: str(body?.runnerId) } : {}),
+            ...(str(body?.model) ? { model: str(body?.model) } : {}),
+            ...(typeof body?.rewireDependents === 'boolean' ? { rewireDependents: body.rewireDependents } : {}),
+            ...(typeof body?.planVersion === 'number' ? { planVersion: body.planVersion } : {}),
+          })
+          sendJson(res, 200, { ok: true, item: hydrateMission(item) })
+        } catch (error) {
+          sendJson(res, 400, { error: 'invalid', message: error instanceof Error ? error.message : String(error) })
+        }
+        return true
+      }
+
       const missionAction = /^\/missions\/([^/]+)\/(start|pause|resume|cancel)$/.exec(route)
       if (missionAction !== null && method === 'POST') {
         const id = decodeSegment(missionAction[1] ?? '')

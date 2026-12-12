@@ -497,6 +497,126 @@ export class MissionService {
     return this.deps.store.get(missionId)!
   }
 
+  /** 中间态人工接管：修改未执行/暂停/失败节点的标题、Prompt、执行引擎或模型（带 planVersion 乐观锁）。 */
+  editNode(
+    missionId: string,
+    nodeKey: string,
+    patch: { title?: string; prompt?: string; runnerId?: string | null; model?: string | null; planVersion?: number },
+  ): MissionRecord {
+    const m = this.deps.store.get(missionId)
+    if (!m) throw new Error(`找不到任务计划 ${missionId}`)
+    if (patch.planVersion !== undefined && patch.planVersion !== m.planVersion) {
+      throw new Error(`计划版本冲突（当前 v${m.planVersion}，传入 v${patch.planVersion}），请刷新后重试`)
+    }
+    const node = m.nodes.find(n => n.key === nodeKey)
+    if (!node) throw new Error(`找不到节点 ${nodeKey}`)
+    if (node.status === 'running' || node.status === 'dispatching') {
+      throw new Error(`节点 ${nodeKey} 正在运行中，请先暂停或等待结束后再修改`)
+    }
+    const nextConfig = { ...(node.config ?? {}) }
+    if (patch.runnerId !== undefined) {
+      const normalized = patch.runnerId ? normalizeRunnerId(patch.runnerId) : undefined
+      if (normalized) nextConfig.runnerId = normalized as typeof nextConfig.runnerId
+      else delete nextConfig.runnerId
+    }
+    if (patch.model !== undefined) {
+      if (patch.model) nextConfig.model = patch.model
+      else delete nextConfig.model
+    }
+    this.deps.store.updateNode(missionId, nodeKey, {
+      ...(patch.title !== undefined ? { title: patch.title } : {}),
+      ...(patch.prompt !== undefined ? { prompt: patch.prompt } : {}),
+      ...(patch.runnerId !== undefined ? { runnerId: patch.runnerId } : {}),
+      config: nextConfig,
+    }, this.doNow())
+    return this.deps.store.get(missionId)!
+  }
+
+  /** 中间态人工接管：人工覆写已暂停/失败节点的输出摘要与产物并标记完成，直接放行下游，不重跑已完成上游。 */
+  async overrideNodeOutput(
+    missionId: string,
+    nodeKey: string,
+    input: { outputSummary: string; artifacts?: string[]; planVersion?: number; resumeMission?: boolean },
+  ): Promise<MissionRecord> {
+    const m = this.deps.store.get(missionId)
+    if (!m) throw new Error(`找不到任务计划 ${missionId}`)
+    if (input.planVersion !== undefined && input.planVersion !== m.planVersion) {
+      throw new Error(`计划版本冲突（当前 v${m.planVersion}，传入 v${input.planVersion}），请刷新后重试`)
+    }
+    const node = m.nodes.find(n => n.key === nodeKey)
+    if (!node) throw new Error(`找不到节点 ${nodeKey}`)
+    if (node.status === 'running' || node.status === 'dispatching') {
+      throw new Error(`节点 ${nodeKey} 正在运行中，无法覆写输出`)
+    }
+    const now = this.doNow()
+    this.deps.store.updateNode(missionId, nodeKey, {
+      status: 'completed',
+      outputSummary: input.outputSummary.trim().slice(0, 4000),
+      ...(input.artifacts ? { artifacts: input.artifacts } : {}),
+      error: null,
+      finishedAt: now.toISOString(),
+    }, now)
+    if (input.resumeMission !== false && (m.status === 'failed' || m.status === 'paused')) {
+      this.deps.store.setMissionStatus(missionId, 'running', undefined, now)
+    }
+    await this.advance(missionId)
+    return this.deps.store.get(missionId)!
+  }
+
+  /** 中间态人工接管：在指定节点之后热插入一个新节点（如 approval 门禁或 ticket 修复节点），可选自动接管下游未运行依赖。 */
+  async insertNodeAfter(
+    missionId: string,
+    input: {
+      afterNodeKey?: string
+      key: string
+      title: string
+      kind: 'ticket' | 'council' | 'director' | 'approval'
+      prompt: string
+      runnerId?: string
+      model?: string
+      rewireDependents?: boolean
+      planVersion?: number
+    },
+  ): Promise<MissionRecord> {
+    const m = this.deps.store.get(missionId)
+    if (!m) throw new Error(`找不到任务计划 ${missionId}`)
+    if (input.planVersion !== undefined && input.planVersion !== m.planVersion) {
+      throw new Error(`计划版本冲突（当前 v${m.planVersion}，传入 v${input.planVersion}），请刷新后重试`)
+    }
+    const newKey = input.key.trim().slice(0, 60)
+    if (!newKey) throw new Error('新节点 key 不能为空')
+    const dependsOn: string[] = []
+    if (input.afterNodeKey) {
+      if (!m.nodes.some(n => n.key === input.afterNodeKey)) {
+        throw new Error(`找不到前置节点 ${input.afterNodeKey}`)
+      }
+      dependsOn.push(input.afterNodeKey)
+    }
+    const now = this.doNow()
+    const normalizedRunner = normalizeRunnerId(input.runnerId) as ('pi' | 'claude-code' | 'codex' | 'opencode' | 'agy' | 'script' | undefined)
+    this.deps.store.insertNode(missionId, {
+      key: newKey,
+      title: input.title,
+      kind: input.kind,
+      prompt: input.prompt,
+      dependsOn,
+      config: {
+        ...(normalizedRunner ? { runnerId: normalizedRunner } : {}),
+        ...(input.model ? { model: input.model } : {}),
+      },
+    }, now)
+    if (input.afterNodeKey && input.rewireDependents !== false) {
+      for (const n of m.nodes) {
+        if (n.status === 'pending' && n.dependsOn.includes(input.afterNodeKey)) {
+          const nextDeps = n.dependsOn.map(d => (d === input.afterNodeKey ? newKey : d))
+          this.deps.store.updateNode(missionId, n.key, { dependsOn: [...new Set(nextDeps)] }, now)
+        }
+      }
+    }
+    if (m.status === 'running') await this.advance(missionId)
+    return this.deps.store.get(missionId)!
+  }
+
   /** 工单结束回调：收集真实产物文件、工作目录、执行引擎与提交 SHA 持久化到节点并推进下游。 */
   async onTicketEnded(
     ticketId: string,

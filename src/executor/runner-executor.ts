@@ -137,6 +137,8 @@ export interface MultiRunnerExecutorDeps {
   getTrigger?: (triggerId: string) => Trigger | undefined
   getTicket?: (ticketId: string) => Ticket | undefined
   listOpenTickets?: () => Ticket[]
+  /** 预算检查：返回 false 时立即暂停本轮执行（同时覆盖官方直连 CLI 与第三方网关）。 */
+  checkBudget?: (ticketId: string) => boolean
   proxyEnv?: () => Record<string, string>
   sharedDevEnv?: () => Record<string, string>
   resolveRunnerModel?: (runnerId: string, model: string | undefined) => string | undefined
@@ -1018,7 +1020,13 @@ export class MultiRunnerExecutor implements Executor {
         let runEnv: Record<string, string> | undefined = adapter.kind === 'agent'
           ? {
               ...(sharedEnv ?? {}),
-              ...(previewPorts.length > 0 ? { SA_PREVIEW_PORTS: previewPorts.join(',') } : {}),
+              SA_WORKTREE_ID: ticket.id,
+              ...(previewPorts.length > 0
+                ? {
+                    SA_PREVIEW_PORTS: previewPorts.join(','),
+                    SA_PORT_BASE: String(previewPorts[0]),
+                  }
+                : {}),
             }
           : undefined
 
@@ -1085,6 +1093,17 @@ export class MultiRunnerExecutor implements Executor {
           livePreviewTimer.unref?.()
         }
 
+        // 执行前预算门禁：防止官方直连 CLI 在超预算后继续空转烧额度
+        if (this.deps.checkBudget && !this.deps.checkBudget(ticket.id)) {
+          this.updateStatus(triggerId, ticket.id, 'cancelled')
+          this.deps.activity?.note(ticket.id, '已达到预算上限，本轮执行器调用已暂停。')
+          return
+        }
+
+        const billingMode = providerRuntime?.mode === 'official'
+          ? 'official_reported'
+          : 'gateway'
+
         let result
         let turnHadTool = false
         try {
@@ -1136,6 +1155,7 @@ export class MultiRunnerExecutor implements Executor {
                 completion: result.usage?.outputTokens ?? 0,
                 costUsd: result.costUsd,
                 latencyMs: result.durationMs,
+                billingMode: billingMode === 'official_reported' && result.costUsd <= 0 ? 'official_estimated' : billingMode,
               })
             } catch { /* best effort */ }
           }
@@ -1163,8 +1183,11 @@ export class MultiRunnerExecutor implements Executor {
               completion: result.usage?.outputTokens ?? 0,
               costUsd: result.costUsd,
               latencyMs: result.durationMs,
+              billingMode: billingMode === 'official_reported' && result.costUsd <= 0 ? 'official_estimated' : billingMode,
             })
           } catch { /* best effort */ }
+          // 记录完费用后立即触发预算软预警 / 硬熔断检查
+          try { this.deps.checkBudget?.(ticket.id) } catch { /* best effort */ }
         }
 
         this.deps.goals?.()?.recordEvidence(ticket.id, {

@@ -612,6 +612,18 @@ export interface TicketReviewComment {
   comment: string
   status: 'open' | 'resolved'
   createdAt: string
+  threadId?: string
+  parentId?: string
+  side?: 'old' | 'new'
+  author?: 'human' | 'agent' | 'pr'
+}
+
+export interface TicketFileDiffResponse {
+  available: boolean
+  path: string
+  diff: string
+  truncated: boolean
+  reason?: string
 }
 
 export interface TicketReviewState {

@@ -285,7 +285,7 @@ export class PreviewStore {
 
   private async allocateInner(ticketId: string): Promise<number[]> {
     const preview = this.options.options()
-    const wanted = Math.max(1, Math.min(5, Math.trunc(preview.perTicket)))
+    const wanted = Math.max(1, Math.min(10, Math.trunc(preview.perTicket)))
     const prior = this.allocations.get(ticketId) ?? this.registeredPorts(ticketId)
     const taken = this.takenPorts(ticketId)
     const chosen: number[] = []
@@ -446,8 +446,10 @@ async function serveStatic(
   const size = statSync(found.file).size
   if (type.startsWith('text/html') && size <= MAX_HTML) {
     const href = baseHrefFor(publicBase, target.token)
-    let payload = readFileSync(found.file)
-    if (href !== undefined) payload = Buffer.from(injectBase(payload.toString('utf8'), href), 'utf8')
+    let htmlText = readFileSync(found.file, 'utf8')
+    if (href !== undefined) htmlText = injectBase(htmlText, href)
+    if (url.searchParams.get('__sa_design') === '1') htmlText = injectDesignMode(htmlText)
+    const payload = Buffer.from(htmlText, 'utf8')
     headers['content-length'] = String(payload.length)
     res.writeHead(200, headers)
     res.end(method === 'HEAD' ? undefined : payload)
@@ -497,6 +499,66 @@ export function injectBase(html: string, href: string): string {
   const at = match.index + match[0].length
   const escaped = href.replace(/&/g, '&amp;').replace(/"/g, '&quot;')
   return `${html.slice(0, at)}<base href="${escaped}">${html.slice(at)}`
+}
+
+const DESIGN_MODE_SCRIPT = `<script data-sa-design="1">(function(){
+if(window.__saDesignLoaded)return;window.__saDesignLoaded=true;
+var active=true,box=document.createElement('div'),tip=document.createElement('div');
+box.style.cssText='position:fixed;pointer-events:none;z-index:2147483646;border:2px solid #2563eb;background:rgba(37,99,235,0.12);border-radius:3px;display:none;transition:all 40ms ease;';
+tip.style.cssText='position:fixed;pointer-events:none;z-index:2147483647;background:#0f172a;color:#f8fafc;font:11px/1.3 ui-monospace,monospace;padding:2px 6px;border-radius:4px;display:none;max-width:320px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;';
+document.documentElement.appendChild(box);document.documentElement.appendChild(tip);
+function sel(el){
+  if(!el||el.nodeType!==1)return '';
+  if(el.id)return '#'+CSS.escape(el.id);
+  var parts=[],cur=el;
+  while(cur&&cur.nodeType===1&&parts.length<5){
+    var p=cur.tagName.toLowerCase();
+    if(cur.classList&&cur.classList.length){p+='.'+Array.from(cur.classList).slice(0,2).map(function(c){return CSS.escape(c)}).join('.');}
+    var sib=cur.parentElement?Array.from(cur.parentElement.children).filter(function(c){return c.tagName===cur.tagName}):[];
+    if(sib.length>1)p+=':nth-of-type('+(sib.indexOf(cur)+1)+')';
+    parts.unshift(p);cur=cur.parentElement;
+  }
+  return parts.join(' > ');
+}
+window.addEventListener('message',function(ev){
+  if(ev.data&&ev.data.type==='sa-design-toggle'){active=Boolean(ev.data.active);if(!active){box.style.display='none';tip.style.display='none';}}
+});
+document.addEventListener('mousemove',function(e){
+  if(!active)return;
+  var el=document.elementFromPoint(e.clientX,e.clientY);
+  if(!el||el===box||el===tip||el===document.documentElement||el===document.body){box.style.display='none';tip.style.display='none';return;}
+  var r=el.getBoundingClientRect();
+  box.style.display='block';box.style.left=r.left+'px';box.style.top=r.top+'px';box.style.width=r.width+'px';box.style.height=r.height+'px';
+  tip.style.display='block';tip.textContent=sel(el)+' ('+Math.round(r.width)+'x'+Math.round(r.height)+')';
+  tip.style.left=Math.max(4,Math.min(window.innerWidth-260,r.left))+'px';
+  tip.style.top=Math.max(4,r.top-22)+'px';
+},true);
+document.addEventListener('click',function(e){
+  if(!active)return;
+  var el=document.elementFromPoint(e.clientX,e.clientY);
+  if(!el||el===box||el===tip)return;
+  e.preventDefault();e.stopPropagation();
+  var r=el.getBoundingClientRect(),cs=getComputedStyle(el);
+  window.parent.postMessage({
+    type:'sa-design-pick',
+    selector:sel(el),
+    tag:el.tagName.toLowerCase(),
+    text:(el.innerText||'').trim().slice(0,180),
+    outerHtml:(el.outerHTML||'').slice(0,500),
+    rect:{x:Math.round(r.left),y:Math.round(r.top),width:Math.round(r.width),height:Math.round(r.height)},
+    styles:{color:cs.color,background:cs.backgroundColor,fontSize:cs.fontSize,padding:cs.padding,margin:cs.margin,display:cs.display}
+  },'*');
+},true);
+})();</script>`
+
+/** 按需注入 Design Mode 元素拾取脚本（仅在携带 `__sa_design=1` 参数时生效，普通访问零侵入）。 */
+export function injectDesignMode(html: string): string {
+  if (html.includes('data-sa-design="1"')) return html
+  const closeBody = /<\/body>/i.exec(html)
+  if (closeBody) {
+    return `${html.slice(0, closeBody.index)}${DESIGN_MODE_SCRIPT}${html.slice(closeBody.index)}`
+  }
+  return `${html}${DESIGN_MODE_SCRIPT}`
 }
 
 /** The `<base href>` for a token, derived from the public base's path; undefined when no public base is configured. */
@@ -691,8 +753,10 @@ export function createPreviewProxy(options: PreviewProxyOptions): (req: Incoming
       if (limited.reader === undefined) {
         const publicBase = options.publicBase()
         const href = baseHrefFor(publicBase, registration.token)
-        let payload = Buffer.concat(limited.chunks)
-        if (href !== undefined) payload = Buffer.from(injectBase(payload.toString('utf8'), href), 'utf8')
+        let htmlText = Buffer.concat(limited.chunks).toString('utf8')
+        if (href !== undefined) htmlText = injectBase(htmlText, href)
+        if (url.searchParams.get('__sa_design') === '1') htmlText = injectDesignMode(htmlText)
+        const payload = Buffer.from(htmlText, 'utf8')
         delete outHeaders['content-length']
         outHeaders['content-length'] = String(payload.length)
         res.writeHead(response.status, outHeaders)

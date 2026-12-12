@@ -20,6 +20,10 @@ interface ReviewRow {
   comment: string
   status: string
   created_at: string
+  thread_id?: string
+  parent_id?: string
+  side?: string
+  author?: string
 }
 
 interface ReviewStateRow {
@@ -32,6 +36,8 @@ interface ReviewStateRow {
 }
 
 function rowToComment(row: ReviewRow): TicketReviewComment {
+  const side = row.side === 'old' ? 'old' : 'new'
+  const author = row.author === 'agent' || row.author === 'pr' ? row.author : 'human'
   return {
     id: row.id,
     ticketId: row.ticket_id,
@@ -42,6 +48,10 @@ function rowToComment(row: ReviewRow): TicketReviewComment {
     comment: row.comment,
     status: row.status === 'resolved' ? 'resolved' : 'open',
     createdAt: row.created_at,
+    threadId: row.thread_id || row.id,
+    ...(row.parent_id ? { parentId: row.parent_id } : {}),
+    side,
+    author,
   }
 }
 
@@ -68,7 +78,11 @@ export class TicketReviewStore {
         tree_fingerprint TEXT NOT NULL,
         comment TEXT NOT NULL,
         status TEXT NOT NULL DEFAULT 'open',
-        created_at TEXT NOT NULL
+        created_at TEXT NOT NULL,
+        thread_id TEXT NOT NULL DEFAULT '',
+        parent_id TEXT NOT NULL DEFAULT '',
+        side TEXT NOT NULL DEFAULT 'new',
+        author TEXT NOT NULL DEFAULT 'human'
       );
       CREATE INDEX IF NOT EXISTS idx_ticket_reviews_ticket ON ticket_reviews(ticket_id, created_at ASC);
 
@@ -81,6 +95,14 @@ export class TicketReviewStore {
         reviewed_at TEXT NOT NULL
       );
     `)
+    const cols = new Set(
+      (this.db.prepare('PRAGMA table_info(ticket_reviews)').all() as Array<{ name?: unknown }>)
+        .map(r => String(r.name ?? '')),
+    )
+    if (!cols.has('thread_id')) this.db.exec("ALTER TABLE ticket_reviews ADD COLUMN thread_id TEXT NOT NULL DEFAULT ''")
+    if (!cols.has('parent_id')) this.db.exec("ALTER TABLE ticket_reviews ADD COLUMN parent_id TEXT NOT NULL DEFAULT ''")
+    if (!cols.has('side')) this.db.exec("ALTER TABLE ticket_reviews ADD COLUMN side TEXT NOT NULL DEFAULT 'new'")
+    if (!cols.has('author')) this.db.exec("ALTER TABLE ticket_reviews ADD COLUMN author TEXT NOT NULL DEFAULT 'human'")
   }
 
   addComment(input: {
@@ -90,6 +112,10 @@ export class TicketReviewStore {
     commitSha: string
     treeFingerprint: string
     comment: string
+    threadId?: string
+    parentId?: string
+    side?: 'old' | 'new'
+    author?: 'human' | 'agent' | 'pr'
   }, now = new Date()): TicketReviewComment {
     const file = input.file.trim().slice(0, 400)
     const comment = input.comment.trim().slice(0, 2000)
@@ -97,10 +123,19 @@ export class TicketReviewStore {
     const line = Math.max(1, Math.trunc(Number(input.line) || 1))
     const id = `rev_${randomBytes(5).toString('hex')}`
     const createdAt = now.toISOString()
+    const parentId = (input.parentId ?? '').trim().slice(0, 60)
+    let threadId = (input.threadId ?? '').trim().slice(0, 60)
+    if (!threadId && parentId) {
+      const parentRow = this.db.prepare('SELECT id, thread_id FROM ticket_reviews WHERE ticket_id = ? AND id = ?').get(input.ticketId, parentId) as { id?: string; thread_id?: string } | undefined
+      threadId = parentRow?.thread_id || parentRow?.id || parentId
+    }
+    if (!threadId) threadId = id
+    const side = input.side === 'old' ? 'old' : 'new'
+    const author = input.author === 'agent' || input.author === 'pr' ? input.author : 'human'
     this.db.prepare(`
-      INSERT INTO ticket_reviews (id, ticket_id, file, line, commit_sha, tree_fingerprint, comment, status, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?)
-    `).run(id, input.ticketId, file, line, input.commitSha || 'HEAD', input.treeFingerprint || '', comment, createdAt)
+      INSERT INTO ticket_reviews (id, ticket_id, file, line, commit_sha, tree_fingerprint, comment, status, created_at, thread_id, parent_id, side, author)
+      VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?)
+    `).run(id, input.ticketId, file, line, input.commitSha || 'HEAD', input.treeFingerprint || '', comment, createdAt, threadId, parentId, side, author)
     return {
       id,
       ticketId: input.ticketId,
@@ -111,6 +146,10 @@ export class TicketReviewStore {
       comment,
       status: 'open',
       createdAt,
+      threadId,
+      ...(parentId ? { parentId } : {}),
+      side,
+      author,
     }
   }
 
@@ -127,11 +166,34 @@ export class TicketReviewStore {
       return Number(res.changes)
     }
     let count = 0
-    const stmt = this.db.prepare(`UPDATE ticket_reviews SET status = 'resolved' WHERE ticket_id = ? AND id = ?`)
+    const stmt = this.db.prepare(`UPDATE ticket_reviews SET status = 'resolved' WHERE ticket_id = ? AND (id = ? OR thread_id = ?)`)
     for (const id of ids) {
-      count += Number(stmt.run(ticketId, id).changes)
+      count += Number(stmt.run(ticketId, id, id).changes)
     }
     return count
+  }
+
+  reopenComments(ticketId: string, ids: readonly string[]): number {
+    let count = 0
+    const stmt = this.db.prepare(`UPDATE ticket_reviews SET status = 'open' WHERE ticket_id = ? AND (id = ? OR thread_id = ?)`)
+    for (const id of ids) {
+      count += Number(stmt.run(ticketId, id, id).changes)
+    }
+    return count
+  }
+
+  deleteComment(ticketId: string, commentId: string): boolean {
+    const res = this.db.prepare('DELETE FROM ticket_reviews WHERE ticket_id = ? AND id = ?').run(ticketId, commentId)
+    return Number(res.changes) > 0
+  }
+
+  updateComment(ticketId: string, commentId: string, comment: string): TicketReviewComment | null {
+    const next = comment.trim().slice(0, 2000)
+    if (!next) throw new Error('批注内容不能为空')
+    const res = this.db.prepare('UPDATE ticket_reviews SET comment = ? WHERE ticket_id = ? AND id = ?').run(next, ticketId, commentId)
+    if (Number(res.changes) === 0) return null
+    const row = this.db.prepare('SELECT * FROM ticket_reviews WHERE ticket_id = ? AND id = ?').get(ticketId, commentId) as ReviewRow | undefined
+    return row ? rowToComment(row) : null
   }
 
   recordDecision(input: {

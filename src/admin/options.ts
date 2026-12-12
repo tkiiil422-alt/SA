@@ -251,7 +251,7 @@ export const PreviewSchema = z.object({
   enabled: z.boolean(),
   portStart: z.number().int().min(1024).max(65535),
   portEnd: z.number().int().min(1024).max(65535),
-  perTicket: z.number().int().min(1).max(5),
+  perTicket: z.number().int().min(1).max(10),
   publicBase: PublicBaseSchema,
 }).strict().superRefine((preview, ctx) => {
   if (preview.portEnd < preview.portStart) {
@@ -512,7 +512,9 @@ export const OptionsSchema = z.object({
   budget: z.object({
     enabled: z.boolean(),
     perTicketUsd: z.number().min(0).max(1000),
+    perMissionUsd: z.number().min(0).max(100000).default(20),
     dailyUsd: z.number().min(0).max(100000),
+    softWarnRatio: z.number().min(0.5).max(0.99).default(0.8),
   }).strict(),
   feishu: FeishuSchema,
   qq: QqSchema.default({
@@ -1291,7 +1293,9 @@ export function defaultOptions(env: NodeJS.ProcessEnv): Options {
     budget: {
       enabled: true,
       perTicketUsd: 0.5,
+      perMissionUsd: 20,
       dailyUsd: 5,
+      softWarnRatio: 0.8,
     },
     feishu: {
       enabled: false,

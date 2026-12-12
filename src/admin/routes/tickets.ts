@@ -85,11 +85,15 @@ const CreateTicketSchema = z.object({
 }).strict()
 
 const ReviewPostSchema = z.object({
-  action: z.enum(['comment', 'approve', 'rework']).default('comment'),
+  action: z.enum(['comment', 'approve', 'rework', 'resolve', 'reopen', 'delete', 'edit']).default('comment'),
   file: z.string().trim().max(400).optional(),
   line: z.number().int().min(1).max(1_000_000).optional(),
   comment: z.string().trim().max(2000).optional(),
   note: z.string().trim().max(2000).optional(),
+  commentId: z.string().trim().max(80).optional(),
+  threadId: z.string().trim().max(80).optional(),
+  parentId: z.string().trim().max(80).optional(),
+  side: z.enum(['old', 'new']).optional(),
 }).strict()
 
 const MergePostSchema = z.object({
@@ -536,6 +540,36 @@ export async function handleTicketsAndAuditRoutes(deps: AdminRouteDeps, { req, r
     return true
   }
 
+  const diffFileMatch = /^\/tickets\/([^/]+)\/diff\/file$/.exec(route)
+  if (diffFileMatch !== null && method === 'GET') {
+    const id = decodeSegment(diffFileMatch[1] ?? '')
+    if (id === undefined) { sendJson(res, 400, { error: 'invalid_path', message: '任务票编号不合法。' }); return true }
+    if (host.ticket(id) === undefined) { sendJson(res, 404, { error: 'not_found', message: '找不到这张任务票。' }); return true }
+    if (!projects) { sendJson(res, 200, { available: false, path: '', diff: '', truncated: false, reason: '项目服务未启用' }); return true }
+    const filePath = url.searchParams.get('path') ?? ''
+    if (!filePath.trim()) { sendJson(res, 400, { error: 'invalid', message: '缺少 path 参数。' }); return true }
+    const fileDiff = await projects.ticketFileDiff(id, filePath)
+    sendJson(res, 200, fileDiff)
+    return true
+  }
+
+  const prFeedbackMatch = /^\/tickets\/([^/]+)\/pr-feedback$/.exec(route)
+  if (prFeedbackMatch !== null && method === 'POST') {
+    const id = decodeSegment(prFeedbackMatch[1] ?? '')
+    if (id === undefined) { sendJson(res, 400, { error: 'invalid_path', message: '任务票编号不合法。' }); return true }
+    if (host.ticket(id) === undefined) { sendJson(res, 404, { error: 'not_found', message: '找不到这张任务票。' }); return true }
+    if (!projects) throw new AdminError('not_found', '项目服务未启用。', 404)
+    const body = (await parseJsonBody(req).catch(() => ({}))) as { dispatch?: boolean }
+    const fb = await projects.fetchTicketPrFeedback(id)
+    if (!fb.ok) { sendJson(res, 400, { error: 'pr_feedback_failed', message: fb.message }); return true }
+    if (body?.dispatch === true && (fb.failedChecks.length > 0 || fb.reviewComments.length > 0)) {
+      host.replyTicket(id, fb.prompt)
+      try { events.add({ kind: 'ticket.rework', level: 'info', ticketId: id, text: `已将 PR #${fb.prNumber ?? ''} 反馈回灌给工单（${fb.failedChecks.length} 项失败检查 / ${fb.reviewComments.length} 条意见）` }) } catch { /* ignore */ }
+    }
+    sendJson(res, 200, fb)
+    return true
+  }
+
   const diffMatch = /^\/tickets\/([^/]+)\/diff$/.exec(route)
   if (diffMatch !== null && method === 'GET') {
     const id = decodeSegment(diffMatch[1] ?? '')
@@ -574,9 +608,41 @@ export async function handleTicketsAndAuditRoutes(deps: AdminRouteDeps, { req, r
         sendJson(res, 200, { ok: true, state })
         return true
       }
+      if (d.action === 'resolve') {
+        const count = projects.resolveReviewComments(id, d.commentId ? [d.commentId] : d.threadId ? [d.threadId] : undefined)
+        sendJson(res, 200, { ok: true, count })
+        return true
+      }
+      if (d.action === 'reopen') {
+        const target = d.commentId || d.threadId
+        if (!target) { invalid(res, [{ path: 'commentId', message: '重新打开批注需要提供 commentId 或 threadId' }]); return true }
+        const count = projects.reopenReviewComments(id, [target])
+        sendJson(res, 200, { ok: true, count })
+        return true
+      }
+      if (d.action === 'delete') {
+        if (!d.commentId) { invalid(res, [{ path: 'commentId', message: '删除批注需要提供 commentId' }]); return true }
+        const deleted = projects.deleteReviewComment(id, d.commentId)
+        sendJson(res, 200, { ok: deleted })
+        return true
+      }
+      if (d.action === 'edit') {
+        if (!d.commentId || !d.comment) { invalid(res, [{ path: 'comment', message: '编辑批注需要提供 commentId 和 comment' }]); return true }
+        const item = projects.updateReviewComment(id, d.commentId, d.comment)
+        if (!item) { sendJson(res, 404, { error: 'not_found', message: '找不到这条批注。' }); return true }
+        sendJson(res, 200, { ok: true, item })
+        return true
+      }
       if (d.action === 'rework') {
         if (d.file && d.comment) {
-          await projects.addReviewComment(id, { file: d.file, line: d.line ?? 1, comment: d.comment })
+          await projects.addReviewComment(id, {
+            file: d.file,
+            line: d.line ?? 1,
+            comment: d.comment,
+            ...(d.threadId ? { threadId: d.threadId } : {}),
+            ...(d.parentId ? { parentId: d.parentId } : {}),
+            ...(d.side ? { side: d.side } : {}),
+          })
         }
         const rw = await projects.requestRework(id, d.note ?? '')
         host.replyTicket(id, rw.prompt)
@@ -588,7 +654,14 @@ export async function handleTicketsAndAuditRoutes(deps: AdminRouteDeps, { req, r
         invalid(res, [{ path: 'comment', message: '添加行级批注必须填写 file 和 comment' }])
         return true
       }
-      const item = await projects.addReviewComment(id, { file: d.file, line: d.line ?? 1, comment: d.comment })
+      const item = await projects.addReviewComment(id, {
+        file: d.file,
+        line: d.line ?? 1,
+        comment: d.comment,
+        ...(d.threadId ? { threadId: d.threadId } : {}),
+        ...(d.parentId ? { parentId: d.parentId } : {}),
+        ...(d.side ? { side: d.side } : {}),
+      })
       sendJson(res, 200, { ok: true, item })
       return true
     }

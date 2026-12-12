@@ -21,6 +21,10 @@ export interface UsageCallInput {
   provider?: string
   /** Sub-agent role that made the call; '' (or absent) for the ticket's main worker. */
   agent?: string
+  /** Optional DAG mission id when the ticket belongs to a mission. */
+  missionId?: string
+  /** Billing attribution mode: gateway (hard-metered), official_reported, or official_estimated. */
+  billingMode?: 'gateway' | 'official_reported' | 'official_estimated'
 }
 
 export interface UsageCall extends UsageCallInput { id: number }
@@ -84,7 +88,7 @@ CREATE INDEX IF NOT EXISTS usage_calls_ticket ON usage_calls (ticket_id);
 CREATE INDEX IF NOT EXISTS usage_calls_at ON usage_calls (at);
 `
 
-/** Adds the provider column to a table created before it existed. */
+/** Adds newer columns to a table created before they existed. */
 function addProviderColumn(db: DatabaseSync): void {
   const columns = db.prepare('PRAGMA table_info(usage_calls)').all()
   if (!columns.some(column => column.name === 'provider')) {
@@ -92,6 +96,13 @@ function addProviderColumn(db: DatabaseSync): void {
   }
   if (!columns.some(column => column.name === 'agent')) {
     db.exec("ALTER TABLE usage_calls ADD COLUMN agent TEXT NOT NULL DEFAULT ''")
+  }
+  if (!columns.some(column => column.name === 'mission_id')) {
+    db.exec("ALTER TABLE usage_calls ADD COLUMN mission_id TEXT NOT NULL DEFAULT ''")
+    db.exec('CREATE INDEX IF NOT EXISTS usage_calls_mission ON usage_calls (mission_id)')
+  }
+  if (!columns.some(column => column.name === 'billing_mode')) {
+    db.exec("ALTER TABLE usage_calls ADD COLUMN billing_mode TEXT NOT NULL DEFAULT 'gateway'")
   }
 }
 
@@ -138,8 +149,8 @@ export class Ledger {
     addProviderColumn(db)
     this.insert = db.prepare(`
       INSERT INTO usage_calls
-        (at, ticket_id, model, status, prompt_hit, prompt_miss, completion, cost_usd, latency_ms, provider, agent)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        (at, ticket_id, model, status, prompt_hit, prompt_miss, completion, cost_usd, latency_ms, provider, agent, mission_id, billing_mode)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `)
     this.ticketAggregate = db.prepare(`${AGGREGATE}WHERE ticket_id = ?`)
     this.rangeAggregate = db.prepare(`${AGGREGATE}WHERE at >= ? AND at < ?`)
@@ -179,11 +190,24 @@ export class Ledger {
       input.latencyMs,
       input.provider ?? '',
       input.agent ?? '',
+      input.missionId ?? '',
+      input.billingMode ?? 'gateway',
     )
   }
 
   ticketTotals(ticketId: string): UsageTotals {
     return this.totals(this.ticketAggregate.get(ticketId))
+  }
+
+  /** Aggregate spend across all tickets belonging to a DAG mission (via mission_id or explicit ticketIds). */
+  missionTotals(missionId: string, ticketIds?: readonly string[]): UsageTotals {
+    if (ticketIds && ticketIds.length > 0) {
+      const placeholders = ticketIds.map(() => '?').join(', ')
+      return this.totals(
+        this.db.prepare(`${AGGREGATE}WHERE mission_id = ? OR ticket_id IN (${placeholders})`).get(missionId, ...ticketIds),
+      )
+    }
+    return this.totals(this.db.prepare(`${AGGREGATE}WHERE mission_id = ?`).get(missionId))
   }
 
   /** A ticket's spend split by caller: '' is the main worker, anything else a sub-agent role. */

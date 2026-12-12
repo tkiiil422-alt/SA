@@ -1373,19 +1373,36 @@ export async function createRuntime(config: Config): Promise<Runtime> {
     // OpenCode Go routes a request to a backend by this header and rejects calls without it. The ticket id is stable for
     // one conversation, so every turn of a ticket lands on the same backend and keeps its prompt cache.
     // Upstream address, key, model and session header all come from options.json, so the console changes them live.
+    const budgetSoftWarned = new Set<string>()
     const checkBudget = (ticketId: string): boolean => {
       const todayKey = new Date().toISOString().slice(0, 10)
       if (todayKey !== budgetDay) {
         budgetDay = todayKey
         budgetNotified.clear()
+        budgetSoftWarned.clear()
       }
       const budget = optionsStore.get().budget
       if (!budget.enabled) return true
       const spent = ledger.ticketTotals(ticketId).usd
       const today = ledger.dayUsd()
+      const warnRatio = typeof budget.softWarnRatio === 'number' ? budget.softWarnRatio : 0.8
       const ticketOver = budget.perTicketUsd > 0 && spent >= budget.perTicketUsd
       const dayOver = budget.dailyUsd > 0 && today >= budget.dailyUsd
-      if (!ticketOver && !dayOver) return true
+
+      // 80%（softWarnRatio）软预警：仅提醒一次，不中断执行
+      if (!ticketOver && !dayOver) {
+        if (budget.perTicketUsd > 0 && spent >= budget.perTicketUsd * warnRatio && !budgetSoftWarned.has(`t:${ticketId}`)) {
+          budgetSoftWarned.add(`t:${ticketId}`)
+          const warnMsg = `单票预算预警：已花 $${spent.toFixed(4)} / $${budget.perTicketUsd}（超过 ${Math.round(warnRatio * 100)}%）`
+          try { events.add({ kind: 'budget.warning', level: 'warn', ticketId, text: warnMsg }) } catch { /* best effort */ }
+        }
+        if (budget.dailyUsd > 0 && today >= budget.dailyUsd * warnRatio && !budgetSoftWarned.has(`d:${todayKey}`)) {
+          budgetSoftWarned.add(`d:${todayKey}`)
+          const warnMsg = `每日预算预警：今日已花 $${today.toFixed(4)} / $${budget.dailyUsd}（超过 ${Math.round(warnRatio * 100)}%）`
+          try { events.add({ kind: 'budget.warning', level: 'warn', ticketId, text: warnMsg }) } catch { /* best effort */ }
+        }
+        return true
+      }
       if (!budgetNotified.has(ticketId)) {
         budgetNotified.add(ticketId)
         const why = ticketOver
@@ -2163,6 +2180,7 @@ export async function createRuntime(config: Config): Promise<Runtime> {
       getTrigger: id => repo.triggers.get(id),
       getTicket: id => repo.tickets.get(id),
       listOpenTickets: () => repo.tickets.open(),
+      checkBudget,
       proxyEnv: (): Record<string, string> => {
         const p = optionsStore.get().proxy
         return p.enabled && p.applyToHostExec ? buildProxyEnv(p) : {}
