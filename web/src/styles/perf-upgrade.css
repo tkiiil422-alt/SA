@@ -8,9 +8,7 @@
 
 /* 1. 主舞台与复杂面板渲染隔离，阻断局部更新引发的全页回流 */
 .aside,
-.subbar,
-.mbar,
-.mtabbar {
+.subbar {
   contain: layout style;
 }
 

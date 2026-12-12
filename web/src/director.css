@@ -712,9 +712,7 @@
     font-size: .8rem;
   }
   .dir-newbtn {
-    min-height: 32px;
-    padding: 0 9px;
-    font-size: .76rem;
+    display: none;
   }
   .dir-menu {
     flex-direction: column;
