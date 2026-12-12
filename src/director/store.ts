@@ -42,6 +42,13 @@ export interface DirectorMessage {
 
 export type PendingActionStatus = 'pending' | 'approved' | 'rejected' | 'expired'
 
+export interface PendingActionMeta {
+  projectId?: string
+  ticketId?: string
+  targetVersion?: string
+  constraintVersion?: number
+}
+
 export interface PendingAction {
   id: string
   sessionId: string
@@ -50,9 +57,48 @@ export interface PendingAction {
   summary: string
   status: PendingActionStatus
   resultText?: string
+  meta?: PendingActionMeta
   expiresAt: string
   createdAt: string
   decidedAt?: string
+}
+
+export interface CompactionSkippedItem {
+  id: number
+  reason: string
+}
+
+export interface CompactionBatchRecord {
+  id: number
+  sessionId: string
+  startMsgId: number
+  endMsgId: number
+  /** 为 0 表示 `endMsgId` 已完整覆盖；> 0 表示长消息在 `endCharOffset` 处分段截断，下一批从此偏移继续。 */
+  endCharOffset: number
+  fullyArchivedUpToId: number
+  summaryText: string
+  ruleVersion: number
+  skipped: CompactionSkippedItem[]
+  createdAt: string
+}
+
+export type SessionConstraintKind = 'constraint' | 'decision' | 'todo'
+
+export interface SessionConstraintRecord {
+  id: string
+  sessionId: string
+  projectId: string | null
+  ticketId: string | null
+  sourceMsgId: number
+  charOffset: number
+  kind: SessionConstraintKind
+  ruleKey: string | null
+  action: string | null
+  target: string | null
+  content: string
+  status: 'active' | 'revoked' | 'resolved'
+  createdAt: string
+  updatedAt: string
 }
 
 export interface TicketLink {
@@ -191,6 +237,39 @@ CREATE TABLE IF NOT EXISTS director_heal_attempts (
   last_action TEXT NOT NULL DEFAULT '',
   updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS director_compaction_batches (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_id TEXT NOT NULL,
+  start_msg_id INTEGER NOT NULL,
+  end_msg_id INTEGER NOT NULL,
+  end_char_offset INTEGER NOT NULL DEFAULT 0,
+  fully_archived_up_to_id INTEGER NOT NULL DEFAULT 0,
+  summary_text TEXT NOT NULL,
+  rule_version INTEGER NOT NULL DEFAULT 0,
+  skipped_json TEXT NOT NULL DEFAULT '[]',
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS director_compaction_session ON director_compaction_batches (session_id, id);
+
+CREATE TABLE IF NOT EXISTS director_session_constraints (
+  id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL,
+  project_id TEXT,
+  ticket_id TEXT,
+  source_msg_id INTEGER NOT NULL,
+  char_offset INTEGER NOT NULL DEFAULT 0,
+  kind TEXT NOT NULL DEFAULT 'constraint',
+  rule_key TEXT,
+  action TEXT,
+  target TEXT,
+  content TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'active',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(session_id, source_msg_id, content)
+);
+CREATE INDEX IF NOT EXISTS director_constraints_session ON director_session_constraints (session_id, status, id);
 `
 
 const MAX_MESSAGES_PER_SESSION = 2_000
@@ -244,12 +323,88 @@ export function stripMissedNoticePrefix(text: string): string {
 const MAX_UNDELIVERED_PER_SESSION = 5
 const MAX_UNDELIVERED_ITEM_CHARS = 800
 
+const CONSTRAINT_CLAUSE_RE = /(?:只预览[^。！？!?\n]*|等我确认(?:后)?再[^。！？!?\n]+|未经确认不[^。！？!?\n]+|(?:绝对)?(?:不要|别|禁止|严禁|不可|不得|切勿)[^。！？!?\n]{2,120}|(?:发版|发布|上线|部署|合并|提交)(?:之)?前(?:必须|务必|先|一定要)[^。！？!?\n]{2,120}|必须先[^。！？!?\n]{2,120})/g
+
+export interface ExtractedSessionConstraint {
+  kind: SessionConstraintKind
+  ruleKey: string | null
+  action: string | null
+  target: string | null
+  content: string
+  charOffset: number
+}
+
+/** 扫描完整消息正文（不受 600 字符截断影响），提取关键操作限制、禁止项与待确认要求。 */
+export function extractSessionConstraintsFromText(text: string): ExtractedSessionConstraint[] {
+  const clean = text
+    .replace(/\[UNTRUSTED_DATA[^\]]*\][\s\S]*?(?:\[\/UNTRUSTED_DATA\]|$)/gi, ' ')
+    .replace(/```[\s\S]*?```/g, ' ')
+  if (!clean.trim()) return []
+
+  const results: ExtractedSessionConstraint[] = []
+  const seen = new Set<string>()
+  const sentenceRe = /[^。\n！？!?；;]+/g
+  let m: RegExpExecArray | null
+  while ((m = sentenceRe.exec(clean)) !== null) {
+    const rawSentence = m[0].trim()
+    const baseOffset = m.index
+    if (rawSentence.length < 4) continue
+    if (/[？?]$|(?:吗|呢|可以吗|好不好|行不行)$/.test(rawSentence)) continue
+    if (/(?:不要|别)(?:记住|记下来|保存)/.test(rawSentence)) continue
+
+    // 按逗号/顿号切分子句以便一条复合长句中的“等我确认再发布”和“不要改动桌面端”分别独立落库
+    const subRe = /[^，,、]+/g
+    let sub: RegExpExecArray | null
+    while ((sub = subRe.exec(m[0])) !== null) {
+      const clause = sub[0].replace(/^[\s：:-]+/, '').trim()
+      if (clause.length < 4) continue
+      CONSTRAINT_CLAUSE_RE.lastIndex = 0
+      if (!CONSTRAINT_CLAUSE_RE.test(clause) && !/^(?:只预览|等我确认)/.test(clause)) continue
+
+      let ruleKey: string | null = null
+      let action: string | null = null
+      let target: string | null = null
+
+      if (/(?:等我确认|只预览|未经确认|别自动|不要自动).*(?:发版|发布|上线|部署)|(?:发版|发布|上线|部署).*(?:等我确认)/.test(clause)
+        || (/(?:只预览|等我确认再发布)/.test(rawSentence) && /(?:只预览|等我确认|发布)/.test(clause))) {
+        ruleKey = 'release.require_confirm'
+        action = 'release'
+      } else if (/(?:发版|发布|上线|部署).*(?:手机|移动|mobile)|(?:手机|移动|mobile).*(?:验证|测试)/.test(clause)) {
+        ruleKey = 'release.precheck.mobile'
+        action = 'release'
+        target = 'mobile'
+      } else if (/(?:不要|禁止|严禁|别).*(?:改动|修改|破坏|触碰)/.test(clause)) {
+        action = 'modify'
+      }
+
+      const norm = clause.slice(0, 240)
+      if (seen.has(norm)) continue
+      seen.add(norm)
+      results.push({
+        kind: 'constraint',
+        ruleKey,
+        action,
+        target,
+        content: norm,
+        charOffset: baseOffset + sub.index,
+      })
+    }
+  }
+  return results
+}
+
 export class DirectorStore {
   private readonly now: () => Date
 
   constructor(private readonly db: DatabaseSync, opts: { now?: () => Date } = {}) {
     this.now = opts.now ?? (() => new Date())
     this.db.exec(SCHEMA)
+    const pendingCols = new Set(
+      (this.db.prepare('PRAGMA table_info(director_pending_actions)').all() as unknown as { name: string }[]).map(c => c.name),
+    )
+    if (!pendingCols.has('meta_json')) {
+      this.db.exec("ALTER TABLE director_pending_actions ADD COLUMN meta_json TEXT NOT NULL DEFAULT '{}'")
+    }
   }
 
   getOrCreateSession(channel: DirectorChannel, userId: string, title = ''): DirectorSession {
@@ -622,6 +777,9 @@ export class DirectorStore {
   resetSession(sessionId: string, clearSummary = true): void {
     this.archiveMessages(sessionId)
     if (clearSummary) {
+      this.db.prepare("UPDATE director_session_constraints SET status = 'resolved', updated_at = ? WHERE session_id = ? AND status = 'active'")
+        .run(this.now().toISOString(), sessionId)
+      this.db.prepare('DELETE FROM director_compaction_batches WHERE session_id = ?').run(sessionId)
       this.updateSession(sessionId, { summary: '', focusTicketId: '' })
     }
   }
@@ -644,6 +802,8 @@ export class DirectorStore {
       const delLinks = this.db.prepare('DELETE FROM director_ticket_links WHERE session_id = ?')
       const delUndel = this.db.prepare('DELETE FROM director_undelivered WHERE session_id = ?')
       const delFw = this.db.prepare('DELETE FROM director_followups WHERE session_id = ?')
+      const delBatches = this.db.prepare('DELETE FROM director_compaction_batches WHERE session_id = ?')
+      const delConstraints = this.db.prepare('DELETE FROM director_session_constraints WHERE session_id = ?')
       const delSess = this.db.prepare('DELETE FROM director_sessions WHERE id = ?')
       for (const id of uniqueIds) {
         if (!checkStmt.get(id)) continue
@@ -652,6 +812,8 @@ export class DirectorStore {
         delLinks.run(id)
         delUndel.run(id)
         delFw.run(id)
+        delBatches.run(id)
+        delConstraints.run(id)
         delSess.run(id)
         deleted.push(id)
       }
@@ -706,6 +868,7 @@ export class DirectorStore {
     toolName: string
     args: Record<string, unknown>
     summary: string
+    meta?: PendingActionMeta
     ttlMs?: number
   }): PendingAction {
     const now = this.now()
@@ -716,10 +879,11 @@ export class DirectorStore {
       if (!exists) break
       id = makeShortCode()
     }
+    const metaJson = JSON.stringify(input.meta ?? {})
     this.db.prepare(`
-      INSERT INTO director_pending_actions (id, session_id, tool_name, args_json, summary, status, result_text, expires_at, created_at, decided_at)
-      VALUES (?, ?, ?, ?, ?, 'pending', '', ?, ?, '')
-    `).run(id, input.sessionId, input.toolName, JSON.stringify(input.args), input.summary, expiresAt, now.toISOString())
+      INSERT INTO director_pending_actions (id, session_id, tool_name, args_json, summary, status, result_text, meta_json, expires_at, created_at, decided_at)
+      VALUES (?, ?, ?, ?, ?, 'pending', '', ?, ?, ?, '')
+    `).run(id, input.sessionId, input.toolName, JSON.stringify(input.args), input.summary, metaJson, expiresAt, now.toISOString())
     return {
       id,
       sessionId: input.sessionId,
@@ -727,6 +891,7 @@ export class DirectorStore {
       args: input.args,
       summary: input.summary,
       status: 'pending',
+      ...(input.meta && Object.keys(input.meta).length > 0 ? { meta: input.meta } : {}),
       expiresAt,
       createdAt: now.toISOString(),
     }
@@ -998,6 +1163,13 @@ export class DirectorStore {
   }
 
   private rowToAction(row: Record<string, string>): PendingAction {
+    const rawMeta = parseJsonObject(row.meta_json ?? '')
+    const meta: PendingActionMeta = {
+      ...(typeof rawMeta.projectId === 'string' && rawMeta.projectId ? { projectId: rawMeta.projectId } : {}),
+      ...(typeof rawMeta.ticketId === 'string' && rawMeta.ticketId ? { ticketId: rawMeta.ticketId } : {}),
+      ...(typeof rawMeta.targetVersion === 'string' && rawMeta.targetVersion ? { targetVersion: rawMeta.targetVersion } : {}),
+      ...(typeof rawMeta.constraintVersion === 'number' ? { constraintVersion: rawMeta.constraintVersion } : {}),
+    }
     return {
       id: row.id!,
       sessionId: row.session_id!,
@@ -1006,9 +1178,198 @@ export class DirectorStore {
       summary: row.summary ?? '',
       status: row.status as PendingActionStatus,
       ...(row.result_text ? { resultText: row.result_text } : {}),
+      ...(Object.keys(meta).length > 0 ? { meta } : {}),
       expiresAt: row.expires_at!,
       createdAt: row.created_at!,
       ...(row.decided_at ? { decidedAt: row.decided_at } : {}),
+    }
+  }
+
+  // --- 长会话安全压缩覆盖批次与独立任务约束记录 ---
+
+  extractAndSaveMessageConstraints(
+    sessionId: string,
+    input: {
+      id: number
+      content: string
+      projectId?: string | null
+      ticketId?: string | null
+    },
+  ): SessionConstraintRecord[] {
+    const extracted = extractSessionConstraintsFromText(input.content)
+    if (extracted.length === 0) return []
+    const iso = this.now().toISOString()
+    const mentionedTicket = /\b(T\d+|[0-9a-f]{8,32})\b/i.exec(input.content)?.[1] ?? null
+    const ticketId = input.ticketId?.trim() || mentionedTicket || null
+    const projectId = input.projectId?.trim() || null
+    const insertStmt = this.db.prepare(`
+      INSERT INTO director_session_constraints (
+        id, session_id, project_id, ticket_id, source_msg_id, char_offset,
+        kind, rule_key, action, target, content, status, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
+      ON CONFLICT(session_id, source_msg_id, content) DO NOTHING
+    `)
+    for (const item of extracted) {
+      const cid = `sc_${randomBytes(6).toString('hex')}`
+      insertStmt.run(
+        cid,
+        sessionId,
+        projectId,
+        ticketId,
+        input.id,
+        item.charOffset,
+        item.kind,
+        item.ruleKey,
+        item.action,
+        item.target,
+        item.content,
+        iso,
+        iso,
+      )
+    }
+    return this.listSessionConstraints(sessionId, {
+      ...(projectId ? { projectId } : {}),
+      ...(ticketId ? { ticketId } : {}),
+    })
+  }
+
+  listSessionConstraints(
+    sessionId: string,
+    filter: {
+      projectId?: string | null
+      ticketId?: string | null
+      action?: string | null
+      includeInactive?: boolean
+    } = {},
+  ): SessionConstraintRecord[] {
+    const where: string[] = ['session_id = ?']
+    const params: (string | number)[] = [sessionId]
+    if (!filter.includeInactive) {
+      where.push("status = 'active'")
+    }
+    if (filter.projectId) {
+      where.push('(project_id IS NULL OR project_id = ?)')
+      params.push(filter.projectId)
+    }
+    if (filter.ticketId) {
+      where.push('(ticket_id IS NULL OR ticket_id = ?)')
+      params.push(filter.ticketId)
+    }
+    if (filter.action) {
+      where.push('(action IS NULL OR action = ?)')
+      params.push(filter.action)
+    }
+    const rows = this.db.prepare(`
+      SELECT * FROM director_session_constraints
+      WHERE ${where.join(' AND ')}
+      ORDER BY id ASC
+    `).all(...params) as unknown as Record<string, unknown>[]
+    return rows.map(r => ({
+      id: String(r.id),
+      sessionId: String(r.session_id),
+      projectId: r.project_id !== null && r.project_id !== undefined ? String(r.project_id) : null,
+      ticketId: r.ticket_id !== null && r.ticket_id !== undefined ? String(r.ticket_id) : null,
+      sourceMsgId: Number(r.source_msg_id),
+      charOffset: Number(r.char_offset ?? 0),
+      kind: (String(r.kind || 'constraint') as SessionConstraintKind),
+      ruleKey: r.rule_key !== null && r.rule_key !== undefined ? String(r.rule_key) : null,
+      action: r.action !== null && r.action !== undefined ? String(r.action) : null,
+      target: r.target !== null && r.target !== undefined ? String(r.target) : null,
+      content: String(r.content ?? ''),
+      status: (String(r.status || 'active') as 'active' | 'revoked' | 'resolved'),
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    }))
+  }
+
+  latestCompactionBatch(sessionId: string): CompactionBatchRecord | undefined {
+    const row = this.db.prepare(`
+      SELECT * FROM director_compaction_batches WHERE session_id = ? ORDER BY id DESC LIMIT 1
+    `).get(sessionId) as Record<string, unknown> | undefined
+    return row ? this.rowToCompactionBatch(row) : undefined
+  }
+
+  listCompactionBatches(sessionId: string): CompactionBatchRecord[] {
+    const rows = this.db.prepare(`
+      SELECT * FROM director_compaction_batches WHERE session_id = ? ORDER BY id ASC
+    `).all(sessionId) as unknown as Record<string, unknown>[]
+    return rows.map(r => this.rowToCompactionBatch(r))
+  }
+
+  private rowToCompactionBatch(row: Record<string, unknown>): CompactionBatchRecord {
+    let skipped: CompactionSkippedItem[] = []
+    try {
+      const parsed = JSON.parse(String(row.skipped_json ?? '[]'))
+      if (Array.isArray(parsed)) skipped = parsed as CompactionSkippedItem[]
+    } catch { /* ignore */ }
+    return {
+      id: Number(row.id),
+      sessionId: String(row.session_id),
+      startMsgId: Number(row.start_msg_id),
+      endMsgId: Number(row.end_msg_id),
+      endCharOffset: Number(row.end_char_offset ?? 0),
+      fullyArchivedUpToId: Number(row.fully_archived_up_to_id ?? 0),
+      summaryText: String(row.summary_text ?? ''),
+      ruleVersion: Number(row.rule_version ?? 0),
+      skipped,
+      createdAt: String(row.created_at),
+    }
+  }
+
+  /**
+   * 原子提交单批对话压缩：
+   * 同一事务内落盘提取出的任务约束、批次起止覆盖记录、更新后的会话摘要，并仅归档完整覆盖的连续前缀（`id <= fullyArchivedUpToId`）。
+   * 任一环节失败则整批回滚，未覆盖或约束落库失败的消息绝不标为已归档。
+   */
+  commitCompactionBatch(input: {
+    sessionId: string
+    startMsgId: number
+    endMsgId: number
+    endCharOffset: number
+    fullyArchivedUpToId: number
+    summaryText: string
+    ruleVersion?: number
+    skipped?: readonly CompactionSkippedItem[]
+    constraintMessages?: ReadonlyArray<{ id: number; content: string; projectId?: string | null; ticketId?: string | null }>
+  }): { batchId: number; archivedCount: number } {
+    const sp = `sp_compact_${randomBytes(4).toString('hex')}`
+    const iso = this.now().toISOString()
+    this.db.exec(`SAVEPOINT ${sp}`)
+    try {
+      for (const msg of input.constraintMessages ?? []) {
+        this.extractAndSaveMessageConstraints(input.sessionId, msg)
+      }
+      const batchRes = this.db.prepare(`
+        INSERT INTO director_compaction_batches (
+          session_id, start_msg_id, end_msg_id, end_char_offset, fully_archived_up_to_id,
+          summary_text, rule_version, skipped_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        input.sessionId,
+        input.startMsgId,
+        input.endMsgId,
+        Math.max(0, Math.floor(input.endCharOffset)),
+        Math.max(0, Math.floor(input.fullyArchivedUpToId)),
+        input.summaryText,
+        input.ruleVersion ?? 0,
+        JSON.stringify(input.skipped ?? []),
+        iso,
+      )
+      this.updateSession(input.sessionId, { summary: input.summaryText })
+      const archivedCount = input.fullyArchivedUpToId > 0
+        ? this.archiveMessages(input.sessionId, input.fullyArchivedUpToId)
+        : 0
+      this.db.exec(`RELEASE SAVEPOINT ${sp}`)
+      return {
+        batchId: Number(batchRes.lastInsertRowid ?? 0),
+        archivedCount,
+      }
+    } catch (err) {
+      try {
+        this.db.exec(`ROLLBACK TO SAVEPOINT ${sp}`)
+        this.db.exec(`RELEASE SAVEPOINT ${sp}`)
+      } catch { /* ignore */ }
+      throw err
     }
   }
 

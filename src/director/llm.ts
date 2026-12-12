@@ -78,6 +78,23 @@ export interface ToolModelOptions {
   reasoningEffort?: ThinkingLevel
   /** 模型级思考深度映射表（若当前等级映射为 `null` 则不向该模型发送思考参数）。 */
   thinkingLevelMap?: Record<string, string | null>
+  /** 当单次调用内部因 5xx/网关伪装错误发生上游重试时，每次真实收到上游响应的中间尝试回调（供请求级精确计费）。 */
+  onAttemptUsage?: (attempt: {
+    attempt: number
+    status: number
+    ok: boolean
+    usage?: Usage
+    latencyMs: number
+    estimatedInputTokens: number
+    utf8Bytes: number
+  }) => void
+}
+
+export interface MeasuredToolModelPayload {
+  url: string
+  payload: string
+  utf8Bytes: number
+  estimatedInputTokens: number
 }
 
 export interface ToolModelResult {
@@ -798,15 +815,40 @@ function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
   })
 }
 
-/** 发起一次带工具定义的模型调用，绝不抛异常，密钥永不出现在错误文案中。 */
-export async function callToolModel(
+function estimatePayloadTextTokens(text: string): number {
+  if (!text) return 0
+  let cjk = 0
+  let other = 0
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i)
+    if (
+      (code >= 0x4e00 && code <= 0x9fff)
+      || (code >= 0x3400 && code <= 0x4dbf)
+      || (code >= 0x3000 && code <= 0x30ff)
+      || (code >= 0xff00 && code <= 0xffef)
+    ) {
+      cjk += 1
+    } else {
+      other += 1
+    }
+  }
+  return Math.ceil(cjk * 1.0 + other * 0.35)
+}
+
+function serializeToolModelRequest(
   target: ModelTarget,
   request: ToolModelRequest,
-  opts: ToolModelOptions,
-): Promise<ToolModelResult> {
-  const started = Date.now()
+  opts: Partial<Pick<ToolModelOptions, 'cacheTtl' | 'stream' | 'reasoningEffort' | 'thinkingLevelMap' | 'sessionId'>> = {},
+): {
+  url: string
+  headers: Record<string, string>
+  body: Record<string, unknown>
+  payload: string
+  utf8Bytes: number
+  estimatedInputTokens: number
+  thinkingParamAttached: boolean
+} {
   const base = target.baseUrl.replace(/\/+$/, '')
-  const redact = (text: string): string => (target.apiKey ? text.split(target.apiKey).join('***') : text)
   const headers: Record<string, string> = { 'content-type': 'application/json' }
   const mark: { type: 'ephemeral'; ttl?: '1h' } = opts.cacheTtl === '1h'
     ? { type: 'ephemeral', ttl: '1h' }
@@ -896,8 +938,58 @@ export async function callToolModel(
   }
   if (target.sessionHeader && opts.sessionId) headers[target.sessionHeader] = opts.sessionId
 
+  const payload = JSON.stringify(body)
+  const utf8Bytes = Buffer.byteLength(payload, 'utf8')
+  const toolsText = request.tools.length > 0 ? JSON.stringify(request.tools) : ''
+  const msgsText = effectiveMessages
+    .map(m => `${m.content}${m.role === 'assistant' && m.toolCalls ? JSON.stringify(m.toolCalls) : ''}`)
+    .join('\n')
+  const estimatedInputTokens = estimatePayloadTextTokens(request.system)
+    + estimatePayloadTextTokens(toolsText)
+    + estimatePayloadTextTokens(msgsText)
+    + effectiveMessages.length * 4
+
+  return {
+    url,
+    headers,
+    body,
+    payload,
+    utf8Bytes,
+    estimatedInputTokens,
+    thinkingParamAttached,
+  }
+}
+
+/** 按实际发往上游网关的协议序列化请求测量字节数与估算输入 Token（供请求级校准与诊断）。 */
+export function measureToolModelPayload(
+  target: ModelTarget,
+  request: ToolModelRequest,
+  opts: Partial<Pick<ToolModelOptions, 'cacheTtl' | 'stream' | 'reasoningEffort' | 'thinkingLevelMap' | 'sessionId'>> = {},
+): MeasuredToolModelPayload {
+  const serialized = serializeToolModelRequest(target, request, opts)
+  return {
+    url: serialized.url,
+    payload: serialized.payload,
+    utf8Bytes: serialized.utf8Bytes,
+    estimatedInputTokens: serialized.estimatedInputTokens,
+  }
+}
+
+/** 发起一次带工具定义的模型调用，绝不抛异常，密钥永不出现在错误文案中。 */
+export async function callToolModel(
+  target: ModelTarget,
+  request: ToolModelRequest,
+  opts: ToolModelOptions,
+): Promise<ToolModelResult> {
+  const started = Date.now()
+  const redact = (text: string): string => (target.apiKey ? text.split(target.apiKey).join('***') : text)
+  const serialized = serializeToolModelRequest(target, request, opts)
+  const { url, headers, body } = serialized
+  let { payload, thinkingParamAttached } = serialized
+  let currentBytes = serialized.utf8Bytes
+  const currentEstimatedInputTokens = serialized.estimatedInputTokens
+
   const deadline = started + opts.timeoutMs
-  let payload = JSON.stringify(body)
   // 超过 4 分钟的长超时请求默认切换至 nodeHttpFetch，规避 Node 内置 undici 5 分钟隐性 headers/body 超时限制
   const doFetch = opts.fetch ?? (opts.timeoutMs > 240_000 ? nodeHttpFetch : fetch)
   const maxRetries = Math.max(0, opts.maxRetries ?? 3)
@@ -1023,6 +1115,15 @@ export async function callToolModel(
           if (disguised) {
             const failure = await handleDisguised(disguised, response.status, streamed.usage)
             if (!failure) {
+              opts.onAttemptUsage?.({
+                attempt,
+                status: 502,
+                ok: false,
+                ...(streamed.usage ? { usage: streamed.usage } : {}),
+                latencyMs: Date.now() - started,
+                estimatedInputTokens: currentEstimatedInputTokens,
+                utf8Bytes: currentBytes,
+              })
               attempt += 1
               continue
             }
@@ -1046,14 +1147,26 @@ export async function callToolModel(
       const latencyMs = Date.now() - started
       if (!response.ok) {
         const safeRaw = redact(raw)
+        let errUsage: Usage | undefined
+        try { errUsage = usageFrom(JSON.parse(raw)) } catch { /* non-json error body */ }
         // 若上游不支持思考参数，自动剥离后立即降级重发一次（不消耗原有重试额度，确保 maxRetries=0 时也能真正重发）
         if (thinkingParamAttached && !strippedThinkingRetried && looksLikeThinkingParamUnsupported(response.status, safeRaw)) {
+          opts.onAttemptUsage?.({
+            attempt,
+            status: response.status,
+            ok: false,
+            ...(errUsage ? { usage: errUsage } : {}),
+            latencyMs,
+            estimatedInputTokens: currentEstimatedInputTokens,
+            utf8Bytes: currentBytes,
+          })
           thinkingParamAttached = false
           strippedThinkingRetried = true
           delete body.reasoning_effort
           delete body.reasoning
           delete body.thinking
           payload = JSON.stringify(body)
+          currentBytes = Buffer.byteLength(payload, 'utf8')
           continue
         }
         const canRetry = !opts.signal?.aborted
@@ -1061,6 +1174,15 @@ export async function callToolModel(
           && RETRYABLE_HTTP_STATUSES.has(response.status)
           && (deadline - Date.now()) > minRetryBudgetMs
         if (canRetry) {
+          opts.onAttemptUsage?.({
+            attempt,
+            status: response.status,
+            ok: false,
+            ...(errUsage ? { usage: errUsage } : {}),
+            latencyMs,
+            estimatedInputTokens: currentEstimatedInputTokens,
+            utf8Bytes: currentBytes,
+          })
           const wait = Math.min(
             retryBackoffMs(attempt, retryDelayMs, response.headers.get('retry-after')),
             Math.max(0, deadline - Date.now() - minRetryBudgetMs),
@@ -1103,6 +1225,15 @@ export async function callToolModel(
         if (disguised) {
           const failure = await handleDisguised(disguised, response.status, usage)
           if (!failure) {
+            opts.onAttemptUsage?.({
+              attempt,
+              status: 502,
+              ok: false,
+              ...(usage ? { usage } : {}),
+              latencyMs,
+              estimatedInputTokens: currentEstimatedInputTokens,
+              utf8Bytes: currentBytes,
+            })
             attempt += 1
             continue
           }

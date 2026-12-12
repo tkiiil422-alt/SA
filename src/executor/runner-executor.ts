@@ -934,7 +934,21 @@ export class MultiRunnerExecutor implements Executor {
           ].join('\n')
         : ''
       const projectAgentsMd = this.readProjectAgentsPrompt(ws, cwd)
-      const pluginSections = this.deps.collectPromptSections?.(latestInitial) ?? []
+      const rawPluginSections = this.deps.collectPromptSections?.(latestInitial) ?? []
+      // 最小任务上下文护栏：限制执行器插件上下文总长，防止无关大型清单撑爆 Worker 提示词
+      let usedPluginChars = 0
+      const pluginSections: string[] = []
+      for (const sec of rawPluginSections) {
+        const trimmed = sec.trim()
+        if (!trimmed) continue
+        if (usedPluginChars + trimmed.length > 8_000) {
+          const remain = 8_000 - usedPluginChars
+          if (remain >= 200) pluginSections.push(`${trimmed.slice(0, remain)}…`)
+          break
+        }
+        pluginSections.push(trimmed)
+        usedPluginChars += trimmed.length
+      }
       const combinedSystemPrompt = [hostEnvPrompt, uploadsPrompt, projectAgentsMd, ...pluginSections].filter(Boolean).join('\n\n')
 
       const drainedInit = this.pendingPrompts.get(ticket.id)?.splice(0) ?? []

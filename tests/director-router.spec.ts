@@ -161,4 +161,83 @@ describe('routeTask', () => {
     expect(picked).toMatchObject({ workspaceExists: true, hasSession: true, state: 'ended' })
     expect(result.prompt).toContain('t_todo')
   })
+
+  it('T13: recovers explicit ID, focusTicketId, linkedTicketIds, and named tasks even when pushed past the recent 60-ticket window', () => {
+    const oldTarget: TicketSummaryView = {
+      id: 'T17',
+      title: '商城登录页手机键盘遮挡修复',
+      status: 'ended',
+      stage: { stage: 'ended' } as TicketSummaryView['stage'],
+      needsPerson: false,
+      outcome: 'completed',
+      createdAt: '2026-11-26T08:00:00.000Z',
+      updatedAt: '2026-11-27T09:00:00.000Z',
+      costUsd: 0.35,
+    }
+    const recentNoise: TicketSummaryView[] = Array.from({ length: 75 }, (_, i) => ({
+      id: `t_noise_${String(i + 1).padStart(3, '0')}`,
+      title: `日常批量数据巡检任务 #${i + 1}`,
+      status: 'ended',
+      stage: { stage: 'ended' } as TicketSummaryView['stage'],
+      needsPerson: false,
+      outcome: 'completed',
+      createdAt: '2026-11-28T09:00:00.000Z',
+      updatedAt: `2026-11-28T11:${String(i % 60).padStart(2, '0')}:00.000Z`,
+      costUsd: 0.02,
+    }))
+    const allSummaries = [...recentNoise, oldTarget]
+
+    const host = {
+      listTickets: ({ limit, offset }: { limit: number; offset: number }) => ({
+        total: allSummaries.length,
+        items: allSummaries.slice(offset, offset + limit),
+      }),
+      ticket: (id: string) => {
+        const found = allSummaries.find(s => s.id === id)
+        if (!found) throw new Error(`not found: ${id}`)
+        return {
+          ...found,
+          prompt: {
+            text: id === 'T17'
+              ? '修复商城登录页在手机键盘弹起时按钮被挡住的问题；不改桌面布局，不自动发布。'
+              : '批量巡检',
+            at: found.createdAt,
+          },
+          reports: id === 'T17'
+            ? [{ id: 'r1', assignmentId: 'a1', state: 'completed', summary: '已完成布局修复，v8 桌面端检查通过，v7 手机端已测，还缺 v8 手机端验证', at: found.updatedAt }]
+            : [],
+          project: id === 'T17' ? { id: 'p_mall', name: '商城', preparing: false } : undefined,
+          workspace: { path: `/ws/${id}`, exists: true, fileCount: 4 },
+        } as unknown as TicketDetailView
+      },
+    } as unknown as Pick<AdminHost, 'listTickets' | 'ticket'>
+
+    // 1. 短工单号直接点名（T17 长度仅 3，且位于第 76 条）
+    const byExplicitId = routeTask({ host, text: '接着做 T17 的手机端验证', now: NOW })
+    expect(byExplicitId.advice.action).toBe('continue')
+    expect(byExplicitId.advice.ticketId).toBe('T17')
+
+    // 2. 新会话无 ID、无 focus、无 linked，仅凭“接着做昨天的商城登录问题”跨出前 60 条找回 T17
+    const byCrossDayTitle = routeTask({ host, text: '接着做昨天的商城登录问题', now: NOW })
+    expect(byCrossDayTitle.advice.action).toBe('continue')
+    expect(byCrossDayTitle.advice.ticketId).toBe('T17')
+    expect(byCrossDayTitle.prompt).toContain('T17')
+
+    // 3. 切换到其他项目（p_erp）后，归属 p_mall 的 T17 不得混入可见候选
+    const switchedProject = routeTask({
+      host,
+      text: '接着做昨天的商城登录问题',
+      projectId: 'p_erp',
+      focusTicketId: 'T17',
+      linkedTicketIds: ['T17'],
+      resolveTicketProjectId: id => (id === 'T17' ? 'p_mall' : undefined),
+      now: NOW,
+    })
+    expect(switchedProject.tickets.some(t => t.id === 'T17')).toBe(false)
+    expect(switchedProject.advice.ticketId).not.toBe('T17')
+
+    // 4. 只读查询恢复上下文但不授权自动执行
+    const readOnlyCheck = routeTask({ host, text: '商城现在能发了吗？', focusTicketId: 'T17', readOnly: true, now: NOW })
+    expect(readOnlyCheck.advice.autoExecute).toBe(false)
+  })
 })

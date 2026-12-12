@@ -166,13 +166,20 @@ describe('Memory & Skills plugin end-to-end in Runtime', () => {
     expect(retros.items.length).toBeGreaterThanOrEqual(1)
     expect(retros.items[0]!.ticketId).toBe(asked.ticketId)
 
-    // 4. 验证 Director 动态加载了插件工具枚举并可通过插件工具查询/写入记忆与定时任务
+    // 4. 验证按需加载（V2）：未命中技能时不强塞技能目录，显式命中或浏览技能时正常注入技能
     const pluginPrompts = runtime.plugins.collectDirectorPromptSections({
       channel: 'web',
       userId: 'operator',
       userMessage: '汇报风格怎么写？',
     })
     expect(pluginPrompts.join('\n')).toContain('优先给三行以内结论')
-    expect(pluginPrompts.join('\n')).toContain('日志排障套路')
+    expect(pluginPrompts.join('\n')).not.toContain('日志排障套路')
+
+    const skillMatchedPrompts = runtime.plugins.collectDirectorPromptSections({
+      channel: 'web',
+      userId: 'operator',
+      userMessage: '帮我排查 systemd 报错日志',
+    })
+    expect(skillMatchedPrompts.join('\n')).toContain('日志排障套路')
   })
 })

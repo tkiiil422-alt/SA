@@ -32,11 +32,15 @@ import { keySecretName, looksLikeKey, scanHostKeys } from '../ssh/connections.ts
 import type { WebSearchService } from '../web/search.ts'
 import { formatHits } from '../web/search.ts'
 import type { PluginRegistry } from '../plugins/registry.ts'
+import type { MemoryStore } from '../memory/store.ts'
+import type { SkillStore } from '../skills/store.ts'
 import type { ExternalMcpManager } from '../mcp/external.ts'
 import type { ContractStore } from '../contracts/store.ts'
 import type { RunnerRegistry } from '../executor/runner.ts'
 import type { MultiRunnerExecutor } from '../executor/runner-executor.ts'
 import type { ToolDefinition } from './llm.ts'
+import { DirectorActionPrechecker, resolveMemoryStore } from './precheck.ts'
+import type { PendingActionMeta } from './store.ts'
 import { buildDirectorToolDefinitions, DIRECTOR_TOOL_DEFINITIONS, type BuildDirectorToolOptions } from './tool-schemas.ts'
 import {
   ALL_SETTINGS_SECTIONS,
@@ -71,6 +75,10 @@ export interface DirectorToolsDeps {
   readSshKey?: (connectionName: string) => string | undefined
   /** 子系统插件注册中心（用于动态发现与分发记忆/技能/定时调度等扩展动作）。 */
   plugins?: PluginRegistry
+  /** 可选直接注入的长期记忆库（未传时自动从 `memory-skills` 插件解析）。 */
+  memories?: MemoryStore
+  /** 可选直接注入的技能库（未传时自动从 `memory-skills` 插件解析）。 */
+  skills?: SkillStore
   /** 外部 MCP 服务管理器（用于发现与调用外部 MCP 工具）。 */
   externalMcp?: ExternalMcpManager
   /** 多引擎注册表与非 Pi 多执行器调度器（Stage 2A：Claude Code / Codex / Pi / Script）。 */
@@ -88,6 +96,12 @@ export interface ToolRunContext {
   systemAutonomy?: 'confirm_all' | 'confirm_destructive' | 'full'
   /** 仅在用户显式批准 PendingAction 后由代码置为 true。 */
   bypassConfirm?: boolean
+  /** 人工批准时锁定的目标与版本快照（用于批准后执行前的版本漂移复核）。 */
+  approvedMeta?: PendingActionMeta
+  /** 当前对话轮次是否为纯只读意图（为 true 时禁止执行任何写操作/发布/派单）。 */
+  readOnly?: boolean
+  /** 当前用户输入是否为引用/翻译/假设文本（为 true 时禁止执行被引用的指令）。 */
+  quotedOrHypothetical?: boolean
   /** 动态工具返回文本上限（字符数，未传时按默认 MAX_TOOL_OUTPUT_CHARS）。 */
   maxOutputChars?: number
 }
@@ -235,6 +249,8 @@ function parseParamsJson(raw: unknown): Record<string, unknown> {
 }
 
 export class DirectorToolExecutor {
+  readonly prechecker = new DirectorActionPrechecker()
+
   constructor(private readonly deps: DirectorToolsDeps) {}
 
   definitions(opts?: BuildDirectorToolOptions): readonly ToolDefinition[] {
@@ -270,21 +286,75 @@ export class DirectorToolExecutor {
       ok: false,
       output: clampOutput(JSON.stringify({ ok: false, error: message }), this.deps.redact, ctx.maxOutputChars),
     })
-    const needConfirm = (summary: string, cleanArgs: Record<string, unknown>, opts?: { destructive?: boolean }): ToolRunResult | undefined => {
-      const autonomy = ctx.systemAutonomy ?? (ctx.confirmHighRisk ? 'confirm_all' : 'full')
-      if (!ctx.confirmHighRisk || ctx.bypassConfirm || autonomy === 'full') return undefined
-      if (autonomy === 'confirm_destructive' && opts?.destructive !== true) return undefined
+
+    const precheck = this.prechecker.evaluate({
+      toolName,
+      args,
+      session: ctx.session,
+      deps: {
+        host: this.deps.host,
+        store: this.deps.store,
+        ...(this.deps.plugins ? { plugins: this.deps.plugins } : {}),
+        ...(this.deps.memories ? { memories: this.deps.memories } : {}),
+        ...(this.deps.projects ? { projects: this.deps.projects } : {}),
+      },
+      ...(ctx.readOnly !== undefined ? { readOnly: ctx.readOnly } : {}),
+      ...(ctx.quotedOrHypothetical !== undefined ? { quotedOrHypothetical: ctx.quotedOrHypothetical } : {}),
+      ...(ctx.bypassConfirm !== undefined ? { bypassConfirm: ctx.bypassConfirm } : {}),
+      ...(ctx.approvedMeta ? { approvedMeta: ctx.approvedMeta } : {}),
+    })
+
+    if (precheck.kind === 'block') {
+      this.deps.onAudit?.({
+        kind: 'director.precheck_blocked',
+        level: 'warn',
+        text: `执行前检查拦截动作 ${toolName}（${precheck.code}）`,
+        data: { toolName, code: precheck.code, sessionId: ctx.session.id },
+      })
+      return {
+        ok: false,
+        output: clampOutput(JSON.stringify({
+          ok: false,
+          blocked: true,
+          code: precheck.code,
+          error: precheck.message,
+        }), this.deps.redact, ctx.maxOutputChars),
+      }
+    }
+    if (precheck.kind === 'already_effective') {
+      return {
+        ok: true,
+        output: clampOutput(precheck.output, this.deps.redact, ctx.maxOutputChars),
+      }
+    }
+    if (precheck.kind === 'advisory') {
+      return {
+        ok: false,
+        output: clampOutput(precheck.output, this.deps.redact, ctx.maxOutputChars),
+      }
+    }
+
+    const descriptor = precheck.descriptor
+    const defaultPendingMeta: PendingActionMeta = {
+      ...(descriptor.projectId ? { projectId: descriptor.projectId } : {}),
+      ...(descriptor.ticketId ? { ticketId: descriptor.ticketId } : {}),
+      ...(descriptor.targetVersion ? { targetVersion: descriptor.targetVersion } : {}),
+      constraintVersion: descriptor.constraintVersion,
+    }
+
+    const createConfirmation = (summary: string, cleanArgs: Record<string, unknown>, meta: PendingActionMeta = defaultPendingMeta): ToolRunResult => {
       const pending = this.deps.store.createPendingAction({
         sessionId: ctx.session.id,
         toolName,
         args: cleanArgs,
         summary,
+        meta,
       })
       this.deps.onAudit?.({
         kind: 'director.confirm_requested',
         level: 'info',
         text: `SA助手发起高危确认 #${pending.id}：${summary.slice(0, 60)}`,
-        data: { actionId: pending.id, toolName, sessionId: ctx.session.id },
+        data: { actionId: pending.id, toolName, sessionId: ctx.session.id, ...(meta.targetVersion ? { targetVersion: meta.targetVersion } : {}) },
       })
       return {
         ok: true,
@@ -293,11 +363,60 @@ export class DirectorToolExecutor {
           pendingConfirmation: true,
           actionId: pending.id,
           summary,
+          ...(meta.targetVersion ? { targetVersion: meta.targetVersion } : {}),
           expiresAt: pending.expiresAt,
-          instruction: `该操作属于高危/敏感操作，已被系统安全闸门拦截，尚未执行。请向用户清晰说明影响范围，并告知回复「/确认 ${pending.id}」（或直接回复「确认」）即可执行，回复「取消」则放弃。`,
+          instruction: `该操作受安全策略或明确用户约束保护，已被系统安全闸门拦截，尚未执行。请向用户清晰说明影响范围，并告知回复「/确认 ${pending.id}」（或直接回复「确认」）即可执行，回复「取消」则放弃。`,
         }, null, 2),
       }
     }
+
+    if (precheck.kind === 'require_confirm') {
+      return createConfirmation(precheck.summary, args, precheck.meta)
+    }
+
+    const needConfirm = (summary: string, cleanArgs: Record<string, unknown>, opts?: { destructive?: boolean }): ToolRunResult | undefined => {
+      const autonomy = ctx.systemAutonomy ?? (ctx.confirmHighRisk ? 'confirm_all' : 'full')
+      if (!ctx.confirmHighRisk || ctx.bypassConfirm || autonomy === 'full') return undefined
+      if (autonomy === 'confirm_destructive' && opts?.destructive !== true) return undefined
+      return createConfirmation(summary, cleanArgs, defaultPendingMeta)
+    }
+
+    const finalizeOutcome = (res: ToolRunResult): ToolRunResult => {
+      if (!res.pendingActionId) {
+        this.prechecker.recordOutcome(ctx.session.id, toolName, args, descriptor, res.ok, res.output)
+        if (!res.ok) {
+          const memStore = resolveMemoryStore({
+            ...(this.deps.memories ? { memories: this.deps.memories } : {}),
+            ...(this.deps.plugins ? { plugins: this.deps.plugins } : {}),
+          })
+          const pitfall = this.prechecker.findMatchingPitfall(toolName, args, descriptor, memStore, res.output)
+          if (pitfall && !res.output.includes(pitfall.content.slice(0, 24))) {
+            return {
+              ...res,
+              output: clampOutput(
+                `${res.output}\n[历史相似失败解法参考 (${pitfall.id})] ${pitfall.title}：${pitfall.content}`,
+                this.deps.redact,
+                ctx.maxOutputChars,
+              ),
+            }
+          }
+        }
+      }
+      return res
+    }
+
+    return finalizeOutcome(await this.executeUnpackedTool(toolName, args, ctx, out, fail, needConfirm, descriptor))
+  }
+
+  private async executeUnpackedTool(
+    toolName: string,
+    args: Record<string, unknown>,
+    ctx: ToolRunContext,
+    out: (data: unknown, extra?: Partial<ToolRunResult>) => ToolRunResult,
+    fail: (message: string) => ToolRunResult,
+    needConfirm: (summary: string, cleanArgs: Record<string, unknown>, opts?: { destructive?: boolean }) => ToolRunResult | undefined,
+    descriptor: ReturnType<DirectorActionPrechecker['evaluate']>['descriptor'],
+  ): Promise<ToolRunResult> {
 
     try {
       switch (toolName) {
@@ -885,6 +1004,38 @@ export class DirectorToolExecutor {
           if (section === 'ssh') return out(enrichedSsh)
           if (section in pub) return out((pub as unknown as Record<string, unknown>)[section])
           return fail(`未知设置分区：${section}（支持：all / ${ALL_SETTINGS_SECTIONS.join(' / ')}）`)
+        }
+
+        case 'discover_capabilities': {
+          const domain = str(args.domain).toLowerCase()
+          const keyword = str(args.keyword).toLowerCase()
+          const terms = [domain, keyword].filter(Boolean)
+          const fullDefs = buildDirectorToolDefinitions(this.deps.plugins, { compact: false })
+          const matchedTools = fullDefs
+            .map(def => {
+              const props = (def.parameters as { properties?: Record<string, { enum?: string[] }> }).properties ?? {}
+              const allActions = Array.isArray(props.action?.enum) ? props.action.enum : []
+              const toolMatches = terms.length === 0
+                || terms.some(t => def.name.toLowerCase().includes(t) || def.description.toLowerCase().includes(t))
+              const matchedActions = terms.length === 0
+                ? allActions.slice(0, 20)
+                : allActions.filter(act => terms.some(t => act.toLowerCase().includes(t)))
+              if (!toolMatches && matchedActions.length === 0) return null
+              return {
+                tool: def.name,
+                description: def.description.slice(0, 140),
+                actions: (matchedActions.length > 0 ? matchedActions : allActions).slice(0, 25),
+                requiredParams: (def.parameters as { required?: string[] }).required ?? [],
+              }
+            })
+            .filter((x): x is NonNullable<typeof x> => x !== null)
+          return out({
+            ok: true,
+            query: { ...(domain ? { domain } : {}), ...(keyword ? { keyword } : {}) },
+            unlockedForNextStep: terms.length > 0 ? terms : ['all_tools'],
+            matchedTools,
+            hint: '匹配的工具与子动作将在下一步推理自动解锁挂载，可直接调用。',
+          })
         }
 
         case 'followups_list': {
@@ -2565,11 +2716,25 @@ export class DirectorToolExecutor {
 
         default: {
           if (this.deps.plugins) {
+            const sessionProj = typeof ctx.session.preferences.projectId === 'string' && ctx.session.preferences.projectId.trim()
+              ? ctx.session.preferences.projectId.trim()
+              : undefined
+            const focusTid = ctx.session.focusTicketId?.trim() || undefined
+            const focusProj = focusTid ? this.deps.projects?.ticketProject?.(focusTid)?.id : undefined
+            const hostProjectId = sessionProj ?? focusProj
+            const hostTicketId = (focusTid && !(sessionProj && focusProj && sessionProj !== focusProj))
+              ? focusTid
+              : undefined
             const pCtx = {
               sessionId: ctx.session.id,
               channel: ctx.session.channel,
               userId: ctx.session.userId,
-              focusTicketId: ctx.session.focusTicketId,
+              ...(descriptor.ownerKey ? { ownerKey: descriptor.ownerKey } : {}),
+              trustedOwner: descriptor.trustedOwner,
+              ...(hostProjectId ? { projectId: hostProjectId } : {}),
+              ...(hostTicketId ? { ticketId: hostTicketId } : {}),
+              focusTicketId: hostTicketId ?? '',
+              ...(ctx.readOnly !== undefined ? { readOnly: ctx.readOnly } : {}),
             }
             const queryHit = await this.deps.plugins.dispatchDirectorQuery(toolName, args, pCtx)
             if (queryHit.matched) return out(queryHit.result)

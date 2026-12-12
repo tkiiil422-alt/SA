@@ -27,13 +27,57 @@ export type MemoryScope = 'user' | 'project' | 'ticket'
 /** 记忆条目分类。 */
 export type MemoryKind = 'preference' | 'fact' | 'pitfall' | 'decision' | 'retro'
 
+/** 记忆可见受众级别。 */
+export type MemoryAudience = 'private' | 'project' | 'ticket' | 'shared' | 'quarantine'
+
+/** 记忆生命周期状态。 */
+export type MemoryStatus = 'active' | 'superseded' | 'revoked' | 'expired' | 'candidate' | 'quarantined'
+
+/** 记忆约束效力级别：跨任务常驻习惯 / 普通偏好 / 经验提醒 / 经确认强制限制。 */
+export type MemoryEffect = 'habit' | 'preference' | 'advisory' | 'mandatory'
+
+/** 记忆按需加载时机标签。 */
+export type MemoryLoadTrigger = 'always' | 'task_match' | 'pre_action' | 'on_failure' | 'trace'
+
+/** 结构化动作与目标触发条件。 */
+export interface MemoryActionTarget {
+  action?: string
+  target?: string
+  errorCode?: string
+  versionRange?: string
+}
+
 /** 单条长期记忆记录。 */
 export interface MemoryRecord {
   id: string
   scope: MemoryScope
   kind: MemoryKind
+  ownerKey?: string | null
+  audience?: MemoryAudience
   projectId: string | null
   ticketId: string | null
+  /** 证据来源工单号（与可见范围 `ticketId` 解耦，项目级复盘携带来源工单但不缩窄为工单私有）。 */
+  sourceTicketId?: string | null
+  /** 触发写入的原始消息标识（用于防重放与溯源）。 */
+  sourceMessageId?: string | null
+  /** 可独立纠正的原子规则键（如 `weekly_report.item_count`、`release.precheck.mobile`）。 */
+  ruleKey?: string | null
+  /** 同一规则键下的递增修订号（从 1 开始）。 */
+  revision?: number
+  /** 当前生命周期状态。 */
+  status?: MemoryStatus
+  /** 有效截止时间（ISO 字符串，过期后自动退出活跃召回）。 */
+  validUntil?: string | null
+  /** 按需加载触发时机。 */
+  loadWhen?: MemoryLoadTrigger[]
+  /** 关联任务类型（如 `weekly_report`、`release`、`coding`）。 */
+  taskType?: string | null
+  /** 动作、对象、错误码与版本适用条件。 */
+  actionTarget?: MemoryActionTarget
+  /** 规则效力级别。 */
+  effect?: MemoryEffect
+  /** 关键证据引用。 */
+  evidenceRef?: string | null
   title: string
   content: string
   tags: string[]

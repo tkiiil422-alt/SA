@@ -9,8 +9,8 @@
  * 关联的工单、工单状态（运行中/已结束/工作区是否还在/Pi 会话是否还在）打分，给出结构化建议。结果以只读
  * 提示的形式注入 SA助手的系统提示词，也可以用 `platform_query(task_route)` 显式查询；最终执行仍由模型结合事实决定。
  *
- * 执行原则：低风险且有把握 → 直接执行并事后一句话汇报；拿不准、涉及高风险动作、或要重开被主人手动停止
- * 的工单 → 先问主人（回复里带「续做 xxx」「新建任务」这样的引号选项，QQ/飞书会自动变成可点击按钮）。
+ * 执行原则：低风险且有把握 → 直接执行并事后一句话汇报；拿不准、涉及高风险动作、只读状态询问、或要重开被主人手动停止
+ * 的工单 → 不自动派单（需询问时在回复里带「续做 xxx」「新建任务」引号选项，QQ/飞书会自动变成可点击按钮）。
  */
 import type { AdminHost, TicketDetailView, TicketSummaryView } from '../admin/host.ts'
 import { listPiSessionFiles } from '../executor/pi-sessions.ts'
@@ -57,7 +57,7 @@ export interface RoutingAdvice {
   newCue: boolean
   /** 消息里是否带有删除、部署、重启等高风险动作词。 */
   risk: boolean
-  /** 低风险且有把握，可直接执行并事后汇报；否则先问主人。 */
+  /** 低风险、非只读且有把握，可直接执行并事后汇报；否则不自动执行。 */
   autoExecute: boolean
   candidates: RoutingCandidate[]
   reason: string
@@ -65,21 +65,22 @@ export interface RoutingAdvice {
   askLine?: string
 }
 
-const FOLLOW_UP_CUE = /(刚才|刚刚|上一个|上个|之前(的|那|做的|说的)|那个(任务|工单|需求|功能|项目|页面|脚本|报告)?|这个(任务|工单)|继续|接着|在.{0,12}基础上|基础上|再(加|做|改|补|优化|调整|来)|追加|补充(一下|个|点)?|顺便|还有一点|返工|重做|重新做|改一下|修改一下|还是那个|同一个|上次|续做|沿用)/
+const FOLLOW_UP_CUE = /(刚才|刚刚|上一个|上个|之前(的|那|做的|说的)|那个(任务|工单|需求|功能|项目|页面|脚本|报告)?|这个(任务|工单)|继续|接着|在.{0,12}基础上|基础上|再(加|做|改|补|优化|调整|来)|追加|补充(一下|个|点)?|顺便|还有一点|返工|重做|重新做|改一下|修改一下|还是那个|同一个|上次|昨天|昨日|前天|续做|沿用)/
 const NEW_CUE = /(新建|另外(一个|的)?|重新开(一个|个)|全新|新的任务|换一个|另起|单独(开|做|建|来)|不相关|无关)/
 const RISK_CUE = /(删除|清空|清理|格式化|drop\s+table|rm\s+-rf|生产环境|线上|部署|发布|重启|覆盖|回滚|force|强制|转账|付款|密钥|密码|卸载)/i
+const FOLLOW_UP_PREFIX_RE = /^(?:请|帮我|麻烦)?(?:继续|接着|续做|跟进)(?:做|处理|排查|看|弄|改)?(?:一下)?(?:昨天|昨日|前天|上次|之前|刚才|刚刚)?(?:那个|那张|的)?\s*/
 const STOP_BIGRAMS = new Set([
   '一个', '这个', '那个', '可以', '需要', '帮我', '我要', '请你', '一下', '怎么', '什么', '现在', '然后', '但是', '如果',
-  '因为', '所以', '已经', '还是', '继续', '之前', '刚才', '刚刚', '基础', '上面', '我们', '你们', '他们', '的话', '是不', '不是',
-  '有没', '没有', '能不', '不能', '可不', '为什', '什么', '那些', '这些', '一些', '一点', '再加', '加个', '再做', '再改', '做个',
-  '改一', '一改', '下吧', '一下', '麻烦', '谢谢', '好的', '就是', '这样', '那样', '任务', '工单',
+  '因为', '所以', '已经', '还是', '继续', '接着', '续做', '之前', '刚才', '刚刚', '昨天', '昨日', '前天', '上次', '基础', '上面',
+  '我们', '你们', '他们', '的话', '是不', '不是', '有没', '没有', '能不', '不能', '可不', '为什', '那些', '这些', '一些', '一点',
+  '再加', '加个', '再做', '再改', '做个', '改一', '一改', '下吧', '麻烦', '谢谢', '好的', '就是', '这样', '那样', '任务', '工单',
 ])
 
 /** 把文本切成「中文双字词 + 英文单词」集合，用来粗略度量两段话是不是在说同一件事。 */
 export function tokenize(text: string): Set<string> {
   const tokens = new Set<string>()
   const lower = text.toLowerCase()
-  for (const run of lower.match(/[\u4e00-\u9fff]+/g) ?? []) {
+  for (const run of lower.match(/[一-鿿]+/g) ?? []) {
     for (let i = 0; i < run.length - 1; i++) {
       const bigram = run.slice(i, i + 2)
       if (!STOP_BIGRAMS.has(bigram)) tokens.add(bigram)
@@ -87,6 +88,15 @@ export function tokenize(text: string): Set<string> {
   }
   for (const word of lower.match(/[a-z0-9][a-z0-9_.-]{2,}/g) ?? []) tokens.add(word)
   return tokens
+}
+
+function extractTopicTokens(text: string): Set<string> {
+  const stripped = text.trim().replace(FOLLOW_UP_PREFIX_RE, '').trim()
+  if (stripped && stripped !== text.trim()) {
+    const topic = tokenize(stripped)
+    if (topic.size > 0) return topic
+  }
+  return tokenize(text)
 }
 
 /** 请求里的词有多大比例出现在文档里（0~1）。 */
@@ -99,9 +109,27 @@ function coverage(request: Set<string>, doc: Set<string>): number {
 
 const shortId = (id: string): string => (id.length > 12 ? id.slice(0, 8) : id)
 
-/** 消息里是否明确点名了某张工单（完整编号，或至少 6 位的十六进制前缀）。 */
+function escapeRegex(raw: string): string {
+  return raw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+/** 提取消息中可能显式点名的工单编号或十六进制前缀（支持 T17、tk_xxx 及 6~32 位 hex）。 */
+function extractExplicitTicketTokens(text: string): string[] {
+  const out = new Set<string>()
+  for (const m of text.matchAll(/(?:^|[^A-Za-z0-9_-])(T\d{1,8}|[A-Za-z]{1,4}_[A-Za-z0-9_-]{1,32}|[0-9a-fA-F]{6,32})(?=$|[^A-Za-z0-9_-])/g)) {
+    if (m[1]) out.add(m[1])
+  }
+  return [...out]
+}
+
+/** 消息里是否明确点名了某张工单（完整编号、T17 类短编号，或至少 6 位的十六进制前缀）。 */
 function mentionsTicket(text: string, id: string): boolean {
+  if (!id) return false
   if (id.length >= 4 && text.includes(id)) return true
+  if (/^(?:T\d+|[A-Za-z]{1,4}_[A-Za-z0-9_-]+)$/.test(id)) {
+    const boundaryRe = new RegExp(`(?:^|[^A-Za-z0-9_-])${escapeRegex(id)}(?=$|[^A-Za-z0-9_-])`, 'i')
+    if (boundaryRe.test(text)) return true
+  }
   const lower = text.toLowerCase()
   for (const token of lower.match(/[0-9a-f]{6,32}/g) ?? []) {
     if (id.toLowerCase().startsWith(token)) return true
@@ -131,6 +159,8 @@ export interface RoutingInput {
   focusTicketId?: string
   /** 本会话最近关联的工单，最新的在前。 */
   linkedTicketIds?: readonly string[]
+  /** 当前请求是否为只读状态/发版条件查询（只读恢复上下文，不授权自动执行）。 */
+  readOnly?: boolean
   now: Date
 }
 
@@ -139,7 +169,8 @@ export function adviseTaskRouting(input: RoutingInput): RoutingAdvice {
   const followUpCue = FOLLOW_UP_CUE.test(text)
   const newCue = NEW_CUE.test(text)
   const risk = RISK_CUE.test(text)
-  const request = tokenize(text)
+  const readOnly = input.readOnly === true
+  const request = extractTopicTokens(text)
   const linked = [...(input.linkedTicketIds ?? [])]
 
   const scored: RoutingCandidate[] = input.tickets.map(ticket => {
@@ -215,8 +246,12 @@ export function adviseTaskRouting(input: RoutingInput): RoutingAdvice {
       candidates: [],
       action: 'new',
       confidence: top ? Math.min(0.9, 1 - top.score) : 0.9,
-      autoExecute: !risk,
-      reason: risk ? '没有相关旧工单，按新任务处理；但内容涉及高风险动作，先向主人确认方案' : '没有明显相关的旧工单，按全新任务处理',
+      autoExecute: !risk && !readOnly,
+      reason: readOnly
+        ? '当前为只读状态查询，不自动新建或派发工单'
+        : risk
+          ? '没有相关旧工单，按新任务处理；但内容涉及高风险动作，先向主人确认方案'
+          : '没有明显相关的旧工单，按全新任务处理',
     }
   }
 
@@ -248,8 +283,12 @@ export function adviseTaskRouting(input: RoutingInput): RoutingAdvice {
     action,
     ticketId: top.ticketId,
     confidence: top.score,
-    autoExecute: !risk,
-    reason: risk ? `${why}；但内容涉及高风险动作，先向主人确认方案再执行` : why,
+    autoExecute: !risk && !readOnly,
+    reason: readOnly
+      ? `${why}；当前为只读查询，仅恢复上下文供核对，不自动执行`
+      : risk
+        ? `${why}；但内容涉及高风险动作，先向主人确认方案再执行`
+        : why,
   }
 }
 
@@ -276,8 +315,10 @@ export function formatRoutingAdvice(advice: RoutingAdvice, tickets: readonly Rou
     lines.push(`执行方式：**不要擅自执行**。用一条简短消息说清候选和你的倾向，并在末尾原样附上：${advice.askLine}（系统会把引号里的选项变成可点击按钮；主人回复后按其选择执行，回复里的 8 位编号对应上面候选的完整编号）。`)
   } else if (advice.autoExecute) {
     lines.push('执行方式：低风险且有把握，**直接执行**，执行后用一句话告诉主人你选了续做/分叉/新建以及原因，主人觉得不对再纠正。')
-  } else {
+  } else if (advice.risk) {
     lines.push('执行方式：涉及高风险动作，先用一条简短消息说明你打算怎么做并请主人确认，再动手。')
+  } else {
+    lines.push('执行方式：当前为只读状态查询，仅参考相关工单上下文回答问题，**不要自动派单、续做或执行变更动作**。')
   }
   return lines.join('\n')
 }
@@ -290,47 +331,144 @@ function stateOf(summary: TicketSummaryView): RoutingTicketState {
   return summary.needsPerson ? 'waiting_person' : 'running'
 }
 
-/** 从宿主取最近的工单并补全判断所需的细节：两阶段，先用标题粗筛，再只为入围者读取详情。 */
-export function collectRoutingTickets(opts: {
+export interface CollectRoutingTicketsOptions {
   host: RoutingHost
   text: string
   focusTicketId?: string
   linkedTicketIds?: readonly string[]
+  projectId?: string
+  resolveTicketProjectId?: (ticketId: string) => string | undefined
   now: Date
   limit?: number
-}): RoutingTicket[] {
-  const recent = opts.host.listTickets({ status: 'all', limit: 60, offset: 0 }).items
-  const request = tokenize(opts.text)
+}
+
+/**
+ * 从宿主取候选工单并补全判断所需的细节：
+ * 1. 显式点名 ID、当前聚焦工单、最近关联工单先按 ID 独立读取并校验，不因跌出最近 60 条窗口而丢失；
+ * 2. 若首页 60 条内无可靠命中且总工单数 > 60，按需向后分页扫描标题摘要找回跨天任务；
+ * 3. 若显式指定了 `projectId`，严格过滤归属其他项目的工单，只在当前可见项目范围内排序。
+ */
+export function collectRoutingTickets(opts: CollectRoutingTicketsOptions): RoutingTicket[] {
+  const activeProjectId = opts.projectId?.trim() || undefined
   const linked = opts.linkedTicketIds ?? []
-  const prelim = recent.map(summary => {
+  const explicitTokens = extractExplicitTicketTokens(opts.text)
+  const request = extractTopicTokens(opts.text)
+
+  const detailCache = new Map<string, TicketDetailView | null>()
+  const getDetail = (id: string): TicketDetailView | undefined => {
+    if (detailCache.has(id)) return detailCache.get(id) ?? undefined
+    try {
+      const d = opts.host.ticket(id)
+      detailCache.set(id, d ?? null)
+      return d
+    } catch {
+      detailCache.set(id, null)
+      return undefined
+    }
+  }
+
+  const isProjectVisible = (ticketId: string, detail?: TicketDetailView): boolean => {
+    if (!activeProjectId) return true
+    const detailProjId = (detail as { project?: { id?: string } } | undefined)?.project?.id
+    const resolvedProj = detailProjId ?? opts.resolveTicketProjectId?.(ticketId)
+    if (resolvedProj && resolvedProj !== activeProjectId) return false
+    return true
+  }
+
+  const firstPage = opts.host.listTickets({ status: 'all', limit: 60, offset: 0 })
+  const summaryMap = new Map<string, TicketSummaryView>()
+  for (const item of firstPage.items) {
+    summaryMap.set(item.id, item)
+  }
+
+  // 1. 先按 ID 独立加载显式点名、focusTicketId 与本会话关联工单
+  const priorityIds = new Set<string>()
+  if (opts.focusTicketId) priorityIds.add(opts.focusTicketId)
+  for (const id of linked.slice(0, 5)) {
+    if (id) priorityIds.add(id)
+  }
+  for (const tok of explicitTokens) {
+    priorityIds.add(tok)
+  }
+  for (const pid of priorityIds) {
+    if (!summaryMap.has(pid)) {
+      const detail = getDetail(pid)
+      if (detail) {
+        summaryMap.set(detail.id, detail)
+      }
+    }
+  }
+
+  const scoreSummary = (summary: TicketSummaryView): number => {
+    if (mentionsTicket(opts.text, summary.id)) return 1.2
     let score = 0.6 * Math.min(1, coverage(request, tokenize(summary.title)) * 2.5)
     if (summary.id === opts.focusTicketId) score += 0.4
     else if (linked.includes(summary.id)) score += 0.2
     const age = opts.now.getTime() - Date.parse(summary.updatedAt)
     if (Number.isFinite(age) && age < 24 * 3600_000) score += 0.05
-    return { summary, score }
-  }).sort((a, b) => b.score - a.score || b.summary.updatedAt.localeCompare(a.summary.updatedAt))
-  const picked = prelim.slice(0, opts.limit ?? 8).map(item => item.summary)
-  for (const id of [opts.focusTicketId, ...linked.slice(0, 2)]) {
-    const summary = id ? recent.find(item => item.id === id) : undefined
-    if (summary && !picked.includes(summary)) picked.push(summary)
+    return score
   }
+
+  let prelim = [...summaryMap.values()]
+    .filter(s => isProjectVisible(s.id))
+    .map(summary => ({ summary, score: scoreSummary(summary) }))
+    .sort((a, b) => b.score - a.score || b.summary.updatedAt.localeCompare(a.summary.updatedAt))
+
+  // 2. 若存在超过前 60 条的更多历史工单，且当前页缺少高置信匹配（或含未匹配的 hex 前缀），向后分页检索
+  const totalAvailable = firstPage.total ?? firstPage.items.length
+  const hasUnmatchedHexPrefix = explicitTokens.some(
+    tok => /^[0-9a-f]{6,32}$/i.test(tok) && ![...summaryMap.keys()].some(id => id.toLowerCase().startsWith(tok.toLowerCase())),
+  )
+  const bestContentScore = prelim[0]?.score ?? 0
+  if (
+    totalAvailable > firstPage.items.length
+    && (hasUnmatchedHexPrefix || ((request.size > 0 || FOLLOW_UP_CUE.test(opts.text)) && bestContentScore < 0.45))
+  ) {
+    const maxOffset = Math.min(totalAvailable, 360)
+    for (let offset = 60; offset < maxOffset; offset += 60) {
+      const page = opts.host.listTickets({ status: 'all', limit: 60, offset })
+      if (!page.items || page.items.length === 0) break
+      for (const item of page.items) {
+        if (!summaryMap.has(item.id)) summaryMap.set(item.id, item)
+      }
+    }
+    prelim = [...summaryMap.values()]
+      .filter(s => isProjectVisible(s.id))
+      .map(summary => ({ summary, score: scoreSummary(summary) }))
+      .sort((a, b) => b.score - a.score || b.summary.updatedAt.localeCompare(a.summary.updatedAt))
+  }
+
+  const picked: TicketSummaryView[] = prelim.slice(0, opts.limit ?? 8).map(item => item.summary)
+  for (const id of [opts.focusTicketId, ...linked.slice(0, 2)]) {
+    const summary = id ? summaryMap.get(id) : undefined
+    if (summary && isProjectVisible(summary.id) && !picked.some(p => p.id === summary.id)) {
+      picked.push(summary)
+    }
+  }
+
   const out: RoutingTicket[] = []
   for (const summary of picked) {
-    let detail: TicketDetailView | undefined
-    try { detail = opts.host.ticket(summary.id) } catch { detail = undefined }
+    const detail = getDetail(summary.id)
+    if (!isProjectVisible(summary.id, detail)) continue
     let hasSession = false
     try {
       const dir = opts.host.piConfigDir?.(summary.id)
       hasSession = dir ? listPiSessionFiles(dir).length > 0 : false
-    } catch { hasSession = false }
+    } catch {
+      hasSession = false
+    }
+    const latestReportText = detail?.reports?.length ? (detail.reports[detail.reports.length - 1]?.summary ?? '') : ''
+    const combinedRequestText = [detail?.prompt?.text ?? '', latestReportText]
+      .filter(Boolean)
+      .join('\n')
+      .slice(0, 600)
     out.push({
       id: summary.id,
       title: summary.title,
       status: summary.status,
       state: stateOf(summary),
       updatedAt: summary.updatedAt,
-      requestText: (detail?.prompt?.text ?? '').slice(0, 600),
+      requestText: combinedRequestText,
       workspaceExists: detail?.workspace?.exists ?? false,
       hasSession,
     })
@@ -344,6 +482,9 @@ export function routeTask(opts: {
   text: string
   focusTicketId?: string
   linkedTicketIds?: readonly string[]
+  projectId?: string
+  resolveTicketProjectId?: (ticketId: string) => string | undefined
+  readOnly?: boolean
   now: Date
 }): { advice: RoutingAdvice; tickets: RoutingTicket[]; prompt: string } {
   const tickets = collectRoutingTickets(opts)
@@ -352,6 +493,7 @@ export function routeTask(opts: {
     tickets,
     ...(opts.focusTicketId ? { focusTicketId: opts.focusTicketId } : {}),
     ...(opts.linkedTicketIds ? { linkedTicketIds: opts.linkedTicketIds } : {}),
+    ...(opts.readOnly !== undefined ? { readOnly: opts.readOnly } : {}),
     now: opts.now,
   })
   return { advice, tickets, prompt: formatRoutingAdvice(advice, tickets) }

@@ -30,20 +30,55 @@ export interface PluginRouteContext {
   clampInt: (value: string | null, fallback: number, min: number, max: number) => number
 }
 
-/** Director 调用插件工具时透传的会话上下文。 */
+/** Director 预路由识别的会话意图类别（供按需加载与只读保护复用）。 */
+export type DirectorTurnIntentKind =
+  | 'greeting'
+  | 'chat'
+  | 'writing'
+  | 'status_query'
+  | 'continue'
+  | 'planning'
+  | 'execution'
+  | 'retrospective'
+  | 'catalog_browse'
+
+/** 本轮临时指示（仅对当前轮生效，覆盖冲突的长期偏好，不落长期库）。 */
+export interface EphemeralTurnDirective {
+  content: string
+  taskType?: string
+  ruleKey?: string
+}
+
+/** Director 调用插件工具时透传的会话与可信权限范围上下文。 */
 export interface DirectorPluginContext {
   sessionId: string
   channel: 'wechat' | 'web' | 'feishu' | 'qq'
   userId: string
+  ownerKey?: string
+  trustedOwner?: boolean
+  projectId?: string | null
+  ticketId?: string | null
   focusTicketId?: string | null
+  readOnly?: boolean
 }
 
 /** 构建 Director 系统提示词时提供给插件的动态上下文。 */
 export interface DirectorPromptInjectionContext {
   channel: 'wechat' | 'web' | 'feishu' | 'qq'
   userId: string
+  ownerKey?: string
+  trustedOwner?: boolean
+  projectId?: string | null
+  ticketId?: string | null
   userMessage?: string
   focusTicketId?: string | null
+  intentKind?: DirectorTurnIntentKind
+  taskType?: string | null
+  readOnly?: boolean
+  quotedOrHypothetical?: boolean
+  ephemeralDirectives?: readonly EphemeralTurnDirective[]
+  /** 预览/状态探针模式（为 false 时严禁递增记忆与技能热度计数）。 */
+  recordUse?: boolean
 }
 
 /** Director 高危动作定义（自动进入代码级二次确认审批流）。 */
@@ -58,6 +93,8 @@ export interface WorkerPluginContext {
   assignmentId: string
   role: string
   projectId?: string
+  ownerKey?: string
+  trustedOwner?: boolean
 }
 
 /** 工单启动拼装上下文（如 AGENTS.md / 任务指令）时提供给插件的信息。 */
@@ -67,6 +104,9 @@ export interface WorkerPromptInjectionContext {
   promptText?: string
   projectId?: string
   projectName?: string
+  ownerKey?: string
+  trustedOwner?: boolean
+  recordUse?: boolean
 }
 
 /** 标准子系统插件接口。 */

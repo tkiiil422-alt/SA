@@ -11,16 +11,23 @@ import { z } from 'zod'
 import type { SubsystemPlugin } from '../plugins/types.ts'
 import {
   extractSearchTerms,
+  isMemoryVisible,
   MIN_RECALL_SCORE,
+  type MemoryActionTarget,
+  type MemoryAudience,
   type MemoryCompactOptions,
   type MemoryCompactResult,
+  type MemoryEffect,
   type MemoryKind,
+  type MemoryLoadTrigger,
   type MemoryScope,
+  type MemoryStatus,
   type MemoryStore,
 } from './store.ts'
 import { normalizeSyncTools, type SkillRecord, type SkillScope, type SkillStore } from '../skills/store.ts'
 import { issuesOf } from '../admin/http.ts'
-import { buildCompactIntentSummary, buildOwnerIntentProfile } from '../director/intent-learner.ts'
+import { planDirectorMemoryAndSkills } from '../director/context-plan.ts'
+import { buildOwnerIntentProfile } from '../director/intent-learner.ts'
 
 export const MEMORY_SECTION_MAX_CHARS = 2_400
 export const SKILL_L1_MAX_ITEMS = 12
@@ -41,6 +48,8 @@ export interface MemoryPluginPromptStats {
 interface MemoryPluginInternalHandle {
   getStats: () => MemoryPluginPromptStats
   compact: (opts?: MemoryCompactOptions) => MemoryCompactResult
+  memories: MemoryStore
+  skills: SkillStore
 }
 
 const PLUGIN_HANDLES = new WeakMap<SubsystemPlugin, MemoryPluginInternalHandle>()
@@ -48,6 +57,12 @@ const PLUGIN_HANDLES = new WeakMap<SubsystemPlugin, MemoryPluginInternalHandle>(
 /** 读取记忆与技能插件最近一次注入统计与整理计数（无副作用，供 `/api/director/status` 使用）。 */
 export function getMemoryPluginStats(plugin: SubsystemPlugin | undefined): MemoryPluginPromptStats | undefined {
   return plugin ? PLUGIN_HANDLES.get(plugin)?.getStats() : undefined
+}
+
+/** 读取记忆与技能插件绑定的底层 `MemoryStore` 与 `SkillStore`（供执行前检查与上下文规划模块复用）。 */
+export function getMemoryPluginStores(plugin: SubsystemPlugin | undefined): { memories: MemoryStore; skills: SkillStore } | undefined {
+  const handle = plugin ? PLUGIN_HANDLES.get(plugin) : undefined
+  return handle ? { memories: handle.memories, skills: handle.skills } : undefined
 }
 
 /** 通过插件实例触发记忆 Compaction 整理并累计 `compactedCount`。 */
@@ -76,14 +91,40 @@ export interface MemoryPluginDeps {
 
 const ScopeSchema = z.enum(['user', 'project', 'ticket'])
 const KindSchema = z.enum(['preference', 'fact', 'pitfall', 'decision', 'retro'])
+const AudienceSchema = z.enum(['private', 'project', 'ticket', 'shared', 'quarantine'])
+const StatusSchema = z.enum(['active', 'superseded', 'revoked', 'expired', 'candidate', 'quarantined'])
+const EffectSchema = z.enum(['habit', 'preference', 'advisory', 'mandatory'])
+const LoadTriggerSchema = z.enum(['always', 'task_match', 'pre_action', 'on_failure', 'trace'])
+const ActionTargetSchema = z.object({
+  action: z.string().trim().max(80).optional(),
+  target: z.string().trim().max(120).optional(),
+  errorCode: z.string().trim().max(80).optional(),
+  versionRange: z.string().trim().max(80).optional(),
+}).strict()
 const SkillScopeSchema = z.enum(['director', 'worker', 'both'])
 const SyncToolInputSchema = z.enum(['pi', 'pi-cli', 'claude-code', 'codex', 'opencode', 'agy'])
+
+const MemoryV2ExtFields = {
+  ownerKey: z.string().trim().max(120).nullable().optional(),
+  audience: AudienceSchema.optional(),
+  sourceTicketId: z.string().trim().max(64).nullable().optional(),
+  sourceMessageId: z.string().trim().max(120).nullable().optional(),
+  ruleKey: z.string().trim().max(120).nullable().optional(),
+  status: StatusSchema.optional(),
+  validUntil: z.string().trim().max(64).nullable().optional(),
+  loadWhen: z.array(LoadTriggerSchema).max(6).optional(),
+  taskType: z.string().trim().max(60).nullable().optional(),
+  actionTarget: ActionTargetSchema.nullable().optional(),
+  effect: EffectSchema.optional(),
+  evidenceRef: z.string().trim().max(240).nullable().optional(),
+}
 
 const MemoryCreateSchema = z.object({
   scope: ScopeSchema.default('user'),
   kind: KindSchema.default('fact'),
   projectId: z.string().trim().max(64).nullable().optional(),
   ticketId: z.string().trim().max(64).nullable().optional(),
+  ...MemoryV2ExtFields,
   title: z.string().trim().min(1, '请填写记忆标题').max(160, '标题不能超过 160 字'),
   content: z.string().trim().min(1, '请填写记忆内容').max(8000, '内容不能超过 8000 字'),
   tags: z.array(z.string().trim().min(1).max(40)).max(20).optional(),
@@ -95,6 +136,8 @@ const MemoryUpdateSchema = z.object({
   scope: ScopeSchema.optional(),
   kind: KindSchema.optional(),
   projectId: z.string().trim().max(64).nullable().optional(),
+  ticketId: z.string().trim().max(64).nullable().optional(),
+  ...MemoryV2ExtFields,
   title: z.string().trim().min(1, '标题不能为空').max(160).optional(),
   content: z.string().trim().min(1, '内容不能为空').max(8000).optional(),
   tags: z.array(z.string().trim().min(1).max(40)).max(20).optional(),
@@ -199,6 +242,45 @@ const parseScope = (v: unknown, fallback: MemoryScope): MemoryScope => (v === 'u
 const parseKind = (v: unknown, fallback: MemoryKind): MemoryKind => (v === 'preference' || v === 'fact' || v === 'pitfall' || v === 'decision' || v === 'retro' ? v : fallback)
 const parseSkillScope = (v: unknown, fallback: SkillScope): SkillScope => (v === 'director' || v === 'worker' || v === 'both' ? v : fallback)
 
+function parseDynamicV2Fields(args: Record<string, unknown>): {
+  audience?: MemoryAudience
+  status?: MemoryStatus
+  effect?: MemoryEffect
+  loadWhen?: MemoryLoadTrigger[]
+  actionTarget?: MemoryActionTarget
+  ruleKey?: string | null
+  taskType?: string | null
+  validUntil?: string | null
+  evidenceRef?: string | null
+} {
+  const out: ReturnType<typeof parseDynamicV2Fields> = {}
+  const aud = args.audience
+  if (aud === 'private' || aud === 'project' || aud === 'ticket' || aud === 'shared' || aud === 'quarantine') out.audience = aud
+  const st = args.status
+  if (st === 'active' || st === 'superseded' || st === 'revoked' || st === 'expired' || st === 'candidate' || st === 'quarantined') out.status = st
+  const eff = args.effect
+  if (eff === 'habit' || eff === 'preference' || eff === 'advisory' || eff === 'mandatory') out.effect = eff
+  if (Array.isArray(args.loadWhen)) {
+    const lw = args.loadWhen.filter((x): x is MemoryLoadTrigger =>
+      x === 'always' || x === 'task_match' || x === 'pre_action' || x === 'on_failure' || x === 'trace')
+    if (lw.length > 0) out.loadWhen = lw
+  }
+  if (args.actionTarget && typeof args.actionTarget === 'object' && !Array.isArray(args.actionTarget)) {
+    const raw = args.actionTarget as Record<string, unknown>
+    const at: MemoryActionTarget = {}
+    if (str(raw.action)) at.action = str(raw.action)
+    if (str(raw.target)) at.target = str(raw.target)
+    if (str(raw.errorCode)) at.errorCode = str(raw.errorCode)
+    if (str(raw.versionRange)) at.versionRange = str(raw.versionRange)
+    if (Object.keys(at).length > 0) out.actionTarget = at
+  }
+  if (args.ruleKey !== undefined) out.ruleKey = str(args.ruleKey) || null
+  if (args.taskType !== undefined) out.taskType = str(args.taskType) || null
+  if (args.validUntil !== undefined) out.validUntil = str(args.validUntil) || null
+  if (args.evidenceRef !== undefined) out.evidenceRef = str(args.evidenceRef) || null
+  return out
+}
+
 const SCOPE_LABEL: Record<MemoryScope, string> = { user: '全局', project: '项目', ticket: '工单' }
 const KIND_LABEL: Record<MemoryKind, string> = {
   preference: '偏好',
@@ -210,6 +292,43 @@ const KIND_LABEL: Record<MemoryKind, string> = {
 
 export function createMemoryAndSkillsPlugin(deps: MemoryPluginDeps): SubsystemPlugin {
   const { memories, skills, redact, getTicketSummary, afterCommit } = deps
+  const resolveDirectorBounds = (
+    args: Record<string, unknown>,
+    ctx: { userId: string; ownerKey?: string; trustedOwner?: boolean; projectId?: string | null; ticketId?: string | null; focusTicketId?: string | null },
+  ) => {
+    const rawHostTicket = (ctx.ticketId ?? ctx.focusTicketId) ?? ''
+    const hostTicketId = typeof rawHostTicket === 'string' && rawHostTicket.trim() ? rawHostTicket.trim() : undefined
+    const rawHostProject = ctx.projectId ?? ''
+    const hostProjectId = (typeof rawHostProject === 'string' && rawHostProject.trim() ? rawHostProject.trim() : undefined)
+      ?? (hostTicketId ? getTicketSummary?.(hostTicketId)?.projectId : undefined)
+    const trustedOwner = ctx.trustedOwner ?? (!ctx.userId.startsWith('group:') && ctx.userId !== 'anonymous')
+    const ownerKey = ctx.ownerKey ?? (trustedOwner ? ctx.userId : undefined)
+
+    // V2 第四章第 2 节：模型生成的用户、项目与工单过滤参数只能缩小宿主允许的范围，绝不能扩大或跨范围切换
+    const reqOwnerKey = str(args.ownerKey) || str(args.userId) || undefined
+    const reqProjectId = str(args.projectId) || undefined
+    const reqTicketId = str(args.ticketId) || undefined
+    const reqScope = str(args.scope) || undefined
+
+    if ((reqOwnerKey && (!trustedOwner || !ownerKey || reqOwnerKey !== ownerKey))
+      || (reqProjectId && (!hostProjectId || reqProjectId !== hostProjectId))
+      || (reqTicketId && (!hostTicketId || reqTicketId !== hostTicketId))
+      || (reqScope === 'user' && !trustedOwner)
+      || (reqScope === 'project' && !hostProjectId)
+      || (reqScope === 'ticket' && !hostTicketId)) {
+      return { denied: true, vis: { trustedOwner: false } }
+    }
+
+    return {
+      denied: false,
+      vis: {
+        ...(ownerKey ? { ownerKey } : {}),
+        trustedOwner,
+        ...(hostProjectId ? { projectId: hostProjectId } : {}),
+        ...(hostTicketId ? { ticketId: hostTicketId } : {}),
+      },
+    }
+  }
   const statsState: MemoryPluginPromptStats = {
     pinnedInjected: 0,
     recalledInjected: 0,
@@ -278,19 +397,27 @@ export function createMemoryAndSkillsPlugin(deps: MemoryPluginDeps): SubsystemPl
         const parsed = MemoryCreateSchema.safeParse(await parseJsonBody(req))
         if (!parsed.success) { invalid(res, issuesOf(parsed.error)); return true }
         const item = memories.save({
-          scope: parsed.data.scope,
-          kind: parsed.data.kind,
-          ...(parsed.data.projectId !== undefined ? { projectId: parsed.data.projectId } : {}),
-          ...(parsed.data.ticketId !== undefined ? { ticketId: parsed.data.ticketId } : {}),
+          ...parsed.data,
           title: redact(parsed.data.title),
           content: redact(parsed.data.content),
-          ...(parsed.data.tags ? { tags: parsed.data.tags } : {}),
-          ...(parsed.data.confidence !== undefined ? { confidence: parsed.data.confidence } : {}),
-          ...(parsed.data.pinned !== undefined ? { pinned: parsed.data.pinned } : {}),
           source: 'user',
         })
         try { events.add({ kind: 'memory.saved', level: 'info', text: `保存记忆「${item.title}」`, data: { id: item.id, scope: item.scope } }) } catch { /* ignore */ }
         sendJson(res, 200, { ok: true, item })
+        return true
+      }
+
+      const revokeMatch = /^\/memories\/([^/]+)\/revoke$/.exec(route)
+      if (revokeMatch !== null && method === 'POST') {
+        const id = decodeSegment(revokeMatch[1] ?? '')
+        if (!id) { sendJson(res, 400, { error: 'invalid_path', message: '记忆编号不合法。' }); return true }
+        const body = (await parseJsonBody(req).catch(() => ({}))) as Record<string, unknown>
+        const reason = typeof body?.reason === 'string' ? redact(body.reason.trim()) : undefined
+        if (!memories.revoke(id, { ...(reason ? { reason } : {}), source: 'user' })) {
+          sendJson(res, 404, { error: 'not_found', message: '找不到这条记忆。' })
+          return true
+        }
+        sendJson(res, 200, { ok: true, item: memories.get(id) })
         return true
       }
 
@@ -441,28 +568,35 @@ export function createMemoryAndSkillsPlugin(deps: MemoryPluginDeps): SubsystemPl
     },
 
     directorQueries: {
-      memory_search: args => {
+      memory_search: (args, ctx) => {
+        const bounds = resolveDirectorBounds(args, ctx)
+        if (bounds.denied) return { items: [], stats: memories.stats() }
         const query = str(args.query) || str(args.q)
-        const projectId = str(args.projectId) || undefined
+        const rawScope = args.scope
+        const scopes: MemoryScope[] | undefined = rawScope === 'user' || rawScope === 'project' || rawScope === 'ticket' ? [rawScope] : undefined
         const limit = Math.max(1, Math.min(20, Number(args.limit) || 8))
         const items = query
-          ? memories.recall({ query, ...(projectId ? { projectId } : {}), limit, recordUse: true })
-          : memories.list({ ...(projectId ? { projectId } : {}), limit }).items
+          ? memories.recall({ query, ...bounds.vis, ...(scopes ? { scopes } : {}), limit, recordUse: false })
+          : memories.list({ ...(scopes?.[0] ? { scope: scopes[0] } : {}), ...bounds.vis, enforceVisibility: true, limit }).items
         return { items, stats: memories.stats() }
       },
-      memory_list: args => {
+      memory_list: (args, ctx) => {
+        const bounds = resolveDirectorBounds(args, ctx)
+        if (bounds.denied) return { items: [], total: 0, stats: memories.stats() }
         const rawScope = args.scope
         const rawKind = args.kind
-        const projectId = str(args.projectId) || undefined
         const q = str(args.q) || undefined
         const limit = Math.max(1, Math.min(100, Number(args.limit) || 30))
+        const offset = Math.max(0, Number(args.offset) || 0)
         return {
           ...memories.list({
             ...(rawScope === 'user' || rawScope === 'project' || rawScope === 'ticket' ? { scope: rawScope } : {}),
             ...(rawKind === 'preference' || rawKind === 'fact' || rawKind === 'pitfall' || rawKind === 'decision' || rawKind === 'retro' ? { kind: rawKind } : {}),
-            ...(projectId ? { projectId } : {}),
+            ...bounds.vis,
+            enforceVisibility: true,
             ...(q ? { q } : {}),
             limit,
+            offset,
           }),
           stats: memories.stats(),
         }
@@ -531,56 +665,114 @@ export function createMemoryAndSkillsPlugin(deps: MemoryPluginDeps): SubsystemPl
     },
 
     directorActions: {
-      memory_save: args => {
+      memory_save: (args, ctx) => {
         const title = str(args.title)
         const content = str(args.content)
         if (!title || !content) throw new Error('memory_save 需要提供 title 和 content')
+        const bounds = resolveDirectorBounds(args, ctx)
+        if (bounds.denied) throw new Error('memory_save 超出当前宿主授权的用户/项目/工单范围')
+        const hostTicketId = bounds.vis.ticketId ?? null
+        const hostProjectId = bounds.vis.projectId ?? null
+        const scope = parseScope(args.scope, hostTicketId && str(args.ticketId) ? 'ticket' : hostProjectId ? 'project' : 'user')
+        if (scope === 'user' && !bounds.vis.trustedOwner) {
+          throw new Error('当前非可信本人会话，禁止写入个人偏好')
+        }
+        if (scope === 'project' && !hostProjectId) {
+          throw new Error('当前未绑定目标项目，禁止写入项目范围记忆')
+        }
+        if (scope === 'ticket' && !hostTicketId) {
+          throw new Error('当前未绑定目标工单，禁止写入工单范围记忆')
+        }
+        const ownerKey = scope === 'user' ? (bounds.vis.ownerKey ?? null) : null
         const item = memories.save({
-          scope: parseScope(args.scope, args.projectId ? 'project' : 'user'),
+          scope,
           kind: parseKind(args.kind, 'preference'),
-          projectId: str(args.projectId) || null,
+          ownerKey,
+          projectId: scope === 'user' ? null : hostProjectId,
+          ticketId: scope === 'ticket' ? hostTicketId : null,
+          sourceTicketId: str(args.sourceTicketId) || hostTicketId || null,
+          sourceMessageId: str(args.sourceMessageId) || null,
+          ...parseDynamicV2Fields(args),
           title: redact(title),
           content: redact(content),
           tags: strArr(args.tags),
+          evidence: strArr(args.evidence),
           ...(typeof args.pinned === 'boolean' ? { pinned: args.pinned } : {}),
           ...(typeof args.confidence === 'number' && Number.isFinite(args.confidence) ? { confidence: Math.max(0.1, Math.min(1, args.confidence)) } : {}),
           source: str(args.source).slice(0, 40) || 'director',
         })
         return { ok: true, item }
       },
-      memory_update: args => {
+      memory_update: (args, ctx) => {
         const id = str(args.id)
         if (!id) throw new Error('memory_update 缺少 id')
+        const bounds = resolveDirectorBounds({}, ctx)
+        const existing = memories.get(id)
+        if (!existing || !isMemoryVisible(existing, bounds.vis)) throw new Error(`找不到记忆 ${id} 或超出当前授权范围`)
         const updated = memories.update(id, {
           ...(args.title !== undefined ? { title: redact(str(args.title)) } : {}),
           ...(args.content !== undefined ? { content: redact(str(args.content)) } : {}),
-          ...(args.scope !== undefined ? { scope: parseScope(args.scope, 'user') } : {}),
-          ...(args.kind !== undefined ? { kind: parseKind(args.kind, 'fact') } : {}),
+          ...(args.scope !== undefined ? { scope: parseScope(args.scope, existing.scope) } : {}),
+          ...(args.kind !== undefined ? { kind: parseKind(args.kind, existing.kind) } : {}),
+          ...parseDynamicV2Fields(args),
           ...(args.tags !== undefined ? { tags: strArr(args.tags) } : {}),
           ...(typeof args.pinned === 'boolean' ? { pinned: args.pinned } : {}),
         })
         if (!updated) throw new Error(`找不到记忆 ${id}`)
         return { ok: true, item: updated }
       },
-      memory_correct: args => {
+      memory_correct: (args, ctx) => {
         const oldId = str(args.oldId) || str(args.id)
         const content = str(args.content)
         if (!oldId || !content) throw new Error('memory_correct 需要提供 oldId 和纠正后的 content')
+        const bounds = resolveDirectorBounds({}, ctx)
+        const existing = memories.get(oldId)
+        if (!existing || !isMemoryVisible(existing, bounds.vis)) throw new Error(`找不到原记忆 ${oldId} 或超出当前授权范围`)
         const item = memories.correct(oldId, {
           ...(str(args.title) ? { title: redact(str(args.title)) } : {}),
           content: redact(content),
-          ...(args.scope !== undefined ? { scope: parseScope(args.scope, 'user') } : {}),
-          ...(args.kind !== undefined ? { kind: parseKind(args.kind, 'preference') } : {}),
+          ...(args.scope !== undefined ? { scope: parseScope(args.scope, existing.scope) } : {}),
+          ...(args.kind !== undefined ? { kind: parseKind(args.kind, existing.kind) } : {}),
+          ...parseDynamicV2Fields(args),
           ...(args.tags !== undefined ? { tags: strArr(args.tags) } : {}),
           ...(typeof args.pinned === 'boolean' ? { pinned: args.pinned } : {}),
           ...(str(args.reason) ? { userFeedback: redact(str(args.reason)) } : {}),
+          ...(str(args.sourceMessageId) ? { sourceMessageId: str(args.sourceMessageId) } : {}),
           source: 'director_correction',
         })
         return { ok: true, item }
       },
-      memory_delete: args => {
+      memory_revoke: (args, ctx) => {
+        const id = str(args.id)
+        const reason = str(args.reason) ? redact(str(args.reason)) : undefined
+        if (id) {
+          const hostBounds = resolveDirectorBounds({}, ctx)
+          const existing = memories.get(id)
+          if (!existing || !isMemoryVisible(existing, hostBounds.vis)) {
+            return { ok: false, id, error: '找不到该记忆或超出当前授权范围' }
+          }
+          return { ok: memories.revoke(id, { ...(reason ? { reason } : {}), source: 'director_revoke' }), id }
+        }
+        const bounds = resolveDirectorBounds(args, ctx)
+        if (bounds.denied) return { ok: false, count: 0, items: [] }
+        const revoked = memories.revokeMatching({
+          ...(bounds.vis.ownerKey ? { ownerKey: bounds.vis.ownerKey } : {}),
+          ...(bounds.vis.projectId ? { projectId: bounds.vis.projectId } : {}),
+          ...(bounds.vis.ticketId ? { ticketId: bounds.vis.ticketId } : {}),
+          ...(str(args.ruleKey) ? { ruleKey: str(args.ruleKey) } : {}),
+          ...(str(args.query) ? { query: str(args.query) } : {}),
+          ...(reason ? { reason } : {}),
+        })
+        return { ok: revoked.length > 0, count: revoked.length, items: revoked }
+      },
+      memory_delete: (args, ctx) => {
         const id = str(args.id)
         if (!id) throw new Error('memory_delete 缺少 id')
+        const hostBounds = resolveDirectorBounds({}, ctx)
+        const existing = memories.get(id)
+        if (!existing || !isMemoryVisible(existing, hostBounds.vis)) {
+          throw new Error(`找不到记忆 ${id} 或超出当前授权范围`)
+        }
         return { ok: memories.delete(id), id }
       },
       skill_save: args => {
@@ -613,169 +805,109 @@ export function createMemoryAndSkillsPlugin(deps: MemoryPluginDeps): SubsystemPl
     },
 
     directorPromptSection: ctx => {
-      const userMessage = ctx.userMessage?.trim() ?? ''
-      const userMessageLower = userMessage.toLowerCase()
-      const projectId = ctx.focusTicketId ? getTicketSummary?.(ctx.focusTicketId)?.projectId : undefined
-
-      // 1. 分层有界记忆检索（Core Pinned <= 4 条 / Recall Top-K <= 4 条 / Compact Intent Summary <= 500 字）
-      const pinnedAll = memories.list({ pinned: true, limit: 12 }).items
-      const sortedPinned = [...pinnedAll].sort((a, b) => {
-        const aProj = projectId && a.projectId === projectId ? 1 : 0
-        const bProj = projectId && b.projectId === projectId ? 1 : 0
-        return bProj - aProj || b.useCount - a.useCount || b.confidence - a.confidence || b.updatedAt.localeCompare(a.updatedAt)
+      const planned = planDirectorMemoryAndSkills({
+        userMessage: ctx.userMessage ?? '',
+        channel: ctx.channel,
+        userId: ctx.userId,
+        ...(ctx.ownerKey ? { ownerKey: ctx.ownerKey } : {}),
+        ...(ctx.trustedOwner !== undefined ? { trustedOwner: ctx.trustedOwner } : {}),
+        ...(ctx.projectId !== undefined ? { projectId: ctx.projectId } : {}),
+        ...(ctx.ticketId !== undefined ? { ticketId: ctx.ticketId } : {}),
+        ...(ctx.focusTicketId !== undefined ? { focusTicketId: ctx.focusTicketId } : {}),
+        ...(ctx.intentKind ? { intentKind: ctx.intentKind } : {}),
+        ...(ctx.taskType !== undefined ? { taskType: ctx.taskType } : {}),
+        ...(ctx.ephemeralDirectives ? { ephemeralDirectives: ctx.ephemeralDirectives } : {}),
+        memories,
+        skills,
+        ...(getTicketSummary ? { getTicketSummary } : {}),
+        recordUse: ctx.recordUse === true,
       })
-      const corePinned = sortedPinned.slice(0, 4)
-      const pinnedIds = new Set(corePinned.map(m => m.id))
 
-      const recalled = userMessage
-        ? memories.recall({
-          query: userMessage,
-          ...(projectId ? { projectId } : {}),
-          limit: 6,
-          includePinned: false,
-          minScore: MIN_RECALL_SCORE,
-          recordUse: true,
-        })
-          .filter(m => !pinnedIds.has(m.id))
-          .slice(0, 4)
-        : []
-
-      // 仅读取少量活跃条目生成紧凑摘要（<= 500 字），不再全量拉取 120 条拼接
-      const sampleActive = memories.list({ limit: 16 }).items
-      const compactSummary = buildCompactIntentSummary(sampleActive, { maxChars: 500, excludeIds: pinnedIds })
-
-      // 2. Skill 渐进式披露：L1 目录索引（<= 12 条 / <= 1_200 字）+ L2 按需激活（<= Top-2 / 单条 <= 1_600 / 总长 <= 2_800 字）
-      const allSkills = skills.list({ scope: 'director', enabled: true, limit: 100 }).items
-      const terms = userMessage ? extractSearchTerms(userMessage) : []
-      const rankedSkills = allSkills
-        .map(skill => ({ skill, ...scoreSkillRelevance(skill, userMessageLower, terms, projectId) }))
-        .sort((a, b) =>
-          b.l2Score - a.l2Score
-          || b.l1Score - a.l1Score
-          || b.skill.useCount - a.skill.useCount
-          || b.skill.updatedAt.localeCompare(a.skill.updatedAt),
-        )
-
-      const l2Matched = userMessage
-        ? rankedSkills.filter(r => r.l2Score > 0).slice(0, SKILL_L2_MAX_ITEMS).map(r => r.skill)
-        : []
-      if (l2Matched.length > 0) {
-        skills.markUsed(l2Matched.map(s => s.id))
-      }
-
-      const l2Lines: string[] = []
-      if (l2Matched.length > 0) {
-        l2Lines.push('### 本轮按需激活的技能 SOP（L2 完整指令）')
-        let l2Used = l2Lines[0]!.length
-        for (const sk of l2Matched) {
-          const header = `#### [${sk.slug}] ${sk.name} (v${sk.activeVersion})`
-          const remainForBody = Math.min(SKILL_L2_ITEM_MAX_CHARS, SKILL_L2_MAX_CHARS - l2Used - header.length - 4)
-          if (remainForBody < 60) break
-          const body = sk.content.trim().slice(0, remainForBody)
-          l2Lines.push(header, body)
-          l2Used += header.length + body.length + 2
-        }
-      }
-      const l2Section = clampSectionLines(l2Lines, SKILL_L2_MAX_CHARS)
-
-      // 当 L2 激活较大 SOP 正文时，为确保整个插件与系统总预算可控，适当收紧记忆与 L1 篇幅以优先保住 L2 正文
-      const l1Budget = l2Section.length > 1_800 ? 700 : SKILL_L1_MAX_CHARS
-      const l1MaxItems = l2Section.length > 2_000 ? 6 : SKILL_L1_MAX_ITEMS
-      const l1Candidates = rankedSkills.slice(0, l1MaxItems).map(r => r.skill)
-      const l1OverflowHintReserve = allSkills.length > l1Candidates.length ? 85 : 0
-      const l1ContentBudget = Math.max(200, l1Budget - l1OverflowHintReserve)
-      const l1Lines: string[] = []
-      let skillsIndexed = 0
-      if (allSkills.length > 0) {
-        l1Lines.push('### 可用技能目录索引（L1，需细节请调用 `skill_search` / `skill_get`）')
-        let used = l1Lines[0]!.length
-        for (const sk of l1Candidates) {
-          const tr = sk.triggers.slice(0, 3).join(',') || '按需'
-          const summary = (sk.description || '已沉淀 SOP').replace(/\s+/g, ' ').trim().slice(0, 40)
-          const line = `- [${sk.slug}] ${sk.name} | 触发词: ${tr} | ${summary}`
-          if (used + 1 + line.length > l1ContentBudget) break
-          l1Lines.push(line)
-          used += 1 + line.length
-          skillsIndexed += 1
-        }
-        if (allSkills.length > skillsIndexed) {
-          l1Lines.push(`- （共 ${allSkills.length} 个启用技能，仅显示前 ${skillsIndexed} 项；更多请调用 \`skill_search\` / \`skill_get\`）`)
-        }
-      }
-      const l1Section = clampSectionLines(l1Lines, l1Budget)
-
-      const memBudget = l2Section.length > 1_600
-        ? Math.max(900, Math.min(MEMORY_SECTION_MAX_CHARS, 3_600 - l2Section.length - l1Section.length))
-        : MEMORY_SECTION_MAX_CHARS
-      const memItemMaxChars = memBudget < 1_500 ? 130 : 200
-      const recallItemMaxChars = memBudget < 1_500 ? 140 : 220
-
-      const memLines: string[] = [
-        '## 长期记忆与技能库（已启用 · 分层有界注入）',
-        '- 查询：`platform_query` 支持 `memory_search`、`memory_list`、`skill_search`、`skill_get({slug|id})`；写入：`subsystem_action` 支持 `memory_save`、`memory_update`、`memory_correct`、`memory_delete`、`skill_save`、`skill_delete`。',
-      ]
-      if (corePinned.length > 0) {
-        memLines.push('', '### 核心置顶规则（Core Pinned）')
-        for (const m of corePinned) {
-          memLines.push(`- [${SCOPE_LABEL[m.scope]}·${KIND_LABEL[m.kind]}] **${m.title}**：${m.content.replace(/\s+/g, ' ').slice(0, memItemMaxChars)}`)
-        }
-      }
-      if (recalled.length > 0) {
-        memLines.push('', '### 按需召回记忆（Recall Top-K）')
-        for (const m of recalled) {
-          memLines.push(`- [${SCOPE_LABEL[m.scope]}·${KIND_LABEL[m.kind]}] **${m.title}**：${m.content.replace(/\s+/g, ' ').slice(0, recallItemMaxChars)}`)
-        }
-      }
-      if (compactSummary) {
-        memLines.push('', compactSummary)
-      }
-      const memorySection = clampSectionLines(memLines, memBudget)
-
-      statsState.pinnedInjected = corePinned.length
-      statsState.recalledInjected = recalled.length
-      statsState.skillsIndexed = skillsIndexed
-      statsState.skillsLoadedFull = l2Matched.length
+      statsState.pinnedInjected = planned.selectedMandatoryIds.length + planned.selectedHabitIds.length
+      statsState.recalledInjected = planned.selectedOptionalIds.length
+      statsState.skillsIndexed = planned.indexedSkillCount
+      statsState.skillsLoadedFull = planned.selectedSkillIds.length
       statsState.activeMemories = memories.stats().total
 
-      return [memorySection, l1Section, l2Section].filter(Boolean).join('\n\n')
+      return planned.sections.combinedMemorySkillSection || undefined
     },
 
     workerPromptSection: ctx => {
       const queryText = [ctx.title ?? '', ctx.promptText ?? ''].join(' ').trim()
-      const recalled = memories.recall({
-        query: queryText,
+      const shouldRecordUse = ctx.recordUse !== false
+      const visBounds = {
+        ...(ctx.ownerKey ? { ownerKey: ctx.ownerKey } : {}),
+        trustedOwner: ctx.trustedOwner ?? false,
         ...(ctx.projectId ? { projectId: ctx.projectId } : {}),
-        limit: 6,
-        includePinned: true,
-        recordUse: true,
-      })
-      const matchedSkills = queryText ? skills.match(queryText, 'worker', 3, true) : []
-      if (recalled.length === 0 && matchedSkills.length === 0) {
+        ticketId: ctx.ticketId,
+      }
+      // 1. 独立保底提取当前项目/工单适用的强制约束（mandatory），无需先匹配关键词，也不被普通热门记忆挤掉
+      const mandatoryItems = memories.list({
+        ...visBounds,
+        effect: 'mandatory',
+        enforceVisibility: true,
+        limit: 8,
+      }).items
+      const mandatoryIds = new Set(mandatoryItems.map(m => m.id))
+
+      // 2. 按任务相关性检索最小必要的项目/工单经验，移除无条件全局置顶灌入
+      const recalledOptional = queryText
+        ? memories.recall({
+            query: queryText,
+            ...visBounds,
+            scopes: ctx.projectId ? ['ticket', 'project'] : ['ticket'],
+            limit: 6,
+            includePinned: false,
+            minScore: MIN_RECALL_SCORE,
+            recordUse: false,
+          }).filter(m => !mandatoryIds.has(m.id)).slice(0, 4)
+        : []
+
+      const selectedMemories = [...mandatoryItems, ...recalledOptional]
+      if (shouldRecordUse && selectedMemories.length > 0) {
+        memories.markUsed(selectedMemories.map(m => m.id))
+      }
+
+      const matchedSkills = queryText ? skills.match(queryText, 'worker', 2, false) : []
+      if (selectedMemories.length === 0 && matchedSkills.length === 0) {
         return [
           '## 平台长期记忆与技能工具',
-          '- 你可以调用 MCP 工具 `sa_memory_search` 检索历史避坑经验与用户偏好，调用 `sa_memory_save` 沉淀新发现的重要项目约定或踩坑解法，调用 `sa_skill_get` 查阅可复用 SOP。',
+          '- 你可以调用 MCP 工具 `sa_memory_search` 检索当前授权范围内的避坑经验，调用 `sa_memory_save` 沉淀项目约定或踩坑解法，调用 `sa_skill_get` 查阅 SOP。',
         ].join('\n')
       }
 
       const lines: string[] = [
-        '## 平台长期记忆与相关技能（自动召回，供执行参考）',
-        '- 过程中可随时调用 MCP 工具 `sa_memory_search`、`sa_memory_save`、`sa_skill_get` 读写长期经验。',
+        '## 平台任务约束与相关经验（最小上下文按需注入）',
+        '- 过程中可按需调用 MCP 工具 `sa_memory_search`、`sa_memory_save`、`sa_skill_get`。',
       ]
-      if (recalled.length > 0) {
+      if (mandatoryItems.length > 0) {
+        lines.push('', '### 必须遵守的强制约束（Mandatory）')
+        for (const m of mandatoryItems) {
+          const ev = m.evidenceRef ? `（证据引用: ${m.evidenceRef}）` : ''
+          lines.push(`- [${SCOPE_LABEL[m.scope]}·强制] **${m.title}**：${m.content.slice(0, 320)}${ev}`)
+        }
+      }
+      if (recalledOptional.length > 0) {
         lines.push('', '### 相关历史记忆与项目避坑')
-        for (const m of recalled) {
-          lines.push(`- [${SCOPE_LABEL[m.scope]}·${KIND_LABEL[m.kind]}] **${m.title}**：${m.content.slice(0, 380)}`)
+        for (const m of recalledOptional) {
+          const ev = m.evidenceRef ? `（证据引用: ${m.evidenceRef}）` : ''
+          lines.push(`- [${SCOPE_LABEL[m.scope]}·${KIND_LABEL[m.kind]}] **${m.title}**：${m.content.slice(0, 360)}${ev}`)
         }
       }
       if (matchedSkills.length > 0) {
         lines.push('', '### 匹配的参考技能（SOP）')
-        let budget = 3600
+        let budget = 3200
+        const usedSkillIds: string[] = []
         for (const sk of matchedSkills) {
-          skills.recordTicketUse(ctx.ticketId, sk)
           const body = sk.content.slice(0, Math.min(1400, budget))
           if (!body) break
           budget -= body.length
+          usedSkillIds.push(sk.id)
+          skills.recordTicketUse(ctx.ticketId, sk)
           lines.push(`#### ${sk.name} (\`${sk.slug}@v${sk.activeVersion}\`)`, body)
+        }
+        if (shouldRecordUse && usedSkillIds.length > 0) {
+          skills.markUsed(usedSkillIds)
         }
       }
       return lines.join('\n')
@@ -792,10 +924,13 @@ export function createMemoryAndSkillsPlugin(deps: MemoryPluginDeps): SubsystemPl
       }, async args => {
         const items = memories.recall({
           query: args.query,
+          ...(ctx.ownerKey ? { ownerKey: ctx.ownerKey } : {}),
+          trustedOwner: ctx.trustedOwner ?? false,
           ...(ctx.projectId ? { projectId: ctx.projectId } : {}),
+          ticketId: ctx.ticketId,
           ...(args.scope ? { scopes: [args.scope] } : {}),
           limit: args.limit ?? 6,
-          recordUse: true,
+          recordUse: false,
         })
         return {
           content: [{
@@ -825,12 +960,18 @@ export function createMemoryAndSkillsPlugin(deps: MemoryPluginDeps): SubsystemPl
           tags: z.array(z.string().trim().min(1).max(40)).max(10).optional(),
         }),
       }, async args => {
-        const scope: MemoryScope = args.scope ?? (ctx.projectId ? 'project' : 'ticket')
+        // 禁止外部执行器写入本人 user 偏好或产生无项目的孤儿 project 记录
+        const requestedScope = args.scope === 'user' ? undefined : args.scope
+        const scope: MemoryScope = requestedScope === 'project' && ctx.projectId
+          ? 'project'
+          : (requestedScope === 'ticket' ? 'ticket' : (ctx.projectId ? 'project' : 'ticket'))
         const saved = memories.save({
           scope,
-          kind: args.kind ?? 'pitfall',
-          projectId: scope === 'project' ? (ctx.projectId ?? null) : null,
-          ticketId: ctx.ticketId,
+          kind: args.kind === 'preference' ? 'decision' : (args.kind ?? 'pitfall'),
+          projectId: ctx.projectId ?? null,
+          ticketId: scope === 'ticket' ? ctx.ticketId : null,
+          sourceTicketId: ctx.ticketId,
+          effect: 'advisory',
           title: redact(args.title),
           content: redact(args.content),
           ...(args.tags ? { tags: args.tags } : {}),
@@ -891,6 +1032,8 @@ export function createMemoryAndSkillsPlugin(deps: MemoryPluginDeps): SubsystemPl
           kind: 'retro',
           projectId: info.projectId ?? null,
           ticketId: event.data.ticketId,
+          sourceTicketId: event.data.ticketId,
+          effect: 'advisory',
           title: `${outcomeLabel}：${redact(info.title).slice(0, 120)}`,
           content: summary.slice(0, 1800),
           tags,
@@ -898,6 +1041,7 @@ export function createMemoryAndSkillsPlugin(deps: MemoryPluginDeps): SubsystemPl
           source: 'auto_retro',
           ticketOutcome: outcome,
           acceptanceStatus,
+          evidenceRef: `ticket:${event.data.ticketId}`,
           evidence: [`ticket:${event.data.ticketId}`, `outcome:${outcome}`, `acceptance:${acceptanceStatus}`],
         })
       }
@@ -907,6 +1051,8 @@ export function createMemoryAndSkillsPlugin(deps: MemoryPluginDeps): SubsystemPl
   }
 
   PLUGIN_HANDLES.set(plugin, {
+    memories,
+    skills,
     getStats: () => ({
       ...statsState,
       activeMemories: memories.stats().total,

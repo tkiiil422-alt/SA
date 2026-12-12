@@ -272,6 +272,8 @@ export class PluginRegistry {
 
     this.plugins.forEach((plugin, index) => {
       if (!plugin.directorPromptSection || !this.isEnabled(plugin)) return
+      // 独立问候轮次仅放行 memory-skills 提取极简跨任务语言/称呼习惯，跳过无关业务与编排插件
+      if (ctx.intentKind === 'greeting' && plugin.id !== TIER1_MEMORY_PLUGIN) return
       try {
         const text = plugin.directorPromptSection(ctx)?.trim()
         if (text) rawEntries.push({ index, id: plugin.id, text })

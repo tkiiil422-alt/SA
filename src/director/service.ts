@@ -14,7 +14,7 @@ import { costOf } from '../gateway/pricing.ts'
 import type { Usage } from '../gateway/usage.ts'
 import type { EventLog } from '../ledger/events.ts'
 import type { Ledger } from '../ledger/ledger.ts'
-import { callToolModel, type AgentMessage, type DirectorAttachment, type ToolCall } from './llm.ts'
+import { callToolModel, measureToolModelPayload, type AgentMessage, type DirectorAttachment, type ToolCall } from './llm.ts'
 import { buildDirectorSystemPrompt } from './prompt.ts'
 import { routeTask } from './router.ts'
 import { redactPendingAction, redactToolCallArgs } from './settings-patch.ts'
@@ -41,7 +41,9 @@ import {
 } from '../sources/qq-cards.ts'
 import type { QqInteractionEvent, QqInteractionResponse } from '../sources/qq.ts'
 import { detectToolResultFailure } from './command-outcome.ts'
-import { detectIntentSignals } from './intent-learner.ts'
+import { planDirectorContext, planDirectorMemoryAndSkills, type ContextPlanPartitionReport } from './context-plan.ts'
+import { analyzeUserIntent, type UserIntentAnalysis } from './intent-learner.ts'
+import { resolveMemoryStore } from './precheck.ts'
 
 export interface DirectorServiceDeps extends Omit<DirectorToolsDeps, 'store' | 'onAudit'> {
   store: DirectorStore
@@ -1034,6 +1036,7 @@ export class DirectorService {
   private readonly qqAckSentAt = new Map<string, number>()
   private readonly resumeTimers = new Map<string, ReturnType<typeof setTimeout>>()
   private readonly recentAutoIntents = new Map<string, { sessionId: string; content: string; at: number }>()
+  private readonly lastContextDiagnostics = new Map<string, ContextPlanPartitionReport>()
   private turnSeq = 0
   private lastMemoryCompactAt = 0
   private closed = false
@@ -1070,6 +1073,12 @@ export class DirectorService {
     this.activeTurns.clear()
     this.turnStateListeners.clear()
     this.deferredEvents.clear()
+    this.lastContextDiagnostics.clear()
+  }
+
+  /** 获取指定会话最近一次真实发送给主助手模型的分区上下文计量与选择原因诊断（不含私密记忆正文）。 */
+  getLastContextDiagnostics(sessionId: string): ContextPlanPartitionReport | undefined {
+    return this.lastContextDiagnostics.get(sessionId)
   }
 
   /** 订阅 SA 助手后台推理启停事件（供 `/api/live/stream` 实时同步小宠物思考状态）。 */
@@ -1574,6 +1583,35 @@ export class DirectorService {
     if (directMatch) {
       const taskText = directMatch[1]!.trim()
       this.store.addMessage({ sessionId: session.id, role: 'user', content: rawText, meta: { shortcut: 'direct' } })
+      const directPrecheck = this.tools.prechecker.evaluate({
+        toolName: 'dispatch_ticket',
+        args: { prompt: taskText },
+        session,
+        deps: {
+          host: this.deps.host,
+          store: this.store,
+          ...(this.deps.plugins ? { plugins: this.deps.plugins } : {}),
+          ...(this.deps.memories ? { memories: this.deps.memories } : {}),
+          ...(this.deps.projects ? { projects: this.deps.projects } : {}),
+        },
+      })
+      if (directPrecheck.kind === 'block') {
+        const reply = `${missedPrefix}⚠️ 执行前检查已拦截直通派单：${directPrecheck.message}`
+        this.store.addMessage({ sessionId: session.id, role: 'assistant', content: reply, meta: { shortcut: 'direct', blocked: true } })
+        return finish({ sessionId: session.id, reply, toolsUsed: [], pendingActions: this.store.listPendingActions(session.id, true), shortcut: 'direct' })
+      }
+      if (directPrecheck.kind === 'require_confirm') {
+        const pending = this.store.createPendingAction({
+          sessionId: session.id,
+          toolName: 'dispatch_ticket',
+          args: { prompt: taskText },
+          summary: directPrecheck.summary,
+          meta: directPrecheck.meta,
+        })
+        const reply = `${missedPrefix}该直通任务命中强制确认限制，已生成待确认操作 #${pending.id}（${directPrecheck.summary}）。请回复「/确认 ${pending.id}」后执行。`
+        this.store.addMessage({ sessionId: session.id, role: 'assistant', content: reply, meta: { shortcut: 'direct', pendingActionId: pending.id } })
+        return finish({ sessionId: session.id, reply, toolsUsed: [], pendingActions: this.store.listPendingActions(session.id, true), shortcut: 'direct' })
+      }
       if (input.channel === 'wechat' && input.wechatMeta && this.deps.directWechatFallback) {
         this.deps.directWechatFallback({
           from: input.userId,
@@ -1694,6 +1732,7 @@ export class DirectorService {
         isImage: att.mimeType.startsWith('image/') && Boolean(att.dataUrl),
       }))
       : undefined
+    let turnIntentAnalysis: UserIntentAnalysis | undefined
     if (input.autoTrigger) {
       this.store.addMessage({
         sessionId: session.id,
@@ -1718,7 +1757,7 @@ export class DirectorService {
         ...(structuredContext ? { context: structuredContext } : {}),
         ...(effectiveThinkingLevel ? { thinkingLevel: effectiveThinkingLevel } : {}),
       }
-      this.store.addMessage({
+      const userMsg = this.store.addMessage({
         sessionId: session.id,
         role: 'user',
         content: text,
@@ -1744,26 +1783,79 @@ export class DirectorService {
         channel: input.channel,
         ...(attachmentMeta ? { attachmentCount: attachmentMeta.length } : {}),
       })
-      // 0 Token 意图学习：识别用户显式偏好/红线/口径并严格节流去重（仅 redline/explicit_pin 才置顶）
-      if (this.deps.plugins) {
-        const signals = detectIntentSignals(text)
+      // 0 Token 意图分析与同步落库：区分身份范围、项目绑定、撤销指令、临时指示与持久化偏好/强制约束
+      const knownProjects = this.deps.projects?.list?.()?.map(p => ({ id: p.id, name: p.name })) ?? []
+      const curSessAfterMerge = this.store.getSession(session.id) ?? session
+      const currentSessionProjectId = typeof curSessAfterMerge.preferences.projectId === 'string'
+        ? curSessAfterMerge.preferences.projectId
+        : undefined
+      const intentAnalysis = analyzeUserIntent(text, {
+        knownProjects,
+        currentProjectId: structuredContext?.projectId ?? currentSessionProjectId ?? null,
+      })
+      turnIntentAnalysis = intentAnalysis
+      if (intentAnalysis.projectId && !structuredContext?.projectId) {
+        this.store.mergeSessionContextPreferences(session.id, {
+          projectId: intentAnalysis.projectId,
+          ...(intentAnalysis.projectName ? { projectName: intentAnalysis.projectName } : {}),
+        })
+      }
+      const activeProjForConstraints = intentAnalysis.projectId ?? structuredContext?.projectId ?? currentSessionProjectId ?? null
+      const activeFocusForConstraints = (this.store.getSession(session.id) ?? session).focusTicketId || null
+      if (!intentAnalysis.quotedOrHypothetical && !intentAnalysis.readOnly) {
+        this.store.extractAndSaveMessageConstraints(session.id, {
+          id: userMsg.id,
+          content: text,
+          projectId: activeProjForConstraints,
+          ticketId: activeFocusForConstraints,
+        })
+      }
+      if (intentAnalysis.learningOptOut) {
+        const curPrefs = (this.store.getSession(session.id) ?? session).preferences
+        this.store.updateSession(session.id, { preferences: { ...curPrefs, learningDisabled: true } })
+      }
+      const trustedOwner = !input.userId.startsWith('group:') && input.userId !== 'anonymous'
+      const learningDisabled = Boolean((this.store.getSession(session.id) ?? session).preferences.learningDisabled)
+      if (this.deps.plugins && trustedOwner && !learningDisabled) {
+        const activeProjId = intentAnalysis.projectId ?? structuredContext?.projectId ?? currentSessionProjectId ?? null
+        const pCtx = {
+          sessionId: session.id,
+          channel: input.channel,
+          userId: input.userId,
+          ownerKey: input.userId,
+          trustedOwner,
+          projectId: activeProjId,
+          focusTicketId: (this.store.getSession(session.id) ?? session).focusTicketId,
+        }
+        for (const rev of intentAnalysis.revokeSignals) {
+          await this.deps.plugins.dispatchDirectorAction(
+            'memory_revoke',
+            {
+              ...(rev.ruleKey ? { ruleKey: rev.ruleKey } : {}),
+              query: rev.query,
+              ...(rev.projectId ? { projectId: rev.projectId } : {}),
+              reason: `用户主动撤销：${rev.rawText.slice(0, 120)}`,
+            },
+            pCtx,
+          ).catch(() => undefined)
+        }
+
         const nowMs = this.doNow().getTime()
         const cooldownMs = 10 * 60_000
-        // 清理过期的节流缓存，限制内存有界（<= 200 条）
         for (const [k, entry] of this.recentAutoIntents.entries()) {
           if (nowMs - entry.at > cooldownMs) this.recentAutoIntents.delete(k)
         }
         let learnedThisTurn = 0
-        for (const sig of signals) {
-          if (learnedThisTurn >= 2) break
-          const dedupKey = `${session.id}:${sig.kind}:${sig.content.toLowerCase()}`
-          const alreadyRecent = [...this.recentAutoIntents.values()].some(
+        for (const sig of intentAnalysis.saveSignals) {
+          if (learnedThisTurn >= 4) break
+          const dedupKey = `${session.id}:${sig.kind}:${sig.ruleKey ?? sig.content.toLowerCase()}`
+          const alreadyRecent = !sig.ruleKey && [...this.recentAutoIntents.values()].some(
             entry =>
               entry.sessionId === session.id
               && nowMs - entry.at <= cooldownMs
               && computeTextSimilarity(entry.content, sig.content) >= MEMORY_SIMILARITY_THRESHOLD,
           )
-          if (this.recentAutoIntents.has(dedupKey) || alreadyRecent) continue
+          if (!sig.explicitCommit && (this.recentAutoIntents.has(dedupKey) || alreadyRecent)) continue
           if (this.recentAutoIntents.size >= 200) {
             const oldestKey = this.recentAutoIntents.keys().next().value
             if (oldestKey) this.recentAutoIntents.delete(oldestKey)
@@ -1772,29 +1864,44 @@ export class DirectorService {
           learnedThisTurn += 1
 
           const allowPin = sig.pinned && (sig.tags.includes('redline') || sig.tags.includes('explicit_pin'))
-          void this.deps.plugins.dispatchDirectorAction(
-            'memory_save',
-            {
-              scope: 'user',
-              kind: sig.kind,
-              title: sig.title,
-              content: sig.content,
-              tags: sig.tags,
-              pinned: allowPin,
-              confidence: sig.confidence,
-              source: 'auto_intent',
-            },
-            { sessionId: session.id, channel: input.channel, userId: input.userId },
-          ).then(r => {
+          const targetProjectId = sig.projectId ?? null
+          const targetScope = targetProjectId ? 'project' : 'user'
+          try {
+            const r = await this.deps.plugins.dispatchDirectorAction(
+              'memory_save',
+              {
+                scope: targetScope,
+                kind: sig.kind,
+                ...(targetScope === 'user' ? { ownerKey: input.userId } : {}),
+                ...(targetProjectId ? { projectId: targetProjectId } : {}),
+                ...(sig.ruleKey ? { ruleKey: sig.ruleKey } : {}),
+                ...(sig.taskType ? { taskType: sig.taskType } : {}),
+                ...(sig.effect ? { effect: sig.effect } : {}),
+                ...(sig.loadWhen ? { loadWhen: sig.loadWhen } : {}),
+                ...(sig.actionTarget ? { actionTarget: sig.actionTarget } : {}),
+                sourceMessageId: `${session.id}:${userMsg.id}`,
+                title: sig.title,
+                content: sig.content,
+                tags: sig.tags,
+                pinned: allowPin,
+                confidence: sig.confidence,
+                source: 'auto_intent',
+              },
+              pCtx,
+            )
             if (r.matched) {
               this.logEvent('director.intent_learned', 'info', `已自动学习主人偏好：${sig.title}`, {
                 sessionId: session.id,
                 kind: sig.kind,
+                scope: targetScope,
+                ...(sig.ruleKey ? { ruleKey: sig.ruleKey } : {}),
                 pinned: allowPin,
               })
               this.maybeCompactMemoriesIfNeeded(false)
             }
-          }).catch(() => undefined)
+          } catch {
+            // ignore plugin error
+          }
         }
       }
     }
@@ -1804,35 +1911,145 @@ export class DirectorService {
     const pendingBefore = this.store.listPendingActions(session.id, true)
     const pendingFollowups = this.store.listFollowups(session.id, true)
     const freshSession = this.store.getSession(session.id) ?? session
-    const pluginSections = this.deps.plugins?.collectDirectorPromptSections({
-      channel: input.channel,
-      userId: input.userId,
-      userMessage: text,
-      focusTicketId: freshSession.focusTicketId,
+
+    // V2 第四章：将范围解析、任务意图与数据需求判断前移到插件组装与实时快照之前
+    const trustedOwnerForPrompt = !input.userId.startsWith('group:') && input.userId !== 'anonymous'
+    const ownerKeyForPrompt = trustedOwnerForPrompt ? input.userId : undefined
+    const autoTriggerTicketId = input.autoTrigger?.eventKind === 'ticket.ended' && input.autoTrigger.targetId
+      ? input.autoTrigger.targetId.trim()
+      : undefined
+    const autoTriggerProjectId = autoTriggerTicketId
+      ? this.deps.projects?.ticketProject?.(autoTriggerTicketId)?.id
+      : undefined
+    const explicitClearedProject = structuredContext?.projectId === ''
+    let activeProjectIdForPrompt = explicitClearedProject
+      ? undefined
+      : (autoTriggerProjectId
+          || structuredContext?.projectId
+          || (typeof freshSession.preferences.projectId === 'string' && freshSession.preferences.projectId ? freshSession.preferences.projectId : undefined)
+          || (freshSession.focusTicketId ? this.deps.projects?.ticketProject?.(freshSession.focusTicketId)?.id : undefined))
+    const focusTicketProjectId = freshSession.focusTicketId
+      ? this.deps.projects?.ticketProject?.(freshSession.focusTicketId)?.id
+      : undefined
+    let effectiveFocusTicketId = autoTriggerTicketId
+      ? autoTriggerTicketId
+      : (
+          freshSession.focusTicketId
+          && !explicitClearedProject
+          && !(activeProjectIdForPrompt && focusTicketProjectId && activeProjectIdForPrompt !== focusTicketProjectId)
+        )
+          ? freshSession.focusTicketId
+          : undefined
+    const scopedSessionForPrompt: DirectorSession = effectiveFocusTicketId === freshSession.focusTicketId
+      ? freshSession
+      : { ...freshSession, focusTicketId: effectiveFocusTicketId ?? '' }
+    const effectiveIntent = turnIntentAnalysis ?? analyzeUserIntent(text, {
+      knownProjects: this.deps.projects?.list?.()?.map(p => ({ id: p.id, name: p.name })) ?? [],
+      currentProjectId: activeProjectIdForPrompt ?? null,
     })
-    const liveSnapshot = await this.buildLiveSnapshot()
-    // 代码级任务路由预分析：主人这句话是该续做旧工单、分叉、新建还是先问，零 Token 先算好再交给模型参考。
+    const isGreetingTurn = !input.autoTrigger && effectiveIntent.intentKind === 'greeting'
+    const isPureWritingTurn = !input.autoTrigger
+      && effectiveIntent.intentKind === 'writing'
+      && !/(?:工单|任务|项目|发版|上线|日志|状态|进度)/.test(text)
+
+    // 1. 仅在非问候、非纯文本写作时才计算任务路由与拉取平台实时态势快照
     let routingAdvice: string | undefined
-    if (!input.autoTrigger && text.length >= 4 && !text.startsWith('/')) {
+    if (!input.autoTrigger && !isGreetingTurn && !isPureWritingTurn && text.length >= 4 && !text.startsWith('/')) {
       try {
         routingAdvice = routeTask({
           host: this.deps.host,
           text,
-          ...(freshSession.focusTicketId ? { focusTicketId: freshSession.focusTicketId } : {}),
+          ...(effectiveFocusTicketId ? { focusTicketId: effectiveFocusTicketId } : {}),
           linkedTicketIds: this.store.linkedTicketIds(session.id),
+          ...(activeProjectIdForPrompt ? { projectId: activeProjectIdForPrompt } : {}),
+          ...(this.deps.projects?.ticketProject
+            ? { resolveTicketProjectId: (id: string) => this.deps.projects?.ticketProject?.(id)?.id }
+            : {}),
+          readOnly: effectiveIntent.readOnly,
           now: this.doNow(),
         }).prompt
       } catch { /* 路由预分析只是辅助，任何异常都不能影响对话 */ }
     }
-    const systemPrompt = buildDirectorSystemPrompt({
-      nowIso: this.doNow().toISOString(),
+    const liveSnapshot = (isGreetingTurn || isPureWritingTurn)
+      ? ''
+      : await this.buildLiveSnapshot({
+          ...(activeProjectIdForPrompt ? { projectId: activeProjectIdForPrompt } : {}),
+          ...(effectiveFocusTicketId ? { focusTicketId: effectiveFocusTicketId } : {}),
+        })
+
+    // 2. 向插件注入可信范围与任务意图（单逻辑轮次仅对人类交互轮记录一次热度）
+    const pluginSections = this.deps.plugins?.collectDirectorPromptSections({
       channel: input.channel,
-      session: freshSession,
-      pendingActions: pendingBefore,
-      pendingFollowups,
+      userId: input.userId,
+      ...(ownerKeyForPrompt ? { ownerKey: ownerKeyForPrompt } : {}),
+      trustedOwner: trustedOwnerForPrompt,
+      ...(activeProjectIdForPrompt ? { projectId: activeProjectIdForPrompt } : {}),
+      ...(effectiveFocusTicketId ? { ticketId: effectiveFocusTicketId } : {}),
+      userMessage: text,
+      focusTicketId: effectiveFocusTicketId ?? '',
+      intentKind: effectiveIntent.intentKind,
+      taskType: effectiveIntent.taskType,
+      readOnly: effectiveIntent.readOnly,
+      quotedOrHypothetical: effectiveIntent.quotedOrHypothetical,
+      ephemeralDirectives: effectiveIntent.ephemeralDirectives,
+      recordUse: !input.autoTrigger,
+    })
+
+    // 3. 跨来源去重与旧摘要偏好净化（若启用了记忆存储）
+    const memStoreForPlan = resolveMemoryStore({
+      ...(this.deps.memories ? { memories: this.deps.memories } : {}),
+      ...(this.deps.plugins ? { plugins: this.deps.plugins } : {}),
+    })
+    let memDedupPlan = memStoreForPlan
+      ? planDirectorMemoryAndSkills({
+          userMessage: text,
+          channel: input.channel,
+          userId: input.userId,
+          ...(ownerKeyForPrompt ? { ownerKey: ownerKeyForPrompt } : {}),
+          trustedOwner: trustedOwnerForPrompt,
+          ...(activeProjectIdForPrompt ? { projectId: activeProjectIdForPrompt } : {}),
+          ...(effectiveFocusTicketId ? { ticketId: effectiveFocusTicketId } : {}),
+          focusTicketId: effectiveFocusTicketId ?? '',
+          intentKind: effectiveIntent.intentKind,
+          taskType: effectiveIntent.taskType,
+          ephemeralDirectives: effectiveIntent.ephemeralDirectives,
+          session: scopedSessionForPrompt,
+          memories: memStoreForPlan,
+          ...(this.deps.skills ? { skills: this.deps.skills } : {}),
+          store: this.store,
+          recordUse: false,
+          now: this.doNow(),
+        })
+      : undefined
+
+    const sessionForSystemPrompt: DirectorSession = isGreetingTurn
+      ? { ...scopedSessionForPrompt, summary: '', focusTicketId: '' }
+      : memDedupPlan
+        ? { ...scopedSessionForPrompt, summary: memDedupPlan.sections.sanitizedSummary }
+        : scopedSessionForPrompt
+
+    const initialToolsUsed: DirectorToolAudit[] = []
+    const initialTools = isGreetingTurn
+      ? []
+      : this.tools.definitions({
+          userMessage: text,
+          focusDomains: this.collectFocusDomains(freshSession, text, initialToolsUsed),
+          compact: true,
+          readOnly: effectiveIntent.readOnly,
+          intentKind: effectiveIntent.intentKind,
+        })
+
+    const turnNowIso = this.doNow().toISOString()
+    let systemPrompt = buildDirectorSystemPrompt({
+      nowIso: turnNowIso,
+      channel: input.channel,
+      session: sessionForSystemPrompt,
+      pendingActions: isGreetingTurn ? [] : pendingBefore,
+      pendingFollowups: isGreetingTurn ? [] : pendingFollowups,
       extraPrompt: cfg.extraPrompt,
       confirmHighRisk: cfg.confirmHighRisk,
       systemAutonomy: cfg.systemAutonomy,
+      ...(isGreetingTurn || initialTools.length === 0 ? { omitToolCheatSheet: true } : {}),
       ...(effectiveThinkingLevel ? { thinkingLevel: effectiveThinkingLevel } : {}),
       ...(structuredContext ? {
         sessionContext: {
@@ -1853,24 +2070,122 @@ export class DirectorService {
       ...(routingAdvice ? { routingAdvice } : {}),
       ...(pluginSections && pluginSections.length > 0 ? { pluginSections } : {}),
     })
-    const initialToolsUsed: DirectorToolAudit[] = []
-    const toolDefsJson = JSON.stringify(this.tools.definitions({
-      userMessage: text,
-      focusDomains: this.collectFocusDomains(freshSession, text, initialToolsUsed),
-      compact: true,
-    }))
-    const systemTokens = estimateTextTokens(systemPrompt) + estimateTextTokens(toolDefsJson)
+    const computeScopeStateTag = (sess: DirectorSession, projId?: string, focusTid?: string): string => {
+      const memVer = memStoreForPlan
+        ? memStoreForPlan.getScopeVersion({
+            ...(ownerKeyForPrompt ? { ownerKey: ownerKeyForPrompt } : {}),
+            ...(projId ? { projectId: projId } : {}),
+            ...(focusTid ? { ticketId: focusTid } : {}),
+          })
+        : 0
+      return `${memVer}|${projId ?? ''}|${focusTid ?? ''}|${sess.summary.length}`
+    }
+    let lastScopeStateTag = computeScopeStateTag(freshSession, activeProjectIdForPrompt, effectiveFocusTicketId)
+    let diagHabitsTokens = memDedupPlan ? estimateTextTokens(memDedupPlan.sections.habitsSection) : 0
+    let diagMandatoryTokens = memDedupPlan ? estimateTextTokens(memDedupPlan.sections.mandatorySection) : 0
+    let diagOptionalMemoryTokens = memDedupPlan ? estimateTextTokens(memDedupPlan.sections.optionalMemoriesSection) : 0
+    let diagSkillsTokens = memDedupPlan
+      ? estimateTextTokens([memDedupPlan.sections.skillsIndexSection, memDedupPlan.sections.skillsBodySection].filter(Boolean).join('\n\n'))
+      : 0
+    let diagSummaryTokens = estimateTextTokens(sessionForSystemPrompt.summary)
+    const diagLiveSnapshotTokens = estimateTextTokens(liveSnapshot)
+    let diagTotalPluginTokens = pluginSections && pluginSections.length > 0
+      ? estimateTextTokens(pluginSections.join('\n\n'))
+      : 0
+    let diagMemSkillTokens = memDedupPlan
+      ? estimateTextTokens(memDedupPlan.sections.combinedMemorySkillSection)
+      : 0
+    let diagOtherPluginsTokens = Math.max(0, diagTotalPluginTokens - diagMemSkillTokens)
+    let diagSystemOnlyTokens = estimateTextTokens(systemPrompt)
+    let diagBaseSystemTokens = Math.max(
+      0,
+      diagSystemOnlyTokens
+        - diagHabitsTokens
+        - diagMandatoryTokens
+        - diagOptionalMemoryTokens
+        - diagSkillsTokens
+        - diagSummaryTokens
+        - diagLiveSnapshotTokens
+        - diagOtherPluginsTokens,
+    )
+    const updateTurnDiagnostics = (
+      measured: { utf8Bytes: number; estimatedInputTokens: number },
+      msgs: readonly AgentMessage[],
+      toolDefs: readonly unknown[],
+      actuallySent: boolean,
+    ): void => {
+      const toolsTokens = toolDefs.length > 0 ? estimateTextTokens(JSON.stringify(toolDefs)) : 0
+      const historyTokens = msgs.reduce(
+        (sum, m) => sum
+          + estimateTextTokens(m.content)
+          + ('toolCalls' in m && m.toolCalls ? estimateTextTokens(JSON.stringify(m.toolCalls)) : 0)
+          + 12,
+        0,
+      )
+      this.lastContextDiagnostics.set(session.id, {
+        tokenMethod: 'estimated',
+        actuallySent,
+        baseSystemTokens: diagBaseSystemTokens,
+        habitsTokens: diagHabitsTokens,
+        mandatoryTokens: diagMandatoryTokens,
+        optionalMemoryTokens: diagOptionalMemoryTokens,
+        skillsTokens: diagSkillsTokens,
+        summaryTokens: diagSummaryTokens,
+        liveSnapshotTokens: diagLiveSnapshotTokens,
+        otherPluginsTokens: diagOtherPluginsTokens,
+        toolsTokens,
+        historyTokens,
+        totalInputTokens: measured.estimatedInputTokens,
+        utf8Bytes: measured.utf8Bytes,
+        skillsScanned: memDedupPlan?.skillsScanned ?? false,
+        decisions: memDedupPlan?.decisions
+          ? memDedupPlan.decisions.map(d => ({ ...d, actuallySent: actuallySent && d.included }))
+          : [],
+      })
+    }
+
+    const toolDefsJson = initialTools.length > 0 ? JSON.stringify(initialTools) : ''
+    const systemTokens = diagSystemOnlyTokens + (toolDefsJson ? estimateTextTokens(toolDefsJson) : 0)
     const historyTokenBudget = Math.max(2_048, ctxBudget.effectiveContextTokens - systemTokens)
     const fixedPromptBytes = utf8Bytes(systemPrompt) + utf8Bytes(toolDefsJson) + 4_096
     const effectivePromptByteCeiling = resolveRuntimePromptByteCeiling(ctxBudget, cfg)
     let runtimeByteBudget: number | undefined = Math.max(8_192, effectivePromptByteCeiling - fixedPromptBytes)
-    const active = this.store.activeMessages(session.id, ctxBudget.maxHistoryMessages + 40)
-    const conversation = buildConversationWindow(active, {
-      maxItems: ctxBudget.maxHistoryMessages,
+    const active = isGreetingTurn
+      ? this.store.activeMessages(session.id, 1)
+      : this.store.activeMessages(session.id, ctxBudget.maxHistoryMessages + 40)
+    const rawConversation = buildConversationWindow(active, {
+      maxItems: isGreetingTurn ? 1 : ctxBudget.maxHistoryMessages,
       maxTokens: historyTokenBudget,
       maxBytes: runtimeByteBudget,
       maxToolOutputChars: ctxBudget.toolOutputHistoryChars,
     })
+    // 对历史工具输出/助手消息中与本轮已注入记忆完全相同的重复文本做跨来源去重（保护用户当前原文不改动）
+    const initialDedupFingerprints = memDedupPlan?.dedupFingerprints ?? []
+    const conversation = (() => {
+      if (initialDedupFingerprints.length === 0) return rawConversation
+      let lastUserIdx = -1
+      for (let i = rawConversation.length - 1; i >= 0; i -= 1) {
+        if (rawConversation[i]?.role === 'user') { lastUserIdx = i; break }
+      }
+      return rawConversation.map((m, idx) => {
+        if (idx === lastUserIdx || m.role === 'user') return m
+        let next = m.content
+        let changed = false
+        for (const fp of initialDedupFingerprints) {
+          if (fp.rawContent.length >= 8 && next.includes(fp.rawContent)) {
+            next = next.split(fp.rawContent).join(`[已合并至现行记忆 ${fp.id}]`)
+            changed = true
+          }
+          for (const mk of fp.markers) {
+            if (next.includes(mk)) {
+              next = next.split(mk).join(`[引用 ${fp.id}]`)
+              changed = true
+            }
+          }
+        }
+        return changed ? { ...m, content: next } : m
+      })
+    })()
     if (incomingAttachments.length > 0) {
       for (let i = conversation.length - 1; i >= 0; i -= 1) {
         const msg = conversation[i]
@@ -1981,40 +2296,57 @@ export class DirectorService {
           step: step + 1,
           message: step === 0 ? '正在结合实时态势、项目背景与长期偏好理解需求…' : `第 ${step + 1} 轮综合工具结果继续研判…`,
         })
-        const currentToolDefs = allowTools
+        const hasCapabilityDiscovery = toolsUsed.some(t => t.args?.action === 'discover_capabilities')
+        const currentToolDefs = allowTools && !isGreetingTurn
           ? this.tools.definitions({
               userMessage: text,
               focusDomains: this.collectFocusDomains(freshSession, text, toolsUsed),
               compact: true,
+              readOnly: hasCapabilityDiscovery ? false : effectiveIntent.readOnly,
+              intentKind: effectiveIntent.intentKind,
             })
           : []
         let stepReasoning = ''
-        let result = await this.doCallTool(activeModel.target, {
+        const primaryReq = {
           model: activeModel.model,
           system: systemPrompt,
           messages: callMessages,
           tools: currentToolDefs,
           maxTokens: ctxBudget.effectiveOutputTokens,
-        }, {
+        }
+        const primaryOpts = {
           timeoutMs: Math.min(stepTimeoutMs, remainingMs),
           sessionId: sessionKey,
-          stream: true,
-          cacheTtl: '5m',
+          stream: true as const,
+          cacheTtl: '5m' as const,
           maxRetries,
           firstByteTimeoutMs,
           streamIdleTimeoutMs,
           signal: turnAbort.signal,
           ...(effectiveThinkingLevel ? { reasoningEffort: effectiveThinkingLevel } : {}),
           ...(activeModel.thinkingLevelMap ? { thinkingLevelMap: activeModel.thinkingLevelMap } : {}),
-          onReasoningDelta: delta => {
+          onAttemptUsage: (attempt: { status: number; usage?: Usage; latencyMs: number; estimatedInputTokens: number }) => {
+            this.recordUsage(activeModel.provider, activeModel.model, attempt.status, attempt.usage, attempt.latencyMs, {
+              estimatedInputTokens: attempt.estimatedInputTokens,
+              usageKnown: Boolean(attempt.usage),
+            })
+          },
+          onReasoningDelta: (delta: string) => {
             stepReasoning += delta
             turnThought += delta
             emitProgress({ type: 'thought_delta', step: step + 1, delta })
           },
-          onTextDelta: delta => emitProgress({ type: 'text_delta', step: step + 1, delta }),
-        })
+          onTextDelta: (delta: string) => emitProgress({ type: 'text_delta', step: step + 1, delta }),
+        }
+        const measuredPrimary = measureToolModelPayload(activeModel.target, primaryReq, primaryOpts)
+        updateTurnDiagnostics(measuredPrimary, callMessages, currentToolDefs, false)
+        let result = await this.doCallTool(activeModel.target, primaryReq, primaryOpts)
+        updateTurnDiagnostics(measuredPrimary, callMessages, currentToolDefs, true)
 
-        this.recordUsage(activeModel.provider, activeModel.model, result.status ?? 0, result.usage, result.latencyMs)
+        this.recordUsage(activeModel.provider, activeModel.model, result.status ?? 0, result.usage, result.latencyMs, {
+          estimatedInputTokens: measuredPrimary.estimatedInputTokens,
+          usageKnown: Boolean(result.usage),
+        })
         if (!turnAbort.signal.aborted) {
           this.deps.health?.record(activeModel.provider, activeModel.model, {
             ok: result.ok,
@@ -2058,31 +2390,45 @@ export class DirectorService {
           // 备选模型拥有独立的单步预算，但整体轮次仍受 turnHardCapMs 封顶保护，防止重叠加超时拖成半小时挂起
           deadline = Math.min(turnStartedAt + turnHardCapMs, Math.max(deadline, Date.now() + stepTimeoutMs + 60_000))
           stepReasoning = ''
-          result = await this.doCallTool(activeModel.target, {
+          const fallbackReq = {
             model: activeModel.model,
             system: systemPrompt,
             messages: altMessages,
             tools: currentToolDefs,
             maxTokens: ctxBudget.effectiveOutputTokens,
-          }, {
+          }
+          const fallbackOpts = {
             timeoutMs: Math.min(stepTimeoutMs, Math.max(30_000, deadline - Date.now())),
             sessionId: `${sessionKey}-fb-${triedModels.size}`,
-            stream: true,
-            cacheTtl: '5m',
+            stream: true as const,
+            cacheTtl: '5m' as const,
             maxRetries,
             firstByteTimeoutMs,
             streamIdleTimeoutMs,
             signal: turnAbort.signal,
             ...(effectiveThinkingLevel ? { reasoningEffort: effectiveThinkingLevel } : {}),
             ...(activeModel.thinkingLevelMap ? { thinkingLevelMap: activeModel.thinkingLevelMap } : {}),
-            onReasoningDelta: delta => {
+            onAttemptUsage: (attempt: { status: number; usage?: Usage; latencyMs: number; estimatedInputTokens: number }) => {
+              this.recordUsage(activeModel.provider, activeModel.model, attempt.status, attempt.usage, attempt.latencyMs, {
+                estimatedInputTokens: attempt.estimatedInputTokens,
+                usageKnown: Boolean(attempt.usage),
+              })
+            },
+            onReasoningDelta: (delta: string) => {
               stepReasoning += delta
               turnThought += delta
               emitProgress({ type: 'thought_delta', step: step + 1, delta })
             },
-            onTextDelta: delta => emitProgress({ type: 'text_delta', step: step + 1, delta }),
+            onTextDelta: (delta: string) => emitProgress({ type: 'text_delta', step: step + 1, delta }),
+          }
+          const measuredFallback = measureToolModelPayload(activeModel.target, fallbackReq, fallbackOpts)
+          updateTurnDiagnostics(measuredFallback, altMessages, currentToolDefs, false)
+          result = await this.doCallTool(activeModel.target, fallbackReq, fallbackOpts)
+          updateTurnDiagnostics(measuredFallback, altMessages, currentToolDefs, true)
+          this.recordUsage(activeModel.provider, activeModel.model, result.status ?? 0, result.usage, result.latencyMs, {
+            estimatedInputTokens: measuredFallback.estimatedInputTokens,
+            usageKnown: Boolean(result.usage),
           })
-          this.recordUsage(activeModel.provider, activeModel.model, result.status ?? 0, result.usage, result.latencyMs)
           if (!turnAbort.signal.aborted) {
             this.deps.health?.record(activeModel.provider, activeModel.model, {
               ok: result.ok,
@@ -2263,6 +2609,8 @@ export class DirectorService {
                   session: this.store.getSession(session.id) ?? session,
                   confirmHighRisk: cfg.confirmHighRisk,
                   systemAutonomy: cfg.systemAutonomy,
+                  ...(turnIntentAnalysis?.readOnly ? { readOnly: true } : {}),
+                  ...(turnIntentAnalysis?.quotedOrHypothetical ? { quotedOrHypothetical: true } : {}),
                   maxOutputChars: ctxBudget.toolOutputLiveChars,
                 }),
                 turnAbort.signal,
@@ -2338,6 +2686,131 @@ export class DirectorService {
             isError: !runRes.ok,
           })
         }
+        // V2 第 5.2 节（按步骤更新）：若工具执行导致记忆版本、聚焦工单或会话项目发生变化，重算受影响的动态上下文分区，保留 turnNowIso 稳定前缀且不叠加旧画像
+        const latestSessAfterStep = this.store.getSession(session.id) ?? freshSession
+        const nextProjectId = explicitClearedProject
+          ? undefined
+          : (autoTriggerProjectId
+              || structuredContext?.projectId
+              || (typeof latestSessAfterStep.preferences.projectId === 'string' && latestSessAfterStep.preferences.projectId ? latestSessAfterStep.preferences.projectId : undefined)
+              || (latestSessAfterStep.focusTicketId ? this.deps.projects?.ticketProject?.(latestSessAfterStep.focusTicketId)?.id : undefined))
+        const nextFocusProjId = latestSessAfterStep.focusTicketId
+          ? this.deps.projects?.ticketProject?.(latestSessAfterStep.focusTicketId)?.id
+          : undefined
+        const nextFocusTicketId = autoTriggerTicketId
+          ? autoTriggerTicketId
+          : (
+              latestSessAfterStep.focusTicketId
+              && !explicitClearedProject
+              && !(nextProjectId && nextFocusProjId && nextProjectId !== nextFocusProjId)
+            )
+              ? latestSessAfterStep.focusTicketId
+              : undefined
+        const nextScopeTag = computeScopeStateTag(latestSessAfterStep, nextProjectId, nextFocusTicketId)
+        if (!isGreetingTurn && nextScopeTag !== lastScopeStateTag) {
+          lastScopeStateTag = nextScopeTag
+          activeProjectIdForPrompt = nextProjectId
+          effectiveFocusTicketId = nextFocusTicketId
+          const nextScopedSess: DirectorSession = nextFocusTicketId === latestSessAfterStep.focusTicketId
+            ? latestSessAfterStep
+            : { ...latestSessAfterStep, focusTicketId: nextFocusTicketId ?? '' }
+          const refreshedPluginSections = this.deps.plugins?.collectDirectorPromptSections({
+            channel: input.channel,
+            userId: input.userId,
+            ...(ownerKeyForPrompt ? { ownerKey: ownerKeyForPrompt } : {}),
+            trustedOwner: trustedOwnerForPrompt,
+            ...(nextProjectId ? { projectId: nextProjectId } : {}),
+            ...(nextFocusTicketId ? { ticketId: nextFocusTicketId } : {}),
+            userMessage: text,
+            focusTicketId: nextFocusTicketId ?? '',
+            intentKind: effectiveIntent.intentKind,
+            taskType: effectiveIntent.taskType,
+            readOnly: effectiveIntent.readOnly,
+            quotedOrHypothetical: effectiveIntent.quotedOrHypothetical,
+            ephemeralDirectives: effectiveIntent.ephemeralDirectives,
+            recordUse: false,
+          })
+          memDedupPlan = memStoreForPlan
+            ? planDirectorMemoryAndSkills({
+                userMessage: text,
+                channel: input.channel,
+                userId: input.userId,
+                ...(ownerKeyForPrompt ? { ownerKey: ownerKeyForPrompt } : {}),
+                trustedOwner: trustedOwnerForPrompt,
+                ...(nextProjectId ? { projectId: nextProjectId } : {}),
+                ...(nextFocusTicketId ? { ticketId: nextFocusTicketId } : {}),
+                focusTicketId: nextFocusTicketId ?? '',
+                intentKind: effectiveIntent.intentKind,
+                taskType: effectiveIntent.taskType,
+                ephemeralDirectives: effectiveIntent.ephemeralDirectives,
+                session: nextScopedSess,
+                memories: memStoreForPlan,
+                ...(this.deps.skills ? { skills: this.deps.skills } : {}),
+                store: this.store,
+                recordUse: false,
+                now: this.doNow(),
+              })
+            : undefined
+          const nextSessionForPrompt: DirectorSession = memDedupPlan
+            ? { ...nextScopedSess, summary: memDedupPlan.sections.sanitizedSummary }
+            : nextScopedSess
+          systemPrompt = buildDirectorSystemPrompt({
+            nowIso: turnNowIso,
+            channel: input.channel,
+            session: nextSessionForPrompt,
+            pendingActions: this.store.listPendingActions(session.id, true),
+            pendingFollowups: this.store.listFollowups(session.id, true),
+            extraPrompt: cfg.extraPrompt,
+            confirmHighRisk: cfg.confirmHighRisk,
+            systemAutonomy: cfg.systemAutonomy,
+            ...(effectiveThinkingLevel ? { thinkingLevel: effectiveThinkingLevel } : {}),
+            ...(structuredContext ? {
+              sessionContext: {
+                ...(structuredContext.projectId ? { projectId: structuredContext.projectId } : {}),
+                ...(structuredContext.projectName ? { projectName: structuredContext.projectName } : {}),
+                ...(structuredContext.projectMode ? { projectMode: structuredContext.projectMode } : {}),
+                ...(structuredContext.customDir ? { customDir: structuredContext.customDir } : {}),
+                ...(structuredContext.runnerId ? { preferredRunner: structuredContext.runnerId } : {}),
+                ...(structuredContext.model ? { preferredModel: structuredContext.model } : {}),
+                ...(structuredContext.permissionMode ? { permissionMode: structuredContext.permissionMode } : {}),
+                ...(structuredContext.strategy ? { strategy: structuredContext.strategy } : {}),
+                ...(structuredContext.requireVerify !== undefined ? { requireVerify: structuredContext.requireVerify } : {}),
+                ...(structuredContext.pageRoute ? { pageRoute: structuredContext.pageRoute } : {}),
+                ...(structuredContext.pageLabel ? { pageLabel: structuredContext.pageLabel } : {}),
+              },
+            } : {}),
+            ...(liveSnapshot ? { liveSnapshot } : {}),
+            ...(routingAdvice ? { routingAdvice } : {}),
+            ...(refreshedPluginSections && refreshedPluginSections.length > 0 ? { pluginSections: refreshedPluginSections } : {}),
+          })
+          diagHabitsTokens = memDedupPlan ? estimateTextTokens(memDedupPlan.sections.habitsSection) : 0
+          diagMandatoryTokens = memDedupPlan ? estimateTextTokens(memDedupPlan.sections.mandatorySection) : 0
+          diagOptionalMemoryTokens = memDedupPlan ? estimateTextTokens(memDedupPlan.sections.optionalMemoriesSection) : 0
+          diagSkillsTokens = memDedupPlan
+            ? estimateTextTokens([memDedupPlan.sections.skillsIndexSection, memDedupPlan.sections.skillsBodySection].filter(Boolean).join('\n\n'))
+            : 0
+          diagSummaryTokens = estimateTextTokens(nextSessionForPrompt.summary)
+          diagTotalPluginTokens = refreshedPluginSections && refreshedPluginSections.length > 0
+            ? estimateTextTokens(refreshedPluginSections.join('\n\n'))
+            : 0
+          diagMemSkillTokens = memDedupPlan
+            ? estimateTextTokens(memDedupPlan.sections.combinedMemorySkillSection)
+            : 0
+          diagOtherPluginsTokens = Math.max(0, diagTotalPluginTokens - diagMemSkillTokens)
+          diagSystemOnlyTokens = estimateTextTokens(systemPrompt)
+          diagBaseSystemTokens = Math.max(
+            0,
+            diagSystemOnlyTokens
+              - diagHabitsTokens
+              - diagMandatoryTokens
+              - diagOptionalMemoryTokens
+              - diagSkillsTokens
+              - diagSummaryTokens
+              - diagLiveSnapshotTokens
+              - diagOtherPluginsTokens,
+          )
+        }
+
         // 工具批处理完成后为下一步模型推理续期，避免长耗时 host_exec / ssh_exec 跑完后因原 deadline 耗尽被直接中止
         deadline = Math.min(turnStartedAt + turnHardCapMs, Math.max(deadline, Date.now() + stepTimeoutMs + 60_000))
       }
@@ -2569,9 +3042,30 @@ export class DirectorService {
         session,
         confirmHighRisk: false,
         bypassConfirm: true,
+        ...(action.meta ? { approvedMeta: action.meta } : {}),
         ...(maxOutputChars ? { maxOutputChars } : {}),
       })
       const cleanOutput = this.deps.redact(unwrapUntrustedData(executed.output))
+      // 若批准后执行前检查发现目标版本漂移或强制前置证据缺失，将该旧确认置为失效并拒绝执行
+      if (!executed.ok && /"code":\s*"(?:STALE_APPROVAL_VERSION_CHANGED|MISSING_PRECONDITION_EVIDENCE)"/.test(cleanOutput)) {
+        let precheckErr = cleanOutput
+        try {
+          const parsed = JSON.parse(cleanOutput) as { error?: string }
+          if (parsed.error) precheckErr = parsed.error
+        } catch { /* keep raw */ }
+        this.store.setActionStatus(action.id, 'expired', precheckErr.slice(0, 2000), safeAction.args)
+        this.logEvent('director.confirm_invalidated', 'warn', `操作 #${action.id} 批准后复核未通过：${precheckErr.slice(0, 80)}`, {
+          actionId: action.id,
+          toolName: action.toolName,
+        })
+        const updatedInvalid = this.store.getPendingAction(action.id)
+        return {
+          ok: false,
+          ...(updatedInvalid ? { action: redactPendingAction(updatedInvalid) } : {}),
+          message: `⚠️ ${precheckErr}`,
+          output: cleanOutput.slice(0, 2000),
+        }
+      }
       const failure = detectToolResultFailure(action.toolName, executed.ok, cleanOutput)
       const effectiveOk = executed.ok && !failure.failed
       const effectiveExecuted: ToolRunResult = { ...executed, ok: effectiveOk }
@@ -2721,6 +3215,7 @@ export class DirectorService {
         const res = await this.chat({
           channel: session.channel,
           userId: session.userId,
+          sessionId: session.id,
           text: lines.join('\n'),
           autoTrigger: {
             eventKind: input.eventKind,
@@ -3427,16 +3922,22 @@ export class DirectorService {
           // 兜底经验反哺：如果 SA助手本轮没有显式调用 memory_save，自动写入一条带工单来源的避坑记忆
           const savedMemory = res.toolsUsed.some(t => t.name === 'subsystem_action' && t.args?.action === 'memory_save' && t.ok)
           if (!savedMemory && this.deps.plugins && input.priorReason) {
+            const healProjectId = this.deps.projects?.ticketProject?.(input.ticketId)?.id
             await this.deps.plugins.dispatchDirectorAction(
               'memory_save',
               {
-                scope: 'user',
+                scope: healProjectId ? 'project' : 'ticket',
                 kind: 'pitfall',
+                projectId: healProjectId ?? null,
+                ticketId: healProjectId ? null : input.ticketId,
+                sourceTicketId: input.ticketId,
+                effect: 'advisory',
                 title: `自愈经验：${input.title.slice(0, 48)}`,
                 content: `异常现象：${input.priorReason.slice(0, 220)}；解决过程：${(input.priorAction || res.reply).slice(0, 320)}（来源工单 ${input.ticketId}）`,
                 tags: ['auto_heal'],
+                pinned: false,
               },
-              { sessionId: session.id, channel: session.channel, userId: session.userId },
+              { sessionId: session.id, channel: session.channel, userId: session.userId, focusTicketId: input.ticketId },
             ).catch(() => undefined)
           }
           if (input.pushReply && res.reply && this.canDeliver(session.channel)) {
@@ -3479,10 +3980,19 @@ export class DirectorService {
     const ctxBudget = computeDirectorContextBudget(budgetModel, opts.director)
     const pendingActions = this.store.listPendingActions(session.id, true)
     const pendingFollowups = this.store.listFollowups(session.id, true)
+    const trustedOwnerForUsage = !session.userId.startsWith('group:') && session.userId !== 'anonymous'
+    const projectIdForUsage = typeof session.preferences.projectId === 'string' && session.preferences.projectId
+      ? session.preferences.projectId
+      : (session.focusTicketId ? this.deps.projects?.ticketProject?.(session.focusTicketId)?.id : undefined)
     const pluginSections = this.deps.plugins?.collectDirectorPromptSections({
       channel: session.channel,
       userId: session.userId,
+      ...(trustedOwnerForUsage ? { ownerKey: session.userId } : {}),
+      trustedOwner: trustedOwnerForUsage,
+      ...(projectIdForUsage ? { projectId: projectIdForUsage } : {}),
+      ...(session.focusTicketId ? { ticketId: session.focusTicketId } : {}),
       focusTicketId: session.focusTicketId,
+      recordUse: false,
     })
     const baseSystem = buildDirectorSystemPrompt({
       nowIso: this.doNow().toISOString(),
@@ -3832,6 +4342,7 @@ export class DirectorService {
         this.deps.plugins.collectDirectorPromptSectionsWithStats({
           channel: 'web',
           userId: 'status',
+          recordUse: false,
         })
       } catch { /* ignore */ }
     }
@@ -3896,7 +4407,10 @@ export class DirectorService {
       user,
       maxTokens: 600,
     }, { timeoutMs, sessionId, maxRetries })
-    this.recordUsage(resolved.provider, resolved.model, res.status ?? 0, res.usage, res.latencyMs)
+    this.recordUsage(resolved.provider, resolved.model, res.status ?? 0, res.usage, res.latencyMs, {
+      estimatedInputTokens: estimateTextTokens(system) + estimateTextTokens(user),
+      usageKnown: Boolean(res.usage),
+    })
     return res.ok && res.text.trim() ? this.deps.redact(res.text.trim()) : undefined
   }
 
@@ -3980,14 +4494,20 @@ export class DirectorService {
     ].join('\n')
   }
 
-  /** 收集当前会话激活过的专项领域（仅作渐进式工具披露提示，不隐藏默认核心能力）。 */
+  /** 收集当前会话激活过的专项领域与按需能力发现参数（供渐进式工具裁剪与下一轮解锁使用）。 */
   private collectFocusDomains(
     session: DirectorSession,
     text: string,
     toolsUsed: readonly DirectorToolAudit[],
   ): string[] {
     const hints: string[] = [text]
-    for (const t of toolsUsed) hints.push(t.name)
+    for (const t of toolsUsed) {
+      hints.push(t.name)
+      if (typeof t.args?.action === 'string' && t.args.action) hints.push(t.args.action)
+      if (typeof t.args?.domain === 'string' && t.args.domain) hints.push(t.args.domain)
+      if (typeof t.args?.keyword === 'string' && t.args.keyword) hints.push(t.args.keyword)
+      if (typeof t.args?.params_json === 'string' && t.args.params_json) hints.push(t.args.params_json.slice(0, 300))
+    }
     try {
       const recent = this.store.activeMessages(session.id, 4)
       for (const m of recent) hints.push(m.content.slice(0, 200))
@@ -3995,9 +4515,16 @@ export class DirectorService {
     return hints
   }
 
-  /** 低开销并发采集实时平台态势快照注入系统提示词，避免首轮盲查显著提速。 */
-  private async buildLiveSnapshot(): Promise<string> {
+  /** 低开销并发采集实时平台态势快照注入系统提示词，避免首轮盲查显著提速；绑定项目时自动裁剪无关项目噪声。 */
+  private async buildLiveSnapshot(opts?: { projectId?: string; focusTicketId?: string }): Promise<string> {
     const lines: string[] = []
+    const scopedProjectId = opts?.projectId?.trim() || undefined
+    const isTicketInOtherProject = (ticketId: string): boolean => {
+      if (!scopedProjectId) return false
+      if (opts?.focusTicketId && ticketId === opts.focusTicketId) return false
+      const tp = this.deps.projects?.ticketProject?.(ticketId)
+      return Boolean(tp && tp.id !== scopedProjectId)
+    }
     const missionsPromise = this.deps.plugins?.dispatchDirectorQuery(
       'missions_list',
       { limit: 5 },
@@ -4009,15 +4536,17 @@ export class DirectorService {
       const engines = this.deps.runners?.list().map(r => `${r.id}(${r.available ? '可用' : '不可用'})`).join(' / ')
       lines.push(`- 槽位：${ov.slots.used}/${ov.slots.max}｜接单：${ov.paused ? '已暂停' : '正常'}｜开放工单 ${ov.tickets.open}（运行中 ${ov.tickets.running}，等你回答 ${ov.tickets.needsPerson}）`)
       if (engines) lines.push(`- 执行引擎：${engines}`)
-      if (ov.attentionTickets.length > 0) {
-        lines.push(`- 待处理工单：${ov.attentionTickets.slice(0, 5).map(t => `${t.id}(${t.kind}: ${t.title.slice(0, 28)})`).join('；')}`)
+      const visibleAttention = ov.attentionTickets.filter(t => !isTicketInOtherProject(t.id))
+      if (visibleAttention.length > 0) {
+        lines.push(`- 待处理工单：${visibleAttention.slice(0, 5).map(t => `${t.id}(${t.kind}: ${t.title.slice(0, 28)})`).join('；')}`)
       }
     } catch { /* mock host */ }
 
     try {
       const open = this.deps.host.listTickets({ status: 'open', limit: 6, offset: 0 })
-      if (open.items.length > 0) {
-        lines.push(`- 当前开放工单：${open.items.map(t => {
+      const visibleOpen = open.items.filter(t => !isTicketInOtherProject(t.id))
+      if (visibleOpen.length > 0) {
+        lines.push(`- 当前开放工单：${visibleOpen.map(t => {
           const st = typeof t.stage === 'string'
             ? t.stage
             : (t.stage && 'action' in t.stage && t.stage.action ? `${t.stage.stage}:${t.stage.action}` : t.stage?.stage) || 'running'
@@ -4028,7 +4557,11 @@ export class DirectorService {
     } catch { /* mock host */ }
 
     try {
-      const projs = this.deps.projects?.list?.().filter(p => p.status === 'ready').slice(0, 10) ?? []
+      const allReadyProjs = this.deps.projects?.list?.().filter(p => p.status === 'ready') ?? []
+      const projs = (scopedProjectId
+        ? allReadyProjs.filter(p => p.id === scopedProjectId)
+        : allReadyProjs
+      ).slice(0, 10)
       if (projs.length > 0) {
         lines.push(`- 就绪项目库：${projs.map(p => `${p.name}(${p.id})`).join('、')}`)
       }
@@ -4191,7 +4724,14 @@ export class DirectorService {
     return { ok: true }
   }
 
-  private recordUsage(providerId: string, modelId: string, status: number, usage: Usage | undefined, latencyMs: number): void {
+  private recordUsage(
+    providerId: string,
+    modelId: string,
+    status: number,
+    usage: Usage | undefined,
+    latencyMs: number,
+    extra?: { estimatedInputTokens?: number; usageKnown?: boolean },
+  ): void {
     try {
       const found = findModel(this.deps.options.get().models, { provider: providerId, model: modelId })
       const cost = usage && found?.model.price ? costOf(found.model.price, usage) : 0
@@ -4205,6 +4745,8 @@ export class DirectorService {
         promptHit: usage?.prompt_cache_hit_tokens ?? 0,
         promptMiss: usage?.prompt_cache_miss_tokens ?? 0,
         completion: usage?.completion_tokens ?? 0,
+        ...(extra?.estimatedInputTokens !== undefined ? { estimatedInputTokens: extra.estimatedInputTokens } : {}),
+        ...(extra?.usageKnown !== undefined ? { usageKnown: extra.usageKnown } : {}),
         costUsd: cost,
         latencyMs,
       })
@@ -4247,22 +4789,29 @@ export class DirectorService {
     this.compacting.add(sessionId)
     try {
       const toArchive = active.slice(0, cutIndex)
-      const lastArchiveId = toArchive[toArchive.length - 1]!.id
-      const summarySaved = await this.summarizeAndArchive(sessionId, curSession, toArchive, lastArchiveId, resolved, ctxBudget, opts.force === true)
+      const outcome = await this.summarizeAndArchive(sessionId, curSession, toArchive, resolved, ctxBudget)
       const remaining = this.store.activeMessages(sessionId, 600).length
-      const archived = Math.max(0, active.length - remaining)
+      const archived = outcome.archivedCount
       this.logEvent('director.session_compacted', 'info', `已压缩会话 ${sessionId}：归档 ${archived} 条，保留 ${remaining} 条活跃消息`, {
         sessionId,
         archived,
         remaining,
-        summaryUpdated: summarySaved,
+        summaryUpdated: outcome.summarySaved,
         manual: opts.force === true,
       })
+      if (!outcome.summarySaved && archived === 0) {
+        return {
+          ok: false,
+          archived: 0,
+          remaining,
+          message: '摘要生成未完成，为保护未覆盖的有效消息与任务约束，本次未归档任何活跃消息。',
+        }
+      }
       return {
         ok: true,
         archived,
         remaining,
-        message: `✅ 上下文压缩完成：已归档 ${archived} 条早期消息${summarySaved ? '并更新长期摘要' : ''}，当前保留最近 ${remaining} 条活跃消息。`,
+        message: `✅ 上下文压缩完成：已归档 ${archived} 条早期已完整覆盖消息${outcome.summarySaved ? '并更新长期摘要' : ''}，当前保留 ${remaining} 条活跃消息。`,
       }
     } finally {
       this.compacting.delete(sessionId)
@@ -4273,11 +4822,10 @@ export class DirectorService {
     sessionId: string,
     curSession: DirectorSession,
     toArchive: readonly DirectorMessage[],
-    lastArchiveId: number,
     resolved: ReturnType<DirectorService['resolveModel']>,
     ctxBudget: DirectorContextBudget,
-    archiveOnSummaryFailure: boolean,
-  ): Promise<boolean> {
+  ): Promise<{ summarySaved: boolean; archivedCount: number }> {
+    if (toArchive.length === 0) return { summarySaved: false, archivedCount: 0 }
     const opts = this.deps.options.get()
     const maxArchiveChars = ctxBudget.maxPromptBytes > 0
       ? Math.min(24_000, Math.max(4_000, Math.floor(ctxBudget.maxPromptBytes * 0.28)))
@@ -4285,32 +4833,154 @@ export class DirectorService {
     const maxArchiveBytes = ctxBudget.maxPromptBytes > 0
       ? Math.max(4_096, Math.floor(ctxBudget.maxPromptBytes * 0.55) - utf8Bytes(curSession.summary || '') - 4_096)
       : 120_000
+
+    const SEGMENT_CHARS = 1_200
+    const lastBatch = this.store.latestCompactionBatch(sessionId)
+    const sessionProjectId = typeof curSession.preferences.projectId === 'string' && curSession.preferences.projectId
+      ? curSession.preferences.projectId
+      : null
+    const sessionTicketId = curSession.focusTicketId?.trim() || null
+
     const lines: string[] = []
+    const skipped: Array<{ id: number; reason: string }> = []
+    const msgCoverage = new Map<number, { covered: boolean }>()
+    const constraintMessages: Array<{ id: number; content: string; projectId: string | null; ticketId: string | null }> = []
+
     let usedChars = 0
     let usedBytes = 0
+    let startMsgId = toArchive[0]!.id
+    let lastTouchedMsgId = toArchive[0]!.id
+    let partialEndMsgId = 0
+    let partialEndOffset = 0
+    let budgetStopped = false
+
     for (const m of toArchive) {
-      if (m.role !== 'user' && m.role !== 'assistant' && m.role !== 'event') continue
-      if (m.role === 'event' && (m.meta?.ephemeral === true || m.meta?.eventKind === 'milestone.progress')) continue
-      if (m.role === 'assistant' && isNoisyDegeneratedHistoryReply(m.content)) continue
-      const cleanBody = m.role === 'assistant' ? stripMissedNoticePrefix(m.content) : m.content
-      if (!cleanBody.trim()) continue
-      const line = `${m.role === 'user' ? '用户' : m.role === 'event' ? '事件' : '助手'}：${cleanBody.slice(0, 600)}`
-      const lb = utf8Bytes(line) + 1
-      if (usedChars + line.length > maxArchiveChars || usedBytes + lb > maxArchiveBytes) break
-      lines.push(line)
-      usedChars += line.length + 1
-      usedBytes += lb
+      if (m.role === 'tool') {
+        // tool 输出归属前置 assistant(toolCalls) 原子组管理，不单独拆行送摘要器
+        continue
+      }
+      if (m.role !== 'user' && m.role !== 'assistant' && m.role !== 'event') {
+        skipped.push({ id: m.id, reason: `unsupported_role:${m.role}` })
+        msgCoverage.set(m.id, { covered: true })
+        continue
+      }
+      if (m.role === 'event' && (m.meta?.ephemeral === true || m.meta?.eventKind === 'milestone.progress')) {
+        skipped.push({ id: m.id, reason: 'ephemeral_or_milestone_event' })
+        msgCoverage.set(m.id, { covered: true })
+        continue
+      }
+      if (m.role === 'assistant' && isNoisyDegeneratedHistoryReply(m.content)) {
+        skipped.push({ id: m.id, reason: 'noisy_degenerated_reply' })
+        msgCoverage.set(m.id, { covered: true })
+        continue
+      }
+      const cleanBody = (m.role === 'assistant' ? stripMissedNoticePrefix(m.content) : m.content).trim()
+      if (!cleanBody) {
+        skipped.push({ id: m.id, reason: 'empty_body' })
+        msgCoverage.set(m.id, { covered: true })
+        continue
+      }
+
+      const roleLabel = m.role === 'user' ? '用户' : m.role === 'event' ? '事件' : '助手'
+      const initialOffset = lastBatch && lastBatch.endMsgId === m.id && lastBatch.endCharOffset > 0
+        ? Math.min(cleanBody.length, lastBatch.endCharOffset)
+        : 0
+      let offset = initialOffset
+
+      while (offset < cleanBody.length) {
+        const chunk = cleanBody.slice(offset, offset + SEGMENT_CHARS)
+        const prefix = offset > 0 ? `${roleLabel}(续@${offset})：` : `${roleLabel}：`
+        const line = `${prefix}${chunk}`
+        const lb = utf8Bytes(line) + 1
+        if (lines.length > 0 && (usedChars + line.length > maxArchiveChars || usedBytes + lb > maxArchiveBytes)) {
+          budgetStopped = true
+          if (offset > initialOffset) {
+            partialEndMsgId = m.id
+            partialEndOffset = offset
+            lastTouchedMsgId = m.id
+          }
+          break
+        }
+        if (lines.length === 0) {
+          startMsgId = m.id
+        }
+        lines.push(line)
+        usedChars += line.length + 1
+        usedBytes += lb
+        offset += chunk.length
+        lastTouchedMsgId = m.id
+      }
+
+      if (budgetStopped) {
+        break
+      }
+
+      msgCoverage.set(m.id, { covered: true })
+      if (m.role === 'user') {
+        constraintMessages.push({
+          id: m.id,
+          content: m.content,
+          projectId: sessionProjectId,
+          ticketId: sessionTicketId,
+        })
+      }
     }
+
+    // 计算严格连续且保持 assistant(toolCalls)+tool* 原子组完整的归档前缀边界
+    let fullyArchivedUpToId = 0
+    for (let i = 0; i < toArchive.length; i += 1) {
+      const m = toArchive[i]!
+      if (m.role === 'assistant' && m.toolCalls && m.toolCalls.length > 0) {
+        if (!msgCoverage.get(m.id)?.covered) break
+        let j = i
+        while (j + 1 < toArchive.length && toArchive[j + 1]!.role === 'tool') {
+          j += 1
+        }
+        fullyArchivedUpToId = toArchive[j]!.id
+        i = j
+        continue
+      }
+      if (m.role === 'tool') {
+        fullyArchivedUpToId = m.id
+        continue
+      }
+      if (!msgCoverage.get(m.id)?.covered) break
+      fullyArchivedUpToId = m.id
+    }
+
     const transcript = lines.join('\n')
+    const memStore = resolveMemoryStore({
+      ...(this.deps.memories ? { memories: this.deps.memories } : {}),
+      ...(this.deps.plugins ? { plugins: this.deps.plugins } : {}),
+    })
+    const ruleVersion = memStore
+      ? memStore.getScopeVersion({})
+      : 0
+
     if (!transcript.trim()) {
-      // 待归档区间全是冗余工具/噪声消息时直接安全归档，不空耗模型
-      this.store.archiveMessages(sessionId, lastArchiveId)
-      return false
+      // 待归档前缀全部是无效噪声/纯工具行时，直接记录跳过批次并归档该连续噪声前缀
+      if (fullyArchivedUpToId > 0 && !this.activeTurns.has(sessionId) && !this.closed) {
+        const committed = this.store.commitCompactionBatch({
+          sessionId,
+          startMsgId,
+          endMsgId: fullyArchivedUpToId,
+          endCharOffset: 0,
+          fullyArchivedUpToId,
+          summaryText: curSession.summary || '',
+          ruleVersion,
+          skipped,
+          constraintMessages: [],
+        })
+        return { summarySaved: false, archivedCount: committed.archivedCount }
+      }
+      return { summarySaved: false, archivedCount: 0 }
     }
+
+    // 模型不可用或预算不足时，严禁将未覆盖的有效消息标为已归档（手动强制压缩同样遵守）
     if (!resolved || !this.checkBudget().ok) {
-      if (archiveOnSummaryFailure) this.store.archiveMessages(sessionId, lastArchiveId)
-      return false
+      return { summarySaved: false, archivedCount: 0 }
     }
+
     const prompt = [
       curSession.summary ? `已有历史摘要：\n${curSession.summary}\n` : '',
       `新增需归档对话：\n${transcript}`,
@@ -4321,20 +4991,33 @@ export class DirectorService {
     const timeoutMs = Math.min(90_000, 20_000 + maxRetries * 5_000)
     const res = await this.doCallPlain(resolved.target, {
       model: resolved.model,
-      system: `你是对话记忆压缩员。请把已有摘要和新增对话合并为不超过 ${targetPromptChars} 字的精炼中文要点：保留关键工单 ID、项目名、用户偏好、关键文件与技术决策、未完事项和关键结论，去掉寒暄、定时空跑巡检和重复告警。`,
+      system: `你是对话记忆压缩员。请把已有摘要和新增对话合并为不超过 ${targetPromptChars} 字的精炼中文要点：保留关键工单 ID、项目名、关键文件与技术决策、限制条件、未完事项和关键结论；长期个人偏好以规则库现行版本为准，去掉寒暄、定时空跑巡检和重复告警。`,
       user: prompt,
       maxTokens: ctxBudget.summaryMaxTokens,
     }, { timeoutMs, sessionId: `director-compact-${sessionId}`, maxRetries })
-    this.recordUsage(resolved.provider, resolved.model, res.status ?? 0, res.usage, res.latencyMs)
+    this.recordUsage(resolved.provider, resolved.model, res.status ?? 0, res.usage, res.latencyMs, {
+      estimatedInputTokens: estimateTextTokens(prompt) + 120,
+      usageKnown: Boolean(res.usage),
+    })
+
     if (res.ok && res.text.trim() && !isNoisyDegeneratedHistoryReply(res.text) && !this.activeTurns.has(sessionId) && !this.closed) {
-      this.store.updateSession(sessionId, { summary: this.deps.redact(res.text.trim()).slice(0, ctxBudget.summaryMaxChars) })
-      this.store.archiveMessages(sessionId, lastArchiveId)
-      return true
+      const cleanSummary = this.deps.redact(res.text.trim()).slice(0, ctxBudget.summaryMaxChars)
+      const endMsgId = partialEndMsgId > 0 ? partialEndMsgId : (fullyArchivedUpToId || lastTouchedMsgId)
+      const committed = this.store.commitCompactionBatch({
+        sessionId,
+        startMsgId,
+        endMsgId,
+        endCharOffset: partialEndOffset,
+        fullyArchivedUpToId,
+        summaryText: cleanSummary,
+        ruleVersion,
+        skipped,
+        constraintMessages,
+      })
+      return { summarySaved: true, archivedCount: committed.archivedCount }
     }
-    if (archiveOnSummaryFailure && !this.activeTurns.has(sessionId) && !this.closed) {
-      this.store.archiveMessages(sessionId, lastArchiveId)
-    }
-    return false
+
+    return { summarySaved: false, archivedCount: 0 }
   }
 
   private maybeCompactAsync(sessionId: string, optsArg: { force?: boolean; lastPromptTokens?: number } = {}): void {
@@ -4390,10 +5073,9 @@ export class DirectorService {
     void (async () => {
       try {
         const toArchive = active.slice(0, cutIndex)
-        const lastArchiveId = toArchive[toArchive.length - 1]!.id
         const curSession = this.store.getSession(sessionId)
         if (!curSession) return
-        await this.summarizeAndArchive(sessionId, curSession, toArchive, lastArchiveId, resolved, ctxBudget, optsArg.force === true)
+        await this.summarizeAndArchive(sessionId, curSession, toArchive, resolved, ctxBudget)
       } catch (error) {
         this.deps.onError?.(error)
       } finally {

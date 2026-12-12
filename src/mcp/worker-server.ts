@@ -114,6 +114,8 @@ export interface WorkerMcpServerOptions {
   plugins?: PluginRegistry
   /** Optional lookup returning the ticket's bound projectId, passed to plugin MCP tools. */
   projectIdOf?: (ticketId: string) => string | undefined
+  /** Optional lookup returning the ticket's bound owner identity, restricting user-scoped MCP queries. */
+  ownerOf?: (ticketId: string) => { ownerKey?: string; trustedOwner?: boolean } | undefined
   /** Optional redaction applied to report text before the Engine stores it. Never receives secret names. */
   redact?: (text: string) => string
   /** Stores an AI-created secret; absent means the tool reports that storage is unavailable. */
@@ -425,11 +427,14 @@ function createServerFor(options: WorkerMcpServerOptions, ticket: { ticketId: st
   // 动态注册已启用的子系统插件工具（如长期记忆检索/写入、技能查询）
   if (options.plugins) {
     const projectId = options.projectIdOf?.(ticketId)
+    const ownerInfo = options.ownerOf?.(ticketId)
     options.plugins.registerWorkerMcpTools(server, {
       ticketId,
       assignmentId: ticket.assignmentId ?? '',
       role: ticket.role ?? 'main',
       ...(projectId ? { projectId } : {}),
+      ...(ownerInfo?.ownerKey ? { ownerKey: ownerInfo.ownerKey } : {}),
+      ...(ownerInfo?.trustedOwner !== undefined ? { trustedOwner: ownerInfo.trustedOwner } : {}),
     })
   }
 

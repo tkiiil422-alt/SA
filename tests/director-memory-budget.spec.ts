@@ -245,23 +245,32 @@ describe('R2 SA助手三层记忆分层、Compaction 与 Skill 渐进式披露',
       redact: s => s,
     })
 
-    // 场景 A：用户消息未命中任何技能触发词/标签/slug -> 仅出现 L1 索引（<= 12 条、<= 1200 字），不出现 L2 完整 SOP
+    // 场景 A（V2 更新）：用户消息未命中任何技能触发词/标签/slug -> 无技能目录索引（skillsIndexed === 0），不出现 L2 完整 SOP；显式浏览时正常返回分页目录
     const promptNoHit = memPlugin.directorPromptSection!({
       channel: 'web',
       userId: 'owner',
       userMessage: '帮我查一下今天平台有几个待处理工单',
-    })!
-    expect(promptNoHit).toContain('可用技能目录索引（L1')
-    expect(promptNoHit).toContain('skill_search')
-    expect(promptNoHit).toContain('skill_get')
+    }) ?? ''
+    expect(promptNoHit).not.toContain('可用技能目录索引')
+    expect(promptNoHit).not.toContain('相关技能候选索引')
     expect(promptNoHit).not.toContain('L2 完整指令')
     expect(promptNoHit).not.toContain('标准校验步骤 #1：检查依赖版本')
     const noHitStats = getMemoryPluginStats(memPlugin)!
-    expect(noHitStats.pinnedInjected).toBeLessThanOrEqual(4)
     expect(noHitStats.recalledInjected).toBeLessThanOrEqual(4)
-    expect(noHitStats.skillsIndexed).toBeLessThanOrEqual(SKILL_L1_MAX_ITEMS)
+    expect(noHitStats.skillsIndexed).toBe(0)
     expect(noHitStats.skillsLoadedFull).toBe(0)
     expect(promptNoHit.length).toBeLessThanOrEqual(MEMORY_SECTION_MAX_CHARS + SKILL_L1_MAX_CHARS + 20)
+
+    const promptBrowse = memPlugin.directorPromptSection!({
+      channel: 'web',
+      userId: 'owner',
+      userMessage: '请列出当前有哪些技能可以使用',
+    })!
+    expect(promptBrowse).toContain('相关技能候选索引')
+    expect(promptBrowse).toContain('skill_get')
+    const browseStats = getMemoryPluginStats(memPlugin)!
+    expect(browseStats.skillsIndexed).toBeGreaterThan(0)
+    expect(browseStats.skillsIndexed).toBeLessThanOrEqual(SKILL_L1_MAX_ITEMS)
 
     // 场景 B：用户消息同时命中 3 个技能的触发词/标签/slash-slug -> 仅加载 Top-2 命中技能 L2 SOP
     const promptMultiHit = memPlugin.directorPromptSection!({
@@ -477,16 +486,16 @@ describe('R2 SA助手三层记忆分层、Compaction 与 Skill 渐进式披露',
     expect(updatedSkill.status).toBe(200)
     expect(updatedSkill.json.item.enabledTools).toEqual(['pi', 'agy', 'opencode'])
 
-    // 验证 GET /api/director/status 返回 memoryContextStats
+    // 验证 GET /api/director/status 返回 memoryContextStats（V2：无用户消息探针时未命中技能不默认灌入目录索引）
     const statusRes = await callApi('GET', '/api/director/status')
     expect(statusRes.status).toBe(200)
     expect(statusRes.json.memoryContextStats).toMatchObject({
       budgetChars: TOTAL_PLUGIN_SECTIONS_MAX_CHARS,
-      skillsIndexed: 1,
+      skillsIndexed: 0,
       skillsLoadedFull: 0,
     })
     expect(statusRes.json.memoryContextStats.compactedCount).toBeGreaterThan(0)
-    expect(statusRes.json.memoryContextStats.totalPluginChars).toBeGreaterThan(0)
+    expect(statusRes.json.memoryContextStats.totalPluginChars).toBeGreaterThanOrEqual(0)
     expect(statusRes.json.memoryContextStats.totalPluginChars).toBeLessThanOrEqual(TOTAL_PLUGIN_SECTIONS_MAX_CHARS)
 
     // 验证 Skill L2 budget 常量一致性

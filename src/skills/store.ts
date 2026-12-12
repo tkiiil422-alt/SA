@@ -77,6 +77,15 @@ interface SkillRow {
   updated_at: string
 }
 
+export interface SkillCandidateMeta {
+  projectId?: string
+  errorSignature?: string
+  versionTag?: string
+  sourceTicketId?: string
+  evidenceRef?: string
+  trainingCaseIds?: string[]
+}
+
 interface SkillVersionRow {
   skill_id: string
   version: number
@@ -86,6 +95,7 @@ interface SkillVersionRow {
   source: string
   reason: string
   eval_report_json: string | null
+  meta_json?: string | null
   created_at: string
 }
 
@@ -191,7 +201,7 @@ function formatSkillMarkdown(skill: SkillRecord): string {
 
 export class SkillStore {
   constructor(
-    private readonly db: DatabaseSync,
+    readonly db: DatabaseSync,
     private readonly skillsDir?: string,
   ) {
     this.db.exec(`
@@ -253,6 +263,11 @@ export class SkillStore {
     if (!cols.has('previous_version')) this.db.exec('ALTER TABLE skills ADD COLUMN previous_version INTEGER')
     if (!cols.has('preferred_runner_id')) this.db.exec('ALTER TABLE skills ADD COLUMN preferred_runner_id TEXT')
     if (!cols.has('enabled_tools')) this.db.exec("ALTER TABLE skills ADD COLUMN enabled_tools TEXT NOT NULL DEFAULT '[]'")
+
+    const verCols = new Set(
+      (this.db.prepare('PRAGMA table_info(skill_versions)').all() as unknown as { name: string }[]).map(c => c.name),
+    )
+    if (!verCols.has('meta_json')) this.db.exec('ALTER TABLE skill_versions ADD COLUMN meta_json TEXT')
   }
 
   private syncFile(skill: SkillRecord, previousSlug?: string): void {
@@ -409,43 +424,171 @@ export class SkillStore {
 
   /** 根据用户指令或任务文本匹配最相关的启用技能。 */
   match(query: string, scope: 'director' | 'worker', limit = 3, recordUse = false): SkillRecord[] {
-    const qLower = query.trim().toLowerCase()
-    if (!qLower) return []
-    const terms = extractSearchTerms(query)
-    const { items } = this.list({ scope, enabled: true, limit: 100 })
-    const scored: { skill: SkillRecord; score: number }[] = []
-
-    for (const skill of items) {
-      let score = 0
-      // 触发词完整包含命中给最高分
-      for (const trig of skill.triggers) {
-        const tl = trig.toLowerCase()
-        if (tl && qLower.includes(tl)) score += 5.0
-      }
-      const nameL = skill.name.toLowerCase()
-      const slugL = skill.slug.toLowerCase()
-      const descL = skill.description.toLowerCase()
-      const tagsL = skill.tags.map(t => t.toLowerCase())
-      if (qLower.includes(slugL) || qLower.includes(nameL)) score += 4.5
-      for (const term of terms) {
-        if (nameL.includes(term)) score += 2.2
-        if (tagsL.some(t => t.includes(term))) score += 2.0
-        if (descL.includes(term)) score += 1.0
-      }
-      if (score > 0) scored.push({ skill, score })
-    }
-
-    scored.sort((a, b) => b.score - a.score || b.skill.useCount - a.skill.useCount)
-    const picked = scored.slice(0, limit).map(s => s.skill)
+    const discovered = this.discover({ query, scope, limit })
+    const picked = discovered.map(d => d.skill)
     if (recordUse && picked.length > 0) this.markUsed(picked.map(s => s.id))
     return picked
+  }
+
+  /**
+   * 按需局部发现技能（不无条件全表扫描）：
+   * - 空查询且非显式浏览目录（`browseAll`）时直接返回空数组，0 SQL 扫描；
+   * - 区分强匹配（`/slug` 点名、触发词命中、标签命中）与弱匹配（名称/描述关键词或项目标签命中）；
+   * - 严禁仅凭 `useCount` 使用次数高视为命中（`strongScore === 0 && weakScore === 0` 一律排除）。
+   */
+  discover(opts: {
+    query: string
+    scope: 'director' | 'worker'
+    projectId?: string
+    taskType?: string | null
+    browseAll?: boolean
+    limit?: number
+  }): Array<{
+    skill: SkillRecord
+    strongScore: number
+    weakScore: number
+    explicitPointNamed: boolean
+  }> {
+    const limit = Math.max(1, Math.min(50, opts.limit ?? 12))
+    const rawQuery = opts.query.trim()
+    const qLower = rawQuery.toLowerCase()
+
+    if (opts.browseAll) {
+      const rows = this.db.prepare(`
+        SELECT * FROM skills
+        WHERE enabled = 1 AND (scope = ? OR scope = 'both')
+        ORDER BY use_count DESC, updated_at DESC
+        LIMIT ?
+      `).all(opts.scope, limit) as unknown as SkillRow[]
+      return rows.map(r => ({
+        skill: rowToSkill(r),
+        strongScore: 0,
+        weakScore: 1,
+        explicitPointNamed: false,
+      }))
+    }
+
+    if (!qLower) return []
+
+    const slashSlugs: string[] = []
+    for (const m of qLower.matchAll(/(?:^|[\s(\[【])\/([a-z0-9][a-z0-9_-]*)(?=$|[\s.,!?。，！？)\]】])/gi)) {
+      if (m[1]) slashSlugs.push(m[1].toLowerCase())
+    }
+
+    const terms = extractSearchTerms(rawQuery)
+    const extraTerms: string[] = []
+    if (opts.projectId?.trim()) extraTerms.push(opts.projectId.trim().toLowerCase())
+    if (opts.taskType?.trim()) extraTerms.push(opts.taskType.trim().toLowerCase())
+    const allLookupTerms = [...new Set([...slashSlugs, ...terms.slice(0, 12), ...extraTerms])].filter(t => t.length >= 2)
+
+    if (allLookupTerms.length === 0) return []
+
+    const orClauses: string[] = []
+    const sqlParams: (string | number)[] = [opts.scope]
+    for (const sl of slashSlugs) {
+      orClauses.push('lower(slug) = ?')
+      sqlParams.push(sl)
+    }
+    for (const term of allLookupTerms.slice(0, 12)) {
+      const pat = `%${term}%`
+      orClauses.push('(lower(slug) LIKE ? OR lower(name) LIKE ? OR lower(triggers_json) LIKE ? OR lower(tags_json) LIKE ? OR lower(description) LIKE ?)')
+      sqlParams.push(pat, pat, pat, pat, pat)
+    }
+
+    const candidateRows = this.db.prepare(`
+      SELECT * FROM skills
+      WHERE enabled = 1
+        AND (scope = ? OR scope = 'both')
+        AND (${orClauses.join(' OR ')})
+      LIMIT 40
+    `).all(...sqlParams) as unknown as SkillRow[]
+
+    const results: Array<{
+      skill: SkillRecord
+      strongScore: number
+      weakScore: number
+      explicitPointNamed: boolean
+    }> = []
+
+    for (const row of candidateRows) {
+      const skill = rowToSkill(row)
+      const slugL = skill.slug.toLowerCase()
+      const nameL = skill.name.toLowerCase()
+      const descL = skill.description.toLowerCase()
+      let strongScore = 0
+      let weakScore = 0
+      let explicitPointNamed = false
+
+      if (slashSlugs.includes(slugL)) {
+        strongScore += 12
+        explicitPointNamed = true
+      } else if (slugL.length >= 3 && qLower.includes(slugL)) {
+        strongScore += 7
+        explicitPointNamed = true
+      } else if (nameL.length >= 3 && qLower.includes(nameL)) {
+        strongScore += 6
+        explicitPointNamed = true
+      }
+
+      for (const trig of skill.triggers) {
+        const tl = trig.trim().toLowerCase()
+        if (tl && qLower.includes(tl)) {
+          strongScore += 6
+        }
+      }
+
+      for (const tag of skill.tags) {
+        const tl = tag.trim().toLowerCase()
+        if (tl.length < 2) continue
+        if (/^[a-z0-9_-]{2,4}$/.test(tl)) {
+          const escaped = tl.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+          const wordRe = new RegExp(`(?:^|[^a-z0-9_-])${escaped}(?=$|[^a-z0-9_-])`, 'i')
+          if (wordRe.test(qLower)) strongScore += 3
+        } else if (qLower.includes(tl)) {
+          strongScore += 3
+        }
+      }
+
+      for (const term of terms) {
+        if (nameL.includes(term)) weakScore += 2.4
+        if (skill.tags.some(t => t.toLowerCase().includes(term))) weakScore += 2.0
+        if (descL.includes(term)) weakScore += 1.0
+      }
+
+      if (opts.projectId) {
+        const projL = opts.projectId.toLowerCase()
+        if (skill.tags.some(t => t.toLowerCase() === projL) || skill.triggers.some(t => t.toLowerCase() === projL)) {
+          weakScore += 2.5
+        }
+      }
+
+      // 关键硬性约束：词法与触发均未命中时严禁仅靠 useCount 混入上下文
+      if (strongScore <= 0 && weakScore <= 0) continue
+
+      results.push({
+        skill,
+        strongScore,
+        weakScore,
+        explicitPointNamed,
+      })
+    }
+
+    results.sort((a, b) =>
+      b.strongScore - a.strongScore
+      || b.weakScore - a.weakScore
+      || b.skill.useCount - a.skill.useCount
+      || b.skill.updatedAt.localeCompare(a.skill.updatedAt),
+    )
+
+    return results.slice(0, limit)
   }
 
   markUsed(ids: readonly string[], now = new Date()): void {
     if (ids.length === 0) return
     const iso = now.toISOString()
+    const uniqueIds = [...new Set(ids)]
     const stmt = this.db.prepare('UPDATE skills SET use_count = use_count + 1, last_used_at = ? WHERE id = ?')
-    for (const id of ids) stmt.run(iso, id)
+    for (const id of uniqueIds) stmt.run(iso, id)
   }
 
   private nextVersionNumber(skillId: string): number {
@@ -468,10 +611,22 @@ export class SkillStore {
     return row ? rowToVersion(row) : undefined
   }
 
-  /** 创建一条候选技能修订（不直接覆盖当前生效版，待历史样例评测对比通过后再切换）。 */
+  getVersionMeta(skillId: string, version: number): SkillCandidateMeta | undefined {
+    const row = this.db.prepare(
+      'SELECT meta_json FROM skill_versions WHERE skill_id = ? AND version = ?',
+    ).get(skillId, version) as { meta_json?: string | null } | undefined
+    if (!row?.meta_json) return undefined
+    try {
+      return JSON.parse(row.meta_json) as SkillCandidateMeta
+    } catch {
+      return undefined
+    }
+  }
+
+  /** 创建一条候选技能修订（不直接覆盖当前生效版，待独立历史样例评测对比通过后再切换）。 */
   createCandidateVersion(
     skillId: string,
-    input: { content: string; triggers?: string[]; source: string; reason: string },
+    input: { content: string; triggers?: string[]; source: string; reason: string } & SkillCandidateMeta,
     now = new Date(),
   ): SkillVersionRecord {
     const cur = this.get(skillId)
@@ -479,10 +634,28 @@ export class SkillStore {
     const version = this.nextVersionNumber(skillId)
     const triggers = input.triggers ? cleanList(input.triggers) : cur.triggers
     const iso = now.toISOString()
+    const meta: SkillCandidateMeta = {
+      ...(input.projectId ? { projectId: input.projectId } : {}),
+      ...(input.errorSignature ? { errorSignature: input.errorSignature } : {}),
+      ...(input.versionTag ? { versionTag: input.versionTag } : {}),
+      ...(input.sourceTicketId ? { sourceTicketId: input.sourceTicketId } : {}),
+      ...(input.evidenceRef ? { evidenceRef: input.evidenceRef } : {}),
+      ...(input.trainingCaseIds && input.trainingCaseIds.length > 0 ? { trainingCaseIds: [...new Set(input.trainingCaseIds)] } : {}),
+    }
+    const metaJson = Object.keys(meta).length > 0 ? JSON.stringify(meta) : null
     this.db.prepare(`
-      INSERT INTO skill_versions (skill_id, version, status, content, triggers_json, source, reason, eval_report_json, created_at)
-      VALUES (?, ?, 'candidate', ?, ?, ?, ?, NULL, ?)
-    `).run(skillId, version, input.content.trim().slice(0, 20_000), JSON.stringify(triggers), input.source.trim() || 'evolution', input.reason.trim().slice(0, 600), iso)
+      INSERT INTO skill_versions (skill_id, version, status, content, triggers_json, source, reason, eval_report_json, meta_json, created_at)
+      VALUES (?, ?, 'candidate', ?, ?, ?, ?, NULL, ?, ?)
+    `).run(
+      skillId,
+      version,
+      input.content.trim().slice(0, 20_000),
+      JSON.stringify(triggers),
+      input.source.trim() || 'evolution',
+      input.reason.trim().slice(0, 600),
+      metaJson,
+      iso,
+    )
     return this.getVersion(skillId, version)!
   }
 

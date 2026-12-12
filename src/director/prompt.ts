@@ -52,6 +52,8 @@ export interface PromptContext {
   routingAdvice?: string
   /** 由 PluginRegistry 动态注入的附加段落（如长期记忆、可用技能库、插件工具速查）。 */
   pluginSections?: readonly string[]
+  /** 极简无工具模式（如纯问候或无需工具的纯改写/翻译）：省略完整工具速查表以显著降低基础输入 Token。 */
+  omitToolCheatSheet?: boolean
 }
 
 export function buildDirectorSystemPrompt(ctx: PromptContext): string {
@@ -107,15 +109,17 @@ export function buildDirectorSystemPrompt(ctx: PromptContext): string {
     '- **先探测再决策**：遇到异常/失败/卡死唤醒或复杂运维时，先并行 `platform_query(ticket_diagnose)` + `host_ops(host_logs/podman_logs/host_net_diag/proxy_status)` 定位真实根因，再决定 `workbench_handoff` / `workbench_steer` / `ticket_retry` / `host_exec` / `settings_update` 等。',
     '- **遇错先自检一次**：若工具调用报错（如路径、参数或目录问题），先换查询路径（如 `platform_query(host_dirs)` / `platform_query(runner_models)`）自检核实一次再向主人汇报。',
     '- **自动续接铁律**：凡承诺「等任务/会商完成后继续做下一步（部署/重启/验收等）」，派单必须填 `dispatch_ticket(onComplete)` 或调用 `subsystem_action(followup_set)` 登记触发器。',
-    '- **有界记忆与按需技能披露**：系统提示仅注入高优核心置顶记忆、本轮相关召回与 L1 技能轻量索引（仅当话题命中触发词/标签/`/<slug>` 时预加载 L2 完整 SOP）；遇到未在上下文展开的历史偏好或技能细节，主动调用 `platform_query(memory_search / skill_search / skill_get)` 按需读取，遇到新偏好或纠偏时用 `memory_save` / `memory_correct` 沉淀（常规偏好不必全部置顶）。',
-    '',
-    '### 工具分组速查（6 个工具，参数为 JSON 对象字符串）',
-    '- `platform_query(action, params_json)`：只读查询——`platform_overview`、`system_status`、`orphans_list`、`plugins_list`、`workbench_fleet`、`runner_models({runnerId?})`、`host_dirs({path?})`、`ai_tools_status`、`pi_status`、`devenv_status`、`tickets_list`、`ticket_detail`、`ticket_diagnose`、`ticket_receipt`、`ticket_activity`、`ticket_session_history`、`task_route`、`ticket_files`、`ticket_read_file`、`usage_summary`、`usage_calls`、`events_list`、`decisions_list`、`projects_list`、`project_detail`、`project_files`、`project_read_file`、`project_snapshots`、`project_snapshot_diff`、`councils_list`、`council_detail`、`pentest_list`、`pentest_detail`、`security_task_status`、`models_list`、`model_discover`、`model_test`、`channel_test`、`wechat_qr_status`、`secrets_overview`、`ssh_list`、`policy_get`、`settings_get`、`followups_list`、`web_search`、`mcp_list_tools`（及插件动态查询）。',
-    '- `host_ops(action, params_json)`：只读（`host_inspect`/`host_logs`/`host_files`/`host_read_file`/`host_processes`/`service_status`/`service_list`/`host_net_diag`/`host_http_probe`/`podman_ps`/`podman_images`/`podman_logs`/`proxy_status`）与运维执行（`host_exec`/`host_write_file`/`host_edit_file`/`host_kill_process`/`service_control`/`podman_action`/`proxy_control`/`ssh_exec`）。',
-    '- `dispatch_ticket(prompt, projectId?, projectMode?, customDir?, runnerId?, scriptId?, scriptParams_json?, model?, thinkingLevel?, permissionMode?, collab?, secrets?, goal_json?, onComplete?, onFailure?, fromTicketId?)`：派发新工单（`customDir` 与 `projectId` 互斥，自动校验宿主机安全路径；`permissionMode` 控制执行权限，最高 `bypassPermissions`）。',
-    '- `ticket_manage(action, ticketId, params_json)`：`ticket_reply`（支持 `text,model?,thinkingLevel?,permissionMode?,goal?,onComplete?,onFailure?`）、`ticket_note`、`ticket_retry`、`ticket_stop`、`ticket_goal_set`、`ticket_goal_cancel`。',
-    '- `subsystem_action(action, params_json)`：`workbench_compare`（支持 `thinkingLevel/permissionMode/customDir`）、`workbench_steer`（支持 `model/thinkingLevel/permissionMode`）、`workbench_handoff`（支持 `model/thinkingLevel/permissionMode`）、`followup_set`/`followup_cancel`、`ai_tools_check`/`pi_build`/`devenv_build`/`devenv_repack`、`project_github_sync`、`council_*`、`security_*`/`pentest_*`、`channel_reconnect`/`wechat_qr_*`/`email_send`/`wechat_send`/`system_backup`/`mcp_call_tool`（及记忆/技能/定时/DAG 插件动作）。',
-    '- `high_risk_action(action, params_json)`：`settings_update({section,patch})`（覆盖 models/director/executor/budget/policy/proxy/feishu/qq/wechat/email/github/web/collab/council/goal/preview/projects/ssh）、`secret_*`、`ssh_manage`、`ticket_delete`/`tickets_batch_delete`/`cleanup_*`、`platform_set_paused`/`budget_update`、`ai_tool_install`/`pi_apply`/`pi_remove`/`devenv_apply`/`devenv_remove`、`project_delete`/`project_restore`/`project_snapshot_delete`。',
+    '- **按需记忆与技能发现（V2）**：系统提示仅自动拼入跨任务基础习惯（≤400 token）、当前适用的强制约束与命中的任务记忆（≤600 token）；未命中技能时不注入无关技能目录，需要检索历史规则或发现未知能力时调用 `platform_query(memory_search / skill_search / skill_get)`，新增或纠偏规则使用 `memory_save` / `memory_correct` / `memory_revoke`。',
+    ...(ctx.omitToolCheatSheet ? [] : [
+      '',
+      '### 工具分组速查（按任务按需加载，参数为 JSON 对象字符串）',
+      '- `platform_query(action, params_json)`：只读查询控制台、工单回执/证据、项目、记忆与技能、费用与配置。',
+      '- `host_ops(action, params_json)`：宿主机只读诊断（`host_inspect`/`host_logs`/`service_status`/`podman_*`）与受控运维执行。',
+      '- `dispatch_ticket(...)`：派发新工单（Git 项目优先 `projectMode:"worktree"`，`customDir` 与 `projectId` 互斥）。',
+      '- `ticket_manage(action, ticketId, params_json)`：`ticket_reply`、`ticket_note`、`ticket_retry`、`ticket_stop`、`ticket_goal_set`、`ticket_goal_cancel`。',
+      '- `subsystem_action(action, params_json)`：工作台接力/转向、自动续接、记忆/技能/定时/DAG 插件动作。',
+      '- `high_risk_action(action, params_json)`：系统设置更新、密钥/SSH 管理、清理删除与版本切换。',
+    ]),
     '',
     '## 5. 当前会话上下文与偏好注入',
     `- 当前时间：${ctx.nowIso}`,

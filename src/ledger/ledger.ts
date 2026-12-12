@@ -25,6 +25,10 @@ export interface UsageCallInput {
   missionId?: string
   /** Billing attribution mode: gateway (hard-metered), official_reported, or official_estimated. */
   billingMode?: 'gateway' | 'official_reported' | 'official_estimated'
+  /** Estimated input tokens serialized in the real request payload (preserved separately from upstream promptHit/promptMiss). */
+  estimatedInputTokens?: number
+  /** Whether upstream explicitly returned token usage (`false` when missing/unknown). */
+  usageKnown?: boolean
 }
 
 export interface UsageCall extends UsageCallInput { id: number }
@@ -104,6 +108,12 @@ function addProviderColumn(db: DatabaseSync): void {
   if (!columns.some(column => column.name === 'billing_mode')) {
     db.exec("ALTER TABLE usage_calls ADD COLUMN billing_mode TEXT NOT NULL DEFAULT 'gateway'")
   }
+  if (!columns.some(column => column.name === 'estimated_input_tokens')) {
+    db.exec('ALTER TABLE usage_calls ADD COLUMN estimated_input_tokens INTEGER NOT NULL DEFAULT 0')
+  }
+  if (!columns.some(column => column.name === 'usage_known')) {
+    db.exec('ALTER TABLE usage_calls ADD COLUMN usage_known INTEGER NOT NULL DEFAULT 1')
+  }
 }
 
 const AGGREGATE = `
@@ -149,8 +159,8 @@ export class Ledger {
     addProviderColumn(db)
     this.insert = db.prepare(`
       INSERT INTO usage_calls
-        (at, ticket_id, model, status, prompt_hit, prompt_miss, completion, cost_usd, latency_ms, provider, agent, mission_id, billing_mode)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        (at, ticket_id, model, status, prompt_hit, prompt_miss, completion, cost_usd, latency_ms, provider, agent, mission_id, billing_mode, estimated_input_tokens, usage_known)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `)
     this.ticketAggregate = db.prepare(`${AGGREGATE}WHERE ticket_id = ?`)
     this.rangeAggregate = db.prepare(`${AGGREGATE}WHERE at >= ? AND at < ?`)
@@ -192,6 +202,8 @@ export class Ledger {
       input.agent ?? '',
       input.missionId ?? '',
       input.billingMode ?? 'gateway',
+      Math.max(0, Math.trunc(input.estimatedInputTokens ?? 0)),
+      input.usageKnown === false ? 0 : 1,
     )
   }
 
@@ -399,6 +411,8 @@ export class Ledger {
       agent: String(row.agent ?? ''),
       ...(missionId ? { missionId } : {}),
       billingMode,
+      ...(num(row.estimated_input_tokens) > 0 ? { estimatedInputTokens: num(row.estimated_input_tokens) } : {}),
+      usageKnown: num(row.usage_known ?? 1) !== 0,
     }
   }
 }

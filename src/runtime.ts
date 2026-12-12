@@ -1830,6 +1830,24 @@ export async function createRuntime(config: Config): Promise<Runtime> {
       const text = goals.systemPrompt(ticketId)
       return text ? ['--append-system-prompt', text] : []
     }
+    const resolveTicketOwnerIdentity = (ticketId: string): { ownerKey?: string; trustedOwner: boolean } => {
+      const links = directorStore.linksForTicket(ticketId)
+      const privateLink = links.find(l => !l.userId.startsWith('group:') && l.userId !== 'anonymous')
+      if (privateLink) {
+        return { ownerKey: privateLink.userId, trustedOwner: true }
+      }
+      if (links.length > 0) {
+        return { ownerKey: links[0]!.userId, trustedOwner: false }
+      }
+      const tk = repo.tickets.get(ticketId)
+      const trig = tk ? repo.triggers.get(tk.origin.triggerId) : undefined
+      const actorId = trig?.actor?.id?.trim()
+      if (actorId && !actorId.startsWith('group:') && actorId !== 'anonymous') {
+        return { ownerKey: actorId, trustedOwner: true }
+      }
+      return { trustedOwner: false }
+    }
+
     const mcp = createWorkerMcpServer({
       engine,
       authorize: token => {
@@ -1838,6 +1856,7 @@ export async function createRuntime(config: Config): Promise<Runtime> {
       },
       plugins,
       projectIdOf: ticketId => projects.ticketProject(ticketId)?.id,
+      ownerOf: ticketId => resolveTicketOwnerIdentity(ticketId),
       // A report is redacted before the Engine stores it, so the value never reaches the ticket detail or a channel.
       redact: text => vault.redactSecrets(text),
       gate: (ticketId, report) => goals.gate(ticketId, report),
@@ -2082,11 +2101,14 @@ export async function createRuntime(config: Config): Promise<Runtime> {
         const previewPorts = previewOptions.enabled ? await previews.allocate(ticket.id) : []
         const ticketProj = projects.ticketProject(ticket.id)
         const originTrigger = repo.triggers.get(ticket.origin.triggerId)
+        const ownerIdentity = resolveTicketOwnerIdentity(ticket.id)
         const pluginPrompts = plugins.collectWorkerPromptSections({
           ticketId: ticket.id,
           title: ticket.title,
           ...(originTrigger?.text ? { promptText: originTrigger.text } : {}),
           ...(ticketProj ? { projectId: ticketProj.id, projectName: ticketProj.name } : {}),
+          ...(ownerIdentity.ownerKey ? { ownerKey: ownerIdentity.ownerKey } : {}),
+          trustedOwner: ownerIdentity.trustedOwner,
         })
         const pluginPromptArgs = pluginPrompts.length > 0
           ? ['--append-system-prompt', pluginPrompts.join('\n\n')]
@@ -2345,11 +2367,14 @@ export async function createRuntime(config: Config): Promise<Runtime> {
       collectPromptSections: ticket => {
         const ticketProj = projects.ticketProject(ticket.id)
         const originTrigger = repo.triggers.get(ticket.origin.triggerId)
+        const ownerIdentity = resolveTicketOwnerIdentity(ticket.id)
         return plugins.collectWorkerPromptSections({
           ticketId: ticket.id,
           title: ticket.title,
           ...(originTrigger?.text ? { promptText: originTrigger.text } : {}),
           ...(ticketProj ? { projectId: ticketProj.id, projectName: ticketProj.name } : {}),
+          ...(ownerIdentity.ownerKey ? { ownerKey: ownerIdentity.ownerKey } : {}),
+          trustedOwner: ownerIdentity.trustedOwner,
         })
       },
       onError: error => console.error(`superagentd: multi-runner failed: ${error instanceof Error ? error.message : String(error)}`),
@@ -3017,6 +3042,7 @@ export async function createRuntime(config: Config): Promise<Runtime> {
       hostOps,
       webSearch,
       plugins,
+      memories,
       runners,
       multiRunner,
       health: modelHealth,

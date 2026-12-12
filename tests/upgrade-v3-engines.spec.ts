@@ -804,7 +804,7 @@ describe('Stage 2A — Director v3 多引擎调度与渐进式工具披露', () 
 
     const agentRun = recordedInputs.find(r => r.kind === 'agent')!
     const scriptRun = recordedInputs.find(r => r.kind === 'script')!
-    expect(agentRun.input.env).toEqual(sharedStub)
+    expect(agentRun.input.env).toEqual({ ...sharedStub, SA_WORKTREE_ID: 'tk_shared_agent' })
     expect(agentRun.input.proxyEnv).toEqual({ HTTP_PROXY: 'http://127.0.0.1:7890', HTTPS_PROXY: 'http://127.0.0.1:7890' })
     expect(scriptRun.input.env).toBeUndefined()
   })

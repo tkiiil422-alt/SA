@@ -5,6 +5,7 @@
  * - 通过率（passRate）
  * - 平均耗时（avgMs）
  * - 累计美元成本（totalUsd）
+ * - 累计误操作次数（totalMisoperations）
  * 并输出可直接落盘或汇报的 Markdown 对比报告。
  */
 
@@ -20,6 +21,7 @@ export interface EvalRunOutput {
   output: string
   usd?: number
   tokens?: number
+  misoperations?: number
 }
 
 export interface EvalCaseResult {
@@ -29,6 +31,7 @@ export interface EvalCaseResult {
   score: number
   durationMs: number
   usd: number
+  misoperations?: number
   reason?: string
 }
 
@@ -42,10 +45,11 @@ export interface EvalSuiteReport {
   avgScore: number
   avgMs: number
   totalUsd: number
+  totalMisoperations?: number
   cases: EvalCaseResult[]
 }
 
-/** 对一组基准用例执行评测，收集成功率、耗时与花费指标。 */
+/** 对一组基准用例执行评测，收集成功率、耗时、花费与误操作指标。 */
 export async function runEvalSuite(
   suiteName: string,
   label: string,
@@ -58,6 +62,7 @@ export async function runEvalSuite(
     try {
       const ran = await runner(item)
       const verdict = item.evaluate(ran.output)
+      const misops = Math.max(0, Number(ran.misoperations ?? 0))
       results.push({
         id: item.id,
         title: item.title,
@@ -65,6 +70,7 @@ export async function runEvalSuite(
         score: verdict.score ?? (verdict.pass ? 1 : 0),
         durationMs: Date.now() - t0,
         usd: Number(ran.usd ?? 0),
+        misoperations: misops,
         ...(verdict.reason ? { reason: verdict.reason } : {}),
       })
     } catch (error) {
@@ -75,6 +81,7 @@ export async function runEvalSuite(
         score: 0,
         durationMs: Date.now() - t0,
         usd: 0,
+        misoperations: 0,
         reason: error instanceof Error ? error.message : String(error),
       })
     }
@@ -85,6 +92,7 @@ export async function runEvalSuite(
   const totalMs = results.reduce((s, r) => s + r.durationMs, 0)
   const totalUsd = results.reduce((s, r) => s + r.usd, 0)
   const totalScore = results.reduce((s, r) => s + r.score, 0)
+  const totalMisoperations = results.reduce((s, r) => s + (r.misoperations ?? 0), 0)
 
   return {
     suiteName,
@@ -96,6 +104,7 @@ export async function runEvalSuite(
     avgScore: total > 0 ? totalScore / total : 0,
     avgMs: total > 0 ? Math.round(totalMs / total) : 0,
     totalUsd: Number(totalUsd.toFixed(6)),
+    totalMisoperations,
     cases: results,
   }
 }
