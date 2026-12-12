@@ -172,6 +172,7 @@ html {
   -webkit-text-size-adjust: 100%;
   overflow-x: clip;
   height: 100%;
+  background: var(--app-bg);
   overscroll-behavior: none;
   touch-action: manipulation;
 }
@@ -1045,6 +1046,7 @@ main.login {
 
 /* 移动端精简顶栏 + 子域横滑条 + 底部原生 5 格导航栏 */
 .mbar {
+  position: relative;
   flex: none;
   display: flex;
   align-items: center;
@@ -1154,7 +1156,7 @@ main.login {
   display: grid;
   grid-template-columns: repeat(5, 1fr);
   height: auto;
-  padding: 4px 4px max(6px, calc(env(safe-area-inset-bottom) - 10px));
+  padding: 4px 4px max(6px, calc(env(safe-area-inset-bottom) - 16px));
   background: var(--rail);
   border-top: 1px solid var(--line);
   z-index: 45;
@@ -1174,7 +1176,7 @@ main.login {
   font-size: .68rem;
   font-weight: 500;
   cursor: pointer;
-  min-height: 46px;
+  min-height: 44px;
   border-radius: 10px;
 }
 .mtabbar__item.is-active { color: var(--accent-hi); font-weight: 650; }
@@ -3667,6 +3669,24 @@ a.pt-card:hover { border-color: var(--line2); background: var(--elev); color: in
     top: var(--app-vtop, 0px);
     bottom: auto;
     height: var(--app-vh, 100dvh);
+  }
+  @media (display-mode: standalone) {
+    html, body {
+      height: 100vh;
+      min-height: 100vh;
+    }
+    body {
+      top: 0;
+      left: 0;
+      right: 0;
+      bottom: auto;
+      height: 100vh;
+    }
+    html[data-vv-kb="1"] body {
+      top: var(--app-vtop, 0px);
+      bottom: auto;
+      height: var(--app-vh, 100dvh);
+    }
   }
   #root, .app-shell {
     height: 100%;

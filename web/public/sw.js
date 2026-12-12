@@ -1,7 +1,7 @@
 /**
  * Ghosyn 极简静态壳 Service Worker（静默缓存，严格绕过 /api/、/p/ 与 SSE 流）。
  */
-const SHELL_CACHE = 'ghosyn-shell-v4'
+const SHELL_CACHE = 'ghosyn-shell-v5'
 
 self.addEventListener('install', (event) => {
   event.waitUntil(self.skipWaiting())
