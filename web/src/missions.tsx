@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
-import { del, get, post } from './api'
-import { ago, usePoll } from './hooks'
+import { del, get, patch, post } from './api'
+import { ago, money, usePoll } from './hooks'
 import { Icon } from './icons'
 import { Empty, Sheet, Skeleton, Tabs, confirmAction, promptAction, toast, useAction } from './ui'
 import type {
@@ -107,6 +107,7 @@ interface MissionNode {
   runnerId?: string
   model?: string
   ticketStatus?: string
+  costUsd?: number
   outputSummary?: string
   summary?: string
   error?: string
@@ -124,6 +125,7 @@ interface MissionItem {
   goal: string
   status: 'draft' | 'running' | 'paused' | 'completed' | 'failed' | 'cancelled'
   planVersion?: number
+  costUsd?: number
   createdAt: string
   updatedAt: string
   nodes: MissionNode[]
@@ -519,11 +521,250 @@ function CreateMissionSheet({ onClose, onCreated }: { onClose: () => void; onCre
   </Sheet>
 }
 
+function EditNodeSheet({
+  mission,
+  node,
+  onClose,
+  onSaved,
+}: {
+  mission: MissionItem
+  node: MissionNode
+  onClose: () => void
+  onSaved: () => void
+}) {
+  const [title, setTitle] = useState(node.title)
+  const [prompt, setPrompt] = useState(node.prompt)
+  const [runnerId, setRunnerId] = useState<string>(resolveNodeRunnerId(node))
+  const [model, setModel] = useState<string>(resolveNodeModel(node))
+  const { busy, run } = useAction()
+
+  const submit = () => run(async () => {
+    if (!title.trim()) throw new Error('节点标题不能为空')
+    await patch(`api/missions/${encodeURIComponent(mission.id)}/nodes/${encodeURIComponent(node.key)}`, {
+      title: title.trim(),
+      prompt,
+      ...(node.kind === 'ticket' ? { runnerId: runnerId || null, model: model.trim() || null } : {}),
+      ...(typeof mission.planVersion === 'number' ? { planVersion: mission.planVersion } : {}),
+    })
+    toast(`已更新节点「${title.trim()}」配置`)
+    onSaved()
+    onClose()
+  })
+
+  return (
+    <Sheet title={`修改节点参数 · ${node.key}`} onClose={onClose}>
+      <div className="stack">
+        <label className="field">
+          <span>节点标题</span>
+          <input value={title} onChange={e => setTitle(e.target.value)} />
+        </label>
+        {node.kind === 'ticket' && (
+          <div className="cols">
+            <label className="field">
+              <span>执行引擎</span>
+              <select aria-label="修改节点执行引擎" value={runnerId} onChange={e => setRunnerId(e.target.value)}>
+                <option value="">默认引擎（跟随系统）</option>
+                {ENGINE_OPTIONS.map(opt => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
+              </select>
+            </label>
+            <label className="field">
+              <span>模型覆盖（可选）</span>
+              <input className="mono" value={model} onChange={e => setModel(e.target.value)} placeholder="留空使用引擎默认模型" />
+            </label>
+          </div>
+        )}
+        <label className="field">
+          <span>执行提示词 / 审批说明</span>
+          <textarea rows={5} value={prompt} onChange={e => setPrompt(e.target.value)} />
+        </label>
+        <div className="fx fx-end" style={{ gap: 8 }}>
+          <button className="btn" type="button" onClick={onClose}>取消</button>
+          <button className="btn btn--primary" type="button" disabled={busy || !title.trim()} onClick={submit}>
+            {busy ? '保存中…' : '保存节点修改'}
+          </button>
+        </div>
+      </div>
+    </Sheet>
+  )
+}
+
+function OverrideNodeOutputSheet({
+  mission,
+  node,
+  onClose,
+  onSaved,
+}: {
+  mission: MissionItem
+  node: MissionNode
+  onClose: () => void
+  onSaved: () => void
+}) {
+  const [outputSummary, setOutputSummary] = useState(node.outputSummary || node.summary || '')
+  const [artifactsText, setArtifactsText] = useState((node.artifacts ?? []).join('\n'))
+  const [resumeMission, setResumeMission] = useState(true)
+  const { busy, run } = useAction()
+
+  const submit = () => run(async () => {
+    if (!outputSummary.trim()) throw new Error('请填写人工覆写的产出摘要')
+    const artifacts = artifactsText.split(/\r?\n/).map(s => s.trim()).filter(Boolean)
+    await post(`api/missions/${encodeURIComponent(mission.id)}/nodes/${encodeURIComponent(node.key)}/override-output`, {
+      outputSummary: outputSummary.trim(),
+      ...(artifacts.length > 0 ? { artifacts } : {}),
+      resumeMission,
+      ...(typeof mission.planVersion === 'number' ? { planVersion: mission.planVersion } : {}),
+    })
+    toast(`已覆写节点「${node.title}」产物并放行下游`)
+    onSaved()
+    onClose()
+  })
+
+  return (
+    <Sheet title={`人工覆写产物并放行 · ${node.title}`} onClose={onClose}>
+      <div className="stack">
+        <p className="muted" style={{ margin: 0, fontSize: 12 }}>
+          将该节点直接标记为「已完成」并把下方摘要与产物透传给下游节点，避免重跑高成本上游。
+        </p>
+        <label className="field">
+          <span>产出摘要（透传给下游节点）</span>
+          <textarea rows={4} value={outputSummary} onChange={e => setOutputSummary(e.target.value)} placeholder="总结本步已人工确认的结论、接口约定或修复结果…" />
+        </label>
+        <label className="field">
+          <span>交付物路径列表（每行一项，可选）</span>
+          <textarea rows={3} className="mono" value={artifactsText} onChange={e => setArtifactsText(e.target.value)} placeholder="例如：output/design.md" />
+        </label>
+        <label className="check">
+          <input type="checkbox" checked={resumeMission} onChange={e => setResumeMission(e.target.checked)} />
+          <span>若计划当前处于失败/暂停态，覆写后立即恢复推进下游</span>
+        </label>
+        <div className="fx fx-end" style={{ gap: 8 }}>
+          <button className="btn" type="button" onClick={onClose}>取消</button>
+          <button className="btn btn--primary" type="button" disabled={busy || !outputSummary.trim()} onClick={submit}>
+            {busy ? '提交中…' : '确认覆写并放行'}
+          </button>
+        </div>
+      </div>
+    </Sheet>
+  )
+}
+
+function InsertNodeSheet({
+  mission,
+  defaultAfterKey,
+  onClose,
+  onInserted,
+}: {
+  mission: MissionItem
+  defaultAfterKey?: string
+  onClose: () => void
+  onInserted: (newKey: string) => void
+}) {
+  const [afterNodeKey, setAfterNodeKey] = useState(defaultAfterKey ?? '')
+  const [key, setKey] = useState(() => `gate_${(mission.nodes.length + 1)}`)
+  const [title, setTitle] = useState('热插审核 / 补丁节点')
+  const [kind, setKind] = useState<'approval' | 'ticket' | 'council' | 'director'>('approval')
+  const [runnerId, setRunnerId] = useState<string>('claude-code')
+  const [model, setModel] = useState<string>('')
+  const [prompt, setPrompt] = useState('请核查上游产出是否达标，确认无误后放行下游')
+  const [rewireDependents, setRewireDependents] = useState(true)
+  const { busy, run } = useAction()
+
+  const submit = () => run(async () => {
+    const cleanKey = key.trim()
+    if (!cleanKey || !title.trim()) throw new Error('请填写新节点 key 和标题')
+    await post(`api/missions/${encodeURIComponent(mission.id)}/nodes/insert`, {
+      key: cleanKey,
+      title: title.trim(),
+      kind,
+      prompt: prompt.trim() || title.trim(),
+      ...(afterNodeKey ? { afterNodeKey } : {}),
+      ...(kind === 'ticket' && runnerId ? { runnerId } : {}),
+      ...(kind === 'ticket' && model.trim() ? { model: model.trim() } : {}),
+      rewireDependents,
+      ...(typeof mission.planVersion === 'number' ? { planVersion: mission.planVersion } : {}),
+    })
+    toast(`已热插入节点「${title.trim()}」`)
+    onInserted(cleanKey)
+    onClose()
+  })
+
+  return (
+    <Sheet title={`热插中间态节点 · ${mission.title}`} onClose={onClose}>
+      <div className="stack">
+        <div className="cols">
+          <label className="field">
+            <span>插入在哪个前置节点之后</span>
+            <select aria-label="前置节点" value={afterNodeKey} onChange={e => setAfterNodeKey(e.target.value)}>
+              <option value="">无（作为独立起始节点）</option>
+              {mission.nodes.map(n => (
+                <option key={n.key} value={n.key}>{n.key} · {n.title}</option>
+              ))}
+            </select>
+          </label>
+          <label className="field">
+            <span>新节点类型</span>
+            <select aria-label="新节点类型" value={kind} onChange={e => setKind(e.target.value as typeof kind)}>
+              <option value="approval">人工审批闸门 (approval)</option>
+              <option value="ticket">工单修复/验证 (ticket)</option>
+              <option value="council">智囊会商 (council)</option>
+              <option value="director">GY 智能体推理 (director)</option>
+            </select>
+          </label>
+        </div>
+        <div className="cols">
+          <label className="field">
+            <span>节点 key</span>
+            <input className="mono" value={key} onChange={e => setKey(e.target.value)} placeholder="如 hotfix_check" />
+          </label>
+          <label className="field">
+            <span>节点标题</span>
+            <input value={title} onChange={e => setTitle(e.target.value)} placeholder="如 补充回归验证" />
+          </label>
+        </div>
+        {kind === 'ticket' && (
+          <div className="cols">
+            <label className="field">
+              <span>执行引擎</span>
+              <select aria-label="热插节点执行引擎" value={runnerId} onChange={e => setRunnerId(e.target.value)}>
+                <option value="">默认引擎</option>
+                {ENGINE_OPTIONS.map(opt => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
+              </select>
+            </label>
+            <label className="field">
+              <span>模型覆盖（可选）</span>
+              <input className="mono" value={model} onChange={e => setModel(e.target.value)} placeholder="留空默认" />
+            </label>
+          </div>
+        )}
+        <label className="field">
+          <span>提示词 / 审批要求</span>
+          <textarea rows={3} value={prompt} onChange={e => setPrompt(e.target.value)} />
+        </label>
+        {afterNodeKey && (
+          <label className="check">
+            <input type="checkbox" checked={rewireDependents} onChange={e => setRewireDependents(e.target.checked)} />
+            <span>自动接管原前置节点的所有未运行下游依赖（串联门禁）</span>
+          </label>
+        )}
+        <div className="fx fx-end" style={{ gap: 8 }}>
+          <button className="btn" type="button" onClick={onClose}>取消</button>
+          <button className="btn btn--primary" type="button" disabled={busy || !key.trim() || !title.trim()} onClick={submit}>
+            {busy ? '插入中…' : '确认热插入'}
+          </button>
+        </div>
+      </div>
+    </Sheet>
+  )
+}
+
 export function MissionsPage() {
   const [filter, setFilter] = useState('all')
   const [selectedId, setSelectedId] = useState<string>('')
   const [selectedNodeKey, setSelectedNodeKey] = useState<string>('')
   const [creating, setCreating] = useState(false)
+  const [editingNode, setEditingNode] = useState<MissionNode | null>(null)
+  const [overridingNode, setOverridingNode] = useState<MissionNode | null>(null)
+  const [insertingAfterKey, setInsertingAfterKey] = useState<string | null>(null)
+  const [zoom, setZoom] = useState<number>(1)
   const { busy, run } = useAction()
   const qs = filter === 'all' ? '' : `?status=${encodeURIComponent(filter)}`
   const { d, err, reload } = usePoll<MissionListResponse>(`api/missions${qs}`, 4000)
@@ -665,7 +906,9 @@ export function MissionsPage() {
                     <span className={st.cls}>{st.label}</span>
                   </div>
                   <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
-                    进度 {doneCount}/{totalCount} 节点 · 更新于 {ago(m.updatedAt)}
+                    进度 {doneCount}/{totalCount} 节点
+                    {typeof m.costUsd === 'number' && m.costUsd > 0 ? ` · ${money(m.costUsd)}` : ''}
+                    {' · '}更新于 {ago(m.updatedAt)}
                   </div>
                 </button>
               )
@@ -677,15 +920,41 @@ export function MissionsPage() {
               <div className="card" style={{ padding: 16 }}>
                 <div className="fx fx-between fx-wrap" style={{ gap: 10 }}>
                   <div>
-                    <div className="fx" style={{ gap: 8 }}>
+                    <div className="fx fx-wrap" style={{ gap: 8 }}>
                       <h2 style={{ margin: 0 }}>{mission.title}</h2>
                       <span className={(MISSION_STATUS[mission.status] ?? { cls: 'pill' }).cls}>
                         {(MISSION_STATUS[mission.status] ?? { label: mission.status }).label}
                       </span>
+                      {typeof mission.planVersion === 'number' && (
+                        <span className="pill mono" style={{ fontSize: 11 }}>v{mission.planVersion}</span>
+                      )}
+                      {typeof mission.costUsd === 'number' && mission.costUsd > 0 && (
+                        <span className="pill mono" style={{ fontSize: 11 }}>累计 {money(mission.costUsd)}</span>
+                      )}
                     </div>
                     <p className="muted" style={{ margin: '6px 0 0' }}>{mission.goal}</p>
                   </div>
                   <div className="fx fx-wrap" style={{ gap: 6 }}>
+                    <div className="fx" style={{ gap: 2 }} role="group" aria-label="画布缩放">
+                      {[0.75, 1, 1.2].map(z => (
+                        <button
+                          key={z}
+                          type="button"
+                          className={`btn btn--sm${zoom === z ? ' btn--primary' : ' btn--ghost'}`}
+                          onClick={() => setZoom(z)}
+                        >
+                          {Math.round(z * 100)}%
+                        </button>
+                      ))}
+                    </div>
+                    <button
+                      className="btn btn--sm"
+                      type="button"
+                      disabled={busy}
+                      onClick={() => setInsertingAfterKey(selectedNode?.key ?? '')}
+                    >
+                      + 热插节点
+                    </button>
                     {mission.status === 'draft' && <button className="btn btn--primary btn--sm" disabled={busy} onClick={() => doMissionOp('start')}>启动计划</button>}
                     {mission.status === 'running' && <button className="btn btn--sm" disabled={busy} onClick={() => doMissionOp('pause')}>暂停</button>}
                     {mission.status === 'paused' && <button className="btn btn--primary btn--sm" disabled={busy} onClick={() => doMissionOp('resume')}>恢复执行</button>}
@@ -696,47 +965,67 @@ export function MissionsPage() {
                   </div>
                 </div>
 
-                <div className="dag-canvas-wrap">
-                  <div className="dag-canvas" style={{ width: graph.width, height: graph.height }}>
-                    <svg className="dag-svg" width={graph.width} height={graph.height}>
-                      {graph.edges.map((e, i) => {
-                        const dx = Math.max(32, (e.x2 - e.x1) * 0.5)
-                        const dPath = `M ${e.x1} ${e.y1} C ${e.x1 + dx} ${e.y1}, ${e.x2 - dx} ${e.y2}, ${e.x2} ${e.y2}`
-                        return <path key={i} d={dPath} fill="none" stroke={e.active ? 'var(--accent)' : 'var(--line)'} strokeWidth={e.active ? 2 : 1.5} />
+                <div className="dag-canvas-wrap" role="region" aria-label="DAG 节点依赖画布" tabIndex={0}>
+                  <div
+                    style={{
+                      width: Math.round(graph.width * zoom),
+                      height: Math.round(graph.height * zoom),
+                    }}
+                  >
+                    <div
+                      className="dag-canvas"
+                      style={{
+                        width: graph.width,
+                        height: graph.height,
+                        transform: zoom !== 1 ? `scale(${zoom})` : undefined,
+                        transformOrigin: '0 0',
+                      }}
+                    >
+                      <svg className="dag-svg" width={graph.width} height={graph.height}>
+                        {graph.edges.map((e, i) => {
+                          const dx = Math.max(32, (e.x2 - e.x1) * 0.5)
+                          const dPath = `M ${e.x1} ${e.y1} C ${e.x1 + dx} ${e.y1}, ${e.x2 - dx} ${e.y2}, ${e.x2} ${e.y2}`
+                          return <path key={i} d={dPath} fill="none" stroke={e.active ? 'var(--accent)' : 'var(--line)'} strokeWidth={e.active ? 2 : 1.5} />
+                        })}
+                      </svg>
+                      {nodes.map(n => {
+                        const p = graph.pos.get(n.key) ?? { x: 0, y: 0 }
+                        const st = NODE_STATUS[n.status] ?? { label: n.status, color: 'var(--muted)', bg: 'var(--bg-soft)' }
+                        const isSel = selectedNode?.key === n.key
+                        const nRunnerId = resolveNodeRunnerId(n)
+                        const nModel = resolveNodeModel(n)
+                        const costShare = (typeof n.costUsd === 'number' && n.costUsd > 0 && (mission.costUsd ?? 0) > 0)
+                          ? `${Math.round((n.costUsd / mission.costUsd!) * 100)}%`
+                          : ''
+                        return (
+                          <button
+                            key={n.key}
+                            type="button"
+                            className={`dag-node${isSel ? ' is-selected' : ''}`}
+                            style={{ left: p.x, top: p.y, width: graph.nodeW, height: graph.nodeH, borderColor: isSel ? 'var(--accent)' : st.color }}
+                            onClick={() => setSelectedNodeKey(n.key)}
+                          >
+                            <div className="fx fx-between" style={{ fontSize: 11, gap: 4 }}>
+                              <span className="mono muted ellipsis">{n.key}</span>
+                              <span style={{ color: st.color, background: st.bg, padding: '1px 6px', borderRadius: 99, fontWeight: 500, whiteSpace: 'nowrap' }}>{st.label}</span>
+                            </div>
+                            <div className="dag-node__title">{n.title}</div>
+                            <div className="fx fx-between" style={{ fontSize: 11, gap: 4 }}>
+                              {n.kind === 'ticket' ? (
+                                <EngineBadge runnerId={nRunnerId || 'pi'} compact />
+                              ) : (
+                                <span className="muted">{KIND_LABEL[n.kind] ?? n.kind}</span>
+                              )}
+                              <span className="muted ellipsis mono" style={{ fontSize: 10 }}>
+                                {typeof n.costUsd === 'number' && n.costUsd > 0
+                                  ? `${money(n.costUsd)}${costShare ? ` (${costShare})` : ''}`
+                                  : (nModel ? nModel.split('/').pop() : (n.ticketId ? `#${n.ticketId.slice(-6)}` : ''))}
+                              </span>
+                            </div>
+                          </button>
+                        )
                       })}
-                    </svg>
-                    {nodes.map(n => {
-                      const p = graph.pos.get(n.key) ?? { x: 0, y: 0 }
-                      const st = NODE_STATUS[n.status] ?? { label: n.status, color: 'var(--muted)', bg: 'var(--bg-soft)' }
-                      const isSel = selectedNode?.key === n.key
-                      const nRunnerId = resolveNodeRunnerId(n)
-                      const nModel = resolveNodeModel(n)
-                      return (
-                        <button
-                          key={n.key}
-                          type="button"
-                          className={`dag-node${isSel ? ' is-selected' : ''}`}
-                          style={{ left: p.x, top: p.y, width: graph.nodeW, height: graph.nodeH, borderColor: isSel ? 'var(--accent)' : st.color }}
-                          onClick={() => setSelectedNodeKey(n.key)}
-                        >
-                          <div className="fx fx-between" style={{ fontSize: 11, gap: 4 }}>
-                            <span className="mono muted ellipsis">{n.key}</span>
-                            <span style={{ color: st.color, background: st.bg, padding: '1px 6px', borderRadius: 99, fontWeight: 500, whiteSpace: 'nowrap' }}>{st.label}</span>
-                          </div>
-                          <div className="dag-node__title">{n.title}</div>
-                          <div className="fx fx-between" style={{ fontSize: 11, gap: 4 }}>
-                            {n.kind === 'ticket' ? (
-                              <EngineBadge runnerId={nRunnerId || 'pi'} compact />
-                            ) : (
-                              <span className="muted">{KIND_LABEL[n.kind] ?? n.kind}</span>
-                            )}
-                            <span className="muted ellipsis mono" style={{ fontSize: 10 }}>
-                              {nModel ? nModel.split('/').pop() : (n.ticketId ? `#${n.ticketId.slice(-6)}` : '')}
-                            </span>
-                          </div>
-                        </button>
-                      )
-                    })}
+                    </div>
                   </div>
                 </div>
               </div>
@@ -757,6 +1046,9 @@ export function MissionsPage() {
                         <span className="mono muted" style={{ fontSize: 12 }}>({selectedNode.key} · {KIND_LABEL[selectedNode.kind] ?? selectedNode.kind})</span>
                         {selectedNode.kind === 'ticket' && <EngineBadge runnerId={selRunnerId || 'pi'} />}
                         {selModel && <span className="pill mono" style={{ fontSize: 11 }}>{selModel}</span>}
+                        {typeof selectedNode.costUsd === 'number' && selectedNode.costUsd > 0 && (
+                          <span className="pill mono" style={{ fontSize: 11 }}>{money(selectedNode.costUsd)}</span>
+                        )}
                         {selectedNode.ticketStatus && (
                           <span className="pill" style={{ fontSize: 11 }}>工单：{selectedNode.ticketStatus}</span>
                         )}
@@ -768,6 +1060,19 @@ export function MissionsPage() {
                         {selectedNode.ticketId && (
                           <a className="btn btn--sm" href={`#/tickets/${encodeURIComponent(selectedNode.ticketId)}`}>打开关联工单</a>
                         )}
+                        {selectedNode.status !== 'running' && selectedNode.status !== 'dispatching' && (
+                          <button className="btn btn--sm" type="button" disabled={busy} onClick={() => setEditingNode(selectedNode)}>
+                            修改参数 / Prompt
+                          </button>
+                        )}
+                        {(selectedNode.status === 'failed' || selectedNode.status === 'waiting_approval' || selectedNode.status === 'pending' || selectedNode.status === 'ready' || selectedNode.status === 'cancelled') && (
+                          <button className="btn btn--sm" type="button" disabled={busy} onClick={() => setOverridingNode(selectedNode)}>
+                            覆写产物放行
+                          </button>
+                        )}
+                        <button className="btn btn--sm btn--ghost" type="button" disabled={busy} onClick={() => setInsertingAfterKey(selectedNode.key)}>
+                          在此后热插节点
+                        </button>
                         {selectedNode.status === 'waiting_approval' && (
                           <button className="btn btn--primary btn--sm" disabled={busy} onClick={() => doNodeOp(selectedNode, 'approve')}>批准放行</button>
                         )}
@@ -837,6 +1142,34 @@ export function MissionsPage() {
       )}
 
       {creating && <CreateMissionSheet onClose={() => setCreating(false)} onCreated={id => { if (id) setSelectedId(id); reload() }} />}
+      {mission && editingNode && (
+        <EditNodeSheet
+          mission={mission}
+          node={editingNode}
+          onClose={() => setEditingNode(null)}
+          onSaved={() => { void reload(); void detailPoll.reload() }}
+        />
+      )}
+      {mission && overridingNode && (
+        <OverrideNodeOutputSheet
+          mission={mission}
+          node={overridingNode}
+          onClose={() => setOverridingNode(null)}
+          onSaved={() => { void reload(); void detailPoll.reload() }}
+        />
+      )}
+      {mission && insertingAfterKey !== null && (
+        <InsertNodeSheet
+          mission={mission}
+          defaultAfterKey={insertingAfterKey}
+          onClose={() => setInsertingAfterKey(null)}
+          onInserted={newKey => {
+            setSelectedNodeKey(newKey)
+            void reload()
+            void detailPoll.reload()
+          }}
+        />
+      )}
     </div>
   )
 }

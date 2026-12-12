@@ -307,6 +307,29 @@ export class Ledger {
     }))
   }
 
+  /** Spend and call count grouped by billing attribution mode (`gateway`, `official_reported`, `official_estimated`). */
+  breakdownByBillingMode(range: UsageRange): { billingMode: 'gateway' | 'official_reported' | 'official_estimated'; usd: number; calls: number }[] {
+    const [startIso, endIso] = this.rangeBounds(range)
+    const rows = this.db.prepare(`
+      SELECT
+        CASE
+          WHEN billing_mode IN ('official_reported', 'official_estimated') THEN billing_mode
+          ELSE 'gateway'
+        END AS mode,
+        COALESCE(SUM(cost_usd), 0) AS usd,
+        COUNT(*) AS calls
+      FROM usage_calls
+      WHERE at >= ? AND at < ?
+      GROUP BY mode
+      ORDER BY usd DESC, calls DESC, mode ASC
+    `).all(startIso, endIso)
+    return rows.map(row => ({
+      billingMode: row.mode === 'official_reported' || row.mode === 'official_estimated' ? row.mode : 'gateway',
+      usd: num(row.usd),
+      calls: num(row.calls),
+    }))
+  }
+
   /** Exportable list of usage calls inside a calendar range, newest first (up to `limit`, default 5000). */
   callsInRange(range: UsageRange, limit = 5000): UsageCall[] {
     const [startIso, endIso] = this.rangeBounds(range)
@@ -357,6 +380,10 @@ export class Ledger {
   }
 
   private call(row: Record<string, unknown>): UsageCall {
+    const rawMode = String(row.billing_mode ?? '')
+    const billingMode: 'gateway' | 'official_reported' | 'official_estimated' =
+      rawMode === 'official_reported' || rawMode === 'official_estimated' ? rawMode : 'gateway'
+    const missionId = String(row.mission_id ?? '')
     return {
       id: num(row.id),
       at: String(row.at),
@@ -370,6 +397,8 @@ export class Ledger {
       costUsd: num(row.cost_usd),
       latencyMs: num(row.latency_ms),
       agent: String(row.agent ?? ''),
+      ...(missionId ? { missionId } : {}),
+      billingMode,
     }
   }
 }

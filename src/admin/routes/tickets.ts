@@ -1037,12 +1037,15 @@ export async function handleTicketsAndAuditRoutes(deps: AdminRouteDeps, { req, r
     const range = rangeValue as UsageRange
     const summary = ledger.summary(range)
     const titles = host.ticketTitles(summary.topTickets.map(ticket => ticket.ticketId))
+    const budget = deps.store.getPublic().budget
     sendJson(res, 200, {
       totals: summary.totals,
+      budget,
       byDay: summary.byDay,
       byModel: summary.byModel,
       byProvider: ledger.breakdownByProvider(range),
       bySource: ledger.breakdownBySource(range),
+      byBillingMode: ledger.breakdownByBillingMode(range),
       topTickets: summary.topTickets.map(ticket => ({
         ticketId: ticket.ticketId,
         title: titles[ticket.ticketId] ?? '',

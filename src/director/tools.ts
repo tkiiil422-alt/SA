@@ -1978,10 +1978,12 @@ export class DirectorToolExecutor {
           const next = {
             enabled: typeof args.enabled === 'boolean' ? args.enabled : cur.enabled,
             perTicketUsd: args.perTicketUsd !== undefined ? num(args.perTicketUsd, cur.perTicketUsd, 0, 1000) : cur.perTicketUsd,
+            perMissionUsd: args.perMissionUsd !== undefined ? num(args.perMissionUsd, cur.perMissionUsd, 0, 100_000) : cur.perMissionUsd,
             dailyUsd: args.dailyUsd !== undefined ? num(args.dailyUsd, cur.dailyUsd, 0, 100_000) : cur.dailyUsd,
+            softWarnRatio: args.softWarnRatio !== undefined ? num(args.softWarnRatio, cur.softWarnRatio, 0.5, 0.99) : cur.softWarnRatio,
           }
           const gated = needConfirm(
-            `修改全局预算配置：enabled=${next.enabled}，单票上限=$${next.perTicketUsd}，每日上限=$${next.dailyUsd}`,
+            `修改全局预算配置：enabled=${next.enabled}，单票上限=$${next.perTicketUsd}，单计划上限=$${next.perMissionUsd}，每日上限=$${next.dailyUsd}，预警比例=${Math.round(next.softWarnRatio * 100)}%`,
             next,
           )
           if (gated) return gated

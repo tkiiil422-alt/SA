@@ -87,11 +87,15 @@ type FormProps = { f: any; set: (patch: any) => void; reload?: () => void; dirty
 
 /* ---------- 各分区表单 ---------- */
 function BudgetForm({ f, set }: FormProps) {
-  return <Group title="费用上限" hint="达到上限后，任务会停下来问你要不要提高上限。0 表示不限。">
+  return <Group title="三级费用护栏与软预警" hint="覆盖第三方网关与官方直连 CLI（未上报费用自动按 Token 估算）；达到软预警比例提醒一次不中断，达到 100% 上限自动暂停并询问是否提额。0 表示不限。">
     <Check label="启用费用上限" hint="关闭时只记账，不拦截" v={f.enabled} set={v => set({ enabled: v })} />
     <div className="cols">
-      <Num label="单张任务上限（美元）" v={f.perTicketUsd} min={0} set={v => set({ perTicketUsd: v })} />
-      <Num label="每天上限（美元）" v={f.dailyUsd} min={0} set={v => set({ dailyUsd: v })} />
+      <Num label="单张任务上限（美元）" v={f.perTicketUsd} min={0} max={1000} step={0.1} set={v => set({ perTicketUsd: v })} />
+      <Num label="单个 DAG 计划上限（美元）" v={f.perMissionUsd ?? 20} min={0} max={100000} step={1} set={v => set({ perMissionUsd: v })} />
+    </div>
+    <div className="cols">
+      <Num label="每天上限（美元）" v={f.dailyUsd} min={0} max={100000} step={0.5} set={v => set({ dailyUsd: v })} />
+      <Num label="软预警阈值比例（0.5–0.99）" hint="例如 0.8 表示达 80% 时推送一次预警" v={f.softWarnRatio ?? 0.8} min={0.5} max={0.99} step={0.05} set={v => set({ softWarnRatio: v })} />
     </div>
   </Group>
 }
@@ -609,7 +613,7 @@ function PreviewForm({ f, set }: FormProps) {
     <div className="cols">
       <Num label="起始端口" step={1} min={1024} max={65535} v={f.portStart} set={v => set({ portStart: v })} />
       <Num label="结束端口" step={1} min={1024} max={65535} v={f.portEnd} set={v => set({ portEnd: v })} />
-      <Num label="每张任务最多" step={1} min={1} max={5} v={f.perTicket} set={v => set({ perTicket: v })} />
+      <Num label="每张任务最多" step={1} min={1} max={10} v={f.perTicket} set={v => set({ perTicket: v })} />
     </div>
     <Text label="公网地址" hint="外部访问后台的地址，如 https://example.com/sa，末尾不要 /；留空则只给相对链接" mono v={f.publicBase} set={v => set({ publicBase: v })} />
   </Group>

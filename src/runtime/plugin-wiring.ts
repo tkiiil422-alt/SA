@@ -372,13 +372,16 @@ export function wireCorePlugins(opts: WireCorePluginsOptions): CorePluginsBundle
       const meta = resolveTicketRuntimeMeta(ticketId)
       const summary = opts.getTicketSummary(ticketId)
       const ticketStatus = meta.ticketStatus ?? summary?.outcome
-      if (!meta.runnerId && !meta.model && !ticketStatus) return undefined
+      const costUsd = opts.ledger.ticketTotals(ticketId).usd
+      if (!meta.runnerId && !meta.model && !ticketStatus && !(costUsd > 0)) return undefined
       return {
         ...(meta.runnerId ? { runnerId: meta.runnerId } : {}),
         ...(meta.model ? { model: meta.model } : {}),
         ...(ticketStatus ? { ticketStatus } : {}),
+        ...(costUsd > 0 ? { costUsd } : {}),
       }
     },
+    getMissionCostUsd: (missionId, ticketIds) => opts.ledger.missionTotals(missionId, ticketIds).usd,
     afterCommit: opts.afterCommit,
   }))
 

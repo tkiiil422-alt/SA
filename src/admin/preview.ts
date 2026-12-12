@@ -295,6 +295,33 @@ export class PreviewStore {
       // A registered port is kept even if the operator later changed the pool: an existing link must not break.
       if (await this.probe(port)) chosen.push(port)
     }
+    // 优先为新工单分配连续端口段（便于 SA_PORT_BASE + 0..N-1 无冲突使用）；若池内碎片化再退化为离散端口补齐。
+    if (chosen.length === 0 && wanted > 1) {
+      for (let base = preview.portStart; base + wanted - 1 <= preview.portEnd; base += 1) {
+        let takenInBlock = false
+        for (let offset = 0; offset < wanted; offset += 1) {
+          if (taken.has(base + offset)) {
+            takenInBlock = true
+            base += offset
+            break
+          }
+        }
+        if (takenInBlock) continue
+        const block: number[] = []
+        for (let offset = 0; offset < wanted; offset += 1) {
+          const candidate = base + offset
+          if (!(await this.probe(candidate))) {
+            base += offset
+            break
+          }
+          block.push(candidate)
+        }
+        if (block.length === wanted) {
+          chosen.push(...block)
+          break
+        }
+      }
+    }
     for (let port = preview.portStart; port <= preview.portEnd && chosen.length < wanted; port += 1) {
       if (chosen.includes(port) || taken.has(port)) continue
       if (await this.probe(port)) chosen.push(port)

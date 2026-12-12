@@ -32,10 +32,10 @@ import {
   hasOpenSheet,
   toast,
   useMediaQuery,
-  useMobileKeyboardOpen,
   useTheme,
   type ThemeMode,
 } from '../ui'
+import { useViewportLock } from '../hooks/useViewportLock'
 import { LiveContext, useLiveSource } from '../useLive'
 import { playGentleChime } from '../sound'
 import type { PluginDescriptor } from '../../../src/shared/api-types.ts'
@@ -153,7 +153,7 @@ export function AppShell({ hash, routeKey, isTicketDetail, onLogout, children }:
   const live = useLiveSource(true)
   const theme = useTheme()
   const isMobile = useMediaQuery('(max-width: 959px)')
-  const kbOpen = useMobileKeyboardOpen(isMobile)
+  const kbOpen = useViewportLock(isMobile)
   const mainRef = useRef<HTMLElement>(null)
   const msubtabsRef = useRef<HTMLElement>(null)
 

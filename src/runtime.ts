@@ -1385,15 +1385,27 @@ export async function createRuntime(config: Config): Promise<Runtime> {
       if (!budget.enabled) return true
       const spent = ledger.ticketTotals(ticketId).usd
       const today = ledger.dayUsd()
+      const mission = missions.findMissionByTicket(ticketId)
+      const missionTicketIds = mission
+        ? mission.nodes.map(n => n.ticketId).filter((id): id is string => Boolean(id))
+        : undefined
+      const missionSpent = mission ? ledger.missionTotals(mission.id, missionTicketIds).usd : 0
+      const perMissionLimit = typeof budget.perMissionUsd === 'number' ? budget.perMissionUsd : 0
       const warnRatio = typeof budget.softWarnRatio === 'number' ? budget.softWarnRatio : 0.8
       const ticketOver = budget.perTicketUsd > 0 && spent >= budget.perTicketUsd
+      const missionOver = Boolean(mission && perMissionLimit > 0 && missionSpent >= perMissionLimit)
       const dayOver = budget.dailyUsd > 0 && today >= budget.dailyUsd
 
-      // 80%（softWarnRatio）软预警：仅提醒一次，不中断执行
-      if (!ticketOver && !dayOver) {
+      // 80%（softWarnRatio）三级软预警：每级仅提醒一次，不中断执行
+      if (!ticketOver && !missionOver && !dayOver) {
         if (budget.perTicketUsd > 0 && spent >= budget.perTicketUsd * warnRatio && !budgetSoftWarned.has(`t:${ticketId}`)) {
           budgetSoftWarned.add(`t:${ticketId}`)
           const warnMsg = `单票预算预警：已花 $${spent.toFixed(4)} / $${budget.perTicketUsd}（超过 ${Math.round(warnRatio * 100)}%）`
+          try { events.add({ kind: 'budget.warning', level: 'warn', ticketId, text: warnMsg }) } catch { /* best effort */ }
+        }
+        if (mission && perMissionLimit > 0 && missionSpent >= perMissionLimit * warnRatio && !budgetSoftWarned.has(`m:${mission.id}`)) {
+          budgetSoftWarned.add(`m:${mission.id}`)
+          const warnMsg = `单计划预算预警：计划「${mission.title}」已花 $${missionSpent.toFixed(4)} / $${perMissionLimit}（超过 ${Math.round(warnRatio * 100)}%）`
           try { events.add({ kind: 'budget.warning', level: 'warn', ticketId, text: warnMsg }) } catch { /* best effort */ }
         }
         if (budget.dailyUsd > 0 && today >= budget.dailyUsd * warnRatio && !budgetSoftWarned.has(`d:${todayKey}`)) {
@@ -1407,7 +1419,9 @@ export async function createRuntime(config: Config): Promise<Runtime> {
         budgetNotified.add(ticketId)
         const why = ticketOver
           ? `这张票已花 $${spent.toFixed(4)}，达到单票上限 $${budget.perTicketUsd}`
-          : `今天已花 $${today.toFixed(4)}，达到每日上限 $${budget.dailyUsd}`
+          : missionOver && mission
+            ? `所属计划「${mission.title}」已花 $${missionSpent.toFixed(4)}，达到单计划上限 $${perMissionLimit}`
+            : `今天已花 $${today.toFixed(4)}，达到每日上限 $${budget.dailyUsd}`
         try { events.add({ kind: 'budget.blocked', level: 'warn', ticketId, text: why }) } catch { /* best effort */ }
         // Tell the person through the ticket itself; a ticket that cannot take a report just stays blocked at the gateway.
         try {
@@ -1560,13 +1574,20 @@ export async function createRuntime(config: Config): Promise<Runtime> {
       },
       record: entry => {
         const usage = entry.usage
+        const missionId = entry.ticketId ? missions.findMissionByTicket(entry.ticketId)?.id : undefined
         try {
           ledger.record({
             at: entry.at, ticketId: entry.ticketId, provider: entry.provider, model: entry.model || '(none)', status: entry.status,
             agent: entry.agent ?? '',
             promptHit: usage?.prompt_cache_hit_tokens ?? 0, promptMiss: usage?.prompt_cache_miss_tokens ?? 0,
             completion: usage?.completion_tokens ?? 0, costUsd: entry.costUsd, latencyMs: entry.latencyMs,
+            ...(missionId ? { missionId } : {}),
+            billingMode: 'gateway',
           })
+          // 每次网关落账后同步检查三级软预警（硬上限由下一次请求前 authorize 拦截）
+          if (entry.ticketId) {
+            try { checkBudget(entry.ticketId) } catch { /* best effort */ }
+          }
           if (entry.provider && entry.model) {
             modelHealth.record(entry.provider, entry.model, {
               ok: entry.status >= 200 && entry.status < 400,
@@ -2181,6 +2202,7 @@ export async function createRuntime(config: Config): Promise<Runtime> {
       getTicket: id => repo.tickets.get(id),
       listOpenTickets: () => repo.tickets.open(),
       checkBudget,
+      resolveMissionId: id => missions.findMissionByTicket(id)?.id,
       proxyEnv: (): Record<string, string> => {
         const p = optionsStore.get().proxy
         return p.enabled && p.applyToHostExec ? buildProxyEnv(p) : {}

@@ -491,23 +491,64 @@ const SOURCE_LABEL: Record<string, string> = {
   goal: '目标推进',
   web: '联网搜索',
 }
+const BILLING_MODE_LABEL: Record<string, string> = {
+  gateway: '网关硬计量',
+  official_reported: '官方 CLI 直报',
+  official_estimated: '官方 CLI 估算',
+}
 export function Usage() {
   const [range, setRange] = useState('today')
   const { d, err } = usePoll<any>(`api/usage?range=${range}`, 30000)
   const calls = usePoll<any>('api/usage/calls?limit=30', 30000)
   const t = d?.totals || {}
+  const budget = d?.budget
   const days: any[] = d?.byDay || []
   const max = Math.max(0.0001, ...days.map(x => x.usd || 0))
   return <><div className="phead">
       <h1>花费</h1>
-      <a className="btn small" href={API(`api/usage/export?range=${encodeURIComponent(range)}`)} download={`superagent-usage-${range}.csv`}>
-        <Icon name="download" size={14} />导出 CSV
-      </a>
+      <div className="actions" style={{ margin: 0 }}>
+        <a className="btn small" href="#/settings/budget">预算护栏设置</a>
+        <a className="btn small" href={API(`api/usage/export?range=${encodeURIComponent(range)}`)} download={`superagent-usage-${range}.csv`}>
+          <Icon name="download" size={14} />导出 CSV
+        </a>
+      </div>
     </div>
     <Tabs value={range} onChange={setRange} items={RANGES} />
     <Loading d={d} err={err} />
     {d && <div className="stats"><div><b>{money(t.usd)}</b><span>合计</span></div><div><b>{t.calls ?? 0}</b><span>调用</span></div><div><b>{Math.round((t.hitRate || 0) * 100)}%</b><span>缓存命中</span></div></div>}
+    {budget && (
+      <div className="card" style={{ marginBottom: 12 }}>
+        <div className="headrow" style={{ flexWrap: 'wrap', gap: 8 }}>
+          <b>三级预算护栏：{budget.enabled ? '已启用' : '仅记账（未拦截）'}</b>
+          <span className="meta">
+            单票上限 {budget.perTicketUsd > 0 ? `$${budget.perTicketUsd}` : '不限'}
+            {' · '}单计划上限 {(budget.perMissionUsd ?? 0) > 0 ? `$${budget.perMissionUsd}` : '不限'}
+            {' · '}每日上限 {budget.dailyUsd > 0 ? `$${budget.dailyUsd}` : '不限'}
+            {' · '}软预警 {Math.round((budget.softWarnRatio ?? 0.8) * 100)}%
+          </span>
+        </div>
+        {range === 'today' && budget.enabled && budget.dailyUsd > 0 && (
+          <div style={{ marginTop: 8 }}>
+            <div style={{ height: 6, borderRadius: 99, background: 'var(--bg-soft, rgba(148,163,184,0.18))', overflow: 'hidden' }}>
+              <div
+                style={{
+                  width: `${Math.min(100, Math.round(((t.usd || 0) / budget.dailyUsd) * 100))}%`,
+                  height: '100%',
+                  background: (t.usd || 0) >= budget.dailyUsd
+                    ? 'var(--bad, #dc2626)'
+                    : (t.usd || 0) >= budget.dailyUsd * (budget.softWarnRatio ?? 0.8)
+                      ? '#d97706'
+                      : 'var(--run, #16a34a)',
+                }}
+              />
+            </div>
+          </div>
+        )}
+      </div>
+    )}
     {days.length > 1 && <div className="chart">{days.map((x: any) => <div key={x.day || x.date} title={`${x.day || x.date} ${money(x.usd)}`}><span style={{ height: `${Math.max(2, (x.usd || 0) / max * 100)}%` }} /><small>{String(x.day || x.date || '').slice(5)}</small></div>)}</div>}
+    {!!d?.byBillingMode?.length && <h2>按计费通道归因</h2>}
+    {(d?.byBillingMode || []).map((bm: any) => <div className="row" key={bm.billingMode}><b>{BILLING_MODE_LABEL[bm.billingMode] || bm.billingMode}</b><span className="meta">{money(bm.usd)} · {bm.calls} 次</span></div>)}
     {!!d?.bySource?.length && <h2>按来源归因</h2>}
     {(d?.bySource || []).map((s: any) => <div className="row" key={s.source}><b>{SOURCE_LABEL[s.source] || s.source}</b><span className="meta">{money(s.usd)} · {s.calls} 次 · {Math.round((s.tokens || 0) / 1000)}k tokens</span></div>)}
     {!!d?.byProvider?.length && <h2>按服务商</h2>}
@@ -519,7 +560,7 @@ export function Usage() {
       ? <a className="row" key={x.ticketId} href={`#/tickets/${encodeURIComponent(x.ticketId)}`}><b>{x.title || x.ticketId}</b><span className="meta">{money(x.usd)}</span></a>
       : <div className="row" key={`sys-${idx}`}><b>系统分析 / GY 智能体 / 会商调用</b><span className="meta">{money(x.usd)}</span></div>)}
     <h2>最近调用</h2>
-    {(calls.d?.items || []).map((c: any, i: number) => <div className="row" key={c.id ?? i} data-lv={c.status === 200 ? '' : 'warn'}><b>{c.model}</b><span className="meta">{c.status} · {money(c.costUsd ?? c.usd)} · {c.latencyMs ? `${(c.latencyMs / 1000).toFixed(1)}s · ` : ''}{ago(c.at)}</span></div>)}
+    {(calls.d?.items || []).map((c: any, i: number) => <div className="row" key={c.id ?? i} data-lv={c.status === 200 ? '' : 'warn'}><b>{c.model}</b><span className="meta">{c.billingMode && c.billingMode !== 'gateway' ? `${BILLING_MODE_LABEL[c.billingMode] || c.billingMode} · ` : ''}{c.status} · {money(c.costUsd ?? c.usd)} · {c.latencyMs ? `${(c.latencyMs / 1000).toFixed(1)}s · ` : ''}{ago(c.at)}</span></div>)}
     {calls.d && !(calls.d.items || []).length && <Empty>没有调用记录。</Empty>}</>
 }
 

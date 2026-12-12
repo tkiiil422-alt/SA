@@ -2132,12 +2132,38 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
   const [previewFrameNonce, setPreviewFrameNonce] = useState(0)
   const [scanningPreview, setScanningPreview] = useState(false)
   const currentPreview = previews[previewIdx] ?? previews[0]
+  const [designPickActive, setDesignPickActive] = useState(false)
   const [designSelector, setDesignSelector] = useState('')
   const [designFeedback, setDesignFeedback] = useState('')
+  const [designPickedMeta, setDesignPickedMeta] = useState<{
+    tag?: string
+    text?: string
+    rect?: { x: number; y: number; width: number; height: number }
+  } | null>(null)
 
   useEffect(() => {
     setPreviewIdx(0)
+    setDesignPickedMeta(null)
   }, [activeId])
+
+  useEffect(() => {
+    if (!designPickActive) return
+    const onMsg = (ev: MessageEvent) => {
+      const data = ev.data
+      if (!data || typeof data !== 'object' || data.type !== 'sa-design-pick') return
+      if (typeof data.selector === 'string' && data.selector.trim()) {
+        setDesignSelector(data.selector.trim())
+        setDesignPickedMeta({
+          ...(typeof data.tag === 'string' ? { tag: data.tag } : {}),
+          ...(typeof data.text === 'string' && data.text ? { text: data.text.slice(0, 120) } : {}),
+          ...(data.rect && typeof data.rect === 'object' ? { rect: data.rect } : {}),
+        })
+        toast(`已拾取元素：${data.selector}`)
+      }
+    }
+    window.addEventListener('message', onMsg)
+    return () => window.removeEventListener('message', onMsg)
+  }, [designPickActive])
 
   const prevPreviewRef = useRef<{ ticketId: string; count: number }>({ ticketId: '', count: 0 })
   useEffect(() => {
@@ -2191,9 +2217,13 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
         ticketId: activeId,
         ...(currentPreview?.url ? { url: currentPreview.url } : {}),
         selector: designSelector.trim(),
+        ...(designPickedMeta?.tag ? { tagName: designPickedMeta.tag } : {}),
+        ...(designPickedMeta?.text ? { textSnippet: designPickedMeta.text } : {}),
+        ...(designPickedMeta?.rect ? { rect: designPickedMeta.rect } : {}),
         feedback: designFeedback.trim(),
       })
       setDesignFeedback('')
+      setDesignPickedMeta(null)
       fleetPoll.reload()
       ticketPoll.reload()
     }, '已将界面设计批注传回执行引擎')
@@ -3446,15 +3476,27 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
               >
                 {scanningPreview ? '扫描中' : '扫描'}
               </button>
+              <button
+                type="button"
+                className={designPickActive ? 'primary small' : 'btn small'}
+                title="开启后点击预览画面中的任意元素即可自动捕获 CSS 选择器、尺寸与样式"
+                onClick={() => setDesignPickActive(v => !v)}
+              >
+                {designPickActive ? '拾取中 ✓' : '点选拾取'}
+              </button>
               {currentPreview?.url && (
                 <a className="btn small" href={currentPreview.url} target="_blank" rel="noopener">新窗口</a>
               )}
             </div>
             <iframe
-              key={`${activeId}:${currentPreview?.url ?? ''}:${previewFrameNonce}`}
+              key={`${activeId}:${currentPreview?.url ?? ''}:${designPickActive ? 'design' : 'view'}:${previewFrameNonce}`}
               className="wb-iframe"
               title={currentPreview?.title || '受控应用预览'}
-              src={currentPreview?.url}
+              src={currentPreview?.url
+                ? (designPickActive
+                    ? `${currentPreview.url}${currentPreview.url.includes('?') ? '&' : '?'}__sa_design=1`
+                    : currentPreview.url)
+                : undefined}
               sandbox="allow-scripts allow-forms allow-modals allow-popups allow-downloads"
             />
           </>
@@ -3462,16 +3504,20 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
         <div className="wb-designbox">
           <div className="wb-designbox__head">
             <b>Design Mode 界面反馈直传</b>
-            <span className="meta">填入选择器或区域名与修改要求，直接传给当前引擎修改</span>
+            <span className="meta">
+              {designPickedMeta?.rect
+                ? `已拾取 <${designPickedMeta.tag || 'el'}> (${designPickedMeta.rect.width}×${designPickedMeta.rect.height}px)`
+                : '可点上方「点选拾取」点击画面元素，或手动填入选择器与修改要求'}
+            </span>
           </div>
           <div className="wb-quickchips">
             {['header nav', 'button.primary', '.card', 'main form'].map(sel => (
-              <button key={sel} type="button" className="wb-chip mono" onClick={() => setDesignSelector(sel)}>{sel}</button>
+              <button key={sel} type="button" className="wb-chip mono" onClick={() => { setDesignSelector(sel); setDesignPickedMeta(null) }}>{sel}</button>
             ))}
           </div>
           <input
             value={designSelector}
-            onChange={e => setDesignSelector(e.target.value)}
+            onChange={e => { setDesignSelector(e.target.value); setDesignPickedMeta(null) }}
             placeholder="目标元素选择器（例如 .hero > button.primary 或 顶部导航栏）"
           />
           <div className="wb-designbox__row">
@@ -3479,7 +3525,12 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
               value={designFeedback}
               onChange={e => setDesignFeedback(e.target.value)}
               placeholder="修改意见（例如：手机端按键太小、文字对比度需调亮）"
-              onKeyDown={e => { if (e.key === 'Enter' && designSelector.trim() && designFeedback.trim()) sendDesignFeedback() }}
+              onKeyDown={e => {
+                if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229 && designSelector.trim() && designFeedback.trim()) {
+                  e.preventDefault()
+                  sendDesignFeedback()
+                }
+              }}
             />
             <button
               type="button"

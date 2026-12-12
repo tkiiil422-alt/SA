@@ -421,7 +421,16 @@ export interface LiveBoardSnapshot {
   paused: boolean
   slots: { used: number; max: number; reservedForPerson?: number }
   tickets: { open: number; running: number; needsPerson: number; endedToday: number }
-  usage: { todayUsd: number; todayCalls?: number; dailyBudgetUsd?: number; budgetEnabled?: boolean; budgetUsedPct?: number }
+  usage: {
+    todayUsd: number
+    todayCalls?: number
+    dailyBudgetUsd?: number
+    perTicketBudgetUsd?: number
+    perMissionBudgetUsd?: number
+    softWarnRatio?: number
+    budgetEnabled?: boolean
+    budgetUsedPct?: number
+  }
   upstream?: { ok: boolean; model?: string; provider?: string }
   runningSteps: LiveRunningStep[]
   open: LiveBoardTicket[]
@@ -527,6 +536,8 @@ export interface MissionNodeRecord {
   model?: string
   /** 关联工单当前运行状态（只读回显字段）。 */
   ticketStatus?: string
+  /** 关联工单累计费用（美元，只读回显字段）。 */
+  costUsd?: number
   /** 节点实际产出的文件路径或产物引用（直接透传给下游节点）。 */
   artifacts: string[]
   /** 代码改动类节点的产出提交 SHA（透传给下游节点核对或合并）。 */
@@ -554,6 +565,8 @@ export interface MissionRecord {
   planVersion: number
   autoStart: boolean
   summary: string
+  /** 该计划全部节点累计花费（美元，只读聚合字段）。 */
+  costUsd?: number
   createdAt: string
   updatedAt: string
   nodes: MissionNodeRecord[]

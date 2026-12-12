@@ -117,7 +117,7 @@ describe('defaultOptions', () => {
           autoSelect: false,
         },
       },
-      budget: { enabled: true, perTicketUsd: 0.5, dailyUsd: 5 },
+      budget: { enabled: true, perTicketUsd: 0.5, perMissionUsd: 20, dailyUsd: 5, softWarnRatio: 0.8 },
       feishu: { enabled: false, mode: 'webhook', appId: '', appSecret: '', verificationToken: '', encryptKey: '', apiBase: 'https://open.feishu.cn', groupMode: 'mention', routingMode: 'direct' },
       qq: {
         enabled: false,
@@ -227,6 +227,7 @@ describe('defaultOptions', () => {
         stallMinutes: 8,
         milestoneMinutes: 5,
         feishuInteractiveCards: true,
+        defaultSessionId: null,
       },
     })
   })
@@ -257,7 +258,7 @@ describe('OptionsStore loading', () => {
     const file = optionsFile()
     writeFileSync(file, JSON.stringify({ budget: { dailyUsd: 9 } }))
     const options = store(file).get()
-    expect(options.budget).toEqual({ enabled: true, perTicketUsd: 0.5, dailyUsd: 9 })
+    expect(options.budget).toEqual({ enabled: true, perTicketUsd: 0.5, perMissionUsd: 20, dailyUsd: 9, softWarnRatio: 0.8 })
     expect(options.executor.image).toBe('localhost/superagent-pi:1.5.0')
     expect(options.models.providers[0]?.id).toBe('default')
   })

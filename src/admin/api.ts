@@ -207,6 +207,7 @@ function buildAlerts(facts: ReturnType<AdminHost['overview']>, budget: Options['
     })
   }
   if (budget.enabled && budget.dailyUsd > 0) {
+    const warnRatio = typeof budget.softWarnRatio === 'number' ? budget.softWarnRatio : 0.8
     if (todayUsd >= budget.dailyUsd) {
       alerts.push({
         level: 'error',
@@ -214,7 +215,7 @@ function buildAlerts(facts: ReturnType<AdminHost['overview']>, budget: Options['
         text: `今日费用 $${todayUsd.toFixed(4)} 已达到上限 $${budget.dailyUsd.toFixed(2)}，新的调用会被拦截。`,
         link: '#/settings/budget',
       })
-    } else if (todayUsd >= budget.dailyUsd * 0.8) {
+    } else if (todayUsd >= budget.dailyUsd * warnRatio) {
       alerts.push({
         level: 'warn',
         code: 'budget.warning',
@@ -403,6 +404,9 @@ export function createAdminApi(options: CreateAdminApiOptions): AdminApi {
         todayUsd: totals.usd,
         todayCalls: totals.calls,
         dailyBudgetUsd: budget.dailyUsd,
+        perTicketBudgetUsd: budget.perTicketUsd,
+        perMissionBudgetUsd: budget.perMissionUsd,
+        softWarnRatio: budget.softWarnRatio,
         budgetEnabled: budget.enabled,
         budgetUsedPct,
       },
@@ -707,6 +711,9 @@ export function createAdminApi(options: CreateAdminApiOptions): AdminApi {
           todayCalls: totals.calls,
           cacheHitRate: totals.hitRate,
           dailyBudgetUsd: budget.dailyUsd,
+          perTicketBudgetUsd: budget.perTicketUsd,
+          perMissionBudgetUsd: budget.perMissionUsd,
+          softWarnRatio: budget.softWarnRatio,
           budgetEnabled: budget.enabled,
           budgetUsedPct,
         },

@@ -139,6 +139,8 @@ export interface MultiRunnerExecutorDeps {
   listOpenTickets?: () => Ticket[]
   /** 预算检查：返回 false 时立即暂停本轮执行（同时覆盖官方直连 CLI 与第三方网关）。 */
   checkBudget?: (ticketId: string) => boolean
+  /** 反查工单所属的 DAG 任务计划 ID（供账本三级预算归因）。 */
+  resolveMissionId?: (ticketId: string) => string | undefined
   proxyEnv?: () => Record<string, string>
   sharedDevEnv?: () => Record<string, string>
   resolveRunnerModel?: (runnerId: string, model: string | undefined) => string | undefined
@@ -201,6 +203,25 @@ interface ActiveRun {
 const MAX_TURNS = 100
 const MAX_AGENTS_MD_CHARS = 6000
 const STATUS_VALUES: readonly TicketRunnerStatus[] = ['idle', 'running', 'completed', 'failed', 'cancelled']
+
+/** 官方直连 CLI 未直接上报美元费用时，按主流模型公开单价（USD / 1M tokens）兜底估算，消除预算熔断盲区。 */
+export function estimateOfficialCliCostUsd(
+  model: string | undefined,
+  usage?: { inputTokens?: number; cachedTokens?: number; outputTokens?: number },
+): number {
+  if (!usage) return 0
+  const hit = Math.max(0, usage.cachedTokens ?? 0)
+  const miss = Math.max(0, usage.inputTokens ?? 0)
+  const out = Math.max(0, usage.outputTokens ?? 0)
+  if (hit === 0 && miss === 0 && out === 0) return 0
+  const m = (model ?? '').toLowerCase()
+  const rates = /opus|fable/.test(m)
+    ? { input: 5, cacheRead: 0.5, output: 25 }
+    : /haiku|flash|mini|nano/.test(m)
+      ? { input: 0.8, cacheRead: 0.08, output: 4 }
+      : { input: 3, cacheRead: 0.3, output: 15 }
+  return (hit * rates.cacheRead + miss * rates.input + out * rates.output) / 1_000_000
+}
 
 export class MultiRunnerExecutor implements Executor {
   private readonly running = new Map<string, ActiveRun>()
@@ -1142,20 +1163,27 @@ export class MultiRunnerExecutor implements Executor {
         // 若在 runOnce 期间已被 handoff / stop / 新回合抢占中止，严禁覆写新回合写入的模型与状态
         if (active.stoppedByUser || this.running.get(ticket.id) !== active) {
           if (result.costUsd > 0 || result.usage) {
+            const effectiveModel = result.model || metaState.model || sel.scriptId || sel.runnerId
+            const useEstimate = billingMode === 'official_reported' && result.costUsd <= 0
+            const recordedCost = useEstimate
+              ? estimateOfficialCliCostUsd(effectiveModel, result.usage)
+              : result.costUsd
+            const missionId = this.deps.resolveMissionId?.(ticket.id)
             try {
               this.deps.ledger.record({
                 at: this.nowIso(),
                 ticketId: ticket.id,
                 agent: `runner:${sel.runnerId}`,
                 provider: sel.runnerId,
-                model: result.model || metaState.model || sel.scriptId || sel.runnerId,
+                model: effectiveModel,
                 status: result.ok ? 200 : 500,
                 promptHit: result.usage?.cachedTokens ?? 0,
                 promptMiss: result.usage?.inputTokens ?? 0,
                 completion: result.usage?.outputTokens ?? 0,
-                costUsd: result.costUsd,
+                costUsd: recordedCost,
                 latencyMs: result.durationMs,
-                billingMode: billingMode === 'official_reported' && result.costUsd <= 0 ? 'official_estimated' : billingMode,
+                ...(missionId ? { missionId } : {}),
+                billingMode: useEstimate ? 'official_estimated' : billingMode,
               })
             } catch { /* best effort */ }
           }
@@ -1170,20 +1198,27 @@ export class MultiRunnerExecutor implements Executor {
         })
 
         if (result.costUsd > 0 || result.usage) {
+          const effectiveModel = metaState.model || sel.scriptId || sel.runnerId
+          const useEstimate = billingMode === 'official_reported' && result.costUsd <= 0
+          const recordedCost = useEstimate
+            ? estimateOfficialCliCostUsd(effectiveModel, result.usage)
+            : result.costUsd
+          const missionId = this.deps.resolveMissionId?.(ticket.id)
           try {
             this.deps.ledger.record({
               at: this.nowIso(),
               ticketId: ticket.id,
               agent: `runner:${sel.runnerId}`,
               provider: sel.runnerId,
-              model: metaState.model || sel.scriptId || sel.runnerId,
+              model: effectiveModel,
               status: result.ok ? 200 : 500,
               promptHit: result.usage?.cachedTokens ?? 0,
               promptMiss: result.usage?.inputTokens ?? 0,
               completion: result.usage?.outputTokens ?? 0,
-              costUsd: result.costUsd,
+              costUsd: recordedCost,
               latencyMs: result.durationMs,
-              billingMode: billingMode === 'official_reported' && result.costUsd <= 0 ? 'official_estimated' : billingMode,
+              ...(missionId ? { missionId } : {}),
+              billingMode: useEstimate ? 'official_estimated' : billingMode,
             })
           } catch { /* best effort */ }
           // 记录完费用后立即触发预算软预警 / 硬熔断检查

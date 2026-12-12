@@ -1376,7 +1376,7 @@ describe('admin API settings', () => {
       for (const issue of invalidExecutor.json.issues) expect(issue.message).toMatch(/[一-龥]/)
 
       const budget = await harness.api('/settings/budget')
-      expect(budget.json).toEqual({ enabled: true, perTicketUsd: 0.5, dailyUsd: 5 })
+      expect(budget.json).toEqual({ enabled: true, perTicketUsd: 0.5, perMissionUsd: 20, dailyUsd: 5, softWarnRatio: 0.8 })
       const savedBudget = await harness.api('/settings/budget', { method: 'PUT', body: { enabled: true, perTicketUsd: 0.5, dailyUsd: 9 } })
       expect(savedBudget.json.changed).toEqual(['budget.dailyUsd'])
       expect(savedBudget.json.note).toContain('预算')

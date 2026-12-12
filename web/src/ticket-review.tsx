@@ -1,10 +1,12 @@
 /**
- * 工单交付回执、统一任务约定修订与彩色代码 Diff 行级审查面板（V2.0 + V2.1）。
+ * 工单交付回执、统一任务约定修订与代码 Diff 审查 2.0 面板（行内联评论线程 + 分栏切换 + SSE 即时刷新 + PR/CI 回灌）。
  */
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { API, post } from './api'
+import { DiffViewer } from './components/diff/DiffViewer'
 import { ago, usePoll } from './hooks'
 import { Empty, Sheet, bytes, confirmAction, promptAction, toast, useAction } from './ui'
+import { useLive } from './useLive'
 import type {
   AmendmentScope,
   DeliveryReceipt,
@@ -32,6 +34,15 @@ const EV_KIND: Record<string, string> = {
   browser: '浏览器自检',
   data: '数据核对',
   judge: '裁判核验',
+}
+
+interface PrFeedbackResult {
+  ok: true
+  prUrl?: string
+  prNumber?: number
+  reviewComments: Array<{ path?: string; line?: number; author: string; body: string }>
+  failedChecks: Array<{ name: string; state: string; link?: string }>
+  prompt: string
 }
 
 /** 交付回执总览卡：一眼看到交付物、逐项验收证据、待处理项与是否需要人工决定。 */
@@ -182,67 +193,33 @@ export function ContractCard({
   </section>
 }
 
-interface ParsedDiffLine {
-  file: string
-  newLine: number
-  kind: 'header' | 'hunk' | 'add' | 'del' | 'ctx'
-  text: string
-}
-
-function parseColoredDiff(diff: string): ParsedDiffLine[] {
-  const lines = diff.split('\n')
-  const out: ParsedDiffLine[] = []
-  let curFile = ''
-  let newLine = 0
-  for (const raw of lines) {
-    if (raw.startsWith('diff --git ')) {
-      const m = / b\/(.+)$/.exec(raw)
-      curFile = m ? m[1]! : ''
-      out.push({ file: curFile, newLine: 0, kind: 'header', text: raw })
-    } else if (raw.startsWith('+++ ') || raw.startsWith('--- ') || raw.startsWith('new file mode') || raw.startsWith('index ')) {
-      out.push({ file: curFile, newLine: 0, kind: 'header', text: raw })
-    } else if (raw.startsWith('@@')) {
-      const m = /\+(\d+)/.exec(raw)
-      newLine = m ? Number(m[1]) : 1
-      out.push({ file: curFile, newLine, kind: 'hunk', text: raw })
-    } else if (raw.startsWith('+')) {
-      out.push({ file: curFile, newLine, kind: 'add', text: raw })
-      newLine += 1
-    } else if (raw.startsWith('-')) {
-      out.push({ file: curFile, newLine: Math.max(1, newLine), kind: 'del', text: raw })
-    } else {
-      out.push({ file: curFile, newLine: Math.max(1, newLine), kind: 'ctx', text: raw })
-      if (newLine > 0) newLine += 1
-    }
-  }
-  return out
-}
-
-/** 彩色 Diff 审查 + 行级批注 + 一键返工 + 签核复检 + 合并/建 PR 面板。 */
+/** 代码 Diff 审查 2.0 + 行内联评论线程 + 一键返工 + 签核复检 + PR/CI 回灌 + 合并/建 PR 面板。 */
 export function TicketDiffReviewPanel({ ticketId, onChanged }: { ticketId: string; onChanged?: () => void }) {
-  const { d, err, reload } = usePoll<TicketDiffResponse>(`api/tickets/${encodeURIComponent(ticketId)}/diff`, 12000)
-  const [commentTarget, setCommentTarget] = useState<{ file: string; line: number } | null>(null)
-  const [commentText, setCommentText] = useState('')
+  const { board } = useLive()
+  const { d, err, reload } = usePoll<TicketDiffResponse>(`api/tickets/${encodeURIComponent(ticketId)}/diff`, 30000)
   const [prSheet, setPrSheet] = useState(false)
   const [prRepo, setPrRepo] = useState('')
   const [prBase, setPrBase] = useState('main')
   const [prTitle, setPrTitle] = useState('')
+  const [prFeedback, setPrFeedback] = useState<PrFeedbackResult | null>(null)
   const { busy, run } = useAction()
   const base = `api/tickets/${encodeURIComponent(ticketId)}`
 
-  const addComment = () => {
-    if (!commentTarget || !commentText.trim()) return
-    run(() => post(`${base}/review`, {
-      action: 'comment',
-      file: commentTarget.file,
-      line: commentTarget.line,
-      comment: commentText.trim(),
-    }), '已添加行级批注', () => {
-      setCommentTarget(null)
-      setCommentText('')
-      reload()
-    })
-  }
+  // 借助全局 SSE `/api/live/stream` 监听工单改动统计与更新时间，代码变化后即时刷新 Diff，替代高频轮询
+  const liveStep = board?.runningSteps?.find(s => s.id === ticketId)
+  const liveTicket = board?.open?.find(t => t.id === ticketId) ?? board?.ended?.find(t => t.id === ticketId)
+  const liveDiffStamp = `${liveTicket?.updatedAt ?? ''}|${liveStep?.diffFiles ?? ''}:${liveStep?.diffAdded ?? ''}:${liveStep?.diffRemoved ?? ''}`
+  const prevStampRef = useRef<string>('')
+  useEffect(() => {
+    if (!prevStampRef.current) {
+      prevStampRef.current = liveDiffStamp
+      return
+    }
+    if (liveDiffStamp !== prevStampRef.current) {
+      prevStampRef.current = liveDiffStamp
+      void reload()
+    }
+  }, [liveDiffStamp, reload])
 
   const approve = () =>
     run(() => post(`${base}/review`, { action: 'approve', note: '控制台审查通过' }), '当前代码版本已签核通过', reload)
@@ -281,27 +258,58 @@ export function TicketDiffReviewPanel({ ticketId, onChanged }: { ticketId: strin
     }, undefined, () => { setPrSheet(false); reload(); onChanged?.() })
   }
 
+  const fetchPrFeedback = () => {
+    run(async () => {
+      const res = await post<PrFeedbackResult>(`${base}/pr-feedback`, { dispatch: false })
+      setPrFeedback(res)
+    })
+  }
+
+  const dispatchPrFeedback = () => {
+    run(async () => {
+      const res = await post<PrFeedbackResult>(`${base}/pr-feedback`, { dispatch: true })
+      setPrFeedback(null)
+      toast(`已将 PR${res.prNumber ? ` #${res.prNumber}` : ''} 反馈回灌至工单`)
+    }, undefined, () => {
+      reload()
+      onChanged?.()
+    })
+  }
+
   if (err) return <p className="warn">读取代码 Diff 失败：{err}</p>
   if (!d) return <p className="meta">正在加载代码改动…</p>
   if (!d.available) return <Empty>{d.reason || '该任务没有可审查的 Git 代码改动。'}</Empty>
 
-  const parsedLines = d.diff ? parseColoredDiff(d.diff) : []
-  const openComments = (d.reviews ?? []).filter(r => r.status === 'open')
+  const reviews = d.reviews ?? []
+  const openComments = reviews.filter(r => r.status === 'open')
 
   return <div>
     <div className="card" style={{ marginBottom: 12 }}>
       <div className="headrow" style={{ flexWrap: 'wrap', gap: 8 }}>
         <div>
-          <b>分支 {d.branch || '—'}</b>
+          <b>分支 {d.branch || '—'}</b>{' '}
           <span className="meta">
             模式：{d.mode || '—'} · HEAD {d.headSha?.slice(0, 8) || '—'} · 改动 {d.files.length} 个文件
           </span>
         </div>
-        <div className="actions">
+        <div className="actions" style={{ flexWrap: 'wrap' }}>
           <button type="button" disabled={busy} onClick={approve}>签核通过</button>
           <button type="button" disabled={busy} onClick={rework}>一键返工{openComments.length ? ` (${openComments.length})` : ''}</button>
-          {d.mode === 'worktree' && <button type="button" className="primary" disabled={busy || !d.canMerge || Boolean(d.needsReverify)} onClick={mergeToMain}>合并回主分支</button>}
-          {d.mode === 'worktree' && <button type="button" disabled={busy || Boolean(d.needsReverify)} onClick={() => setPrSheet(true)}>创建 GitHub PR</button>}
+          {d.mode === 'worktree' && (
+            <button type="button" className="ghost" disabled={busy} onClick={fetchPrFeedback}>
+              拉取 PR/CI 反馈
+            </button>
+          )}
+          {d.mode === 'worktree' && (
+            <button type="button" className="primary" disabled={busy || !d.canMerge || Boolean(d.needsReverify)} onClick={mergeToMain}>
+              合并回主分支
+            </button>
+          )}
+          {d.mode === 'worktree' && (
+            <button type="button" disabled={busy || Boolean(d.needsReverify)} onClick={() => setPrSheet(true)}>
+              创建 GitHub PR
+            </button>
+          )}
         </div>
       </div>
 
@@ -312,69 +320,75 @@ export function TicketDiffReviewPanel({ ticketId, onChanged }: { ticketId: strin
       {d.reviewState && !d.needsReverify && <p className="meta" style={{ marginTop: 6, color: 'var(--run)' }}>
         ✅ 已签核通过版本 {d.reviewState.reviewedSha.slice(0, 8)}（{ago(d.reviewState.reviewedAt)}）
       </p>}
-
-      {d.files.length > 0 && <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 8 }}>
-        {d.files.map(f => <span key={f.path} className="pill">
-          <code style={{ marginRight: 4 }}>{f.status}</code>{f.path}
-          <span style={{ color: '#16a34a', marginLeft: 6 }}>+{f.additions}</span>
-          <span style={{ color: '#dc2626', marginLeft: 4 }}>-{f.deletions}</span>
-        </span>)}
-      </div>}
     </div>
 
-    {(d.reviews?.length ?? 0) > 0 && <div className="card" style={{ marginBottom: 12 }}>
-      <h3 style={{ marginTop: 0 }}>行级批注（{d.reviews!.length} 条）</h3>
-      {d.reviews!.map(r => <div key={r.id} style={{ padding: '6px 0', borderBottom: '1px solid var(--line, #e5e7eb)', opacity: r.status === 'resolved' ? 0.6 : 1 }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
-          <code className="meta">{r.file}:{r.line} · @{r.commitSha.slice(0, 8)}</code>
-          <span className="pill">{r.status === 'resolved' ? '已解决' : '待返工'}</span>
-        </div>
-        <p style={{ margin: '4px 0 0' }}>{r.comment}</p>
-      </div>)}
-    </div>}
-
-    {parsedLines.length === 0
+    {d.files.length === 0 && !d.diff
       ? <Empty>当前工作区与基线之间没有代码改动。</Empty>
-      : <div className="card" style={{ padding: 0, overflow: 'hidden' }}>
-        <div className="meta" style={{ padding: '8px 12px', borderBottom: '1px solid var(--line, #e5e7eb)' }}>
-          点击任意代码行可添加绑定文件与提交版本的行级批注（新增未追踪文件也会完整显示）
-        </div>
-        <div style={{ maxHeight: 520, overflow: 'auto', fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', fontSize: 12, lineHeight: 1.55 }}>
-          {parsedLines.map((ln, idx) => {
-            const bg = ln.kind === 'add' ? 'rgba(22, 163, 74, 0.14)'
-              : ln.kind === 'del' ? 'rgba(220, 38, 38, 0.14)'
-                : ln.kind === 'hunk' ? 'rgba(59, 130, 246, 0.12)'
-                  : ln.kind === 'header' ? 'rgba(148, 163, 184, 0.12)' : 'transparent'
-            const clickable = Boolean(ln.file && ln.newLine > 0 && ln.kind !== 'header' && ln.kind !== 'hunk')
-            return <div
-              key={idx}
-              onClick={() => clickable && setCommentTarget({ file: ln.file, line: ln.newLine })}
-              style={{
-                display: 'flex',
-                gap: 8,
-                padding: '1px 10px',
-                background: bg,
-                cursor: clickable ? 'pointer' : 'default',
-                whiteSpace: 'pre',
-              }}
-              title={clickable ? `点击批注 ${ln.file}:${ln.newLine}` : undefined}
-            >
-              <span style={{ width: 42, textAlign: 'right', opacity: 0.55, userSelect: 'none', flexShrink: 0 }}>
-                {ln.newLine > 0 ? ln.newLine : ''}
-              </span>
-              <span style={{ flex: 1 }}>{ln.text}</span>
-            </div>
-          })}
-        </div>
-      </div>}
+      : (
+        <DiffViewer
+          ticketId={ticketId}
+          files={d.files}
+          diff={d.diff}
+          truncated={d.truncated}
+          reviews={reviews}
+          busy={busy}
+          onRefresh={() => { void reload(); onChanged?.() }}
+        />
+      )}
 
-    {commentTarget && <Sheet title={`行级批注 · ${commentTarget.file}:${commentTarget.line}`} onClose={() => setCommentTarget(null)}>
-      <p className="meta">绑定提交版本：{d.headSha?.slice(0, 12) || 'HEAD'}</p>
-      <label className="field"><span>批注意见</span>
-        <textarea rows={3} autoFocus value={commentText} onChange={e => setCommentText(e.target.value)} placeholder="指出需要修改的问题或期望写法…" />
-      </label>
-      <button type="button" className="primary" disabled={busy || !commentText.trim()} onClick={addComment}>保存批注</button>
-    </Sheet>}
+    {prFeedback && (
+      <Sheet
+        title={`PR / CI 反馈${prFeedback.prNumber ? ` · #${prFeedback.prNumber}` : ''}`}
+        wide
+        onClose={() => setPrFeedback(null)}
+      >
+        {prFeedback.prUrl && (
+          <p className="meta" style={{ marginBottom: 8 }}>
+            关联 PR：<a href={prFeedback.prUrl} target="_blank" rel="noopener noreferrer">{prFeedback.prUrl}</a>
+          </p>
+        )}
+        <div style={{ marginBottom: 10 }}>
+          <b>失败的 CI 检查（{prFeedback.failedChecks.length} 项）</b>
+          {prFeedback.failedChecks.length === 0 ? (
+            <p className="meta">暂无失败的 CI Check。</p>
+          ) : (
+            <ul style={{ margin: '4px 0 0 18px' }}>
+              {prFeedback.failedChecks.map((chk, idx) => (
+                <li key={idx} className="meta">
+                  <b>{chk.name}</b> ({chk.state})
+                  {chk.link ? <> · <a href={chk.link} target="_blank" rel="noopener noreferrer">查看日志</a></> : null}
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+        <div style={{ marginBottom: 12 }}>
+          <b>PR 审查意见（{prFeedback.reviewComments.length} 条）</b>
+          {prFeedback.reviewComments.length === 0 ? (
+            <p className="meta">暂无 PR 审查意见。</p>
+          ) : (
+            <ul style={{ margin: '4px 0 0 18px' }}>
+              {prFeedback.reviewComments.map((rc, idx) => (
+                <li key={idx} className="meta" style={{ marginBottom: 4 }}>
+                  <b>@{rc.author}</b>：{rc.body}
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+        <div className="actions">
+          <button type="button" onClick={() => setPrFeedback(null)}>关闭</button>
+          <button
+            type="button"
+            className="primary"
+            disabled={busy || (prFeedback.failedChecks.length === 0 && prFeedback.reviewComments.length === 0)}
+            onClick={dispatchPrFeedback}
+          >
+            一键回灌至工单修复
+          </button>
+        </div>
+      </Sheet>
+    )}
 
     {prSheet && <Sheet title="创建 GitHub Pull Request" onClose={() => setPrSheet(false)}>
       <label className="field"><span>目标仓库（owner/repo）</span>

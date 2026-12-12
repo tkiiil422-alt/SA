@@ -107,7 +107,7 @@ describe('preview options', () => {
     }
     expect(fail({ ...base.preview, portEnd: 18999 })).toContain('preview.portEnd')
     expect(fail({ ...base.preview, portStart: 80 })).toContain('preview.portStart')
-    expect(fail({ ...base.preview, perTicket: 6 })).toContain('preview.perTicket')
+    expect(fail({ ...base.preview, perTicket: 11 })).toContain('preview.perTicket')
     expect(fail({ ...base.preview, publicBase: 'https://example.test/sa/' })).toContain('preview.publicBase')
     expect(fail({ ...base.preview, publicBase: 'ftp://example.test/sa' })).toContain('preview.publicBase')
   })

@@ -556,6 +556,35 @@ export class MissionService {
       error: null,
       finishedAt: now.toISOString(),
     }, now)
+
+    // 将此前因上游失败/取消而被系统自动置为 skipped 的下游节点恢复为 pending，使下游得以正常推进（保留人工显式跳过的节点）
+    const childrenOf = new Map<string, MissionNodeRecord[]>()
+    for (const candidate of m.nodes) {
+      for (const dep of candidate.dependsOn) {
+        const list = childrenOf.get(dep) ?? []
+        list.push(candidate)
+        childrenOf.set(dep, list)
+      }
+    }
+    const visited = new Set<string>([nodeKey])
+    const queue: string[] = [nodeKey]
+    while (queue.length > 0) {
+      const curKey = queue.shift()!
+      for (const child of childrenOf.get(curKey) ?? []) {
+        if (visited.has(child.key)) continue
+        visited.add(child.key)
+        queue.push(child.key)
+        if (child.status === 'skipped' && child.outputSummary === '因上游前置节点失败或被取消而跳过') {
+          this.deps.store.updateNode(missionId, child.key, {
+            status: 'pending',
+            outputSummary: '',
+            error: null,
+            finishedAt: null,
+          }, now)
+        }
+      }
+    }
+
     if (input.resumeMission !== false && (m.status === 'failed' || m.status === 'paused')) {
       this.deps.store.setMissionStatus(missionId, 'running', undefined, now)
     }
@@ -607,7 +636,8 @@ export class MissionService {
     }, now)
     if (input.afterNodeKey && input.rewireDependents !== false) {
       for (const n of m.nodes) {
-        if (n.status === 'pending' && n.dependsOn.includes(input.afterNodeKey)) {
+        const isAutoSkipped = n.status === 'skipped' && n.outputSummary === '因上游前置节点失败或被取消而跳过'
+        if ((n.status === 'pending' || isAutoSkipped) && n.dependsOn.includes(input.afterNodeKey)) {
           const nextDeps = n.dependsOn.map(d => (d === input.afterNodeKey ? newKey : d))
           this.deps.store.updateNode(missionId, n.key, { dependsOn: [...new Set(nextDeps)] }, now)
         }
@@ -615,6 +645,11 @@ export class MissionService {
     }
     if (m.status === 'running') await this.advance(missionId)
     return this.deps.store.get(missionId)!
+  }
+
+  /** 根据子工单 ID 反查所属 DAG 任务计划（供三级预算门禁与账本归因使用）。 */
+  findMissionByTicket(ticketId: string): MissionRecord | undefined {
+    return this.deps.store.findNodeByTicket(ticketId)?.mission
   }
 
   /** 工单结束回调：收集真实产物文件、工作目录、执行引擎与提交 SHA 持久化到节点并推进下游。 */

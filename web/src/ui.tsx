@@ -1,4 +1,5 @@
 import { Component, Fragment, memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useViewportLock } from './hooks/useViewportLock'
 
 /** 共享 UI 基础原语：通知吐司、无障碍确认/输入弹窗、动作防抖、Sheet 抽屉、安全 Markdown、主题与响应式钩子。 */
 let pushToast: (text: string, bad?: boolean) => void = () => {}
@@ -306,60 +307,9 @@ export function useMediaQuery(query: string): boolean {
   return matches
 }
 
-/** 监听移动端输入法弹起状态（focusin + visualViewport 联动），打字时自动收起底部导航栏，收起键盘后即时恢复。 */
+/** 监听移动端输入法弹起状态（复用 useViewportLock 单一真相源），打字时自动收起底部导航栏，收起键盘后即时恢复。 */
 export function useMobileKeyboardOpen(isMobile: boolean): boolean {
-  const [open, setOpen] = useState(false)
-  useEffect(() => {
-    if (!isMobile || typeof window === 'undefined') { setOpen(false); return }
-    let baseHeight = window.visualViewport?.height || window.innerHeight
-    let sawShrink = false
-    const isTextInput = (el: EventTarget | null): boolean => {
-      if (!(el instanceof HTMLElement)) return false
-      if (el.tagName === 'TEXTAREA') return true
-      if (el.tagName === 'INPUT') {
-        const type = (el as HTMLInputElement).type
-        return !['checkbox', 'radio', 'button', 'submit', 'file', 'range', 'color'].includes(type)
-      }
-      return el.isContentEditable
-    }
-    const onFocusIn = (e: FocusEvent) => {
-      if (isTextInput(e.target)) {
-        sawShrink = false
-        setOpen(true)
-      }
-    }
-    const onFocusOut = () => {
-      window.setTimeout(() => {
-        if (!isTextInput(document.activeElement)) {
-          sawShrink = false
-          setOpen(false)
-        }
-      }, 120)
-    }
-    const vv = window.visualViewport
-    const onViewportResize = () => {
-      if (!vv) return
-      if (vv.height > baseHeight) baseHeight = vv.height
-      const delta = baseHeight - vv.height
-      if (delta > 120) {
-        sawShrink = true
-        setOpen(true)
-      } else if (sawShrink && delta < 60) {
-        // 用户通过系统返回键/收起键关闭软键盘但输入框仍保焦时，立即恢复底部导航栏
-        sawShrink = false
-        setOpen(false)
-      }
-    }
-    document.addEventListener('focusin', onFocusIn)
-    document.addEventListener('focusout', onFocusOut)
-    vv?.addEventListener('resize', onViewportResize)
-    return () => {
-      document.removeEventListener('focusin', onFocusIn)
-      document.removeEventListener('focusout', onFocusOut)
-      vv?.removeEventListener('resize', onViewportResize)
-    }
-  }, [isMobile])
-  return open
+  return useViewportLock(isMobile)
 }
 
 export type ThemeMode = 'light' | 'carbon' | 'obsidian'

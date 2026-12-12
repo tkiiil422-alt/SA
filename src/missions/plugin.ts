@@ -73,12 +73,15 @@ export interface MissionPluginDeps {
     cwd?: string
     runnerId?: string
   } | undefined
-  /** 回填关联工单当前执行引擎、模型与运行态（供 listMissions / getMission 展示）。 */
+  /** 回填关联工单当前执行引擎、模型、运行态与累计费用（供 listMissions / getMission 展示）。 */
   getTicketInfo?: (ticketId: string) => {
     runnerId?: string
     model?: string
     ticketStatus?: string
+    costUsd?: number
   } | undefined
+  /** 聚合单个 DAG 计划的总花费（美元）。 */
+  getMissionCostUsd?: (missionId: string, ticketIds: string[]) => number
   afterCommit?: (fn: () => void) => void
 }
 
@@ -117,25 +120,36 @@ function mergeNodeConfig(
 }
 
 export function createMissionsPlugin(deps: MissionPluginDeps): SubsystemPlugin {
-  const { missions, getTicketResult, getTicketInfo, afterCommit } = deps
+  const { missions, getTicketResult, getTicketInfo, getMissionCostUsd, afterCommit } = deps
 
-  const hydrateMission = (mission: MissionRecord): MissionRecord => ({
-    ...mission,
-    nodes: mission.nodes.map(node => {
+  const hydrateMission = (mission: MissionRecord): MissionRecord => {
+    const ticketIds: string[] = []
+    let nodeCostSum = 0
+    const nodes = mission.nodes.map(node => {
+      if (node.ticketId) ticketIds.push(node.ticketId)
       const info = node.ticketId ? getTicketInfo?.(node.ticketId) : undefined
       const cfgRunnerId = normalizeRunnerId(node.config?.runnerId ?? node.config?.engine)
       const cfgModel = str(node.config?.model) || undefined
       const runnerId = normalizeRunnerId(info?.runnerId) ?? normalizeRunnerId(node.runnerId) ?? cfgRunnerId
       const model = str(info?.model) || str(node.model) || cfgModel
       const ticketStatus = str(info?.ticketStatus) || str(node.ticketStatus) || undefined
+      const costUsd = typeof info?.costUsd === 'number' ? info.costUsd : node.costUsd
+      if (typeof costUsd === 'number' && costUsd > 0) nodeCostSum += costUsd
       return {
         ...node,
         ...(runnerId ? { runnerId } : {}),
         ...(model ? { model } : {}),
         ...(ticketStatus ? { ticketStatus } : {}),
+        ...(typeof costUsd === 'number' ? { costUsd } : {}),
       }
-    }),
-  })
+    })
+    const missionCost = getMissionCostUsd ? getMissionCostUsd(mission.id, ticketIds) : nodeCostSum
+    return {
+      ...mission,
+      costUsd: missionCost,
+      nodes,
+    }
+  }
 
   const hydrateList = (res: { items: MissionRecord[]; total: number }) => ({
     ...res,

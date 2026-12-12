@@ -1,8 +1,8 @@
 /**
  * 代码 Diff 审查 2.0 组件：
- * - Unified / Side-by-Side 双视图切换
- * - 按文件折叠与按需单文件完整加载（解除 160KB 截断）
- * - 代码行下方内联评论线程（回复 / 解决 / 重开 / 删除）
+ * - Unified / Side-by-Side 双视图切换（窄屏横向平滑滚动不挤压）
+ * - 按文件折叠、长上下文智能折叠（20 行增量展开）与按需单文件完整加载（解除 160KB 截断）
+ * - 代码行下方内联评论线程（新增 / 回复 / 编辑 / 解决 / 重开 / 删除）
  */
 import { useMemo, useState } from 'react'
 import { get, post } from '../../api'
@@ -120,6 +120,46 @@ function buildSplitRows(lines: ParsedDiffLine[]): SplitRow[] {
   return rows
 }
 
+type UnifiedDisplayItem =
+  | { type: 'line'; line: ParsedDiffLine; index: number }
+  | { type: 'fold'; foldKey: string; hiddenCount: number }
+
+function foldUnifiedLines(
+  file: string,
+  lines: ParsedDiffLine[],
+  expandedSteps: Record<string, number>,
+  pinnedLines: Set<number>,
+): UnifiedDisplayItem[] {
+  const out: UnifiedDisplayItem[] = []
+  let i = 0
+  while (i < lines.length) {
+    const ln = lines[i]!
+    if (ln.kind !== 'ctx' || pinnedLines.has(ln.newLine)) {
+      out.push({ type: 'line', line: ln, index: i })
+      i += 1
+      continue
+    }
+    let j = i
+    while (j < lines.length && lines[j]!.kind === 'ctx' && !pinnedLines.has(lines[j]!.newLine)) {
+      j += 1
+    }
+    const runLen = j - i
+    const foldKey = `${file}:${i}`
+    const extraShown = (expandedSteps[foldKey] ?? 0) * 20
+    const keepHead = 3 + extraShown
+    const keepTail = 3
+    if (runLen <= keepHead + keepTail + 4) {
+      for (let k = i; k < j; k += 1) out.push({ type: 'line', line: lines[k]!, index: k })
+    } else {
+      for (let k = i; k < i + keepHead; k += 1) out.push({ type: 'line', line: lines[k]!, index: k })
+      out.push({ type: 'fold', foldKey, hiddenCount: runLen - keepHead - keepTail })
+      for (let k = j - keepTail; k < j; k += 1) out.push({ type: 'line', line: lines[k]!, index: k })
+    }
+    i = j
+  }
+  return out
+}
+
 function InlineCommentThread({
   ticketId,
   file,
@@ -142,6 +182,8 @@ function InlineCommentThread({
   const [replyText, setReplyText] = useState('')
   const [submitting, setSubmitting] = useState(false)
   const [showReply, setShowReply] = useState(Boolean(defaultOpenComposer))
+  const [editingId, setEditingId] = useState<string | null>(null)
+  const [editText, setEditText] = useState('')
   const base = `api/tickets/${encodeURIComponent(ticketId)}/review`
 
   const rootThreadId = comments[0]?.threadId || comments[0]?.id
@@ -165,6 +207,27 @@ function InlineCommentThread({
       onRefresh()
     } catch (e: any) {
       toast(e?.message || '保存批注失败', true)
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  const saveEdit = async (c: TicketReviewComment) => {
+    const next = editText.trim()
+    if (!next || submitting) return
+    setSubmitting(true)
+    try {
+      await post(base, {
+        action: 'edit',
+        commentId: c.id,
+        comment: next,
+      })
+      setEditingId(null)
+      setEditText('')
+      toast('批注已更新')
+      onRefresh()
+    } catch (e: any) {
+      toast(e?.message || '编辑批注失败', true)
     } finally {
       setSubmitting(false)
     }
@@ -200,7 +263,7 @@ function InlineCommentThread({
   return (
     <div
       style={{
-        margin: '4px 10px 8px 48px',
+        margin: '4px 10px 8px 40px',
         padding: '8px 10px',
         borderRadius: 8,
         border: '1px solid var(--line, #cbd5e1)',
@@ -220,11 +283,22 @@ function InlineCommentThread({
             opacity: c.status === 'resolved' ? 0.6 : 1,
           }}
         >
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+          <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
             <span className="meta">
               <b>{c.author === 'agent' ? 'Agent' : c.author === 'pr' ? 'PR' : '你'}</b> · {ago(c.createdAt)} · @{c.commitSha.slice(0, 7)}
             </span>
             <div style={{ display: 'flex', gap: 6 }}>
+              <button
+                type="button"
+                className="ghost small"
+                disabled={busy || submitting}
+                onClick={() => {
+                  setEditingId(c.id)
+                  setEditText(c.comment)
+                }}
+              >
+                编辑
+              </button>
               <button
                 type="button"
                 className="ghost small"
@@ -243,7 +317,43 @@ function InlineCommentThread({
               </button>
             </div>
           </div>
-          <div style={{ marginTop: 4, lineHeight: 1.5 }}>{c.comment}</div>
+          {editingId === c.id ? (
+            <div style={{ marginTop: 6, display: 'flex', flexDirection: 'column', gap: 6 }}>
+              <textarea
+                rows={2}
+                value={editText}
+                aria-label="编辑行级批注"
+                onChange={e => setEditText(e.target.value)}
+                onKeyDown={e => {
+                  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && editText.trim()) {
+                    e.preventDefault()
+                    void saveEdit(c)
+                  }
+                }}
+                style={{ width: '100%', fontSize: 12 }}
+              />
+              <div style={{ display: 'flex', gap: 6, justifyContent: 'flex-end' }}>
+                <button
+                  type="button"
+                  className="ghost small"
+                  disabled={submitting}
+                  onClick={() => { setEditingId(null); setEditText('') }}
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  className="primary small"
+                  disabled={busy || submitting || !editText.trim()}
+                  onClick={() => void saveEdit(c)}
+                >
+                  保存修改
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div style={{ marginTop: 4, lineHeight: 1.5, overflowWrap: 'break-word' }}>{c.comment}</div>
+          )}
         </div>
       ))}
 
@@ -253,8 +363,15 @@ function InlineCommentThread({
             rows={2}
             autoFocus={Boolean(defaultOpenComposer)}
             value={replyText}
+            aria-label={comments.length > 0 ? `回复 ${file}:${line} 的批注` : `对 ${file}:${line} 添加行级批注`}
             onChange={e => setReplyText(e.target.value)}
-            placeholder={comments.length > 0 ? '回复该行讨论…' : `对 ${file}:${line} 添加行级批注…`}
+            onKeyDown={e => {
+              if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && replyText.trim()) {
+                e.preventDefault()
+                void submit()
+              }
+            }}
+            placeholder={comments.length > 0 ? '回复该行讨论（⌘/Ctrl+Enter 发送）…' : `对 ${file}:${line} 添加行级批注（⌘/Ctrl+Enter 保存）…`}
             style={{ width: '100%', fontSize: 12 }}
           />
           <div style={{ display: 'flex', gap: 6, justifyContent: 'flex-end' }}>
@@ -310,6 +427,7 @@ export function DiffViewer({
 }) {
   const [viewMode, setViewMode] = useState<'unified' | 'split'>('unified')
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({})
+  const [expandedFolds, setExpandedFolds] = useState<Record<string, number>>({})
   const [extraFileDiffs, setExtraFileDiffs] = useState<Record<string, DiffFileBlock>>({})
   const [loadingFile, setLoadingFile] = useState<string | null>(null)
   const [activeComposer, setActiveComposer] = useState<{ file: string; line: number } | null>(null)
@@ -416,11 +534,15 @@ export function DiffViewer({
         const isCollapsed = Boolean(collapsed[f.path])
         const fileReviews = reviews.filter(r => r.file === f.path)
         const openCount = fileReviews.filter(r => r.status === 'open').length
+        const pinnedLines = new Set<number>(fileReviews.map(r => r.line))
+        if (activeComposer?.file === f.path) pinnedLines.add(activeComposer.line)
+
         return (
           <div key={f.path} className="card" style={{ padding: 0, marginBottom: 10, overflow: 'hidden' }}>
             <div
               style={{
                 display: 'flex',
+                flexWrap: 'wrap',
                 justifyContent: 'space-between',
                 alignItems: 'center',
                 gap: 8,
@@ -431,10 +553,10 @@ export function DiffViewer({
               }}
               onClick={() => setCollapsed(prev => ({ ...prev, [f.path]: !prev[f.path] }))}
             >
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
-                <span className="mono">{isCollapsed ? '▸' : '▾'}</span>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flexWrap: 'wrap' }}>
+                <span className="mono" aria-hidden="true">{isCollapsed ? '▸' : '▾'}</span>
                 <span className="pill mono" style={{ fontSize: 11 }}>{f.status}</span>
-                <code style={{ fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis' }}>{f.path}</code>
+                <code style={{ fontSize: 12, overflowWrap: 'anywhere' }}>{f.path}</code>
                 <span style={{ color: '#16a34a', fontSize: 12 }}>+{f.additions}</span>
                 <span style={{ color: '#dc2626', fontSize: 12 }}>-{f.deletions}</span>
                 {openCount > 0 && <span className="pill" style={{ fontSize: 11 }}>待返工 {openCount}</span>}
@@ -455,6 +577,9 @@ export function DiffViewer({
 
             {!isCollapsed && (
               <div
+                role="region"
+                aria-label={`${f.path} 代码改动`}
+                tabIndex={0}
                 style={{
                   maxHeight: 540,
                   overflow: 'auto',
@@ -470,7 +595,31 @@ export function DiffViewer({
                       : '该文件无可显示的文本行改动（可能是空文件、权限变更或二进制文件）。'}
                   </div>
                 ) : viewMode === 'unified' ? (
-                  block.lines.map((ln, idx) => {
+                  foldUnifiedLines(f.path, block.lines, expandedFolds, pinnedLines).map(item => {
+                    if (item.type === 'fold') {
+                      return (
+                        <div
+                          key={item.foldKey}
+                          style={{
+                            padding: '3px 12px',
+                            background: 'rgba(148, 163, 184, 0.1)',
+                            borderTop: '1px dashed var(--line, #cbd5e1)',
+                            borderBottom: '1px dashed var(--line, #cbd5e1)',
+                            fontFamily: 'system-ui, -apple-system, sans-serif',
+                            fontSize: 11,
+                          }}
+                        >
+                          <button
+                            type="button"
+                            className="ghost small"
+                            onClick={() => setExpandedFolds(prev => ({ ...prev, [item.foldKey]: (prev[item.foldKey] ?? 0) + 1 }))}
+                          >
+                            ↕ 展开未改动上下文（隐藏 {item.hiddenCount} 行，每次展开 20 行）
+                          </button>
+                        </div>
+                      )
+                    }
+                    const ln = item.line
                     const bg = ln.kind === 'add'
                       ? 'rgba(22, 163, 74, 0.14)'
                       : ln.kind === 'del'
@@ -484,10 +633,9 @@ export function DiffViewer({
                     const isComposing = Boolean(
                       clickable && activeComposer && activeComposer.file === f.path && activeComposer.line === ln.newLine,
                     )
-                    // 仅在首个匹配该 newLine 的非删除行下挂载线程，避免同号重复显示
                     const showThread = clickable && ln.kind !== 'del' && (lineComments.length > 0 || isComposing)
                     return (
-                      <div key={idx}>
+                      <div key={item.index}>
                         <div
                           onClick={() => clickable && setActiveComposer({ file: f.path, line: ln.newLine })}
                           style={{
@@ -524,86 +672,88 @@ export function DiffViewer({
                     )
                   })
                 ) : (
-                  buildSplitRows(block.lines).map((row, idx) => {
-                    const isHunk = row.left?.kind === 'hunk' || row.right?.kind === 'hunk'
-                    if (isHunk) {
+                  <div style={{ minWidth: 560 }}>
+                    {buildSplitRows(block.lines).map((row, idx) => {
+                      const isHunk = row.left?.kind === 'hunk' || row.right?.kind === 'hunk'
+                      if (isHunk) {
+                        return (
+                          <div
+                            key={idx}
+                            style={{
+                              padding: '2px 10px',
+                              background: 'rgba(59, 130, 246, 0.12)',
+                              whiteSpace: 'pre',
+                            }}
+                          >
+                            {row.left?.text || row.right?.text}
+                          </div>
+                        )
+                      }
+                      const clickable = row.anchorLine > 0
+                      const lineKey = `${f.path}:${row.anchorLine}`
+                      const lineComments = clickable ? (reviewsByFileLine.get(lineKey) ?? []) : []
+                      const isComposing = Boolean(
+                        clickable && activeComposer && activeComposer.file === f.path && activeComposer.line === row.anchorLine,
+                      )
                       return (
-                        <div
-                          key={idx}
-                          style={{
-                            padding: '2px 10px',
-                            background: 'rgba(59, 130, 246, 0.12)',
-                            whiteSpace: 'pre',
-                          }}
-                        >
-                          {row.left?.text || row.right?.text}
+                        <div key={idx}>
+                          <div
+                            onClick={() => clickable && setActiveComposer({ file: f.path, line: row.anchorLine })}
+                            style={{
+                              display: 'grid',
+                              gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)',
+                              borderBottom: '1px solid rgba(148,163,184,0.08)',
+                              cursor: clickable ? 'pointer' : 'default',
+                            }}
+                          >
+                            <div
+                              style={{
+                                display: 'flex',
+                                gap: 6,
+                                padding: '1px 8px',
+                                background: row.left?.kind === 'del' ? 'rgba(220, 38, 38, 0.14)' : 'transparent',
+                                borderRight: '1px solid var(--line, #e5e7eb)',
+                                whiteSpace: 'pre',
+                                overflow: 'hidden',
+                              }}
+                            >
+                              <span style={{ width: 34, textAlign: 'right', opacity: 0.45, userSelect: 'none', flexShrink: 0 }}>
+                                {row.left?.oldLine || ''}
+                              </span>
+                              <span style={{ flex: 1 }}>{row.left?.text ?? ''}</span>
+                            </div>
+                            <div
+                              style={{
+                                display: 'flex',
+                                gap: 6,
+                                padding: '1px 8px',
+                                background: row.right?.kind === 'add' ? 'rgba(22, 163, 74, 0.14)' : 'transparent',
+                                whiteSpace: 'pre',
+                                overflow: 'hidden',
+                              }}
+                            >
+                              <span style={{ width: 34, textAlign: 'right', opacity: 0.55, userSelect: 'none', flexShrink: 0 }}>
+                                {row.right?.newLine || ''}
+                              </span>
+                              <span style={{ flex: 1 }}>{row.right?.text ?? ''}</span>
+                            </div>
+                          </div>
+                          {(lineComments.length > 0 || isComposing) && (
+                            <InlineCommentThread
+                              ticketId={ticketId}
+                              file={f.path}
+                              line={row.anchorLine}
+                              comments={lineComments}
+                              busy={busy}
+                              onRefresh={onRefresh}
+                              defaultOpenComposer={isComposing}
+                              onCloseComposer={() => setActiveComposer(null)}
+                            />
+                          )}
                         </div>
                       )
-                    }
-                    const clickable = row.anchorLine > 0
-                    const lineKey = `${f.path}:${row.anchorLine}`
-                    const lineComments = clickable ? (reviewsByFileLine.get(lineKey) ?? []) : []
-                    const isComposing = Boolean(
-                      clickable && activeComposer && activeComposer.file === f.path && activeComposer.line === row.anchorLine,
-                    )
-                    return (
-                      <div key={idx}>
-                        <div
-                          onClick={() => clickable && setActiveComposer({ file: f.path, line: row.anchorLine })}
-                          style={{
-                            display: 'grid',
-                            gridTemplateColumns: '1fr 1fr',
-                            borderBottom: '1px solid rgba(148,163,184,0.08)',
-                            cursor: clickable ? 'pointer' : 'default',
-                          }}
-                        >
-                          <div
-                            style={{
-                              display: 'flex',
-                              gap: 6,
-                              padding: '1px 8px',
-                              background: row.left?.kind === 'del' ? 'rgba(220, 38, 38, 0.14)' : 'transparent',
-                              borderRight: '1px solid var(--line, #e5e7eb)',
-                              whiteSpace: 'pre',
-                              overflow: 'hidden',
-                            }}
-                          >
-                            <span style={{ width: 34, textAlign: 'right', opacity: 0.45, userSelect: 'none', flexShrink: 0 }}>
-                              {row.left?.oldLine || ''}
-                            </span>
-                            <span style={{ flex: 1 }}>{row.left?.text ?? ''}</span>
-                          </div>
-                          <div
-                            style={{
-                              display: 'flex',
-                              gap: 6,
-                              padding: '1px 8px',
-                              background: row.right?.kind === 'add' ? 'rgba(22, 163, 74, 0.14)' : 'transparent',
-                              whiteSpace: 'pre',
-                              overflow: 'hidden',
-                            }}
-                          >
-                            <span style={{ width: 34, textAlign: 'right', opacity: 0.55, userSelect: 'none', flexShrink: 0 }}>
-                              {row.right?.newLine || ''}
-                            </span>
-                            <span style={{ flex: 1 }}>{row.right?.text ?? ''}</span>
-                          </div>
-                        </div>
-                        {(lineComments.length > 0 || isComposing) && (
-                          <InlineCommentThread
-                            ticketId={ticketId}
-                            file={f.path}
-                            line={row.anchorLine}
-                            comments={lineComments}
-                            busy={busy}
-                            onRefresh={onRefresh}
-                            defaultOpenComposer={isComposing}
-                            onCloseComposer={() => setActiveComposer(null)}
-                          />
-                        )}
-                      </div>
-                    )
-                  })
+                    })}
+                  </div>
                 )}
               </div>
             )}

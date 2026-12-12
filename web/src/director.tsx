@@ -2282,13 +2282,11 @@ export function Director() {
   }, [detailSessionId, visibleMessages.length, lastMsgId, sendingCurrent, showLiveTurn])
 
   useEffect(() => {
-    const vv = window.visualViewport
-    if (!vv) return
-    const onResize = () => {
+    const onViewportSync = () => {
       if (stickToBottomRef.current) scrollToBottom('auto')
     }
-    vv.addEventListener('resize', onResize)
-    return () => vv.removeEventListener('resize', onResize)
+    window.addEventListener('sa-viewport-sync', onViewportSync)
+    return () => window.removeEventListener('sa-viewport-sync', onViewportSync)
   }, [])
 
   const toolResultMap = useMemo(() => {
