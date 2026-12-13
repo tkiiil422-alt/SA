@@ -841,6 +841,10 @@ function McpForm({ f, set, dirty }: FormProps) {
   const { busy, run } = useAction()
 
   const probeServer = (s: any) => run(async () => {
+    if (s.transport === 'stdio' && !await confirmAction(
+      '这次探测会按服务配置启动本机进程并读取工具列表。请先核对启动命令、参数和环境变量，仅在信任此服务时继续。',
+      { title: '启动本机 MCP 服务？', okLabel: '确认启动' },
+    )) return
     const body = !dirty && !s._new && s.id
       ? { serverId: s.id }
       : { server: clean(s) }
@@ -918,7 +922,9 @@ function McpForm({ f, set, dirty }: FormProps) {
               <Check label="对GY 智能体开放" v={s.exposeToDirector !== false} set={v => upd({ exposeToDirector: v })} />
             </div>
             <div className="actions" style={{ marginTop: 8 }}>
-              <button type="button" className="small" disabled={busy} onClick={() => probeServer(s)}>探测并列出工具</button>
+              <button type="button" className="small" disabled={busy} onClick={() => probeServer(s)}>
+                {s.transport === 'stdio' ? '启动本机服务并列出工具' : '探测并列出工具'}
+              </button>
             </div>
             {probe && (
               <div className="card" style={{ padding: 10, marginTop: 8, fontSize: 12 }}>
@@ -991,7 +997,11 @@ function WebhooksForm({ f, set, dirty }: FormProps) {
         })}
         title={(r: any) => r.name ? `${r.enabled ? '' : '［停用］'}${r.name}（${r.kind}）` : r.id || '新入站规则'}
         render={(r: any, upd) => {
-          const hookUrl = r.kind === 'github' ? `${origin}/github/events` : `${origin}/webhooks/${encodeURIComponent(r.id || '')}`
+          const review = r.action === 'review_issue' || r.action === 'review_pr'
+          const actions: [string, string][] = [['director', '唤醒GY 智能体研判处理'], ['ticket', '直接创建执行工单']]
+          if (r.kind === 'github') actions.unshift(['review_issue', '新 Issue · 只收件'], ['review_pr', '新 PR · 只收件'])
+          const hookUrl = review ? origin + '/webhooks/' + encodeURIComponent(r.id || '') + '/review'
+            : r.kind === 'github' ? `${origin}/github/events` : `${origin}/webhooks/${encodeURIComponent(r.id || '')}`
           return <>
             <div className="fx fx-wrap" style={{ gap: 8, marginBottom: 8, fontSize: 12, padding: '8px 10px', borderRadius: 9, background: 'var(--surface)', border: '1px solid var(--line)' }}>
               <span className="muted">回调地址：</span>
@@ -1003,10 +1013,17 @@ function WebhooksForm({ f, set, dirty }: FormProps) {
               <Text label="名称" v={r.name} set={v => upd({ name: v })} placeholder="例如：生产告警自动排查" />
             </div>
             <div className="cols">
-              <Select label="来源类型" v={r.kind || 'generic'} set={v => upd({ kind: v })} options={[['github', 'GitHub Webhook'], ['alert', '监控告警（Grafana/Sentry/Prometheus）'], ['generic', '通用 JSON Webhook']]} />
-              <Select label="触发动作" v={r.action || 'director'} set={v => upd({ action: v })} options={[['director', '唤醒GY 智能体研判处理'], ['ticket', '直接创建执行工单']]} />
+              <Select label="来源类型" v={r.kind || 'generic'} set={v => upd({ kind: v })} options={review ? [['github', 'GitHub Webhook']] : [['github', 'GitHub Webhook'], ['alert', '监控告警（Grafana/Sentry/Prometheus）'], ['generic', '通用 JSON Webhook']]} />
+              <Select label="触发动作" v={r.action || 'director'} set={v => upd({ action: v })} options={actions} />
             </div>
-            <Secret label="签名密钥（HMAC-SHA256 / Bearer Token）" isSet={r.secretSet} v={r.secret} set={v => upd({ secret: v })} />
+            <Secret label={review ? 'GitHub 签名密钥（至少 16 字符）' : '签名密钥（HMAC-SHA256 / Bearer Token）'} isSet={r.secretSet} v={r.secret} set={v => upd({ secret: v })} />
+            {review ? <>
+              <div className="cols">
+                <Text label="指定仓库（必填）" mono v={r.repoFilter} set={v => upd({ repoFilter: v })} placeholder="owner/repo" />
+                <Check label="启用规则" v={r.enabled} set={v => upd({ enabled: v })} />
+              </div>
+              <p className="meta">请在 GitHub 选择 application/json 和 {r.action === 'review_issue' ? 'Issues' : 'Pull requests'}，并填入相同的独立随机密钥。仅收取 opened 事件，可在「定时与巡检 → 事件收件箱」查看。不会同步项目、创建工单或唤醒助手。</p>
+            </> : <>
             <div className="cols">
               <Text label="仓库过滤（可选，如 owner/repo）" mono v={r.repoFilter} set={v => upd({ repoFilter: v })} />
               <Text label="触发关键词（Issue/评论包含时触发）" v={r.triggerKeyword} set={v => upd({ triggerKeyword: v })} />
@@ -1016,6 +1033,7 @@ function WebhooksForm({ f, set, dirty }: FormProps) {
               <Check label="启用规则" v={r.enabled} set={v => upd({ enabled: v })} />
             </div>
             <Area label="附加提示词前缀（可选）" rows={2} v={r.promptPrefix} set={v => upd({ promptPrefix: v })} />
+            </>}
           </>
         }}
       />

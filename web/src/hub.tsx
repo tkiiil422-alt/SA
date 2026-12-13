@@ -13,6 +13,7 @@ import { useDisabledPlugins } from './components/AppShell'
 import { usePoll } from './hooks'
 import { Empty, Sheet, Skeleton, confirmAction, toast, useAction } from './ui'
 import { Icon } from './icons'
+import { McpConnections } from './components/McpConnections'
 import type { AgentPresetRecord, HubSummaryResponse, PluginCategory, PluginDescriptor } from '../../src/shared/api-types.ts'
 
 const CATEGORY_LABEL: Record<string, string> = {
@@ -87,27 +88,6 @@ interface SkillItem {
   source?: string
 }
 
-interface McpServerItem {
-  id: string
-  name?: string
-  enabled?: boolean
-  transport?: string
-  url?: string
-  command?: string
-  args?: string[]
-}
-
-interface McpSettingsResponse {
-  enabled?: boolean
-  servers?: McpServerItem[]
-}
-
-interface McpProbeResult {
-  ok?: boolean
-  message?: string
-  tools?: Array<{ name: string; description?: string }>
-}
-
 interface CustomManifest {
   id: string
   name: string
@@ -139,14 +119,12 @@ export function HubPage() {
   const qqPoll = usePoll<ChannelStatus>('api/settings/qq/status', 30000)
   const wechatPoll = usePoll<ChannelStatus>('api/settings/wechat/status', 30000)
   const skillsPoll = usePoll<{ items?: SkillItem[] }>('api/skills?limit=100', 30000)
-  const mcpPoll = usePoll<McpSettingsResponse>('api/settings/mcp', 30000)
   const memPoll = usePoll<{ items?: Array<{ id: string; content?: string; category?: string; updatedAt?: string }> }>('api/memories?limit=12', 45000)
 
   const initialRoute = useMemo(() => readHubRouteFromHash(), [])
   const [tab, setTab] = useState<HubTab>(initialRoute.tab)
   const [skillSub, setSkillSub] = useState<SkillSubView>(initialRoute.skillSub ?? 'skills')
   const [expandedId, setExpandedId] = useState<string | null>(null)
-  const [probeMap, setProbeMap] = useState<Record<string, McpProbeResult>>({})
 
   const selectTab = (next: HubTab) => {
     setTab(next)
@@ -200,7 +178,6 @@ export function HubPage() {
   const customManifests = (d?.customPlugins ?? []) as CustomManifest[]
   const templates = d?.templates ?? []
   const skillItems = skillsPoll.d?.items ?? []
-  const mcpServers = mcpPoll.d?.servers ?? []
   const memItems = memPoll.d?.items ?? []
 
   const filteredPlugins = useMemo(
@@ -333,14 +310,6 @@ export function HubPage() {
     }, `已删除技能「${s.name}」`)
   }
 
-  const probeMcpServer = (s: McpServerItem) => {
-    void run(async () => {
-      const res = await post('api/settings/mcp/test', { serverId: s.id }) as McpProbeResult
-      setProbeMap(prev => ({ ...prev, [s.id]: res }))
-      toast(res?.message || (res?.ok ? `MCP「${s.name || s.id}」连通正常` : 'MCP 探测失败'), !res?.ok)
-    })
-  }
-
   const reconnectChannel = (id: 'feishu' | 'qq', label: string) => {
     void run(async () => {
       await post(`api/settings/${id}/reconnect`, {})
@@ -419,7 +388,7 @@ export function HubPage() {
           <span>·</span>
           <span>Skill {skillItems.length || d?.skillsCount || 0}</span>
           <span>·</span>
-          <span>MCP {mcpServers.length || d?.externalMcpCount || 0}</span>
+          <span>已启用 MCP {d?.externalMcpCount ?? 0}</span>
         </div>
       </div>
 
@@ -823,52 +792,7 @@ export function HubPage() {
       {/* 槽位 3：MCP 能力与执行引擎 */}
       {tab === 'mcp' && (
         <section className="hub-section" aria-label="MCP 能力与执行引擎">
-          <div className="hub-bar">
-            <span className="meta">
-              外部 MCP 总开关：{mcpPoll.d?.enabled ? '已开启' : '未开启'} · 支持 HTTP / SSE / stdio 工具热发现与探测。
-            </span>
-            <div className="actions">
-              <a className="primary small" href="#/settings/mcp">编辑 MCP 配置</a>
-              <a className="btn small" href="#/tools">跨工具同步矩阵 →</a>
-            </div>
-          </div>
-
-          {mcpServers.length === 0 ? (
-            <Empty>
-              尚未接入外部 MCP 服务。前往 <a href="#/settings/mcp">外部 MCP 配置</a> 添加 Streamable HTTP / SSE / Stdio 服务。
-            </Empty>
-          ) : (
-            <div className="hub-grid">
-              {mcpServers.map(s => {
-                const probe = probeMap[s.id]
-                const enabled = s.enabled !== false
-                return (
-                  <div key={s.id} className={enabled ? 'hub-card' : 'hub-card is-off'}>
-                    <div className="hub-card__head">
-                      <b>{s.name || s.id}</b>
-                      <span className="wb-chip" data-tone={enabled ? 'run' : undefined}>
-                        {s.transport || 'mcp'} · {enabled ? '已启用' : '已停用'}
-                      </span>
-                    </div>
-                    <p className="hub-card__desc mono">
-                      {s.url || (s.command ? `${s.command} ${(s.args || []).join(' ')}` : `ID: ${s.id}`)}
-                    </p>
-                    {probe && (
-                      <div className="hub-actionsline mono">
-                        {probe.ok ? `探测通过 · ${probe.tools?.length ?? 0} 个工具` : `探测失败：${probe.message || '请检查地址或凭证'}`}
-                      </div>
-                    )}
-                    <div className="hub-card__foot">
-                      <button type="button" className="btn small" disabled={busy} onClick={() => probeMcpServer(s)}>
-                        探测连通
-                      </button>
-                      <a className="ghost small" href="#/settings/mcp">详情配置</a>
-                    </div>
-                  </div>
-                )
-              })}
-            </div>
-          )}
+          <McpConnections />
 
           <h2>本机执行引擎与 0 Token 脚本</h2>
           <div className="hub-grid">

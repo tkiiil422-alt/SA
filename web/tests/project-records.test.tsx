@@ -28,6 +28,9 @@ describe('项目记录 · 工作台入口', () => {
   const lookups: URLSearchParams[] = []
   const writes: string[] = []
   let mobile = false
+  let ticketFiles: (id: string, projectId: string | null) => Response | Promise<Response>
+  let detail: Record<string, unknown>
+  const fileReads: string[] = []
   const mount = () => render(<WorkbenchPage ticketId="tk_live" />)
   const open = async (project = 'p_a') => {
     fireEvent.click(await screen.findByLabelText('查看项目记录：相同项目名 · ' + project))
@@ -35,6 +38,9 @@ describe('项目记录 · 工作台入口', () => {
   }
   beforeEach(() => {
     localStorage.clear()
+    fileReads.length = 0
+    ticketFiles = (ticketId, projectId) => json({ ticketId, projectId, items: [] })
+    detail = {}
     mobile = false
     requests.length = lookups.length = writes.length = 0
     location.hash = '#/workbench/tk_live'
@@ -51,10 +57,14 @@ describe('项目记录 · 工作台入口', () => {
       if (pathname === '/api/workbench/fleet') return json({ items, runners: [] })
       if (pathname === '/api/workbench/project-records') { requests.push(searchParams); return records(searchParams) }
       if (pathname === '/api/workbench/history') { lookups.push(searchParams); return lookup(searchParams) }
+      if (pathname.endsWith('/deliverables')) {
+        fileReads.push(pathname + '?' + searchParams)
+        return ticketFiles(pathname.split('/')[3]!, searchParams.get('projectId'))
+      }
       if (pathname.endsWith('/activity')) return json({ items: [], last: 0 })
       if (pathname.endsWith('/terminal')) return json({ text: '' })
       const item = [...items, row('tk_arch', 'p_a')].find(i => pathname === '/api/tickets/' + i.ticketId)
-      return json(item ? { ...item, id: item.ticketId, inputs: [], deliverables: [] } : { items: [] })
+      return json(item ? { ...item, id: item.ticketId, inputs: [], deliverables: [], ...detail } : { items: [] })
     }))
   })
   afterEach(() => { cleanup(); vi.unstubAllGlobals() })
@@ -123,6 +133,118 @@ describe('项目记录 · 工作台入口', () => {
     await sheet.findByText('任务未能启动。')
     expect(sheet.getAllByRole('listitem')).toHaveLength(2)
     expect(requests.map(p => p.get('cursor'))).toEqual([null, null, 'abc/+', 'abc/+'])
+  })
+
+  it.each([false, true])('从真实交付回执读取并下载当前票的文件（手机：%s）', async small => {
+    mobile = small
+    detail = { receipt: { ticketId: 'tk_live', deliverables: [{ path: 'output/周报 #1.md', size: 30 }] } }
+    mount()
+    fireEvent.click(await (mobile ? screen.findByTitle('查看交付文件') : screen.findByText(/交付文件 \(1\)/)))
+    const link = await screen.findByRole('link', { name: /周报/ })
+    const url = new URL((link as HTMLAnchorElement).href)
+    expect(url.pathname).toBe('/api/tickets/tk_live/files')
+    expect(url.searchParams.get('path')).toBe('output/周报 #1.md')
+    expect(url.searchParams.get('download')).toBe('1')
+    expect(fileReads).toEqual([])
+  })
+
+  it('只在展开时读取这一条的交付物，按项目和任务绑定，拒绝错误路径和失效归属', async () => {
+    records = () => response([record('tk_arch', { endedAt }), record('tk_other', { endedAt })])
+    mount()
+    const sheet = await open()
+    const toggle = await sheet.findByLabelText('交付文件：任务 tk_arch')
+    expect(fileReads).toHaveLength(0)
+    ticketFiles = () => json({ ticketId: 'tk_arch', projectId: 'p_b', items: [{ path: '错项目.pdf' }] })
+    fireEvent.click(toggle)
+    expect(await sheet.findByText('未能读取交付文件，请刷新记录或重试。')).toBeTruthy()
+    expect(sheet.queryByText(/错项目/)).toBeNull()
+    ticketFiles = (ticketId, projectId) => json({
+      ticketId, projectId, items: [{ path: 'output/财报 & 1.pdf', size: 123 }, { path: '../越界.txt' }, { path: 'C:/越界.txt' }],
+    })
+    fireEvent.click(sheet.getByText('重试'))
+    const link = await sheet.findByRole('link', { name: /财报/ })
+    const url = new URL((link as HTMLAnchorElement).href)
+    expect(url.pathname).toBe('/api/tickets/tk_arch/files')
+    expect(url.searchParams.get('path')).toBe('output/财报 & 1.pdf')
+    expect(url.searchParams.get('download')).toBe('1')
+    expect(url.searchParams.get('projectId')).toBe('p_a')
+    expect(sheet.queryByText(/越界/)).toBeNull()
+    expect(fileReads).toEqual(Array(2).fill('/api/tickets/tk_arch/deliverables?projectId=p_a'))
+    fireEvent.click(toggle)
+    expect(sheet.queryByRole('link', { name: /财报/ })).toBeNull()
+    expect(location.hash).toBe('#/workbench/tk_live')
+    expect(writes).toEqual([])
+  })
+
+  it('手机展开另一条后，慢响应不覆盖新记录；空结果明确可见', async () => {
+    mobile = true
+    let finish!: (res: Response) => void
+    ticketFiles = (ticketId, projectId) => ticketId === 'tk_arch'
+      ? new Promise(resolve => { finish = resolve })
+      : json({ ticketId, projectId, items: [] })
+    records = () => response([record('tk_arch', { endedAt }), record('tk_other', { endedAt })])
+    mount()
+    fireEvent.click(await screen.findByRole('button', { name: 'tk_live' }))
+    const sheet = await open()
+    fireEvent.click(await sheet.findByLabelText('交付文件：任务 tk_arch'))
+    fireEvent.click(sheet.getByLabelText('交付文件：任务 tk_other'))
+    expect(await sheet.findByText('当前没有可下载的交付文件。')).toBeTruthy()
+    finish(json({ ticketId: 'tk_arch', projectId: 'p_a', items: [{ path: '过期.pdf' }] }))
+    await waitFor(() => expect(sheet.getByText('当前没有可下载的交付文件。')).toBeTruthy())
+    expect(sheet.queryByText(/过期.pdf/)).toBeNull()
+    expect(fileReads).toHaveLength(2)
+  })
+
+  it('成果页按任务汇总当前文件，只按页请求、支持筛选、下载、回到原会话', async () => {
+    records = params => params.get('view') === 'files' ? json({
+      projectId: 'p_a', view: 'files', nextCursor: params.has('cursor') ? null : 'next/files+',
+      items: params.has('cursor')
+        ? [record('tk_empty', { files: [] }), record('tk_arch', { files: [{ path: 'output/周报 2.pdf' }] })]
+        : [record('tk_live', { files: [{ path: 'docs/设计.md' }, { path: 'reports/周报 1.pdf' }] })],
+    }) : response([record('tk_live')])
+    mount()
+    const sheet = await open()
+    await sheet.findByText('任务 tk_live')
+    fireEvent.click(sheet.getByRole('button', { name: '项目成果' }))
+    await sheet.findByRole('link', { name: /设计.md/ })
+    const search = sheet.getByRole('searchbox')
+    fireEvent.change(search, { target: { value: '周报' } })
+    expect(sheet.queryByText(/设计.md/)).toBeNull()
+    fireEvent.click(sheet.getByText('查看更早任务的成果'))
+    const file = await sheet.findByRole('link', { name: /周报 2/ })
+    const url = new URL((file as HTMLAnchorElement).href)
+    expect(url.pathname).toBe('/api/tickets/tk_arch/files')
+    expect(url.searchParams.get('projectId')).toBe('p_a')
+    expect(url.searchParams.get('download')).toBe('1')
+    expect(sheet.getAllByRole('link', { name: /周报/ })).toHaveLength(2)
+    expect(sheet.queryByText('任务 tk_empty')).toBeNull()
+    fireEvent.change(search, { target: { value: 'tk_arch' } })
+    expect(sheet.queryByText('任务 tk_live')).toBeNull()
+    expect(requests.map(p => [p.get('view'), p.get('cursor')])).toEqual([[null, null], ['files', null], ['files', 'next/files+']])
+    expect(fileReads).toEqual([])
+    fireEvent.click(sheet.getByText('打开原会话'))
+    await waitFor(() => expect(location.hash).toBe('#/workbench/tk_arch'))
+    expect(writes).toEqual([])
+  })
+
+  it('手机成果没有文件仍可翻页，拒绝旧服务响应，切回记录不混淆列表', async () => {
+    mobile = true
+    records = () => response([record('tk_live')])
+    mount()
+    fireEvent.click(await screen.findByRole('button', { name: 'tk_live' }))
+    const sheet = await open()
+    await sheet.findByText('任务 tk_live')
+    fireEvent.click(sheet.getByRole('button', { name: '项目成果' }))
+    await sheet.findByText('未能读取项目成果。')
+    records = () => json({ projectId: 'p_a', view: 'files', nextCursor: 'older', items: [record('tk_live', { files: [] })] })
+    fireEvent.click(sheet.getByText('重试'))
+    await sheet.findByText('已加载的任务暂无可下载文件。')
+    expect(sheet.getByText('查看更早任务的成果')).toBeTruthy()
+    records = () => response([record('tk_live')])
+    fireEvent.click(sheet.getByRole('button', { name: '任务记录' }))
+    await sheet.findByText('任务 tk_live')
+    expect(sheet.queryByRole('searchbox')).toBeNull()
+    expect(fileReads).toEqual([])
   })
 
   it('手机验证会话所属项目，失败可重试，打开旧会话后同时关闭两个抽屉', async () => {

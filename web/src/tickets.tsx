@@ -778,7 +778,8 @@ export function TicketDetail({ id }: { id: string }) {
       {cur === 'steps' && <StepList id={id} mainModel={d?.model?.label} active={!!d && d.status !== 'ended' && !d.attention} goalChecking={!!d?.goal?.checking} prompt={d?.prompt} inputs={d?.inputs} />}
       {cur === 'result' && (
         <>
-          {d?.receipt && <DeliveryReceiptCard ticketId={id} receipt={d.receipt} />}
+          {d?.receipt && <DeliveryReceiptCard ticketId={id} receipt={d.receipt}
+            completed={ended && (d.outcome === 'completed' || d.outcome === 'merged') && !d.needsPerson && !d.attention} />}
           {d?.contract && <ContractCard ticketId={id} contract={d.contract} onUpdated={reload} />}
           {last ? (
             <div className="card">

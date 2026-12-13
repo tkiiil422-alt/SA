@@ -448,10 +448,13 @@ export interface ProjectRunRecord {
   status: ProjectRunStatus
   statusLabel: string
   result: string
+  /** Current workspace metadata only when explicitly requesting view=files. Not historical evidence. */
+  files?: DeliveryReceipt['deliverables']
 }
 
 export interface ProjectRunRecordsResponse {
   projectId: string
+  view?: 'files'
   items: ProjectRunRecord[]
   nextCursor: string | null
 }

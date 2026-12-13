@@ -311,6 +311,9 @@ export function buildDirectorToolDefinitions(
   const allowCompactQuery = (name: string): boolean => {
     if (availability?.projects === false && ['project_files', 'project_read_file'].includes(name)) return false
     if (availability?.ticketFiles === false && ['ticket_files', 'ticket_read_file'].includes(name)) return false
+    if (['browser_open', 'browser_read', 'browser_follow', 'browser_pause', 'browser_draft'].includes(name)) {
+      return !offline && !source && (showAll || /浏览器|网页|表单|https:\/\/|翻页|下一页|接管|交还|验证后继续|^继续[。！! ]*$/i.test(userMsg))
+    }
     if (COMPACT_CORE_QUERIES.has(name)) return true
     if (/^(?:pentest_|security_)/.test(name)) return showSecurity
     if (/^council/.test(name)) return showCouncil

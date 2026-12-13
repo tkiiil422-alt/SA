@@ -25,9 +25,38 @@ export function capabilityDomain(text: string): Domain | undefined {
   return undefined
 }
 
+/** 只识别紧邻执行器名的明确指令；否定是排除项，绝不能反过来成为默认选择。 */
+export function runnerIntent(text: string): { required?: string; excluded: ReadonlySet<string> } {
+  const excluded = new Set<string>()
+  let required: string | undefined
+  let lastExclusion = -1
+  // 先定位完整名字，再看动作前的限定词，避免「不要使用」从尾部的「用」重新命中。
+  const names = /(?<![\w.-])(?:codex|claude(?:[ \t]+|-)?code|pi(?:-cli)?|opencode|agy|script)(?![\w-]|\.\w)/gi
+  for (const match of text.matchAll(names)) {
+    const id = match[0].toLowerCase().replace(/^claude[ \t-]*code$/, 'claude-code').replace(/^pi-cli$/, 'pi')
+    const left = text.slice(Math.max(0, match.index - 64), match.index)
+    const verb = left.match(/(?:使用|指定|改交给|改派给|交给|派给|交由|派发给|切换到|切到|改用|改成|改为|换用|换成|调用|选用|用|让|由)\s*$/)
+    const before = verb ? left.slice(0, verb.index) : left
+    const negated = /(?:不要|不许|不允许|不准|不是|禁止|不能|不可|无需|不必|不想|避免|停止|请勿|勿|禁|(?<![分特区识])别|(?<!要)不)(?:\s*(?:再|继续|直接|默认|优先|给我|去)){0,2}\s*(?:(?:把|将)(?:这个|当前|本次)?(?:任务|工单))?\s*$/.test(before)
+    const moreExcluded = lastExclusion >= 0 && /^\s*(?:、|或|或者|和|以及|\/)\s*$/.test(text.slice(lastExclusion, match.index))
+    if (negated || moreExcluded) {
+      excluded.add(id)
+      lastExclusion = match.index + match[0].length
+      if (required === id) required = undefined
+      continue
+    }
+    lastExclusion = -1
+    if (!verb) continue
+    // 普通「用 A 开发，让 B 复查」保持首选 A；只有明确改口才替换或撤销排除。
+    const correction = /^(?:改|换|切)/.test(verb[0]) || /(?:还是|最终|改为|更正|不对)[，,:：\s]*$/.test(before)
+    if (correction) excluded.delete(id)
+    if ((!required || correction) && !excluded.has(id)) required = id
+  }
+  return { required, excluded }
+}
+
 export function requestedRunner(text: string): string | undefined {
-  const match = text.match(/(?<!不|别|禁)(?:使用|指定|交给|派给|切换到|切到|改用|用|让|由)\s*(codex|claude[ -]?code|pi(?:-cli)?|opencode|agy|script)\b/i)
-  return match?.[1]?.toLowerCase().replace(/^claude[ -]?code$/, 'claude-code').replace(/^pi-cli$/, 'pi')
+  return runnerIntent(text).required
 }
 
 /** resolve() 会回退到 Pi，故显式约束必须精确查 get。未挂注册表的旧宿主仍由原宿主校验。 */

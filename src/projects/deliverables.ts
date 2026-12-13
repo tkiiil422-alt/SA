@@ -90,7 +90,13 @@ export function listDeliverables(workspace: string, options: DeliverableOptions 
   // The root scan skips the output directories (they are scanned separately) and bulky project data.
   scanShallowRoot(workspace, found, seen)
   for (const directory of OUTPUT_DIRS) {
-    scan(join(workspace, directory), directory, 2, found, seen)
+    const child = join(workspace, directory)
+    // The named output directory itself can be a junction; never enumerate outside the workspace.
+    try {
+      const stat = lstatSync(child)
+      if (stat.isSymbolicLink() || !stat.isDirectory()) continue
+    } catch { continue }
+    scan(child, directory, 2, found, seen)
   }
   found.sort((a, b) => b.mtimeMs - a.mtimeMs || a.path.localeCompare(b.path))
   return found.slice(0, limit).map(item => ({

@@ -79,6 +79,7 @@ describe('Director (SA助手 Grok Bot 级交互体验)', () => {
         headers: { 'content-type': 'application/json' },
       })
 
+      if (url.startsWith('api/browser/session?')) return Response.json({ state: 'disabled' })
       if (url === 'api/director/sessions') {
         return jsonRes({
           status: {
@@ -277,6 +278,38 @@ describe('Director (SA助手 Grok Bot 级交互体验)', () => {
   afterEach(() => {
     cleanup()
     globalThis.fetch = origFetch
+  })
+
+  it('在当前网页会话中接管验证、交还，且不自动发送下一条消息', async () => {
+    const fallback = globalThis.fetch
+    const controls: any[] = []
+    const active = { state: 'active', origin: 'https://portal.example/secret?otp=never-show', runId: 'browser-A' }
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) === 'api/browser/session?sessionId=sess_web_1') return Response.json(active)
+      if (String(input) === 'api/browser/control') {
+        const body = JSON.parse(String(init?.body))
+        controls.push(body)
+        return Response.json(body.action === 'takeover' ? { ...active, state: 'human', reason: 'verification' }
+          : body.action === 'stop' ? { state: 'closed' } : active)
+      }
+      return fallback(input, init)
+    }) as typeof fetch
+    render(<LiveContext.Provider value={{ live: true, err: '', skew: 0 }}>
+      <Director /><ToastHost /><DialogHost />
+    </LiveContext.Provider>)
+    const toolbar = within(await screen.findByRole('region', { name: '浏览器控制' }))
+    expect(toolbar.getByText('portal.example')).toBeTruthy()
+    expect(screen.queryByText(/never-show/)).toBeNull()
+    fireEvent.click(toolbar.getByRole('button', { name: '我来接管' }))
+    expect(await toolbar.findByText(/在专用窗口完成验证/)).toBeTruthy()
+    fireEvent.click(toolbar.getByRole('button', { name: '交还助手' }))
+    await toolbar.findByText('助手可操作')
+    fireEvent.click(toolbar.getByRole('button', { name: '停止浏览器' }))
+    await toolbar.findByText('浏览器已关闭')
+    expect(controls).toEqual(['takeover', 'resume', 'stop'].map(action => ({
+      action, sessionId: 'sess_web_1', runId: 'browser-A',
+    })))
+    expect(calls.some(c => c.url === 'api/director/chat/stream')).toBe(false)
   })
 
   it('渲染 SA助手 思考折叠卡、结构化上下文胶囊、剥离历史 [需求上下文约束]、斜杠命令与 PATCH 重命名/思考等级', async () => {
@@ -630,6 +663,7 @@ describe('Director (SA助手 Grok Bot 级交互体验)', () => {
           headers: { 'content-type': 'application/json' },
         })
       }
+      if (url.startsWith('api/browser/session?')) return Response.json({ state: 'disabled' })
       if (url === 'api/director/sessions') {
         return new Response(JSON.stringify({
           status: { enabled: true, model: 'p1/claude-sonnet' },

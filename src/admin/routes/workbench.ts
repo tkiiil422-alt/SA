@@ -13,7 +13,7 @@ import { createHash } from 'node:crypto'
 import { createReadStream } from 'node:fs'
 import { z } from 'zod'
 import { AdminError, type AdminHost, type TicketProjectView, type TicketSummaryView } from '../host.ts'
-import { SECURITY_HEADERS, clampInt, decodeSegment, encodeRFC5987, header, invalid, issuesOf, labelSummary, parseJsonBody, sendJson } from '../http.ts'
+import { SECURITY_HEADERS, clampInt, decodeSegment, encodeRFC5987, header, invalid, issuesOf, labelSummary, parseJsonBody, relativeSegments, sendJson } from '../http.ts'
 import {
   MAX_WORKBENCH_ATTACHMENT_BYTES,
   readRawBinaryBody,
@@ -261,8 +261,14 @@ export async function handleWorkbenchRoutes(deps: AdminRouteDeps, { req, res, ur
       invalid(res, [{ path: 'projectId', message: '请选择一个有效项目。' }])
       return true
     }
-    const limit = clampInt(params.get('limit'), 20, 1, 50)
-    const scope = 'project-records:' + projectId
+    const view = params.get('view')
+    if (view !== null && (view !== 'files' || params.getAll('view').length !== 1)) {
+      invalid(res, [{ path: 'view', message: '请选择有效的记录视图。' }])
+      return true
+    }
+    const withFiles = view === 'files'
+    const limit = withFiles ? clampInt(params.get('limit'), 5, 1, 5) : clampInt(params.get('limit'), 20, 1, 50)
+    const scope = (withFiles ? 'project-files:' : 'project-records:') + projectId
     const token = params.get('cursor')
     const after = token ? readHistoryCursor(scope, token) : undefined
     if (token !== null && (!after || params.getAll('cursor').length !== 1)) {
@@ -272,10 +278,24 @@ export async function handleWorkbenchRoutes(deps: AdminRouteDeps, { req, res, ur
     const { rows, hasMore } = host.projectRuns({
       projectId, limit, ...(after ? { after: { at: after.updatedAt, id: after.id } } : {}),
     })
+    // Never scan on the regular timeline. A project files page reads at most five tickets;
+    // include empty groups so its cursor can advance even if no files were found.
     const items = rows.map(row => projectRunRecord(row, deps.goals, deps.redact))
+    if (withFiles) {
+      const bound = (id: string) => projects?.ticketProject(id)?.id === projectId
+      const changed = () => new AdminError('conflict', '任务所属项目已变化，请刷新后重试。', 409)
+      for (const item of items) {
+        if (!bound(item.ticketId)) throw changed()
+        item.files = host.deliverables(item.ticketId).slice(0, 50)
+          .filter(({ path }) => relativeSegments(path)?.join('/') === path && !/[:\x00-\x1f]/.test(path)
+            && (!deps.redact || deps.redact(path) === path))
+          .map(({ path, size, kind }) => ({ path, size, kind }))
+      }
+      if (items.some(item => !bound(item.ticketId))) throw changed()
+    }
     const last = items.at(-1)
     const payload: ProjectRunRecordsResponse = {
-      projectId, items,
+      projectId, items, ...(withFiles ? { view: 'files' as const } : {}),
       nextCursor: last && hasMore ? historyCursor(scope, { id: last.ticketId, updatedAt: last.endedAt ?? last.dispatchedAt }) : null,
     }
     sendJson(res, 200, payload)

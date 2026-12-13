@@ -117,6 +117,8 @@ export interface DirectorChatContext {
 }
 
 export interface DirectorChatInput {
+  /** Server-only: not part of the request schema. No API keys or automatic jobs. */
+  browserConsole?: boolean
   channel: DirectorChannel
   userId: string
   /** 可选：显式指定已有会话 ID（未传则按 channel + userId 查找或创建）。 */
@@ -133,7 +135,7 @@ export interface DirectorChatInput {
   /** 从控制台向微信/飞书会话发消息时，是否同步把 SA助手回复推送到该通道。 */
   deliverToWechat?: boolean
   /** 内部使用：由任务/会商完成、故障自愈、定时巡检、DAG 节点或闭环汇报事件自动唤醒 SA助手。 */
-  autoTrigger?: { eventKind: FollowupTriggerKind | 'auto_heal' | 'heal_resolved' | 'turn_resume' | 'schedule' | 'mission_node'; targetId: string; followupIds?: string[]; resumeDepth?: number; resumeGeneration?: number; resumeSourceId?: number }
+  autoTrigger?: { eventKind: FollowupTriggerKind | 'auto_heal' | 'heal_resolved' | 'turn_resume' | 'schedule' | 'mission_node'; targetId: string; followupIds?: string[]; reportOnly?: boolean; resumeDepth?: number; resumeGeneration?: number; resumeSourceId?: number }
   /** 实时流式思考与工具调用进度回调（供 SSE `/api/director/chat/stream` 消费）。 */
   onProgress?: (ev: DirectorProgressEvent) => void
   /** 客户端断开或点击停止时触发中止。 */
@@ -956,6 +958,9 @@ function formatPendingActionOutcome(
       if (typeof parsed.ticketId === 'string' && parsed.ticketId.trim()) {
         details.push(`• 关联工单：${parsed.ticketId.trim()}`)
       }
+      if (action.toolName === 'dispatch_ticket' && parsed.onCompleteRegistered === true && typeof parsed.followupId === 'string') {
+        details.push(`• 已登记自动续接：${parsed.followupId}（等待工单结束，尚未执行）`)
+      }
       if (typeof parsed.section === 'string' && parsed.section.trim()) {
         details.push(`• 配置分区：${parsed.section.trim()}`)
       }
@@ -1003,6 +1008,9 @@ function formatPendingActionOutcome(
 
   if (!executed.ok) {
     return `❌ 执行失败 #${action.id}（${action.toolName}）：${action.summary}\n【执行结果】\n${body}`
+  }
+  if (action.toolName === 'dispatch_ticket') {
+    return `✅ 已派发工单 #${action.id}（审批编号，非任务完成通知）\n${body}`
   }
   return `✅ 已执行 #${action.id}（${action.toolName}）：${action.summary}\n【执行结果】\n${body}`
 }
@@ -1645,7 +1653,8 @@ export class DirectorService {
         this.store.addMessage({ sessionId: session.id, role: 'user', content: rawText })
         const decided = await this.decidePendingAction(target.id, 'approve', { source: 'chat' })
         const failure = detectToolResultFailure(target.toolName, decided.ok, decided.output ?? decided.message)
-        const needHeal = failure.failed && cfg.autoHeal && !this.closed
+        // 派单可能已在执行端受理，但没有本地回执。自动重试会造成重复工单。
+        const needHeal = failure.failed && cfg.autoHeal && !this.closed && target.toolName !== 'dispatch_ticket'
         if (needHeal) {
           // chat() 可能处于 userQueues 队列中，延后到微任务/下一轮事件循环再触发自愈，严禁原地 await 造成队列自锁
           setImmediate(() => {
@@ -1740,7 +1749,9 @@ export class DirectorService {
       : undefined
     let turnIntentAnalysis: UserIntentAnalysis | undefined
     let resumeSourceId = input.autoTrigger?.resumeSourceId
-    if (input.autoTrigger?.eventKind === 'turn_resume') {
+    const reportOnly = (input.autoTrigger?.eventKind === 'ticket.ended' || input.autoTrigger?.eventKind === 'council.ended')
+      && (input.autoTrigger.reportOnly === true || !input.autoTrigger.followupIds?.length)
+    if (input.autoTrigger?.eventKind === 'turn_resume' || reportOnly) {
       // A wake carries no new permission. Never redispatch a write from replayed history.
       turnIntentAnalysis = { ...analyzeUserIntent(text), readOnly: true, intentKind: 'status_query' }
     }
@@ -2538,6 +2549,7 @@ export class DirectorService {
                 this.tools.run(tc.name, tc.arguments, {
                   session: scope.session,
                   turnToken: toolsUsed,
+                  browserConsole: !!input.browserConsole && !input.autoTrigger && input.channel === 'web' && assistantCalls.length === 1,
                   ...(autoTriggerTicketId ? { backgroundTicketId: autoTriggerTicketId } : {}),
                   ...(!input.autoTrigger ? { userMessage: text } : {}),
                   confirmHighRisk: cfg.confirmHighRisk,
@@ -2550,7 +2562,7 @@ export class DirectorService {
                 toolTimeout,
               )
           const ms = Date.now() - t0
-          const sum = safeSummary(runRes.output, 160)
+          const sum = runRes.browserLog ?? safeSummary(runRes.output, 160)
           emitProgress({
             type: 'tool_done',
             step: step + 1,
@@ -2584,7 +2596,7 @@ export class DirectorService {
               prev.totalCount += 1
               prev.sameOutputCount += 1
               item.runRes.output += '\n\n[防空轮询提示] 该只读查询结果与刚才完全一致（后台异步任务仍在执行中），请勿在本轮重复空轮询，请直接向主人汇报进展或用 followup_set/定时巡检跟踪后续完成状态。'
-              item.sum = safeSummary(item.runRes.output, 160)
+              item.sum = item.runRes.browserLog ?? safeSummary(item.runRes.output, 160)
             } else if (prev) {
               prev.totalCount += 1
               prev.sameOutputCount = 1
@@ -2608,7 +2620,7 @@ export class DirectorService {
             role: 'tool',
             toolCallId: tc.id,
             toolName: tc.name,
-            content: runRes.output,
+            content: runRes.browserLog ?? runRes.output,
             meta: { ok: runRes.ok, ms, ...(runRes.pendingActionId ? { pendingActionId: runRes.pendingActionId } : {}) },
           })
           conversation.push({
@@ -2618,6 +2630,32 @@ export class DirectorService {
             content: runRes.output,
             isError: !runRes.ok,
           })
+        }
+        // 登记待批准不是执行成功。直接用本轮的存储记录回执，不再让模型继续派单或虚报交付。
+        const receipts: string[] = []
+        if (reportOnly && outcomes.some(({ runRes }) => !runRes.ok && runRes.output.includes('READ_ONLY_TURN'))) {
+          receipts.push(`自动续接仅汇报，未执行额外操作。请核对 ${input.autoTrigger?.targetId} 的结果后再决定下一步。`)
+        }
+        for (const { runRes } of outcomes) {
+          if (runRes.dispatchBlocked) receipts.push(runRes.dispatchBlocked)
+          if (!runRes.pendingActionId) continue
+          const action = this.store.getPendingAction(runRes.pendingActionId)
+          if (action?.toolName !== 'dispatch_ticket' || action.sessionId !== session.id) continue
+          receipts.push(action.status === 'pending'
+            ? `尚未派发，等待确认：${action.summary}\n批准：/确认 ${action.id}　放弃：/取消 ${action.id}`
+            : `派单审批 #${action.id} 状态已变化，请查看最新记录。`)
+        }
+        if (outcomes.some(entry => entry.runRes.browserHandoff)) {
+          receipts.push('个人浏览器已暂停。请在浏览器面板接管，完成操作后点击「交还助手」并告诉我继续。')
+        } else if (outcomes.some(entry => entry.runRes.browserDraft)) {
+          receipts.push('表单草稿已准备好，尚未填入或提交。请在浏览器面板核对并点击「填入并接管」，再由你亲自提交。')
+        }
+        if (receipts.length) {
+          for (const { runRes } of outcomes) {
+            if (runRes.linkedTicketId) receipts.push('本轮已关联工单：' + runRes.linkedTicketId)
+          }
+          finalReply = receipts.join('\n\n')
+          break
         }
         // Session-only constraints can change without a memory version bump. Reuse the assembler,
         // not stale partitions; fetch a fresh live snapshot only when the task scope changes.
@@ -2920,7 +2958,7 @@ export class DirectorService {
         })
         const shouldPush = opts.notifyChannel !== false && this.canDeliver(session.channel)
         const cfg = this.deps.options.get().director
-        if (!effectiveOk && cfg.autoHeal) {
+        if (!effectiveOk && cfg.autoHeal && action.toolName !== 'dispatch_ticket') {
           void this.scheduleActionAutoHeal(session, action, {
             ok: effectiveOk,
             message: resultMessage,
@@ -3004,7 +3042,17 @@ export class DirectorService {
   }): Promise<boolean> {
     if (this.closed) return false
     const session = this.store.getSession(input.sessionId)
-    if (!session) return false
+    if (!session || !input.targetId.trim()) return false
+    // 只接受当前会话、触发类型及对象匹配的持久记录。历史文本、未认领计划都不是写权限。
+    const claimed: DirectorFollowup[] = []
+    for (const ref of input.followups) {
+      const saved = this.store.getFollowup(ref.id)
+      if (!saved || saved.sessionId !== session.id || saved.triggerKind !== input.eventKind
+        || saved.targetId !== input.targetId || (saved.status !== 'running' && saved.status !== 'pending')) return false
+      if (saved.status === 'running') claimed.push(saved)
+    }
+    const reportOnly = !claimed.some(fw => input.outcomeOk || fw.onFailure === 'continue')
+    input = { ...input, followups: claimed }
     const cfg = this.deps.options.get().director
     if (!cfg.enabled || !this.checkBudget().ok || !this.resolveModel()) {
       for (const fw of input.followups) {
@@ -3022,26 +3070,23 @@ export class DirectorService {
     if (input.followups.length > 0) {
       lines.push('### 已登记的后续执行计划：')
       for (const fw of input.followups) {
-        const policy = !input.outcomeOk && fw.onFailure === 'report'
-          ? '（注意：前置任务未成功，按策略仅分析失败原因与补救方案并汇报，不要盲目继续部署）'
-          : '（请立刻调用工具执行下一步；若涉及 L3 高危操作如宿主机部署/重启/切换镜像，请直接发起该操作生成确认短码供主人回复确认）'
-        lines.push(`- #${fw.id}：${fw.instruction}${policy}`)
+        if (!input.outcomeOk && fw.onFailure === 'report') {
+          lines.push(`- #${fw.id}：前置任务未成功，仅汇报失败原因与补救建议，不执行此计划。`)
+        } else {
+          lines.push(`- #${fw.id}：${fw.instruction}（只能按原范围推进，高危动作须另行审批。）`)
+        }
       }
-    } else if (input.inferredFromChat) {
-      lines.push(
-        '### 自动续接检查：',
-        '结合上方对话上下文，你或主人此前提到该任务完成后要进行下一步操作（如部署、重启、验收、发下一张单或推送报告）。',
-        '1. 如果确实存在承诺过的后续步骤，请立刻调用相应工具推进（涉及 L3 高危操作时直接发起以生成确认短码）；',
-        '2. 如果前置任务失败或实际上无需额外操作，请简明汇总本次完工结果即可；',
-        '3. 最终把「任务完工结果 + 下一步已执行情况（或确认短码）」合并成一条清晰的中文回复汇报给主人。',
-      )
+    }
+    if (reportOnly) {
+      lines.push('本次自动续接仅汇报，不能从历史对话推断操作权限。简要说明结果和建议，不能派单或执行其他动作。')
     }
 
     const queueKey = `${session.channel}:${session.userId}`
     const prev = this.userQueues.get(queueKey) ?? Promise.resolve()
     let succeeded = false
     const task = prev.catch(() => undefined).then(async () => {
-      if (this.closed) return
+      // 排队期间计划可能已被处理，不能用旧快照再次触发。
+      if (this.closed || claimed.some(fw => this.store.getFollowup(fw.id)?.status !== 'running')) return
       try {
         const res = await this.chat({
           channel: session.channel,
@@ -3050,6 +3095,7 @@ export class DirectorService {
           text: lines.join('\n'),
           autoTrigger: {
             eventKind: input.eventKind,
+            reportOnly,
             targetId: input.targetId,
             followupIds: input.followups.map(f => f.id),
           },
@@ -3178,7 +3224,9 @@ export class DirectorService {
             title: ok ? `已执行高危指令 #${action.id}` : `执行失败 #${action.id}`,
             template: ok ? 'green' : 'red',
             markdown: `**工具**：\`${action.toolName}\`\n**摘要**：${action.summary}\n\n**结果**：\n${decided.message.slice(0, 1200)}`,
-            statusLine: ok ? '✅ 已在后台执行完成' : '❌ 执行失败，SA助手将自动排查原因',
+            statusLine: action.toolName === 'dispatch_ticket'
+              ? (ok ? '✅ 已派发，等待工单结果' : '❌ 未确认派发，请核对工单记录')
+              : (ok ? '✅ 已在后台执行完成' : '❌ 执行失败，SA助手将自动排查原因'),
           })
           if (event.openMessageId && this.deps.updateFeishuCard) {
             await this.deps.updateFeishuCard(event.openMessageId, finalCard)
@@ -3187,7 +3235,7 @@ export class DirectorService {
             this.recordEventInSession(session.id, `[飞书点击批准 #${action.id}]\n${decided.message}`, { actionId: action.id, ok })
           }
           const cfg = this.deps.options.get().director
-          if (!ok && cfg.autoHeal && session) {
+          if (!ok && cfg.autoHeal && session && action.toolName !== 'dispatch_ticket') {
             const heal = await this.scheduleActionAutoHeal(session, action, { ...decided, ok }, false)
             if (heal.handled) {
               if (this.deps.sendFeishu && heal.reply) {
@@ -3445,7 +3493,7 @@ export class DirectorService {
             })
           }
           const cfg = this.deps.options.get().director
-          if (!ok && cfg.autoHeal && session) {
+          if (!ok && cfg.autoHeal && session && pending.toolName !== 'dispatch_ticket') {
             const heal = await this.scheduleActionAutoHeal(session, pending, { ...decided, ok }, true)
             if (heal.handled) return
           }

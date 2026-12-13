@@ -7,6 +7,8 @@
  * - `tools/call` 工具调用与超时/脱敏保护
  */
 import { spawn } from 'node:child_process'
+import type { McpCheck, McpProbeIssue } from '../shared/mcp-connections.ts'
+import { McpConnectionHistory } from './connections.ts'
 import { buildSafeCliEnv } from '../executor/adapters.ts'
 import type { ExternalMcpServer } from '../admin/options.ts'
 
@@ -20,6 +22,7 @@ export interface ExternalMcpTool {
 
 export interface ExternalMcpTestResult {
   ok: boolean
+  issue?: McpProbeIssue
   latencyMs: number
   serverInfo?: { name?: string; version?: string }
   tools: ExternalMcpTool[]
@@ -44,6 +47,27 @@ interface JsonRpcResponse {
 const PROTOCOL_VERSION = '2024-11-05'
 const CLIENT_INFO = { name: 'superagent', version: '2.0.0' }
 const MAX_OUTPUT_CHARS = 32_000
+
+class ProbeError extends Error {
+  constructor(readonly issue: McpProbeIssue, message: string) { super(message) }
+}
+
+function requireProbeResult(response: JsonRpcResponse | undefined, id: number, list = false) {
+  const result = response?.result
+  if (response?.jsonrpc !== '2.0' || response.id !== id || !result || typeof result !== 'object' || Array.isArray(result)
+    || (list && (!Array.isArray(result.tools) || result.tools.some(t => typeof t?.name !== 'string' || !t.name.trim())))) {
+    throw new ProbeError('invalid', 'MCP 响应格式不正确')
+  }
+  return result
+}
+
+const probeMessages: Record<McpProbeIssue, string> = {
+  auth: '未通过身份验证，请检查已保存的凭证。',
+  forbidden: '服务拒绝访问，请核对账号权限。',
+  timeout: '连接超时，请检查服务和网络。',
+  invalid: '服务返回的 MCP 数据不完整，请检查协议和地址。',
+  failed: '无法读取工具列表，请检查配置或服务状态。',
+}
 
 function parseSseJsonRpc(body: string): JsonRpcResponse | undefined {
   const lines = body.split(/\r?\n/)
@@ -117,7 +141,14 @@ async function httpJsonRpc(
       signal: ctl.signal,
     })
     const nextSession = res.headers.get('mcp-session-id') ?? sessionId
+    if (res.status === 401 || res.status === 403) {
+      void res.body?.cancel().catch(() => {})
+      const issue = res.status === 401 ? 'auth' : 'forbidden'
+      throw new ProbeError(issue, probeMessages[issue])
+    }
     if (id === null) {
+      void res.body?.cancel().catch(() => {})
+      if (!res.ok) throw new ProbeError('failed', probeMessages.failed)
       return { ...(nextSession ? { sessionId: nextSession } : {}) }
     }
     const raw = await res.text()
@@ -130,7 +161,7 @@ async function httpJsonRpc(
       : (() => {
           try { return JSON.parse(raw) as JsonRpcResponse } catch { return parseSseJsonRpc(raw) }
         })()
-    if (!parsed) throw new Error(`上游 MCP 未返回合法 JSON-RPC 响应：${raw.slice(0, 200)}`)
+    if (!parsed) throw new ProbeError('invalid', probeMessages.invalid)
     return { response: parsed, ...(nextSession ? { sessionId: nextSession } : {}) }
   } finally {
     clearTimeout(timer)
@@ -196,7 +227,7 @@ async function runStdioSession<T>(
   })
 
   const timer = setTimeout(() => {
-    failAll(new Error(`stdio MCP 请求超时（${Math.round(timeoutMs / 1000)} 秒）`))
+    failAll(new ProbeError('timeout', `stdio MCP 请求超时（${Math.round(timeoutMs / 1000)} 秒）`))
     try { child.kill('SIGKILL') } catch { /* ignore */ }
   }, timeoutMs)
 
@@ -218,6 +249,7 @@ async function runStdioSession<T>(
   try {
     const init = await rpc('initialize', { protocolVersion: PROTOCOL_VERSION, capabilities: {}, clientInfo: CLIENT_INFO })
     if (init.error) throw new Error(init.error.message || 'MCP initialize 失败')
+    requireProbeResult(init, 1)
     child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} })}\n`)
     return await action(rpc)
   } finally {
@@ -236,8 +268,16 @@ export class ExternalMcpManager {
     this.redact = options.redact ?? (t => t)
   }
 
-  /** 探测指定外部 MCP Server 的连通性并拉取其可用工具列表。 */
-  async testServer(server: ExternalMcpServer): Promise<ExternalMcpTestResult> {
+  readonly connections = new McpConnectionHistory()
+
+  /** 只有明确来自已保存配置的检查才进入连接记录。 */
+  async testServer(server: ExternalMcpServer, source?: McpCheck['source']): Promise<ExternalMcpTestResult> {
+    if (!source) return this.probe(server)
+    return this.connections.observe(server, source, () => this.probe(server))
+  }
+
+  private async probe(server: ExternalMcpServer): Promise<ExternalMcpTestResult> {
+    const request: typeof fetch = (url, init) => this.fetchFn(url, { ...init, redirect: 'error' })
     const started = Date.now()
     const timeoutMs = Math.max(2_000, Math.min(60_000, server.timeoutMs ?? 15_000))
     try {
@@ -245,7 +285,7 @@ export class ExternalMcpManager {
         const out = await runStdioSession(server, timeoutMs, async rpc => {
           const listRes = await rpc('tools/list', {})
           if (listRes.error) throw new Error(listRes.error.message || 'tools/list 失败')
-          return this.parseTools(server, listRes.result)
+          return this.parseTools(server, requireProbeResult(listRes, 2, true))
         })
         return {
           ok: true,
@@ -261,33 +301,35 @@ export class ExternalMcpManager {
         { protocolVersion: PROTOCOL_VERSION, capabilities: {}, clientInfo: CLIENT_INFO },
         1,
         undefined,
-        this.fetchFn,
+        request,
         timeoutMs,
       )
       if (init.response?.error) {
         throw new Error(init.response.error.message || 'MCP initialize 失败')
       }
-      const serverInfo = init.response?.result?.serverInfo as { name?: string; version?: string } | undefined
-      await httpJsonRpc(server, 'notifications/initialized', {}, null, init.sessionId, this.fetchFn, timeoutMs).catch(() => undefined)
-      const list = await httpJsonRpc(server, 'tools/list', {}, 2, init.sessionId, this.fetchFn, timeoutMs)
+      const serverInfo = requireProbeResult(init.response, 1).serverInfo as { name?: string; version?: string } | undefined
+      await httpJsonRpc(server, 'notifications/initialized', {}, null, init.sessionId, request, timeoutMs)
+      const list = await httpJsonRpc(server, 'tools/list', {}, 2, init.sessionId, request, timeoutMs)
       if (list.response?.error) {
         throw new Error(list.response.error.message || 'tools/list 失败')
       }
-      const tools = this.parseTools(server, list.response?.result)
+      const tools = this.parseTools(server, requireProbeResult(list.response, 2, true))
       return {
         ok: true,
         latencyMs: Date.now() - started,
         ...(serverInfo ? { serverInfo } : {}),
         tools,
-        message: `连接成功${serverInfo?.name ? `（${serverInfo.name}）` : ''}，发现 ${tools.length} 个工具`,
+        message: `连接成功，发现 ${tools.length} 个工具`,
       }
     } catch (error) {
-      const msg = this.redact(error instanceof Error ? error.message : String(error))
+      const issue = error instanceof ProbeError ? error.issue
+        : error instanceof Error && error.name === 'AbortError' ? 'timeout' : 'failed'
       return {
         ok: false,
+        issue,
         latencyMs: Date.now() - started,
         tools: [],
-        message: `MCP 探测失败：${msg.slice(0, 260)}`,
+        message: probeMessages[issue],
       }
     }
   }
@@ -303,7 +345,7 @@ export class ExternalMcpManager {
       if (scope === 'worker') return s.exposeToWorkers !== false
       return true
     })
-    const results = await Promise.all(active.map(async s => ({ server: s, res: await this.testServer(s) })))
+    const results = await Promise.all(active.map(async s => ({ server: s, res: await this.testServer(s, 'discovery') })))
     const tools: ExternalMcpTool[] = []
     const errors: Array<{ serverId: string; name: string; error: string }> = []
     for (const { server, res } of results) {

@@ -17,7 +17,7 @@ import { ago, money, usePoll } from './hooks'
 import { Icon } from './icons'
 import { FavoriteStar, matchesFleetQuery, WorkbenchFleetGroups } from './components/WorkbenchFleetGroups'
 import { useWorkbenchHistory } from './useWorkbenchHistory'
-import { ProjectRecordsSheet, type RecordTarget } from './components/ProjectRecordsSheet'
+import { ProjectRecordsSheet, workbenchDeliverables, type RecordTarget } from './components/ProjectRecordsSheet'
 import { TicketDiffReviewPanel } from './ticket-review'
 import { Empty, Markdown, Sheet, bytes, confirmAction, copyText, hasOpenSheet, promptAction, toast, useAction, useMediaQuery } from './ui'
 import { clock, secondsSince, useLive, useTick } from './useLive'
@@ -1526,18 +1526,6 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
   const [newThinkingLevel, setNewThinkingLevel] = useState<ThinkingLevel | ''>(initialPrefs.thinkingLevel)
   const [newPermissionMode, setNewPermissionMode] = useState<RunnerPermissionMode | ''>(initialPrefs.permissionMode)
   const [steerMode, setSteerMode] = useState<'steer' | 'follow_up'>(initialPrefs.steerMode)
-  const [quickMenuOpen, setQuickMenuOpen] = useState(false)
-  const quickMenuRef = useRef<HTMLDivElement>(null)
-  useEffect(() => {
-    if (!quickMenuOpen) return
-    const onDown = (e: globalThis.MouseEvent) => {
-      if (quickMenuRef.current && !quickMenuRef.current.contains(e.target as Node)) setQuickMenuOpen(false)
-    }
-    const onKey = (e: globalThis.KeyboardEvent) => { if (e.key === 'Escape') setQuickMenuOpen(false) }
-    document.addEventListener('mousedown', onDown)
-    document.addEventListener('keydown', onKey)
-    return () => { document.removeEventListener('mousedown', onDown); document.removeEventListener('keydown', onKey) }
-  }, [quickMenuOpen])
   const [newPrompt, setNewPrompt] = useState('')
   const [newAttachments, setNewAttachments] = useState<WorkbenchAttachmentDraft[]>([])
   const [newDragging, setNewDragging] = useState(false)
@@ -2264,7 +2252,11 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
     return counts
   }, [allItems])
 
-  const deliverables: Array<{ path: string; size?: number; kind?: string }> = detail?.deliverables ?? []
+  const receipt = detail?.receipt
+  const deliverables = workbenchDeliverables(
+    activeId && detail?.id === activeId && (!receipt?.ticketId || receipt.ticketId === activeId)
+      ? receipt?.deliverables ?? detail?.deliverables : [],
+  )
   const curRunner = engineMeta(activeRunnerId)
   const curSessionId = activeItem?.externalSessionId
   const curCwd = activeItem?.cwd || detail?.cwd
@@ -3094,30 +3086,7 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
 
       {/* Claude 桌面版底部悬浮输入舱（零顶部堆叠行，最大化对话视口） */}
       <footer className="wb-dock">
-        <div className="wb-dock__inner" ref={quickMenuRef}>
-          {quickMenuOpen && (
-            <div className="wb-quickpop" role="menu" aria-label="常用快捷指令">
-              {['先跑测试验收', '总结修改清单与验证结果', '继续完成剩余项'].map(q => (
-                <button
-                  key={q}
-                  type="button"
-                  role="menuitem"
-                  className="wb-quickpop__item"
-                  onClick={() => {
-                    setQuickMenuOpen(false)
-                    setSteerText(q)
-                    setTimeout(() => {
-                      syncTextareaHeight(steerTextareaRef.current)
-                      steerTextareaRef.current?.focus()
-                    }, 0)
-                  }}
-                >
-                  {q}
-                </button>
-              ))}
-            </div>
-          )}
-
+        <div className="wb-dock__inner">
           <div
             className={`dir-box wb-composebox${steerDragging ? ' is-dragging' : ''}`}
             onDragOver={e => { e.preventDefault(); setSteerDragging(true) }}
@@ -3196,27 +3165,6 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
                       <Icon name="paperclip" size={13} />
                       {steerAttachments.length > 0 && <span>{steerAttachments.length}</span>}
                     </button>
-                    <button
-                      type="button"
-                      className={`wb-chip${quickMenuOpen ? ' is-active' : ''}`}
-                      aria-expanded={quickMenuOpen}
-                      aria-haspopup="menu"
-                      title="常用快捷指令"
-                      onClick={() => setQuickMenuOpen(v => !v)}
-                    >
-                      <span>快捷</span>
-                    </button>
-                    {previews.length > 0 && (
-                      <button
-                        type="button"
-                        className="wb-chip wb-previewchip"
-                        title={`查看网页预览：${currentPreview?.title || '已就绪'}`}
-                        onClick={() => setMobilePane('preview')}
-                      >
-                        <Icon name="globe" size={13} />
-                        <span>预览</span>
-                      </button>
-                    )}
                     {activeRunnerId === 'script' ? (
                       <button type="button" className="wb-chip" onClick={() => setHandoffOpen(true)}>
                         {curRunner.short} ▾
@@ -3250,28 +3198,12 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
                       <Icon name="paperclip" size={13} />
                       <span>附件{steerAttachments.length > 0 ? ` (${steerAttachments.length})` : ''}</span>
                     </button>
-                    <button
-                      type="button"
-                      className={`wb-chip${quickMenuOpen ? ' is-active' : ''}`}
-                      aria-expanded={quickMenuOpen}
-                      aria-haspopup="menu"
-                      title="插入常用快捷指令"
-                      onClick={() => setQuickMenuOpen(v => !v)}
-                    >
-                      <span>快捷指令</span>
-                    </button>
                     <button type="button" className="wb-chip" onClick={() => openInspectorTab('terminal')}>
                       终端日志
                     </button>
                     <button type="button" className="wb-chip" onClick={() => openInspectorTab('files')}>
                       项目文件
                     </button>
-                    {previews.length > 0 && (
-                      <button type="button" className="wb-chip wb-previewchip" onClick={() => openInspectorTab('preview')}>
-                        <Icon name="globe" size={13} />
-                        <span>预览 ({previews.length})</span>
-                      </button>
-                    )}
                   </>
                 )}
               </div>

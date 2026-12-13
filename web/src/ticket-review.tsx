@@ -4,6 +4,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { API, post } from './api'
 import { DiffViewer } from './components/diff/DiffViewer'
+import { TicketSkillDraft } from './components/TicketSkillDraft'
 import { ago, usePoll } from './hooks'
 import { Empty, Sheet, bytes, confirmAction, promptAction, toast, useAction } from './ui'
 import { useLive } from './useLive'
@@ -49,9 +50,11 @@ interface PrFeedbackResult {
 export function DeliveryReceiptCard({
   ticketId,
   receipt,
+  completed,
 }: {
   ticketId: string
   receipt: DeliveryReceipt
+  completed?: boolean
 }) {
   const badge = RECEIPT_LABEL[receipt.status] ?? RECEIPT_LABEL.pending
   const base = `api/tickets/${encodeURIComponent(ticketId)}`
@@ -63,6 +66,9 @@ export function DeliveryReceiptCard({
       </h2>
       <span className="pill" data-tone={badge.tone}>{badge.text}</span>
     </div>
+
+    {completed && receipt.ticketId === ticketId && receipt.status === 'verified' && !receipt.needsDecision && !receipt.pendingItems.length &&
+      <TicketSkillDraft key={ticketId} ticketId={ticketId} />}
 
     {receipt.needsDecision && <div className="ask" style={{ marginBottom: 10 }}>
       <b>需要你做决定</b>

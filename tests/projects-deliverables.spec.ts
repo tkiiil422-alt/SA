@@ -63,6 +63,15 @@ describe('listDeliverables', () => {
     expect(items.find(item => item.path === 'output/chart.png')?.kind).toBe('png')
   })
 
+  it('skips a named output directory that is a link, including Windows junctions', () => {
+    const root = workspace()
+    const reports = join(root, 'project', 'reports')
+    write(reports, 'draft.md')
+    symlinkSync(reports, join(root, 'reports'), process.platform === 'win32' ? 'junction' : 'dir')
+    write(root, 'output/summary.md')
+    expect(listDeliverables(root).map(item => item.path)).toEqual(['output/summary.md'])
+  })
+
   it('sorts newest first, caps the list and skips symbolic links', () => {
     const root = workspace()
     const old = write(root, 'old.md')

@@ -1,6 +1,7 @@
 /**
  * 入站与出站 Webhook 联动引擎（含 GitHub Webhook 与通用告警/通知推送）。
  *
+ * - 只收件（POST /webhooks/:id/review）：独立验签，不走通用联动或事件总线。
  * - 入站（`POST /github/events`、`POST /webhooks/:id`）：
  *   1) 校验 HMAC-SHA256 签名（`x-hub-signature-256` / `x-sa-signature`）或 `Authorization: Bearer <secret>`；
  *   2) GitHub `push` 自动同步已绑定的系统项目；
@@ -81,6 +82,10 @@ function verifyInboundSecret(req: IncomingMessage, rawBody: Buffer, secret: stri
   return false
 }
 
+function isReview(rule: InboundWebhookRule): boolean {
+  return rule.action === 'review_issue' || rule.action === 'review_pr'
+}
+
 function formatOutboundPayload(
   target: OutboundWebhookTarget,
   eventKind: string,
@@ -152,7 +157,8 @@ export class WebhookService {
     const pathname = url.pathname
     const isGithubDirect = pathname === '/github/events'
     const ruleMatch = /^\/webhooks\/([A-Za-z0-9_-]{1,64})$/.exec(pathname)
-    if (!isGithubDirect && !ruleMatch) return false
+    const reviewMatch = /^\/webhooks\/([A-Za-z0-9_-]{1,64})\/review$/.exec(pathname)
+    if (!isGithubDirect && !ruleMatch && !reviewMatch) return false
 
     if ((req.method ?? 'GET').toUpperCase() !== 'POST') {
       sendJson(res, 405, { error: 'method_not_allowed', message: 'Webhook 仅接受 POST 请求。' })
@@ -161,10 +167,12 @@ export class WebhookService {
 
     const cfg = this.deps.options.get().webhooks
     const rule: InboundWebhookRule | undefined = isGithubDirect
-      ? cfg.inbound.find(r => r.enabled && r.kind === 'github')
-      : cfg.inbound.find(r => r.enabled && r.id === ruleMatch?.[1])
+      ? cfg.inbound.find(r => r.enabled && r.kind === 'github' && !isReview(r))
+      : cfg.inbound.find(r => r.enabled && r.id === (reviewMatch ?? ruleMatch)?.[1])
 
-    if (!rule) {
+    // A review endpoint can never fall through to the old ticket, sync or Director actions,
+    // including after an operator changes a rule's action without changing its ID.
+    if (!rule || Boolean(reviewMatch) !== isReview(rule)) {
       sendJson(res, 404, { error: 'not_found', message: '未找到已启用的入站 Webhook 规则。' })
       return true
     }
@@ -175,6 +183,15 @@ export class WebhookService {
     } catch (err) {
       sendJson(res, 413, { error: 'payload_too_large', message: err instanceof Error ? err.message : '请求体过大' })
       return true
+    }
+
+    if (reviewMatch) {
+      const current = this.deps.options.get().webhooks.inbound.find(r => r.enabled && r.id === rule.id)
+      if (!current || current.kind !== 'github' || !isReview(current)) {
+        sendJson(res, 404, { error: 'not_found' })
+        return true
+      }
+      return this.reviewGithub(current, req, res, rawBody)
     }
 
     if (!verifyInboundSecret(req, rawBody, rule.secret)) {
@@ -205,6 +222,45 @@ export class WebhookService {
     const prompt = rule.promptPrefix ? `${rule.promptPrefix}\n\n${text}` : text
     const outcome = await this.dispatchAction(rule, prompt, { ruleId: rule.id, kind: rule.kind })
     sendJson(res, 200, { ok: true, ruleId: rule.id, ...outcome })
+    return true
+  }
+
+  /** The only write is to the bounded private inbox; never retain titles, bodies or external URLs. */
+  private reviewGithub(rule: InboundWebhookRule, req: IncomingMessage, res: ServerResponse, raw: Buffer): true {
+    const signature = String(req.headers['x-hub-signature-256'] ?? '').toLowerCase()
+    if (rule.secret.trim().length < 16 || !equalText(signature, 'sha256=' + hmacHex(rule.secret, raw))) {
+      sendJson(res, 401, { error: 'invalid_signature' })
+      return true
+    }
+    const delivery = String(req.headers['x-github-delivery'] ?? '')
+    if (!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(delivery)) {
+      sendJson(res, 400, { error: 'invalid_delivery' })
+      return true
+    }
+    const skip = (reason: string): true => {
+      sendJson(res, 200, { ok: true, status: 'skipped', reason })
+      return true
+    }
+    const kind = rule.action === 'review_issue' ? 'issues' : 'pull_request'
+    if (req.headers['x-github-event'] !== kind) return skip('event_filtered')
+    let parsed: unknown
+    try { parsed = JSON.parse(raw.toString('utf8')) } catch { return skip('invalid_payload') }
+    const record = (value: unknown): Record<string, unknown> =>
+      value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
+    const payload = record(parsed)
+    if (payload.action !== 'opened') return skip('action_filtered')
+    const repo = record(payload.repository).full_name
+    if (typeof repo !== 'string' || !repo || repo.toLowerCase() !== rule.repoFilter.toLowerCase()) {
+      return skip('repo_filtered')
+    }
+    const item = record(kind === 'issues' ? payload.issue : payload.pull_request)
+    const number = item.number
+    if (typeof number !== 'number' || !Number.isSafeInteger(number) || number < 1
+      || (kind === 'issues' && item.pull_request !== undefined)) return skip('invalid_object')
+    const status = this.deps.events.reviewInbox.receive({
+      ruleId: rule.id, repo: rule.repoFilter.toLowerCase(), kind, number,
+    }, delivery)
+    sendJson(res, 200, { ok: true, status })
     return true
   }
 

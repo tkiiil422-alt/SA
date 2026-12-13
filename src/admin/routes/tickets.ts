@@ -34,6 +34,7 @@ import { readLatestPiSession } from '../../executor/pi-sessions.ts'
 import { runBrowserVerify } from '../../verify/browser.ts'
 import { materializeStagedAttachments, STAGED_ATTACHMENT_ID_RE } from '../workbench-attachments.ts'
 import type { AdminRouteDeps, AdminRouteRequest } from './types.ts'
+import { handleTicketSkillDraft } from './skill-drafts.ts'
 
 const CriterionSchema = z.union([
   z.string().trim().min(1).max(500),
@@ -754,6 +755,8 @@ export async function handleTicketsAndAuditRoutes(deps: AdminRouteDeps, { req, r
     return true
   }
 
+  if (route.endsWith('/skill-draft') && await handleTicketSkillDraft(deps, { req, res, url, method, route })) return true
+
   const receiptMatch = /^\/tickets\/([^/]+)\/receipt$/.exec(route)
   if (receiptMatch !== null && method === 'GET') {
     const id = decodeSegment(receiptMatch[1] ?? '')
@@ -926,6 +929,30 @@ export async function handleTicketsAndAuditRoutes(deps: AdminRouteDeps, { req, r
     const id = decodeSegment(actionMatch[1] ?? '')
     const action = actionMatch[2]
     if (id === undefined) { sendJson(res, 400, { error: 'invalid_path', message: '任务票编号不合法。' }); return true }
+    // Project-record links pin the current binding at both list and download time.
+    // Neither an old record nor its previously listed filename authorizes a new download.
+    if ((action === 'deliverables' || action === 'files') && method === 'GET' && url.searchParams.has('projectId')) {
+      const params = url.searchParams
+      const projectId = params.get('projectId') ?? ''
+      const matches = () => projects?.ticketProject(id)?.id === projectId
+      const unavailable = () => {
+        sendJson(res, 404, { error: 'not_found', message: '找不到这条记录的交付文件，请刷新后重试。' })
+        return true
+      }
+      if (params.getAll('projectId').length !== 1 || !/^p_[A-Za-z0-9]{1,32}$/.test(projectId)
+        || !matches() || !host.ticket(id)) return unavailable()
+      const items = host.deliverables(id)
+      if (!matches()) return unavailable()
+      if (action === 'deliverables') {
+        sendJson(res, 200, { projectId, ticketId: id, items })
+        return true
+      }
+      const path = params.get('path')
+      if (!path || params.getAll('path').length !== 1 || params.get('download') !== '1'
+        || !items.some(item => item.path === path)) return unavailable()
+      handleFiles(res, id, path, false, true)
+      return true
+    }
     if (action === 'files' && method === 'GET') {
       handleFiles(res, id, url.searchParams.get('path') ?? '', url.searchParams.get('raw') === '1', url.searchParams.get('download') === '1')
       return true

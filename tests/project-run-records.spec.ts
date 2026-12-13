@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -30,6 +30,8 @@ describe('GET /api/workbench/project-records', () => {
   })
   const store = new ProjectStore(repo.db)
   const server = createServer()
+  const workspaceRoot = join(stateDir, 'work')
+  const host = createRuntimeAdminHost({ repo, ledger, projects, options, stateDir, workspaceRoot } as unknown as RuntimeAdminDeps)
   const at = (n: number) => new Date(Date.UTC(2026, 0, 1, 0, n)).toISOString()
   const defaults = { maxRounds: 1, maxUsd: 5, maxHours: 1, commandTimeoutSec: 5, judge: null }
   const run = vi.fn(async (_id: string, command: string) => ({
@@ -59,11 +61,10 @@ describe('GET /api/workbench/project-records', () => {
 
   beforeAll(async () => {
     vi.stubEnv('SA_DEV_AUTO_AUTH', '0')
-    for (const id of ['p_A', 'p_B', 'p_C', 'p_D', 'p_E', 'p_F']) {
+    for (const id of ['p_A', 'p_B', 'p_C', 'p_D', 'p_E', 'p_F', 'p_G', 'p_H']) {
       store.insert({ id, name: '同名项目', sourceName: 'a.zip', archiveBytes: 1, files: 1, bytes: 1,
         status: 'ready', warnings: [], createdAt: at(0), updatedAt: at(0) })
     }
-    const host = createRuntimeAdminHost({ repo, ledger, projects, options, stateDir } as unknown as RuntimeAdminDeps)
     const auth = new AdminAuth({ stateDir, env: { SA_ADMIN_PASSWORD: 'project-records-test' } })
     auth.init()
     const api = createAdminApi({ host, auth, apiKeys, options, ledger, events: new EventLog(repo.db), projects, goals,
@@ -170,6 +171,43 @@ describe('GET /api/workbench/project-records', () => {
     expect(result.items.every(item => item.status === 'unverified' && Array.from(item.title).length <= 40)).toBe(true)
     expect(result.items[0]?.title).toBe('修复 *** 显示')
     expect(result.items[1]?.title).toBe('任务标题已隐藏')
+  })
+
+  it('reads the selected project’s file metadata only on demand, limits scans and scopes the cursor', async () => {
+    for (let n = 0; n < 7; n++) dispatch('result' + n, 'p_G', n)
+    dispatch('unrelated', 'p_H', 9)
+    for (const id of ['result0', 'result5', 'result6', 'unrelated']) {
+      const dir = join(workspaceRoot, id, 'output')
+      mkdirSync(dir, { recursive: true })
+      writeFileSync(join(dir, '周报 #1.md'), 'PRIVATE_FILE_BODY')
+    }
+    const reads = vi.spyOn(host, 'deliverables')
+    try {
+      const overview = await page('p_G')
+      expect(reads).not.toHaveBeenCalled()
+      expect(overview.items[0]).not.toHaveProperty('files')
+      const head = await page('p_G', '&view=files&limit=999')
+      expect(head.view).toBe('files')
+      expect(reads.mock.calls.map(([id]) => id)).toEqual(['result6', 'result5', 'result4', 'result3', 'result2'])
+      expect(head.items[0]?.files).toEqual([{ path: 'output/周报 #1.md', size: 17, kind: 'md' }])
+      expect(head.items[2]?.files).toEqual([])
+      expect(JSON.stringify(head)).not.toContain('PRIVATE_')
+      expect(head.nextCursor).toBeTruthy()
+      expect((await get('projectId=p_G&cursor=' + head.nextCursor)).status).toBe(400)
+      expect((await get('projectId=p_H&view=files&cursor=' + head.nextCursor)).status).toBe(400)
+      expect((await get('projectId=p_G&view=files&view=files')).status).toBe(400)
+      expect((await get('projectId=p_G&view=unknown')).status).toBe(400)
+      const tail = await page('p_G', '&view=files&cursor=' + head.nextCursor)
+      expect(tail.items.map(item => item.ticketId)).toEqual(['result1', 'result0'])
+      expect(tail.items[1]?.files?.[0]?.path).toBe('output/周报 #1.md')
+      expect(tail.nextCursor).toBeNull()
+      expect(reads.mock.calls).toHaveLength(7)
+      reads.mockImplementationOnce(id => {
+        projects.bindTicket(id, 'p_H')
+        return [{ path: 'do-not-display.md', kind: 'md', size: 23, mtime: at(9) }]
+      })
+      expect((await get('projectId=p_G&view=files')).status).toBe(409)
+    } finally { reads.mockRestore() }
   })
 
   it('bounds the page and never reads all ticket aggregates, workspace files or receipts', async () => {

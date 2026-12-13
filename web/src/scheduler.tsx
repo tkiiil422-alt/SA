@@ -3,7 +3,9 @@
  */
 import { useEffect, useState } from 'react'
 import { del, get, post, put } from './api'
-import { ago, usePoll } from './hooks'
+import { usePoll } from './hooks'
+import './styles/scheduler-agenda.css'
+import { GithubReviewInbox } from './components/GithubReviewInbox'
 import { Empty, Sheet, confirmAction, toast, useAction } from './ui'
 import type {
   ScheduleActionKind,
@@ -14,7 +16,7 @@ import type {
 } from '../../src/shared/api-types.ts'
 
 const ACTION_LABEL: Record<ScheduleActionKind, string> = {
-  director_prompt: '唤醒GY 智能体巡检',
+  director_prompt: '助手巡检',
   dispatch_ticket: '自动派发工单',
   http_watch: 'HTTP 轻量监控',
 }
@@ -55,8 +57,46 @@ function fmtLocal(iso: string | null): string {
   return d.toLocaleString('zh-CN', { hour12: false })
 }
 
+const VIEWS = { all: '全部', upcoming: '接下来', attention: '需关注', disabled: '已停用' } as const
+type AgendaView = keyof typeof VIEWS
+
+function dateValue(value: string | null, fallback: number): number {
+  const parsed = value ? Date.parse(value) : NaN
+  return Number.isFinite(parsed) ? parsed : fallback
+}
+
+function dueHint(plan: ScheduleRecord, now: number): string {
+  if (!plan.enabled) return ''
+  const delta = dateValue(plan.nextRunAt, NaN) - now
+  if (!Number.isFinite(delta)) return ''
+  if (delta <= 0) return '已到计划时间，等待调度更新'
+  if (delta < 60_000) return '1 分钟内'
+  if (delta < 3_600_000) return Math.ceil(delta / 60_000) + ' 分钟后'
+  return ''
+}
+
+function agenda(items: ScheduleRecord[], query: string) {
+  const needle = query.trim().toLowerCase()
+  // Filter display fields only; never search raw actionConfig, credentials or hidden arguments.
+  const matches = items.filter(s => !needle || [s.name, s.description, ACTION_LABEL[s.actionKind],
+    s.lastStatus === 'running' ? '' : s.lastSummary].some(text => text?.toLowerCase().includes(needle)))
+  const byLatest = (a: ScheduleRecord, b: ScheduleRecord) =>
+    dateValue(b.lastRunAt, 0) - dateValue(a.lastRunAt, 0) || a.id.localeCompare(b.id)
+  const upcoming = matches.filter(s => s.enabled).sort((a, b) =>
+    dateValue(a.nextRunAt, Infinity) - dateValue(b.nextRunAt, Infinity) || a.id.localeCompare(b.id))
+  const disabled = matches.filter(s => !s.enabled).sort(byLatest)
+  const attention = matches.filter(s => s.lastStatus === 'changed' || s.lastStatus === 'error').sort(byLatest)
+  return { all: [...upcoming, ...disabled], upcoming, attention, disabled }
+}
+
+
 export function SchedulerPage() {
+  const [inboxOpen, setInboxOpen] = useState(false)
   const list = usePoll<ScheduleListResponse>('api/schedules', 10000)
+  const [view, setView] = useState<AgendaView>('all')
+  const [query, setQuery] = useState('')
+  const views = agenda(list.d?.items ?? [], query)
+  const now = dateValue(list.d?.now ?? null, Date.now())
   const [editing, setEditing] = useState<Partial<ScheduleRecord> | null>(null)
   const [runsOf, setRunsOf] = useState<{ schedule: ScheduleRecord; runs: ScheduleRunRecord[] } | null>(null)
   const [contractOf, setContractOf] = useState<ScheduleRecord | null>(null)
@@ -68,7 +108,7 @@ export function SchedulerPage() {
   const runNow = (s: ScheduleRecord) =>
     run(async () => {
       const res = await post(`api/schedules/${encodeURIComponent(s.id)}/run`, {})
-      toast(`执行完成（${STATUS_LABEL[(res.run?.status || 'ok') as ScheduleRecord['lastStatus']] || res.run?.status}）：${res.run?.summary || ''}`)
+      toast(`调度结果（${STATUS_LABEL[(res.run?.status || 'ok') as ScheduleRecord['lastStatus']] || res.run?.status}）：${res.run?.summary || ''}`)
       list.reload()
     })
 
@@ -87,9 +127,10 @@ export function SchedulerPage() {
     <header className="phead">
       <div>
         <h1>定时与巡检</h1>
-        <p className="phead__sub">Cron 定时派单、GY 智能体主动巡检、零空耗 Token HTTP 变更监控</p>
+        <p className="phead__sub">Cron 定时派单、助手主动巡检、零空耗 Token HTTP 变更监控</p>
       </div>
       <div className="actions">
+        <button type="button" onClick={() => setInboxOpen(true)}>事件收件箱</button>
         <button className="primary" onClick={() => setEditing({
           name: '',
           description: '',
@@ -105,36 +146,78 @@ export function SchedulerPage() {
       </div>
     </header>
 
-    {!list.d?.items?.length
-      ? <Empty>还没有配置任何主动定时或巡检任务。点击右上角「新建计划」，或在微信/飞书直接告诉GY 智能体“每天早 8 点半帮我巡检服务器”。</Empty>
-      : <div className="list">
-        {list.d.items.map(s => <article key={s.id} className="card" style={{ marginBottom: 10, opacity: s.enabled ? 1 : 0.65 }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, alignItems: 'flex-start', flexWrap: 'wrap' }}>
-            <div>
-              <span className="pill" style={{ marginRight: 6 }}>{ACTION_LABEL[s.actionKind]}</span>
-              <span className="pill" style={{ marginRight: 6 }}>{s.enabled ? '已启用' : '已停用'}</span>
-              <span className="pill" style={{ marginRight: 6 }}>{STATUS_LABEL[s.lastStatus]}</span>
-              <b>{s.name}</b>
-            </div>
-            <div className="actions">
-              <button disabled={busy} onClick={() => runNow(s)}>立即运行</button>
-              <button disabled={busy} onClick={() => openRuns(s)}>运行记录</button>
-              <button disabled={busy} onClick={() => setContractOf(s)}>任务约定</button>
-              <button disabled={busy} onClick={() => toggle(s)}>{s.enabled ? '暂停' : '启用'}</button>
-              <button disabled={busy} onClick={() => setEditing(s)}>编辑</button>
-              <button className="danger" disabled={busy} onClick={() => remove(s)}>删除</button>
-            </div>
+    {list.err && <div role="alert" className="actions">
+      <span>读取计划失败。{list.d && '当前显示上一次读取的数据。'}</span>
+      <button type="button" disabled={busy} onClick={() => void list.reload()}>重新加载</button>
+    </div>}
+    {!list.d && !list.err && <p role="status">正在读取计划…</p>}
+    {list.d && (!list.d.items.length
+      ? <Empty>还没有配置任何主动定时或巡检任务。点击「新建计划」，或直接告诉助手“每天早 8 点半帮我巡检服务器”。</Empty>
+      : <>
+        <div className="agenda-tools">
+          <div className="seg" role="group" aria-label="计划视图">
+            {(Object.keys(VIEWS) as AgendaView[]).map(k => <button type="button" key={k}
+              aria-pressed={view === k} onClick={() => setView(k)}>
+              {VIEWS[k]} <span>{views[k].length}</span>
+            </button>)}
           </div>
-          {s.description && <p style={{ margin: '6px 0' }}>{s.description}</p>}
-          <p className="meta" style={{ margin: '6px 0 0' }}>
-            触发：{s.triggerKind === 'cron' ? `Cron (${s.cronExpr})` : s.triggerKind === 'interval' ? `每 ${s.intervalSec} 秒` : `单次 (${fmtLocal(s.runAt)})`}
-            {' · '}下次执行：{fmtLocal(s.nextRunAt)}
-            {' · '}累计运行 {s.runCount} 次（失败 {s.failCount} 次）
-          </p>
-          {s.lastSummary && <p className="meta" style={{ margin: '4px 0 0' }}>最近结果（{s.lastRunAt ? ago(s.lastRunAt) : ''}）：{s.lastSummary}</p>}
-        </article>)}
-      </div>}
+          <div className="agenda-search">
+            <input className="search" type="search" value={query} aria-label="搜索计划"
+              placeholder="搜索名称、说明或最近结果" onChange={e => setQuery(e.target.value)} />
+            {query && <button type="button" onClick={() => setQuery('')}>清空搜索</button>}
+          </div>
+        </div>
+        <p className="meta agenda-note">{view === 'attention' ? '最近一次调度有变化或失败的计划，包括已停用计划。'
+          : view === 'disabled' ? '包含已暂停和触发后自动停用的单次计划。'
+          : '按下次触发时间排列，显示为本机时间。调度状态不代表工单验收结果。'}</p>
+        {views[view].length === 0 && <Empty>{query.trim() ? '没有匹配的计划。'
+          : view === 'attention' ? '暂无需要关注的变化或失败。'
+          : view === 'disabled' ? '暂无已停用的计划。' : '暂无启用中的计划。'}</Empty>}
+        <div className="list">
+          {views[view].map(s => {
+            const hint = dueHint(s, now)
+            const stopped = s.triggerKind === 'once' && s.lastRunAt ? '单次已触发' : '已暂停'
+            const tone = s.lastStatus === 'error' ? 'bad' : s.lastStatus === 'changed' ? 'human'
+              : s.lastStatus === 'running' ? 'run' : undefined
+            return <article key={s.id} aria-label={s.name} className="card agenda-plan">
+              <div className="agenda-head">
+                <div>
+                  <h2>{s.name}</h2>
+                  <div className="agenda-badges">
+                    <span className="pill">{ACTION_LABEL[s.actionKind]}</span>
+                    {!s.enabled && <span className="pill">{stopped}</span>}
+                    <span className="pill" data-tone={tone}>{STATUS_LABEL[s.lastStatus]}</span>
+                  </div>
+                </div>
+                {s.enabled && <div className="agenda-time">
+                  <span className="meta">下次触发</span>
+                  <b>{Number.isFinite(dateValue(s.nextRunAt, NaN)) ? fmtLocal(s.nextRunAt) : '未排定'}</b>
+                  {hint && <span className="meta">{hint}</span>}
+                </div>}
+              </div>
+              {s.description && <p>{s.description}</p>}
+              <p className="meta">
+                {s.triggerKind === 'cron' ? `Cron (${s.cronExpr})` : s.triggerKind === 'interval' ? `每 ${s.intervalSec} 秒` : `单次 (${fmtLocal(s.runAt)})`}
+                {' · '}累计 {s.runCount} 次，失败 {s.failCount} 次
+              </p>
+              {s.lastRunAt && <div className="agenda-result">
+                <span className="meta">{s.lastStatus === 'running' ? '本次开始' : '最近调度'} · {fmtLocal(s.lastRunAt)}</span>
+                {s.lastStatus !== 'running' && s.lastSummary && <span>{s.lastSummary}</span>}
+              </div>}
+              <div className="actions">
+                <button disabled={busy} onClick={() => openRuns(s)}>运行记录</button>
+                <button disabled={busy} onClick={() => setContractOf(s)}>任务约定</button>
+                <button disabled={busy} onClick={() => setEditing(s)}>编辑</button>
+                <button disabled={busy} onClick={() => toggle(s)}>{s.enabled ? '暂停' : '启用'}</button>
+                <button disabled={busy} onClick={() => runNow(s)}>立即运行</button>
+                <button className="danger" disabled={busy} onClick={() => remove(s)}>删除</button>
+              </div>
+            </article>
+          })}
+        </div>
+      </>)}
 
+    {inboxOpen && <GithubReviewInbox onClose={() => setInboxOpen(false)} />}
     {editing && <ScheduleEditor initial={editing} onClose={() => setEditing(null)} onSaved={() => { setEditing(null); list.reload() }} />}
     {contractOf && <ScheduleContractSheet schedule={contractOf} onClose={() => setContractOf(null)} />}
     {runsOf && <Sheet title={`运行历史 · ${runsOf.schedule.name}`} onClose={() => setRunsOf(null)}>
@@ -247,7 +330,7 @@ function ScheduleEditor({ initial, onClose, onSaved }: { initial: Partial<Schedu
       </label>
       <label className="field"><span>执行动作</span>
         <select value={actionKind} onChange={e => setActionKind(e.target.value as ScheduleActionKind)}>
-          <option value="director_prompt">唤醒GY 智能体巡检</option>
+          <option value="director_prompt">助手巡检</option>
           <option value="dispatch_ticket">自动派发工单</option>
           <option value="http_watch">HTTP 零 Token 监控</option>
         </select>

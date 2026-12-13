@@ -377,6 +377,39 @@ describe('ticket integration routes', () => {
     expect((await request(h, '/tickets/unknown/deliverables')).status).toBe(404)
   })
 
+  it('rechecks project binding and current deliverables on project-record list and download', async () => {
+    const h = await harness()
+    const sourceDir = join(h.dir, 'projects', '.imports', 'sample')
+    mkdirSync(sourceDir, { recursive: true })
+    writeFileSync(join(sourceDir, 'main.txt'), 'sample')
+    const { projectId } = await h.service.importDirectory({ sourceDir, name: '报告' })
+    const workspace = join(h.dir, 'work-report')
+    mkdirSync(join(workspace, 'output'), { recursive: true })
+    writeFileSync(join(workspace, 'output', 'summary.md'), '# done')
+    writeFileSync(join(workspace, 'other.bin'), 'other')
+    h.workspaces.set('t2', workspace)
+    const list = '/tickets/t2/deliverables?projectId='
+    const download = '/tickets/t2/files?download=1&path=output%2Fsummary.md&projectId='
+    expect((await request(h, list + projectId)).status).toBe(404)
+    h.service.bindTicket('t2', projectId)
+    expect((await request(h, list + projectId)).json).toMatchObject({ projectId, ticketId: 't2', items: [{ path: 'output/summary.md' }] })
+    expect((await request(h, download + projectId)).text).toBe('# done')
+    expect((await request(h, download + projectId, { cookie: null })).status).toBe(401)
+    expect((await request(h, list + 'p_other')).status).toBe(404)
+    expect((await request(h, download + 'p_other')).status).toBe(404)
+    expect((await request(h, download + projectId + '&projectId=p_other')).status).toBe(404)
+    expect((await request(h, '/tickets/t2/files?download=1&path=other.bin&projectId=' + projectId)).status).toBe(404)
+    expect((await request(h, '/tickets/t2/files?download=1&path=other.bin')).text).toBe('other')
+    // A previously valid link must not work after a ticket has changed projects.
+    mkdirSync(sourceDir, { recursive: true })
+    writeFileSync(join(sourceDir, 'main.txt'), 'second')
+    const replacement = await h.service.importDirectory({ sourceDir, name: '报告' })
+    h.service.bindTicket('t2', replacement.projectId)
+    expect((await request(h, list + projectId)).status).toBe(404)
+    expect((await request(h, download + projectId)).status).toBe(404)
+    expect((await request(h, download + replacement.projectId)).text).toBe('# done')
+  })
+
   it('refuses archive paths other than the two literals', async () => {
     const h = await harness()
     const workspace = join(h.dir, 'work-t2')

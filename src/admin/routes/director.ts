@@ -393,6 +393,7 @@ export async function handleDirectorRoutes(deps: AdminRouteDeps, { req, res, url
     if (!ctxCheck.ok) { invalid(res, [{ path: ctxCheck.path, message: ctxCheck.message }]); return true }
     const payload = {
       ...parsed.data,
+      browserConsole: !req.headers.authorization && parsed.data.channel === 'web',
       ...(ctxCheck.context ? { context: ctxCheck.context } : {}),
       text: parsed.data.text || '请分析我附带的文件/图片。',
     }
@@ -408,6 +409,7 @@ export async function handleDirectorRoutes(deps: AdminRouteDeps, { req, res, url
     if (!ctxCheck.ok) { invalid(res, [{ path: ctxCheck.path, message: ctxCheck.message }]); return true }
     const payload = {
       ...parsed.data,
+      browserConsole: !req.headers.authorization && parsed.data.channel === 'web',
       ...(ctxCheck.context ? { context: ctxCheck.context } : {}),
       text: parsed.data.text || '请分析我附带的文件/图片。',
     }

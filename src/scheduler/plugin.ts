@@ -82,6 +82,12 @@ export function createSchedulerPlugin(scheduler: SchedulerService, opts: Schedul
       const { req, res, url, method, route, sendJson, parseJsonBody, invalid, decodeSegment, clampInt, events } = ctx
       if (!route.startsWith('/schedules')) return false
 
+      if (route === '/schedules/event-inbox') {
+        if (method !== 'GET') sendJson(res, 405, { error: 'method_not_allowed' }, { allow: 'GET' })
+        else sendJson(res, 200, { items: events.reviewInbox.list() }, { 'cache-control': 'no-store' })
+        return true
+      }
+
       if (route === '/schedules/preview-cron' && method === 'POST') {
         const parsed = PreviewCronSchema.safeParse(await parseJsonBody(req))
         if (!parsed.success) { invalid(res, issuesOf(parsed.error)); return true }

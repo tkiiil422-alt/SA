@@ -1,0 +1,47 @@
+.br-remote {
+  max-width: min(100%, 1000px);
+  width: 100vw;
+  max-height: 100dvh;
+  padding: 0;
+  color: var(--ink);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  box-shadow: 0 18px 70px rgb(0 0 0 / .24);
+  margin: auto;
+}
+.br-remote::backdrop { background: rgb(9 14 23 / .62); }
+.br-remote__inner {
+  display: flex;
+  flex-direction: column;
+  max-height: calc(var(--app-vh, 100dvh) - 6px);
+  gap: 10px;
+  padding: max(12px, env(safe-area-inset-top)) 14px max(12px, env(safe-area-inset-bottom));
+  box-sizing: border-box;
+  overflow-y: auto;
+}
+.br-remote header, .br-remote__tools, .br-remote__input {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.br-remote header b { flex: 1 1 5rem; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.br-remote .br-remote__screen {
+  min-height: 80px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--sunk);
+}
+.br-remote__screen img { display: block; max-width: none; height: auto; cursor: crosshair; user-select: none; }
+.br-remote__input { flex: 1 1 310px; }
+.br-remote__input input { flex: 1 1 120px; min-width: 0; font-size: 16px; }
+.br-remote .small, .br-remote input { min-height: 44px; }
+.br-remote p { font: 13px/1.6 var(--sans); margin: 0; color: var(--ink2); }
+@media (max-width: 600px) {
+  .br-remote { border-radius: 12px; }
+  .br-remote__inner { padding-inline: 10px; }
+  .br-remote .small { font-size: 13px; }
+}

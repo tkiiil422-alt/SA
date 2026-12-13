@@ -13,6 +13,7 @@ import { API, del, get, patch, post, put } from './api'
 import './director.css'
 import { usePluginState } from './components/AppShell'
 import { WechatConversation } from './components/WechatConversation'
+import { BrowserHandoff } from './components/BrowserHandoff'
 import { usePoll, ago, money } from './hooks'
 import { useLive } from './useLive'
 import { GhosynMark, Icon } from './icons'
@@ -3185,6 +3186,11 @@ export function Director() {
           </button>
         </div>
       </header>
+
+      {activeSession?.channel === 'web' && activeSession.id === selectedId && (
+        <BrowserHandoff key={selectedId} sessionId={selectedId} lastMessage={lastMsgId}
+          running={sendingCurrent || !!matchedDetail?.busy} />
+      )}
 
       {/* 会话内实时搜索栏 */}
       {msgSearchOpen && (

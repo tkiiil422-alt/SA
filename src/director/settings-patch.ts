@@ -123,6 +123,9 @@ export function redactPendingAction(action: PendingAction): PendingAction {
 
 /** 脱敏工具调用入参，用于写入会话历史与返回 toolsUsed。 */
 export function redactToolCallArgs(toolName: string, args: Record<string, unknown>): Record<string, unknown> {
+  if (typeof args.action === 'string' && /^browser_(open|read|follow|pause|draft)$/.test(args.action.trim())) {
+    return { action: args.action.trim(), params_json: '{}' }
+  }
   const maskValueField = toolName === 'secret_manage' || args.action === 'secret_manage'
   return redactSensitiveValue(args, { maskValueField }) as Record<string, unknown>
 }

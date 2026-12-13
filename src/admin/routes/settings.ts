@@ -123,6 +123,12 @@ const BackupRestoreSchema = z.object({
   confirm: z.literal(true, { message: '恢复操作需要明确确认（confirm: true）' }),
 }).strict()
 
+const McpStatusProbeSchema = z.object({
+  serverId: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/),
+  revision: z.string().regex(/^[a-f0-9]{32}$/),
+  confirmLocal: z.literal(true).optional(),
+}).strict()
+
 const McpTestSchema = z.object({
   serverId: z.string().trim().min(1).max(64).optional(),
   server: ExternalMcpServerSchema.optional(),
@@ -800,10 +806,45 @@ export async function handleSettingsAndSystemRoutes(deps: AdminRouteDeps, { req,
         if (error instanceof OptionsError) { invalid(res, error.issues); return true }
         throw error
       }
+      deps.externalMcp?.connections.snapshot(store.get().mcp)
       finishSettings(res, 'mcp', updated.changed, { mcp: store.getPublic().mcp })
       return true
     }
     sendJson(res, 404, { error: 'not_found', message: '没有这个接口。' })
+    return true
+  }
+  // GET 只读既有记录；POST 必须锁定刚才查看的、仍有效的单项保存配置。
+  if (route === '/settings/mcp/status' && (method === 'GET' || method === 'POST')) {
+    const manager = deps.externalMcp
+    if (!manager) {
+      sendJson(res, 503, { error: 'unavailable', message: '当前实例未启用外部 MCP 管理器。' })
+      return true
+    }
+    if (method === 'GET') {
+      sendJson(res, 200, manager.connections.snapshot(store.get().mcp))
+      return true
+    }
+    const parsed = McpStatusProbeSchema.safeParse(await parseJsonBody(req))
+    if (!parsed.success) {
+      sendJson(res, 400, { error: 'invalid', message: '请从连接列表选择已保存的服务。' })
+      return true
+    }
+    const { serverId, revision, confirmLocal } = parsed.data
+    const config = store.get().mcp
+    const item = manager.connections.snapshot(config).servers.find(s => s.id === serverId)
+    const target = config.servers.find(s => s.id === serverId)
+    if (!target || !item || item.revision !== revision || item.blocked || item.pending
+      || (target.transport === 'stdio' && !confirmLocal)) {
+      sendJson(res, 409, { error: 'not_ready', message: '配置已变化、尚未就绪或正在检查，请刷新后重试。' })
+      return true
+    }
+    await manager.testServer(target, 'manual')
+    const latest = manager.connections.snapshot(store.get().mcp).servers.find(s => s.id === serverId)
+    if (latest?.revision !== revision) {
+      sendJson(res, 409, { error: 'stale', message: '配置已变更，本次结果已丢弃。' })
+      return true
+    }
+    sendJson(res, 200, latest)
     return true
   }
   if (route === '/settings/mcp/test' && method === 'POST') {
@@ -819,7 +860,7 @@ export async function handleSettingsAndSystemRoutes(deps: AdminRouteDeps, { req,
       sendJson(res, 404, { error: 'not_found', message: '找不到指定的外部 MCP 服务配置。' })
       return true
     }
-    sendJson(res, 200, await deps.externalMcp.testServer(target))
+    sendJson(res, 200, await deps.externalMcp.testServer(target, parsed.data.server ? undefined : 'manual'))
     return true
   }
 

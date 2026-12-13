@@ -470,12 +470,19 @@ export const InboundWebhookRuleSchema = z.object({
   enabled: z.boolean().default(true),
   kind: z.enum(['github', 'alert', 'generic']).default('generic'),
   secret: z.string().max(500).default(''),
-  action: z.enum(['ticket', 'director']).default('director'),
+  action: z.enum(['ticket', 'director', 'review_issue', 'review_pr']).default('director'),
   projectId: z.string().trim().max(64).default(''),
   repoFilter: z.string().trim().max(200).default(''),
   triggerKeyword: z.string().trim().max(80).default('@superagent'),
   promptPrefix: z.string().max(1000).default(''),
-}).strict()
+}).strict().superRefine((rule, ctx) => {
+  if (rule.action !== 'review_issue' && rule.action !== 'review_pr') return
+  if (rule.kind !== 'github') ctx.addIssue({ code: 'custom', path: ['kind'], message: '仅 GitHub 支持只收件规则。' })
+  if (!/^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/(?!\.{1,2}$)[A-Za-z0-9._-]{1,100}$/.test(rule.repoFilter)) {
+    ctx.addIssue({ code: 'custom', path: ['repoFilter'], message: '请指定完整的 owner/repo，不支持通配符。' })
+  }
+  if (rule.secret.trim().length < 16) ctx.addIssue({ code: 'custom', path: ['secret'], message: '只收件规则需要至少 16 字符的 GitHub 签名密钥。' })
+})
 
 export const OutboundWebhookTargetSchema = z.object({
   id: z.string().trim().min(1).max(64).regex(/^[A-Za-z0-9_-]+$/, '目标编号仅支持字母、数字、下划线和连字符'),
@@ -493,7 +500,13 @@ export const OutboundWebhookTargetSchema = z.object({
 export const WebhooksSchema = z.object({
   inbound: z.array(InboundWebhookRuleSchema).max(40).default([]),
   outbound: z.array(OutboundWebhookTargetSchema).max(40).default([]),
-}).strict()
+}).strict().superRefine(({ inbound }, ctx) => {
+  inbound.forEach((rule, i) => {
+    if ((rule.action === 'review_issue' || rule.action === 'review_pr') && inbound.some((r, j) => j !== i && r.id === rule.id)) {
+      ctx.addIssue({ code: 'custom', path: ['inbound', i, 'id'], message: '只收件规则编号不能与其他入站规则重复。' })
+    }
+  })
+})
 
 export const OptionsSchema = z.object({
   executor: z.object({

@@ -27,6 +27,7 @@ import { PiRunnerDescriptor, RegisteredScriptRunner, RunnerRegistry } from '../e
 import { ClaudeCodeRunner, OpenCodeRunner } from '../executor/adapters.ts'
 import { CodexRunner } from '../executor/codex-runner.ts'
 import { AgyRunner } from '../executor/agy-runner.ts'
+import { createBrowserPlugin } from '../browser/plugin.ts'
 import { createEngineeringFactoryPlugin } from '../verify/factory-plugin.ts'
 import { MissionStore } from '../missions/store.ts'
 import { MissionService, type TicketHandoffInfo } from '../missions/service.ts'
@@ -341,6 +342,14 @@ export function wireCorePlugins(opts: WireCorePluginsOptions): CorePluginsBundle
   opts.plugins.register(createSchedulerPlugin(scheduler, {
     getTicketSummary: opts.getTicketSummary,
     afterCommit: opts.afterCommit,
+  }))
+
+  opts.plugins.register(createBrowserPlugin({
+    stateDir: opts.stateDir,
+    origins: process.env.SA_BROWSER_ORIGINS ?? '',
+    paused: opts.isPaused,
+    redact: opts.redact,
+    session: id => opts.getDirector()?.store.getSession(id),
   }))
 
   opts.plugins.register(createEngineeringFactoryPlugin({

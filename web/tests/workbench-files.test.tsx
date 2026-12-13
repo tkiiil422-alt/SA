@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import React from 'react'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { WorkbenchPage } from '../src/workbench'
 import { LiveContext } from '../src/useLive'
@@ -10,6 +10,7 @@ describe('R1 工作台检查器「文件」板块前端交互测试', () => {
   const origFetch = globalThis.fetch
   let requests: Array<{ url: string; method: string; body?: any }> = []
   let saveShouldConflict = false
+  let withPreview = false
   let savedContents: Record<string, string> = {}
 
   beforeEach(() => {
@@ -17,6 +18,7 @@ describe('R1 工作台检查器「文件」板块前端交互测试', () => {
     location.hash = '#/workbench/tk_files_1'
     requests = []
     saveShouldConflict = false
+    withPreview = false
     savedContents = {
       'src/index.ts': 'export const hello = "world"\nexport const n = 1',
       'src/nested/deep.ts': 'export const deep = true\n',
@@ -208,7 +210,7 @@ describe('R1 工作台检查器「文件」板块前端交互测试', () => {
           prompt: { text: '检查项目文件', at: '2026-12-08T12:00:00.000Z' },
           inputs: [],
           deliverables: [],
-          previews: [],
+          previews: withPreview ? [{ port: 9080, title: '测试网页', url: '/preview/tk_files_1/9080/', active: true }] : [],
         })
       }
 
@@ -366,6 +368,33 @@ describe('R1 工作台检查器「文件」板块前端交互测试', () => {
       return (u.searchParams.get('path') || '') === ''
     }).length
     expect(rootTreeCountAfter).toBe(rootTreeCountBefore)
+  })
+
+  it.each([false, true])('输入框不再显示快捷指令或预览，页面预览仍可打开（手机：%s）', async (mobile) => {
+    withPreview = true
+    window.matchMedia = vi.fn().mockImplementation((q: string) => ({
+      matches: mobile && q.includes('max-width: 959px'), media: q, onchange: null,
+      addListener: vi.fn(), removeListener: vi.fn(), addEventListener: vi.fn(),
+      removeEventListener: vi.fn(), dispatchEvent: vi.fn(),
+    }))
+    const { container } = render(
+      <LiveContext.Provider value={{ live: true, err: '', skew: 0 }}>
+        <WorkbenchPage ticketId="tk_files_1" />
+      </LiveContext.Provider>,
+    )
+    await screen.findAllByText('R1 文件检查器验证工单')
+    const footer = container.querySelector<HTMLElement>('.wb-dock')!
+    expect(footer).toBeTruthy()
+    if (!mobile) fireEvent.click(await screen.findByRole('button', { name: '检查器' }))
+    const preview = await screen.findByRole('tab', { name: '预览 (1)' })
+    expect(within(footer).queryByRole('button', { name: /快捷|预览/ })).toBeNull()
+    expect(within(footer).getByRole('button', { name: /附件/ })).toBeTruthy()
+    if (!mobile) {
+      expect(within(footer).getByRole('button', { name: '终端日志' })).toBeTruthy()
+      expect(within(footer).getByRole('button', { name: '项目文件' })).toBeTruthy()
+    }
+    fireEvent.click(preview)
+    expect(preview.getAttribute('aria-pressed')).toBe('true')
   })
 
   it('移动端渲染包含「文件」的 5 视图导航栏', async () => {

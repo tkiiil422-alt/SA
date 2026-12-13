@@ -114,12 +114,61 @@
 .wb-records li p { margin: 6px 0 0; font-size: 15px; line-height: 1.6; }
 .wb-records li p:not(.warn) { color: var(--ink2); }
 .wb-records__bottom { margin-top: 5px; flex-wrap: wrap; }
-.wb-records__bottom button.ghost { color: var(--accent-hi); padding-inline: 4px; font-size: 13px; margin-inline-start: auto; }
+.wb-records__switch {
+  display: flex;
+  margin-block: 10px 0;
+  border-radius: 10px;
+  padding: 3px;
+  background: var(--line);
+}
+.wb-records__switch button {
+  flex: 1;
+  min-width: 0;
+  color: var(--ink2);
+  font-size: 14px;
+  font-weight: 550;
+  padding: 7px 4px;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  cursor: pointer;
+}
+.wb-records__switch button[aria-pressed=true] { background: var(--sheet); color: var(--accent-hi); }
+.wb-records__filter { display: flex; flex-direction: column; gap: 5px; margin-top: 10px; }
+.wb-records__filter input { box-sizing: border-box; width: 100%; min-width: 0; min-height: 40px; font-size: 16px; }
+.wb-records__filter .meta { font-size: 13px; line-height: 1.5; }
+.wb-records__filter + ol .wb-records__files { margin-top: 8px; }
+.wb-records__actions { display: flex; flex-wrap: wrap; gap: 5px; margin-inline-start: auto; }
+.wb-records__bottom button.ghost { color: var(--accent-hi); padding-inline: 4px; font-size: 13px; }
+.wb-records__files {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  padding: 10px 12px;
+  gap: 4px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  font-size: 13px;
+  color: var(--ink2);
+}
+.wb-records__files button { align-self: flex-start; }
+.wb-records__files a {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  color: var(--accent-hi);
+  min-height: 36px;
+  gap: 10px;
+  font-size: 14px;
+}
+.wb-records__files a span { min-width: 0; overflow-wrap: anywhere; }
+.wb-records__files small { flex: none; font-size: 12px; }
+.wb-deliv__list a.wb-chip { max-width: 100%; white-space: normal; overflow-wrap: anywhere; height: auto; }
 .wb-records__times, .wb-records__footer { font-size: 13px; line-height: 1.6; color: var(--mute); }
 .wb-records__times { display: flex; flex-wrap: wrap; gap: 1px 14px; font-variant-numeric: tabular-nums; }
 .wb-records__footer { flex-wrap: wrap; justify-content: center; padding: 14px 0 4px; }
 @media (max-width: 959px), (pointer: coarse) {
-  .wb-fleetgroup__records, .wb-records button { min-height: 44px; min-width: 44px; }
+  .wb-fleetgroup__records, .wb-records button, .wb-records__files a { min-height: 44px; min-width: 44px; }
   .wb-records__times { flex-direction: column; }
   .sheet__body:has(.wb-records) .sheet__close { min-height: 44px; min-width: 44px; }
 }

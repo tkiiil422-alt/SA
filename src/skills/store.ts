@@ -248,6 +248,15 @@ export class SkillStore {
         PRIMARY KEY (ticket_id, skill_id)
       );
       CREATE INDEX IF NOT EXISTS idx_ticket_skill_uses_skill ON ticket_skill_uses(skill_id, used_at DESC);
+      -- Private edits bound to a verified result: not a Skill, version, candidate, or sync source.
+      CREATE TABLE IF NOT EXISTS ticket_skill_drafts (
+        ticket_id TEXT NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+        proof TEXT NOT NULL,
+        revision INTEGER NOT NULL,
+        name TEXT NOT NULL,
+        content TEXT NOT NULL,
+        PRIMARY KEY(ticket_id, proof)
+      );
     `)
     this.ensureMigrations()
     if (this.skillsDir) {

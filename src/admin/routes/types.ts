@@ -46,7 +46,7 @@ export interface AdminRouteDeps {
   piVersions?: PiVersionService
   aiTools?: AiToolVersionService
   devEnv?: DevEnvService
-  goals?: Pick<GoalService, 'view' | 'set' | 'cancel' | 'brief' | 'buildReceipt' | 'recordEvidence' | 'listEvidences'>
+  goals?: Pick<GoalService, 'view' | 'set' | 'cancel' | 'brief' | 'buildReceipt' | 'recordEvidence' | 'listEvidences'> & Partial<Pick<GoalService, 'currentEvidence' | 'evidenceAttempt'>>
   contracts?: ContractStore
   createTicketPr?: (ticketId: string, input: { repo: string; head: string; base?: string; title: string; body: string }) => Promise<{ ok: true; url: string; number: number } | { ok: false; message: string }>
   githubToken?: () => string | undefined
