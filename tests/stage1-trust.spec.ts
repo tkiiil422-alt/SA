@@ -54,7 +54,7 @@ describe('Stage 1 — 三个已观察缺陷回归与可信交付', () => {
       // 模拟裁判偷懒：只给 met: true，evidence 为空数组
       judge: async () => ({ ok: true, verdict: { met: true, evidence: [], missing: [], summary: '' } }),
       report: (_id, rep) => { reports.push(rep) },
-      artifactVersion: () => 'git:abc1234',
+      artifactVersion: () => 'sha256:' + 'a'.repeat(64),
     })
 
     const spec = resolveGoal({
@@ -83,7 +83,7 @@ describe('Stage 1 — 三个已观察缺陷回归与可信交付', () => {
       artifactVersion: 'report-v1.0',
       passed: true,
       summary: '校验 128 行记录，全部金额符合 ^\\d+\\.\\d{2}$',
-    })
+    }, { source: 'verifier', attemptId: goals.evidenceAttempt('t_bug1'), artifactDigest: 'sha256:' + 'a'.repeat(64) })
     expect(ev?.artifactVersion).toBe('report-v1.0')
 
     const decision2 = await goals.gate('t_bug1', { state: 'ready', summary: '已通过数据核对脚本校验' })
@@ -384,7 +384,7 @@ describe('Stage 1 — 三个已观察缺陷回归与可信交付', () => {
       expect(amendBody.contract.version).toBe(2)
       expect(amendBody.savedMemoryId).toBeTruthy()
 
-      // 登记客观证据并读取交付回执
+      // 手工提交保留为可查记录，不能替代宿主核验。
       const evRes = await fetch(`${rt.adminUrl}/api/tickets/${tid}/evidences`, {
         method: 'POST',
         headers,
@@ -398,6 +398,7 @@ describe('Stage 1 — 三个已观察缺陷回归与可信交付', () => {
         }),
       })
       expect(evRes.status).toBe(200)
+      expect(await evRes.json()).toMatchObject({ item: { source: 'manual', criterionId: 'c_fmt', runId: 'run_check_1' } })
 
       const recRes = await fetch(`${rt.adminUrl}/api/tickets/${tid}/receipt`, { headers })
       expect(recRes.status).toBe(200)
@@ -405,8 +406,8 @@ describe('Stage 1 — 三个已观察缺陷回归与可信交付', () => {
         receipt: { status: string; contractVersion: number; criteria: { id: string; status: string }[] }
       }
       expect(recBody.receipt.contractVersion).toBe(2)
-      expect(recBody.receipt.status).toBe('verified')
-      expect(recBody.receipt.criteria[0]).toMatchObject({ id: 'c_fmt', status: 'passed' })
+      expect(recBody.receipt.status).toBe('pending')
+      expect(recBody.receipt.criteria[0]).toMatchObject({ id: 'c_fmt', status: 'pending' })
     } finally {
       await rt.stop('test')
     }

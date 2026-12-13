@@ -442,7 +442,7 @@ export function AppShell({ hash, routeKey, isTicketDetail, onLogout, children }:
             <button
               type="button"
               className="aside__newbtn"
-              title="新建智能体（网页 / 飞书 / QQ · Alt+N）"
+              title="新建智能体（网页 / 微信 / 飞书 / QQ · Alt+N）"
               aria-label="新建智能体"
               onClick={triggerNewChat}
             >

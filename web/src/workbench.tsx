@@ -11,13 +11,19 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import { API, del, get, post, uploadWorkbenchAttachment } from './api'
 import { FileInspector, type FileJumpTarget } from './components/FileInspector'
+import { WorkbenchLayout } from './components/WorkbenchLayout'
+import { useWorkbenchDraftField } from './useWorkbenchDraftField'
 import { ago, money, usePoll } from './hooks'
 import { Icon } from './icons'
+import { FavoriteStar, matchesFleetQuery, WorkbenchFleetGroups } from './components/WorkbenchFleetGroups'
+import { useWorkbenchHistory } from './useWorkbenchHistory'
+import { ProjectRecordsSheet, type RecordTarget } from './components/ProjectRecordsSheet'
 import { TicketDiffReviewPanel } from './ticket-review'
 import { Empty, Markdown, Sheet, bytes, confirmAction, copyText, hasOpenSheet, promptAction, toast, useAction, useMediaQuery } from './ui'
 import { clock, secondsSince, useLive, useTick } from './useLive'
 import { useSteps, type LiveToolOutput, type Step } from './useSteps'
 import './workbench-files.css'
+import './workbench-polish.css'
 import type {
   ConsoleModelOption,
   HostDirCreateResponse,
@@ -225,6 +231,7 @@ interface WorkbenchAttachmentDraft {
   textPreview?: string
   uploading?: boolean
 }
+const EMPTY_WORKBENCH_ATTACHMENTS: WorkbenchAttachmentDraft[] = []
 
 function isLikelyTextFile(file: File): boolean {
   const mime = (file.type || '').toLowerCase()
@@ -1483,6 +1490,7 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
   const [fleetQuery, setFleetQuery] = useState('')
   const fleetSearchRef = useRef<HTMLInputElement>(null)
   const [selectedId, setSelectedId] = useState<string>(ticketId || '')
+  const deletedTicketIds = useRef(new Set<string>())
   const [composingNew, setComposingNew] = useState<boolean>(false)
   const [inspectorOpen, setInspectorOpen] = useState<boolean>(() => {
     try { return localStorage.getItem('sa_wb_inspector') === '1' } catch { return false }
@@ -1491,6 +1499,7 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
   const [mobilePane, setMobilePane] = useState<'stream' | 'terminal' | 'diff' | 'files' | 'preview'>('stream')
   const [fileJumpTarget, setFileJumpTarget] = useState<FileJumpTarget | null>(null)
   const [fleetSheetOpen, setFleetSheetOpen] = useState(false)
+  const [recordTarget, setRecordTarget] = useState<RecordTarget>()
   const [sessionSheetOpen, setSessionSheetOpen] = useState(false)
   const [deliverablesSheetOpen, setDeliverablesSheetOpen] = useState(false)
 
@@ -1576,7 +1585,8 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
     fleetPoll.reload()
   }, [boardAt, fleetPoll.reload])
 
-  const allItems = fleetPoll.d?.items ?? []
+  const history = useWorkbenchHistory(fleetPoll.d?.items, fleetQuery, engineFilter)
+  const allItems = history.items
   const displayTitleOf = useCallback((item?: { ticketId?: string; title?: string }) => {
     if (!item?.ticketId) return item?.title || ''
     return customTitles[item.ticketId] || item.title || ''
@@ -1584,25 +1594,28 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
 
   const filteredItems = useMemo(() => {
     const q = fleetQuery.trim().toLowerCase()
-    return allItems.filter(i => {
-      if (engineFilter !== 'all' && i.runnerId !== engineFilter) return false
-      const dTitle = (customTitles[i.ticketId] || i.title).toLowerCase()
-      if (q && !dTitle.includes(q) && !i.ticketId.toLowerCase().includes(q) && !(i.projectName || '').toLowerCase().includes(q) && !(i.cwd || '').toLowerCase().includes(q)) {
-        return false
-      }
-      return true
-    })
-  }, [allItems, engineFilter, fleetQuery, customTitles])
+    return allItems.filter(item => (!history.favoritesOnly || history.favorites.has(item.ticketId))
+      && (engineFilter === 'all' || item.runnerId === engineFilter)
+      && matchesFleetQuery(item, displayTitleOf(item), q))
+  }, [allItems, engineFilter, fleetQuery, displayTitleOf, history.favoritesOnly, history.favorites])
 
   const activeId = useMemo(() => {
     if (composingNew) return ''
     // 优先锁定用户已显式选中或新建返回的 selectedId，避免新工单尚未进入 fleetPoll 列表前退回旧工单导致串会话
     if (selectedId) return selectedId
     if (ticketId) return ticketId
-    const firstRun = filteredItems.find(i => i.status === 'open' && !i.needsPerson)
-    if (firstRun) return firstRun.ticketId
-    return filteredItems[0]?.ticketId ?? allItems[0]?.ticketId ?? ''
-  }, [composingNew, selectedId, ticketId, allItems, filteredItems])
+    // 搜索只是筛侧栏，不隐式换会话或改动用户正在写的草稿。
+    const currentFleet = (fleetPoll.d?.items ?? []).filter(item => !deletedTicketIds.current.has(item.ticketId))
+    const firstRun = currentFleet.find(i => i.status === 'open' && !i.needsPerson)
+    return firstRun?.ticketId ?? currentFleet[0]?.ticketId ?? ''
+  }, [composingNew, selectedId, ticketId, fleetPoll.d?.items])
+
+  useEffect(() => {
+    // Don't leave it on a rolling 'first running' selection after the initial load.
+    if (!composingNew && !ticketId && !selectedId && activeId) {
+      setSelectedId(previous => previous || activeId)
+    }
+  }, [composingNew, ticketId, selectedId, activeId])
 
   const activeItem: WorkbenchFleetItem | undefined = useMemo(
     () => allItems.find(i => i.ticketId === activeId),
@@ -1820,12 +1833,15 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
       }
     })
     ro.observe(inner)
+    // 输入框增高、软键盘弹出或分栏调整时，内容高度可能没变，滚动视口却变了。
+    if (streamScrollRef.current) ro.observe(streamScrollRef.current)
     return () => ro.disconnect()
-  }, [activeId, mobilePane, scrollStreamToBottom])
+  }, [activeId, mobilePane, isMobile, scrollStreamToBottom])
 
   // Composer (Steer / Follow-up) + 运行中/追问实时模型与思考等级切换
-  const [steerText, setSteerText] = useState('')
-  const [steerAttachments, setSteerAttachments] = useState<WorkbenchAttachmentDraft[]>([])
+  const [steerText, setSteerText, removeSteerText] = useWorkbenchDraftField(activeId, '')
+  const [steerAttachments, setSteerAttachments, removeSteerAttachments] = useWorkbenchDraftField(activeId, EMPTY_WORKBENCH_ATTACHMENTS)
+  const [showChatRevision, setShowChatRevision] = useState(0)
   const [steerDragging, setSteerDragging] = useState(false)
   const steerTextareaRef = useRef<HTMLTextAreaElement>(null)
   const steerFileRef = useRef<HTMLInputElement>(null)
@@ -1854,7 +1870,6 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
       setSessionModel(backendActiveModel)
       setSessionThinking(backendActiveThinking)
       setSessionPermission(backendActivePermission)
-      setSteerAttachments([])
       setFileJumpTarget(null)
       setAutoScroll(true)
       return
@@ -1946,12 +1961,13 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
       return `${prev}${needSpace ? ' ' : ''}${clean} `
     })
     if (isMobile) setMobilePane('stream')
+    else setShowChatRevision(value => value + 1)
     toast('已将文件引用插入输入框')
     setTimeout(() => {
       syncTextareaHeight(steerTextareaRef.current)
       steerTextareaRef.current?.focus()
     }, 20)
-  }, [isMobile])
+  }, [isMobile, setSteerText])
 
   const sendSteer = () => {
     if (steerAttachments.some(a => a.uploading)) {
@@ -1966,7 +1982,7 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
     const optId = `opt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
     setOptimisticMsgs(prev => [...prev, { id: optId, ticketId: activeId, at: new Date().toISOString(), tag, text: finalPayload }])
     setSteerText('')
-    setSteerAttachments([])
+    setSteerAttachments(EMPTY_WORKBENCH_ATTACHMENTS)
     if (steerTextareaRef.current) steerTextareaRef.current.style.height = '44px'
     setAutoScroll(true)
 
@@ -1983,13 +1999,16 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
           ...(nextThinking ? { thinkingLevel: nextThinking } : {}),
           ...(nextPermission ? { permissionMode: nextPermission } : {}),
         })
-        dirtyConfigRef.current = { ticketId: activeId, modelDirty: false, thinkingDirty: false, permissionDirty: false }
+        if (dirtyConfigRef.current.ticketId === activeId) {
+          dirtyConfigRef.current = { ticketId: activeId, modelDirty: false, thinkingDirty: false, permissionDirty: false }
+        }
         fleetPoll.reload()
         ticketPoll.reload()
       } catch (err) {
         setOptimisticMsgs(prev => prev.filter(m => m.id !== optId))
-        setSteerText(rawDraft)
-        setSteerAttachments(prevAtts)
+        // Captured setters target the submitter's ticket, even if navigation happened while waiting.
+        setSteerText(current => !rawDraft || current === rawDraft ? current : current ? rawDraft + '\n\n' + current : rawDraft)
+        setSteerAttachments(current => [...prevAtts.filter(old => !current.some(item => item.id === old.id)), ...current])
         throw err
       }
     }, isActiveRunning ? (steerMode === 'steer' ? '已发送实时改向指令' : '已加入排队指令') : '已发送续跑指令')
@@ -2104,6 +2123,10 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
     if (!ok) return
     await run(async () => {
       await del(`api/tickets/${encodeURIComponent(item.ticketId)}`, { deleteWorkspace: true, force: isRun })
+      deletedTicketIds.current.add(item.ticketId)
+      removeSteerText(item.ticketId)
+      removeSteerAttachments(item.ticketId)
+      history.remove(item.ticketId)
       setCustomTitles(prev => {
         if (!prev[item.ticketId]) return prev
         const next = { ...prev }
@@ -2120,6 +2143,7 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
   }
 
   // Preview + Design Mode feedback state
+  const previewFrameRef = useRef<HTMLIFrameElement>(null)
   const previews: Array<{
     port: number
     title: string
@@ -2133,22 +2157,22 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
   const [scanningPreview, setScanningPreview] = useState(false)
   const currentPreview = previews[previewIdx] ?? previews[0]
   const [designPickActive, setDesignPickActive] = useState(false)
-  const [designSelector, setDesignSelector] = useState('')
-  const [designFeedback, setDesignFeedback] = useState('')
+  const previewDraftScope = activeId ? JSON.stringify([activeId, currentPreview?.url ?? '']) : ''
+  const [designSelector, setDesignSelector] = useWorkbenchDraftField(previewDraftScope, '')
+  const [designFeedback, setDesignFeedback] = useWorkbenchDraftField(previewDraftScope, '')
   const [designPickedMeta, setDesignPickedMeta] = useState<{
     tag?: string
     text?: string
     rect?: { x: number; y: number; width: number; height: number }
   } | null>(null)
 
-  useEffect(() => {
-    setPreviewIdx(0)
-    setDesignPickedMeta(null)
-  }, [activeId])
+  useEffect(() => { setPreviewIdx(0) }, [activeId])
+  useEffect(() => { setDesignPickedMeta(null) }, [previewDraftScope])
 
   useEffect(() => {
     if (!designPickActive) return
     const onMsg = (ev: MessageEvent) => {
+      if (!previewFrameRef.current || ev.source !== previewFrameRef.current.contentWindow) return
       const data = ev.data
       if (!data || typeof data !== 'object' || data.type !== 'sa-design-pick') return
       if (typeof data.selector === 'string' && data.selector.trim()) {
@@ -2163,7 +2187,7 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
     }
     window.addEventListener('message', onMsg)
     return () => window.removeEventListener('message', onMsg)
-  }, [designPickActive])
+  }, [designPickActive, setDesignSelector])
 
   const prevPreviewRef = useRef<{ ticketId: string; count: number }>({ ticketId: '', count: 0 })
   useEffect(() => {
@@ -2222,8 +2246,7 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
         ...(designPickedMeta?.rect ? { rect: designPickedMeta.rect } : {}),
         feedback: designFeedback.trim(),
       })
-      setDesignFeedback('')
-      setDesignPickedMeta(null)
+      setDesignFeedback(previous => previous === designFeedback ? '' : previous)
       fleetPoll.reload()
       ticketPoll.reload()
     }, '已将界面设计批注传回执行引擎')
@@ -2240,13 +2263,6 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
     }
     return counts
   }, [allItems])
-
-  const grouped = useMemo(() => {
-    const running = filteredItems.filter(i => i.status === 'open' && !i.needsPerson)
-    const waiting = filteredItems.filter(i => i.status === 'open' && i.needsPerson)
-    const ended = filteredItems.filter(i => i.status === 'ended')
-    return { running, waiting, ended }
-  }, [filteredItems])
 
   const deliverables: Array<{ path: string; size?: number; kind?: string }> = detail?.deliverables ?? []
   const curRunner = engineMeta(activeRunnerId)
@@ -2337,67 +2353,53 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
 
   const FleetList = (
     <div className="wb-fleet__list">
-      {grouped.waiting.length > 0 && (
-        <div className="wb-group">
-          <div className="wb-group__label">等你拍板 ({grouped.waiting.length})</div>
-          {grouped.waiting.map(item => (
-            <FleetCard
-              key={item.ticketId}
-              item={item}
-              displayTitle={displayTitleOf(item)}
-              selected={!composingNew && item.ticketId === activeId}
-              skew={skew}
-              onSelect={() => pickTicket(item.ticketId)}
-              onRename={() => void renameSession(item)}
-              onDelete={() => void deleteSession(item)}
-            />
-          ))}
-        </div>
-      )}
-      {grouped.running.length > 0 && (
-        <div className="wb-group">
-          <div className="wb-group__label">实时运行中 ({grouped.running.length})</div>
-          {grouped.running.map(item => (
-            <FleetCard
-              key={item.ticketId}
-              item={item}
-              displayTitle={displayTitleOf(item)}
-              selected={!composingNew && item.ticketId === activeId}
-              skew={skew}
-              onSelect={() => pickTicket(item.ticketId)}
-              onRename={() => void renameSession(item)}
-              onDelete={() => void deleteSession(item)}
-            />
-          ))}
-        </div>
-      )}
-      {grouped.ended.length > 0 && (
-        <div className="wb-group">
-          <div className="wb-group__label">最近结束 ({grouped.ended.length})</div>
-          {grouped.ended.map(item => (
-            <FleetCard
-              key={item.ticketId}
-              item={item}
-              displayTitle={displayTitleOf(item)}
-              selected={!composingNew && item.ticketId === activeId}
-              skew={skew}
-              onSelect={() => pickTicket(item.ticketId)}
-              onRename={() => void renameSession(item)}
-              onDelete={() => void deleteSession(item)}
-            />
-          ))}
-        </div>
-      )}
-      {filteredItems.length === 0 && (
+      <WorkbenchFleetGroups
+        items={filteredItems}
+        activeId={activeId}
+        filterKey={history.filterKey}
+        favoritesOnly={history.favoritesOnly}
+        onFavoritesChange={history.setFavoritesOnly}
+        onRecords={setRecordTarget}
+        renderItem={item => (
+          <FleetCard
+            key={item.ticketId}
+            item={item}
+            displayTitle={displayTitleOf(item)}
+            favorite={history.favorites.has(item.ticketId)}
+            onToggleFavorite={() => history.toggleFavorite(item.ticketId)}
+            selected={!composingNew && item.ticketId === activeId}
+            skew={skew}
+            onSelect={() => { history.rememberSelection(item); pickTicket(item.ticketId) }}
+            onRename={() => void renameSession(item)}
+            onDelete={() => void deleteSession(item)}
+          />
+        )}
+      />
+      {filteredItems.length === 0 && !history.loading && !history.failed && (
         <div className="wb-emptybox">
-          <Empty>{fleetQuery ? '没有找到匹配的会话，可尝试清空筛选条件。' : '暂无会话记录，可直接输入需求开启首个多引擎对话。'}</Empty>
-          {fleetQuery && (
-            <button type="button" className="btn small" onClick={() => { setFleetQuery(''); setEngineFilter('all') }}>
+          <Empty>{history.favoritesOnly && !history.favorites.size
+            ? '还没有收藏。点会话右上角的星标，保存在这台设备上。'
+            : history.filterKey ? '没有找到匹配的会话，可尝试清空筛选条件。' : '暂无会话记录，可直接输入需求开启首个多引擎对话。'}</Empty>
+          {history.filterKey && (
+            <button type="button" className="btn small" onClick={() => { setFleetQuery(''); setEngineFilter('all'); history.setFavoritesOnly(false) }}>
               重置筛选
             </button>
           )}
         </div>
       )}
+      <div className="wb-fleetgroup__history" aria-live="polite">
+        {history.loading ? <span>{history.favoritesOnly ? '正在加载收藏…' : history.filterKey ? '正在搜索历史会话…' : '正在加载更早会话…'}</span>
+          : history.failed ? (
+            <>
+              <span>{history.favoritesOnly ? '部分收藏暂时无法加载' : '历史会话加载失败'}</span>
+              <button type="button" className="btn small" onClick={history.loadMore}>重试加载</button>
+            </>
+          ) : history.hasMore && allItems.length > 0 && (
+            <button type="button" className="btn small" onClick={history.loadMore}>
+              {history.filterKey ? '查看更多结果' : '加载更早会话'}
+            </button>
+          )}
+      </div>
     </div>
   )
 
@@ -2474,9 +2476,9 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
               )
             })}
           </div>
-          <h1>今天让哪个 AI 引擎协同开工？</h1>
+          <h1>这次想完成什么？</h1>
           <p className="meta">
-            支持自由切换模型、思考深度、AI 执行权限（最高完全权限）与项目/自定义宿主机目录；实时呈现 ORCA 思考轨、工具输出、Diff 与终端。
+            选一个引擎，描述任务。需要改代码时，可以关联项目或指定工作目录。
           </p>
         </div>
 
@@ -2800,7 +2802,7 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
             </span>
             {(activeItem?.projectName || detail?.project?.name) && (
               <button type="button" className="wb-chip" onClick={() => openInspectorTab('files')} title="在检查器「文件」板块浏览目录">
-                📁 {activeItem?.projectName || detail?.project?.name}{activeItem?.projectMode ? ` · ${activeItem.projectMode}` : ''}
+                <Icon name="projects" size={14} /> {activeItem?.projectName || detail?.project?.name}{activeItem?.projectMode ? ` · ${activeItem.projectMode}` : ''}
               </button>
             )}
             {curCwd && (
@@ -2810,7 +2812,7 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
                 title={`点击复制工作目录：${curCwd}`}
                 onClick={() => copyText(curCwd, '已复制工作目录路径')}
               >
-                📂 {curCwd.length > 32 ? `…${curCwd.slice(-30)}` : curCwd}
+                <Icon name="projects" size={14} /> {curCwd.length > 32 ? `…${curCwd.slice(-30)}` : curCwd}
               </button>
             )}
             {activeItem?.diffStats && activeItem.diffStats.files > 0 && (
@@ -3491,6 +3493,7 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
             <iframe
               key={`${activeId}:${currentPreview?.url ?? ''}:${designPickActive ? 'design' : 'view'}:${previewFrameNonce}`}
               className="wb-iframe"
+              ref={previewFrameRef}
               title={currentPreview?.title || '受控应用预览'}
               src={currentPreview?.url
                 ? (designPickActive
@@ -3608,8 +3611,11 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
             : <section className="wb-inspector is-mobile">{renderInspectorContent(mobilePane)}</section>}
         </div>
       ) : (
-        <div className={`wb-grid${inspectorOpen && !composingNew && activeId ? ' has-inspector' : ''}`}>
-          {/* 左侧 Claude 风格会话列表 + ORCA 引擎筛选 */}
+        <WorkbenchLayout
+          tab={inspectorTab}
+          showChatRevision={showChatRevision}
+          stream={StreamPane}
+          fleet={(
           <aside className="wb-fleet" aria-label="多引擎会话列表">
             <div className="wb-fleet__head">
               <div className="wb-fleet__actions">
@@ -3644,12 +3650,8 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
             </div>
             {FleetList}
           </aside>
-
-          {/* 中央宽幅主会话区 */}
-          {StreamPane}
-
-          {/* 可折叠右侧 ORCA 检查器抽屉 */}
-          {inspectorOpen && !composingNew && activeId && (
+          )}
+          inspector={inspectorOpen && !composingNew && activeId ? (
             <aside className="wb-inspector" aria-label="ORCA 检查器">
               <div className="wb-inspector__head">
                 <div className="wb-inspector__tabs is-4tabs" role="tablist">
@@ -3679,8 +3681,8 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
                 {renderInspectorContent(inspectorTab)}
               </div>
             </aside>
-          )}
-        </div>
+          ) : null}
+        />
       )}
 
       {fleetSheetOpen && (
@@ -3693,12 +3695,24 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
               className="search"
               value={fleetQuery}
               onChange={e => setFleetQuery(e.target.value)}
+              type="search"
               placeholder="搜索会话标题、项目或目录…"
+              aria-label="搜索会话"
             />
             {engineFilterChips}
           </div>
           {FleetList}
         </Sheet>
+      )}
+
+      {recordTarget && (
+        <ProjectRecordsSheet key={recordTarget.projectId} target={recordTarget} onClose={() => setRecordTarget(undefined)}
+          onOpen={item => {
+            setRecordTarget(undefined)
+            history.rememberSelection(item)
+            pickTicket(item.ticketId)
+            setShowChatRevision(value => value + 1)
+          }} />
       )}
 
       {isMobile && sessionSheetOpen && activeId && (
@@ -3959,6 +3973,8 @@ function DiffFilesQuickJump({
 function FleetCard({
   item,
   displayTitle,
+  favorite,
+  onToggleFavorite,
   selected,
   skew,
   onSelect,
@@ -3967,6 +3983,8 @@ function FleetCard({
 }: {
   item: WorkbenchFleetItem
   displayTitle: string
+  favorite: boolean
+  onToggleFavorite: () => void
   selected: boolean
   skew: number
   onSelect: () => void
@@ -4005,6 +4023,11 @@ function FleetCard({
           )}
           {isRun && idle > 300 && <span className="warn">停顿 {Math.floor(idle / 60)}m</span>}
         </div>
+      </button>
+      <button type="button" className="wb-card__actbtn wb-fleetgroup__star" aria-pressed={favorite}
+        aria-label={'收藏会话 ' + (displayTitle || item.title)} title={favorite ? '取消收藏' : '收藏到本机'}
+        onClick={onToggleFavorite}>
+        <FavoriteStar filled={favorite} />
       </button>
       <div className="wb-card__acts">
         <button

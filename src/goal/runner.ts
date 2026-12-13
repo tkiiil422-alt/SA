@@ -34,7 +34,7 @@ function killTree(child: ChildProcess): void {
 }
 
 /** Runs to completion and never rejects. Without `args` the file is a shell command line. */
-function runProcess(file: string, args: string[] | undefined, opts: { cwd?: string; timeoutMs: number }): Promise<Ran> {
+function runProcess(file: string, args: string[] | undefined, opts: { cwd?: string; env?: Record<string, string>; timeoutMs: number }): Promise<Ran> {
   const started = Date.now()
   return new Promise(resolve => {
     let out = ''
@@ -52,7 +52,7 @@ function runProcess(file: string, args: string[] | undefined, opts: { cwd?: stri
     const detached = process.platform !== 'win32'
     try {
       child = args === undefined
-        ? spawn(file, { cwd: opts.cwd, shell: true, detached, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
+        ? spawn(file, { cwd: opts.cwd, env: opts.env, shell: true, detached, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
         : spawn(file, args, { cwd: opts.cwd, detached, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
     } catch (error) {
       out = error instanceof Error ? error.message : String(error)
@@ -85,13 +85,18 @@ const tailOf = (text: string): string => {
 }
 
 /** Runs the command through the shell in the ticket's workspace directory on this machine. */
-export function localRunner(workspace: (ticketId: string) => string): CommandRunner {
+export function localRunner(workspace: (ticketId: string) => string | { cwd: string; env: Record<string, string> }): CommandRunner {
   return async (ticketId, command, timeoutSec): Promise<CommandResult> => {
-    const cwd = workspace(ticketId)
+    let target: ReturnType<typeof workspace>
     try {
-      mkdirSync(cwd, { recursive: true })
-    } catch { /* the command reports it */ }
-    const ran = await runProcess(command, undefined, { cwd, timeoutMs: timeoutSec * 1000 })
+      target = workspace(ticketId)
+      // Explicit scoped launchers already validated the directory: never recreate a vanished project.
+      if (typeof target === 'string') mkdirSync(target, { recursive: true })
+    } catch {
+      return { command, code: 127, ms: 0, tail: '任务工作目录或验收环境不可用，未执行命令' }
+    }
+    const launch = typeof target === 'string' ? { cwd: target } : target
+    const ran = await runProcess(command, undefined, { ...launch, timeoutMs: timeoutSec * 1000 })
     const note = ran.timedOut ? `\n（超过 ${timeoutSec} 秒，已停止）` : ''
     return { command, code: ran.code, ms: ran.ms, tail: tailOf(`${ran.out}${note}`) }
   }
@@ -189,19 +194,28 @@ export function containerFiles(podman = 'podman'): (ticketId: string, names: str
 }
 
 /** Reads the named files from the ticket's workspace on this machine; links are skipped and nothing outside it is read. */
-export function localFiles(workspace: (ticketId: string) => string): (ticketId: string, names: string[]) => Promise<GoalFile[]> {
+export function localFiles(
+  workspace: (ticketId: string) => string | { cwd: string; outputDir: string; mode?: string },
+): (ticketId: string, names: string[]) => Promise<GoalFile[]> {
   return async (ticketId, names) => {
     let root: string
+    let output: string | undefined
+    let projectAlias = false
     try {
-      root = realpathSync(workspace(ticketId))
+      const target = workspace(ticketId)
+      root = realpathSync(typeof target === 'string' ? target : target.cwd)
+      if (typeof target !== 'string') {
+        output = realpathSync(target.outputDir)
+        projectAlias = target.mode === 'copy' || target.mode === 'worktree' || target.mode === 'direct'
+      }
     } catch {
       return []
     }
-    const inside = (path: string): boolean => path === root || path.startsWith(root + sep)
-    const found: string[] = []
-    const regular = (full: string): boolean => {
+    const inside = (base: string, path: string): boolean => path === base || path.startsWith(base + sep)
+    const found: Array<{ full: string; label: string }> = []
+    const regular = (base: string, full: string): boolean => {
       try {
-        return lstatSync(full).isFile() && inside(realpathSync(full))
+        return lstatSync(full).isFile() && inside(base, realpathSync(full))
       } catch {
         return false
       }
@@ -223,24 +237,34 @@ export function localFiles(workspace: (ticketId: string) => string): (ticketId: 
       }
     }
     for (const name of names) {
+      // On host Pi the output area belongs to this ticket, not to the direct/custom project.
+      const explicitOutput = output !== undefined && name.startsWith('output/')
+      const base = explicitOutput ? output! : root
+      const path = explicitOutput ? name.slice(7) : projectAlias ? name.replace(/^project\//, '') : name
+      const add = (dir: string, full: string, prefix: string): void => {
+        if (inside(dir, full) && regular(dir, full)) found.push({ full, label: prefix + relative(dir, full).split(sep).join('/') })
+      }
       if (name.includes('/')) {
-        const full = resolve(root, name)
-        if (inside(full) && regular(full)) found.push(full)
+        add(base, resolve(base, path), explicitOutput ? 'output/' : '')
         continue
       }
       const hits: string[] = []
       search(root, name, 1, hits)
-      found.push(...hits.filter(regular))
+      for (const hit of hits) add(root, hit, '')
+      if (output && hits.length === 0) {
+        search(output, name, 1, hits)
+        for (const hit of hits) add(output, hit, 'output/')
+      }
     }
     const read: { path: string; size: number; head: Buffer }[] = []
-    for (const full of found) {
+    for (const { full, label } of found) {
       try {
         const size = statSync(full).size
         const fd = openSync(full, 'r')
         try {
           const head = Buffer.alloc(Math.min(size, FILE_BYTES))
           const n = readSync(fd, head, 0, head.length, 0)
-          read.push({ path: relative(root, full).split(sep).join('/'), size, head: head.subarray(0, n) })
+          read.push({ path: label, size, head: head.subarray(0, n) })
         } finally {
           closeSync(fd)
         }

@@ -59,6 +59,8 @@ export interface ActivityAgent {
 
 export interface ActivityView {
   items: ActivityEntry[]
+  /** Worker content only; status, usage and host lifecycle notices are not progress. */
+  lastWorkerOutputAt?: string
   /** Highest seq in the log, so a poller can ask only for newer entries. */
   last: number
   /** When the newest entry was written, or undefined when nothing was recorded since the daemon started. */
@@ -197,6 +199,7 @@ interface TicketLog {
   sessionId?: string
   /** 最近一次收到任意活动（步进、流式增量或终端输出）的时间戳，防止长耗时输出期间被看门狗误判卡死。 */
   lastTouchAt?: string
+  lastWorkerOutputAt?: string
 }
 
 const MAX_TERMINAL_BYTES = 256 * 1024
@@ -311,6 +314,9 @@ export class ActivityLog {
     this.deltaSeq += 1
     const at = this.now().toISOString()
     this.touch(ticketId, at)
+    if (delta.kind !== 'status' && delta.kind !== 'usage' && delta.text?.trim()) {
+      this.log(ticketId).lastWorkerOutputAt = at
+    }
     const full: ActivityDeltaEvent = {
       ticketId,
       seq: this.deltaSeq,
@@ -335,6 +341,8 @@ export class ActivityLog {
     const at = this.now().toISOString()
     this.terminalBuffers.set(ticketId, { buf: combined, baseOffset, updatedAt: at })
     this.touch(ticketId, at)
+    // Host banners and repeated CLI diagnostics on stderr are not advancing the job.
+    if (stream === 'stdout' && chunk.trim()) this.log(ticketId).lastWorkerOutputAt = at
   }
 
   getTerminal(ticketId: string, query?: TerminalQuery): TerminalChunkView {
@@ -821,6 +829,7 @@ export class ActivityLog {
     }
     return {
       items: items.map(entry => ({ ...entry })),
+      ...(log.lastWorkerOutputAt ? { lastWorkerOutputAt: log.lastWorkerOutputAt } : {}),
       last: lastSeq,
       hasMore,
       ...(oldestSeq !== undefined ? { oldestSeq } : {}),

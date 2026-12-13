@@ -26,6 +26,8 @@ import { DialogHost, ErrorBoundary, Skeleton, ToastHost, safeDecode, useTheme } 
 import './style.css'
 import './styles/ghosyn.css'
 import './styles/perf-upgrade.css'
+import './styles/portal.css'
+import './styles/shell-polish.css'
 
 export { installMobileViewportLock }
 

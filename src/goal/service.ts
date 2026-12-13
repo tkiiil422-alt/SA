@@ -12,7 +12,7 @@
  * Goals are stored by the ticket's origin trigger id, so a goal given with a new request is in place before the first
  * launch, which can run before the ticket id is known.
  */
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import type { DatabaseSync, StatementSync } from 'node:sqlite'
 import type { WorkerReport } from '../core/index.ts'
 import type { ContractCriterion, DeliveryReceipt, VerificationEvidence } from '../shared/api-types.ts'
@@ -58,6 +58,21 @@ export interface GoalSettings {
 
 export interface CommandResult { command: string; code: number; ms: number; tail: string }
 export interface Verdict { met: boolean; evidence: string[]; missing: string[]; summary: string }
+
+/** Internal verifier provenance. Never deserialize this binding from an HTTP/tool request. */
+export interface EvidenceBinding {
+  source: 'verifier' | 'browser' | 'runner' | 'manual' | 'goal-command' | 'judge'
+  attemptId: string
+  artifactDigest?: string
+  observedVersion?: string
+  mobileViewport?: boolean
+  recheck?: () => string | undefined
+}
+type BoundEvidence = VerificationEvidence & Partial<Omit<EvidenceBinding, 'recheck'>> & {
+  ticketId?: string
+  needsRecheck?: boolean
+}
+const digestPattern = /^sha256:[0-9a-f]{64}$/i
 /** A file the goal names, read by the host straight from the workspace for the judge; `text` may be only its head. */
 export interface GoalFile { path: string; size: number; text: string; truncated: boolean; binary?: boolean }
 
@@ -235,6 +250,7 @@ interface GoalState {
   escalatedTo?: string
   /** 本工单收集到的结构化验证证据（测试命令、浏览器自检、文件/Git/数据核对）。 */
   evidences?: VerificationEvidence[]
+  generation?: string
 }
 interface Stored { triggerId: string; spec: GoalSpec; state: GoalState; ticket?: GoalTicket }
 
@@ -244,6 +260,8 @@ export class GoalService {
   private readonly now: () => Date
   /** Tickets whose goal is being checked right now; a second report meanwhile is answered, not checked twice. */
   private readonly checking = new Set<string>()
+  /** Bounded, process-local rechecks. After a restart, unverifiable files require a new verification. */
+  private readonly rechecks = new Map<string, () => string | undefined>()
 
   constructor(private readonly deps: GoalDeps) {
     deps.db.exec('CREATE TABLE IF NOT EXISTS ticket_goals (trigger_id TEXT PRIMARY KEY, spec TEXT NOT NULL, state TEXT NOT NULL, updated_at TEXT NOT NULL)')
@@ -310,13 +328,70 @@ export class GoalService {
     }
   }
 
+  /** A new executor turn invalidates in-flight checks, including handoffs before a gate result. */
+  beginEvidenceAttempt(ticketId: string): string {
+    const stored = this.load(ticketId)
+    if (stored?.state.status === 'active') {
+      stored.state.generation = randomBytes(12).toString('hex')
+      this.write(stored)
+    }
+    return this.evidenceAttempt(ticketId)
+  }
+
+  /** Capture before the verifier starts. A late response must not inherit a new round or replacement goal. */
+  evidenceAttempt(ticketId: string): string {
+    const goal = this.load(ticketId)
+    const trigger = goal?.triggerId ?? this.deps.ticket(ticketId)?.triggerId
+    if (!trigger) return ''
+    const contract = this.deps.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_contracts'").get()
+      ? this.deps.db.prepare("SELECT version FROM task_contracts WHERE target_kind='ticket' AND target_id=?").get(ticketId)
+      : undefined
+    return createHash('sha256').update(JSON.stringify([
+      ticketId, trigger, goal?.state.generation ?? goal?.state.startedAt, goal?.state.rounds, contract?.version,
+    ])).digest('hex')
+  }
+
+  /** Do not reuse a raw working-tree label, runner name or commit HEAD as proof of actual file contents. */
+  currentEvidence(ticketId: string, version?: string): BoundEvidence[] {
+    const attemptId = this.evidenceAttempt(ticketId)
+    if (!attemptId) return []
+    const candidates: BoundEvidence[] = this.listEvidences(ticketId).filter((e: BoundEvidence) =>
+      e.ticketId === ticketId && e.attemptId === attemptId && !!e.runId.trim()
+      && (e.source === 'verifier' || e.source === 'browser'))
+    if (!candidates.length) return []
+    if (version === undefined) {
+      try {
+        const current = this.deps.artifactVersion?.(ticketId)
+        if (typeof current === 'string') version = current
+        else if (current) { void current.catch(() => undefined); return [] }
+      } catch { return [] }
+    }
+    return candidates.filter(e => {
+      if (e.kind === 'judge' || (e.kind === 'browser') !== (e.source === 'browser')) return false
+      if (!e.artifactDigest || !digestPattern.test(e.artifactDigest)) return false
+      if (version && digestPattern.test(version) && version !== e.artifactDigest) return false
+      if (e.needsRecheck) {
+        try { return this.rechecks.get(e.id)?.() === e.artifactDigest } catch { return false }
+      }
+      return e.source === 'browser' || version === e.artifactDigest
+    })
+  }
+
   /** 为工单登记一条结构化验证证据（如 `browser_verify` 浏览器断言、数据核对、文件校验、Git 检查）。 */
   recordEvidence(
     ticketId: string,
     input: Omit<VerificationEvidence, 'id' | 'at'> & { at?: string },
+    binding?: EvidenceBinding,
   ): VerificationEvidence | undefined {
     const found = this.load(ticketId)
-    const entry: VerificationEvidence = {
+    const entry: BoundEvidence = {
+      ticketId,
+      source: binding?.source ?? 'manual',
+      attemptId: binding?.attemptId ?? this.evidenceAttempt(ticketId),
+      ...(binding?.artifactDigest ? { artifactDigest: binding.artifactDigest } : {}),
+      ...(binding?.observedVersion ? { observedVersion: binding.observedVersion } : {}),
+      ...(binding?.mobileViewport ? { mobileViewport: true } : {}),
+      ...(binding?.recheck ? { needsRecheck: true } : {}),
       id: `ev_${randomBytes(4).toString('hex')}`,
       kind: input.kind,
       ...(input.criterionId ? { criterionId: input.criterionId } : {}),
@@ -326,6 +401,10 @@ export class GoalService {
       summary: clip(input.summary, 400),
       ...(input.detail ? { detail: clip(input.detail, 2000) } : {}),
       at: input.at ?? this.now().toISOString(),
+    }
+    if (binding?.recheck) {
+      this.rechecks.set(entry.id, binding.recheck)
+      if (this.rechecks.size > 512) this.rechecks.delete(this.rechecks.keys().next().value!)
     }
     if (!found) {
       // 即使工单未提前设定 Goal，也建一条轻量独立证据表记录以便交付回执展示
@@ -362,17 +441,16 @@ export class GoalService {
   ): DeliveryReceipt {
     const view = this.view(ticketId)
     const evidences = this.listEvidences(ticketId)
+    const current = this.currentEvidence(ticketId)
     const criteriaList = opts.contractCriteria && opts.contractCriteria.length > 0
       ? opts.contractCriteria
       : (view?.criteria ?? [])
 
     const evaluatedCriteria = criteriaList.map(c => {
-      const matched = evidences.filter(ev => ev.criterionId === c.id)
+      const matched = current.filter(ev => ev.criterionId === c.id)
       const latest = matched.at(-1)
       let status: 'passed' | 'failed' | 'pending' = 'pending'
       if (latest) status = latest.passed ? 'passed' : 'failed'
-      else if (view?.status === 'met') status = 'passed'
-      else if (view?.last && !view.last.met) status = 'failed'
       return { id: c.id, text: c.text, required: c.required, status, evidences: matched }
     })
 
@@ -385,15 +463,25 @@ export class GoalService {
         if (!pendingItems.includes(m)) pendingItems.push(m)
       }
     }
-    const failedEv = evidences.filter(e => !e.passed)
+    const failedEv = current.filter(e => !e.passed && !current.some(later =>
+      later.kind === e.kind && later.criterionId === e.criterionId && later.passed && later.at >= e.at))
     if (failedEv.length > 0 && pendingItems.length === 0) {
       for (const fe of failedEv.slice(-3)) pendingItems.push(`未通过证据（${fe.kind}）：${fe.summary}`)
     }
 
+    // A scheduled, criteria-only check can produce a verified receipt before the agent reports.
+    // This does not end the Goal or bypass a command, a paused state or a previous failing check.
+    const verifiedCriteriaOnly = view?.status === 'active' && view.mode === 'ai' && !view.commands.length
+      && !view.last && view.criteria?.some(c => c.required)
+      && view.criteria.every(c => !c.required || evaluatedCriteria.some(result => result.id === c.id && result.status === 'passed'))
     let status: DeliveryReceipt['status'] = 'pending'
     if (opts.outcome === 'failed' || opts.outcome === 'dropped' || evaluatedCriteria.some(c => c.required && c.status === 'failed') || (view?.last && !view.last.met && view.status !== 'met')) {
       status = evaluatedCriteria.some(c => c.status === 'passed') ? 'partial' : 'failed'
-    } else if (view?.status === 'met' || (evaluatedCriteria.length > 0 && evaluatedCriteria.every(c => !c.required || c.status === 'passed')) || (opts.ended && (opts.outcome === 'completed' || opts.outcome === 'merged') && !view)) {
+    } else if (!failedEv.length && !evaluatedCriteria.some(c => c.required && c.status !== 'passed')
+      && (!view || view.status === 'met' || verifiedCriteriaOnly)
+      && (evaluatedCriteria.some(c => c.status === 'passed') || current.some(e => e.passed)
+        || (view?.status === 'met' && view.last?.commands.some(cmd => cmd.code === 0)
+          && this.lastCommandsCurrent(ticketId, view.last)))) {
       status = 'verified'
     } else if (evaluatedCriteria.some(c => c.status === 'passed')) {
       status = 'partial'
@@ -437,9 +525,9 @@ export class GoalService {
   private readStandaloneEvidences(ticketId: string): VerificationEvidence[] {
     try {
       this.ensureEvidenceTable()
-      const rows = this.deps.db.prepare('SELECT value FROM ticket_evidences WHERE ticket_id = ? ORDER BY at ASC LIMIT 60')
+      const rows = this.deps.db.prepare('SELECT value FROM ticket_evidences WHERE ticket_id = ? ORDER BY at DESC, rowid DESC LIMIT 60')
         .all(ticketId) as unknown as { value: string }[]
-      return rows.map(r => JSON.parse(r.value) as VerificationEvidence)
+      return rows.reverse().map(r => JSON.parse(r.value) as VerificationEvidence)
     } catch {
       return []
     }
@@ -564,15 +652,32 @@ export class GoalService {
     return true
   }
 
+  private lastCommandsCurrent(ticketId: string, check: GoalCheck): boolean {
+    const command = check.evidences?.find(e => e.kind === 'command') as BoundEvidence | undefined
+    if (!command || command.source !== 'goal-command' || command.attemptId !== this.evidenceAttempt(ticketId)) return false
+    if (!digestPattern.test(command.artifactVersion)) return false
+    try {
+      const current = this.deps.artifactVersion?.(ticketId)
+      if (typeof current !== 'string') { void current?.catch(() => undefined); return false }
+      return current === command.artifactVersion
+    } catch { return false }
+  }
+
   private async checkAndDecide(ticketId: string, spec: GoalSpec, report: WorkerReport): Promise<GateDecision> {
-    const check = await this.check(ticketId, spec, report.summary)
+    const attemptId = this.evidenceAttempt(ticketId)
+    const artifactVersion = this.deps.artifactVersion ? await this.deps.artifactVersion(ticketId) : 'working-tree'
+    const check = await this.check(ticketId, spec, report.summary, attemptId, artifactVersion)
+    if (check.met && digestPattern.test(artifactVersion) && artifactVersion !== await this.deps.artifactVersion?.(ticketId)) {
+      return { action: 'reply', reply: '验收期间产物已变化，旧版本的结果未采用。请对当前产物重新验收。' }
+    }
     // The goal may have been changed or cancelled while the commands ran.
     const current = this.load(ticketId)
     if (!current || current.state.status !== 'active') return PASS
-    if (JSON.stringify(current.spec) !== JSON.stringify(spec)) {
+    if (this.evidenceAttempt(ticketId) !== attemptId || JSON.stringify(current.spec) !== JSON.stringify(spec)) {
       return { action: 'reply', reply: '检查期间目标被人改了，这次汇报没有记下。按新目标确认达成后，再报一次 ready。' }
     }
     const { state } = current
+    if (check.evidences?.length) state.evidences = [...(state.evidences ?? []), ...check.evidences].slice(-60)
     if (check.met) {
       check.round = state.rounds
       state.status = 'met'
@@ -656,15 +761,12 @@ export class GoalService {
     }
   }
 
-  private async check(ticketId: string, spec: GoalSpec, summary: string): Promise<GoalCheck> {
+  private async check(ticketId: string, spec: GoalSpec, summary: string, attemptId: string, artifactVersion: string): Promise<GoalCheck> {
     const at = this.now().toISOString()
     const runId = `chk_${randomBytes(4).toString('hex')}`
-    const artifactVersion = this.deps.artifactVersion
-      ? await Promise.resolve(this.deps.artifactVersion(ticketId)).catch(() => 'working-tree')
-      : 'working-tree'
     const timeoutSec = this.deps.settings().commandTimeoutSec
     const commands: CommandResult[] = []
-    const checkEvidences: VerificationEvidence[] = []
+    const checkEvidences: BoundEvidence[] = []
 
     if (spec.mode !== 'ai') {
       const started = Date.now()
@@ -683,7 +785,7 @@ export class GoalService {
       for (const c of commands) {
         checkEvidences.push({
           id: `ev_${randomBytes(4).toString('hex')}`,
-          kind: 'command',
+          kind: 'command', source: 'goal-command', ticketId, attemptId,
           runId,
           artifactVersion,
           passed: c.code === 0,
@@ -695,7 +797,7 @@ export class GoalService {
     }
 
     // 读取本工单已登记的外部结构化证据（如 browser_verify 浏览器断言 / 数据核对结果）
-    const externalEvidences = this.listEvidences(ticketId)
+    const externalEvidences = this.currentEvidence(ticketId, artifactVersion)
     const failedExternal = externalEvidences.filter(e => e.kind === 'browser' && !e.passed)
     const latestBrowser = externalEvidences.filter(e => e.kind === 'browser').at(-1)
     // 检查是否有必选验收条件关联了未通过的结构化证据
@@ -704,7 +806,9 @@ export class GoalService {
       if (!crit.required) continue
       const bound = externalEvidences.filter(e => e.criterionId === crit.id)
       const latestForCrit = bound.at(-1)
-      if (latestForCrit && !latestForCrit.passed) {
+      if (!latestForCrit && spec.requireEvidence !== false) {
+        failedRequiredCriteria.push(`[${crit.id}] ${crit.text}（本轮当前产物尚无对应的验证证据）`)
+      } else if (latestForCrit && !latestForCrit.passed) {
         failedRequiredCriteria.push(`[${crit.id}] ${crit.text}（${latestForCrit.summary}）`)
       }
     }
@@ -712,12 +816,10 @@ export class GoalService {
     const base = { at, round: 0, kind: 'check' as const, commands, evidences: checkEvidences }
     const failed = commands.filter(item => item.code !== 0)
     if (failed.length > 0) {
-      this.appendEvidences(ticketId, checkEvidences)
       return { ...base, met: false, summary: `${failed.length} 条验收命令没通过：${clip(failed.map(item => item.command).join('；'), 300)}` }
     }
     // 若最近一次浏览器自检失败，绝不放行通过！
     if (latestBrowser && !latestBrowser.passed) {
-      this.appendEvidences(ticketId, checkEvidences)
       return {
         ...base,
         met: false,
@@ -731,7 +833,6 @@ export class GoalService {
       }
     }
     if (failedRequiredCriteria.length > 0) {
-      this.appendEvidences(ticketId, checkEvidences)
       return {
         ...base,
         met: false,
@@ -746,7 +847,6 @@ export class GoalService {
     }
 
     if (spec.mode === 'commands') {
-      this.appendEvidences(ticketId, checkEvidences)
       return { ...base, met: true, summary: `${commands.length} 条验收命令全部通过` }
     }
 
@@ -771,20 +871,20 @@ export class GoalService {
     let judged = await this.judge(input)
     if (!judged.ok) judged = await this.judge(input)
     if (!judged.ok) {
-      this.appendEvidences(ticketId, checkEvidences)
       return { ...base, ...seen, met: false, error: judged.error, summary: `判定模型出错，没能核对：${clip(judged.error, 200)}` }
     }
     let { verdict } = judged
 
-    // 【关键修复 Bug 1】裁判只返回 {"met":true} 没有任何证据，且无通过的命令/外部硬证据时，绝不允许需要证据的任务凭空通过！
+    // 文风等未指定硬条件的纯文本目标保留原判定；明确要求证据时不接受模型自证。
     const requireEvidence = spec.requireEvidence !== false
     const hasHardEvidence = commands.some(c => c.code === 0) || externalEvidences.some(e => e.passed)
-    const hasJudgeEvidence = verdict.evidence.some(item => item.trim().length > 0)
+    const softOnly = spec.requireEvidence === undefined && !spec.criteria?.some(c => c.required)
+    const hasJudgeEvidence = softOnly && verdict.evidence.some(item => item.trim().length > 0)
     if (verdict.met && requireEvidence && !hasJudgeEvidence && !hasHardEvidence) {
       verdict = {
         met: false,
         evidence: [],
-        missing: ['裁判仅返回 met:true 但未提供任何具体验证证据（测试结果、文件核对、浏览器断言或数据校验），拒绝无证据通过'],
+        missing: ['未取得本轮同版的具体验证证据（宿主命令、浏览器断言或数据校验），裁判文字不代替实际验收'],
         summary: '缺少验证证据，拒绝凭空通过',
       }
     }
@@ -792,7 +892,7 @@ export class GoalService {
     if (verdict.evidence.length > 0) {
       checkEvidences.push({
         id: `ev_${randomBytes(4).toString('hex')}`,
-        kind: 'judge',
+        kind: 'judge', source: 'judge', ticketId, attemptId,
         runId,
         artifactVersion,
         passed: verdict.met,
@@ -800,19 +900,10 @@ export class GoalService {
         at,
       })
     }
-    this.appendEvidences(ticketId, checkEvidences)
 
     const prefix = commands.length > 0 ? '验收命令全部通过；' : ''
     const said = verdict.summary || (verdict.met ? '判定已达成' : verdict.missing[0] ?? '判定还没达成')
     return { ...base, ...seen, met: verdict.met, verdict, summary: clip(`${prefix}${said}`, 300) }
-  }
-
-  private appendEvidences(ticketId: string, list: readonly VerificationEvidence[]): void {
-    if (list.length === 0) return
-    const found = this.load(ticketId)
-    if (!found) return
-    found.state.evidences = [...(found.state.evidences ?? []), ...list].slice(-60)
-    this.write(found)
   }
 
   private async judge(input: JudgeInput): Promise<JudgeResult> {
@@ -884,6 +975,7 @@ export class GoalService {
     const at = this.now()
     return {
       status: 'active',
+      generation: randomBytes(12).toString('hex'),
       rounds: 0,
       roundCap: spec.maxRounds,
       usdBase,

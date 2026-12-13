@@ -229,11 +229,11 @@ export const NAV_ITEMS: readonly NavItem[] = [
     key: 'events',
     label: '事件流',
     shortLabel: '事件流',
-    desc: '全局运行日志与关键操作审计追踪',
+    desc: '系统问题总结、运行日志与关键操作审计追踪',
     icon: 'events',
     group: '基础设施与运维',
     domain: 'infra',
-    keywords: 'events audit log 事件 审计',
+    keywords: 'events audit log issues 事件 审计 系统问题总结 反馈 故障',
   },
   {
     key: 'decisions',

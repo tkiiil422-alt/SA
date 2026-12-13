@@ -378,22 +378,31 @@ export function Tickets() {
     }, undefined, () => { setPicked(new Set()); setPicking(false); reload() })
   }
   return (
-    <div className="page">
+    <div className="page ticket-index">
       <header className="phead">
         <div>
-          <h1>任务</h1>
-          <p className="phead__sub">查看、检索、审批与批量管理所有执行工单</p>
+          <h1>任务{typeof d?.total === 'number' && <small className="portal-count" aria-label={`当前结果 ${d.total} 项`}>{d.total}</small>}</h1>
         </div>
         <div className="actions">
           <button type="button" className="ghost" onClick={() => { setPicking(!picking); setPicked(new Set()) }}>{picking ? '取消选择' : '批量管理'}</button>
           <a className="primary small" href="#/new"><Icon name="new" size={14} />新建任务</a>
         </div>
       </header>
-      <Tabs value={f} onChange={k => { setF(k); setLimit(50) }} items={[['all', '全部'], ['needs-person', '需要我'], ['open', '进行中'], ['ended', '已结束']]} />
-      <input className="search" type="search" value={q} onChange={e => setQ(e.target.value)} placeholder="搜索任务标题…" />
+      <div className="ticket-index__filters">
+        <Tabs value={f} onChange={k => { setF(k); setLimit(50) }} items={[['all', '全部'], ['needs-person', '需要我'], ['open', '进行中'], ['ended', '已结束']]} />
+        <label className="ticket-index__search">
+          <Icon name="search" size={16} />
+          <input className="search" type="search" aria-label="搜索任务标题" value={q} onChange={e => setQ(e.target.value)} placeholder="搜索任务标题…" />
+        </label>
+      </div>
       <Loading d={d} err={err} />
-      {items.map(t => <Row key={t.id} t={t} pick={picking ? { on: picked.has(t.id), toggle: () => toggle(t.id) } : undefined} />)}
-      {d && !items.length && <Empty>没有符合条件的任务。</Empty>}
+      {items.length > 0 && <div className="ticket-index__list">
+        {items.map(t => <Row key={t.id} t={t} pick={picking ? { on: picked.has(t.id), toggle: () => toggle(t.id) } : undefined} />)}
+      </div>}
+      {d && !items.length && <Empty>
+        <Icon name={qq ? 'search' : 'tickets'} size={26} />
+        {qq || f !== 'all' ? <>没有符合条件的任务。<button className="ghost small" type="button" onClick={() => { setF('all'); setQ(''); setQq(''); setLimit(50) }}>清除筛选</button></> : <>还没有任务。<a href="#/new">创建第一项任务</a></>}
+      </Empty>}
       {d && d.total > items.length && <button type="button" className="more" onClick={() => setLimit(limit + 50)}>加载更多（还有 {d.total - items.length} 张）</button>}
       {picking && (
         <>

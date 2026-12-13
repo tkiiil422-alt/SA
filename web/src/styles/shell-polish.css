@@ -1,0 +1,95 @@
+/* Shared navigation and controls. Keep pane sizes, viewport lock and safe-area
+   in style.css; lazy route styles still own their content and scroll surfaces. */
+:root,
+:root[data-theme="carbon"] {
+  --mute: #94a2b8;
+  --btn-bg: #76adff;
+  --btn-ink: #081529;
+  --btn-hover: #94bfff;
+  --bad: #ff8989;
+  --done: var(--mute);
+  --nav-active: color-mix(in srgb, var(--accent) 13%, var(--rail));
+  --nav-focus: var(--accent-hi);
+}
+:root[data-theme="obsidian"] {
+  --mute: #929fb3;
+  --btn-bg: #7cb3ff;
+  --btn-ink: #07080a;
+  --btn-hover: #99c4ff;
+  --bad: #ff8989;
+}
+:root[data-theme="light"] {
+  --mute: #586579;
+  --btn-bg: #245edf;
+  --btn-ink: #fff;
+  --btn-hover: #1d4ed8;
+  --run: #0b7244;
+  --run-hi: #09663e;
+  --need: #8c5100;
+  --bad: #b92734;
+  --done: var(--mute);
+}
+
+:where(.aside, .subbar, .mbar, .msubtabs, .mtabbar, .sdrawer) {
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+}
+.aside__seclabel { padding: 6px 10px 4px; font-size: .78125rem; letter-spacing: .03em; }
+.aside__item { min-height: 38px; font-size: .875rem; }
+.aside__item.is-active {
+  background: var(--nav-active);
+  color: var(--ink);
+  box-shadow: inset 3px 0 var(--accent-hi);
+}
+.subbar__tabs a, .subbar__search, .aside__newbtn, .msubtabs__item { font-size: .8125rem; }
+.subbar__tabs a { flex-shrink: 0; }
+.subbar__tabs a[aria-current="page"] { background: var(--nav-active); color: var(--ink); }
+.subbar__tabs a[aria-current="page"], .msubtabs__item.is-active { font-weight: 650; }
+.aside__newbtn:hover, .dir-choice:hover, .dir-newbtn:hover, .ghosyn-pet__bubble-act:hover {
+  background: var(--btn-bg);
+  color: var(--btn-ink);
+}
+:where(.aside, .mbar, .msubtabs, .mtabbar, .subbar, .sdrawer) :is(a, button):focus-visible,
+:where(.app-subpage, .sheet__body, .login) :is(button, a, summary, select):focus-visible {
+  outline: 2px solid var(--nav-focus);
+  outline-offset: -2px;
+}
+:is(.primary, .btn--primary):focus-visible {
+  outline: 2px solid var(--btn-ink);
+  outline-offset: -4px;
+}
+@media (max-width: 959px) {
+  .mbar__title { font-size: .96875rem; }
+  .mbar__cta { height: 38px; padding-inline: 9px; font-size: .8125rem; }
+  .mbar__brand { min-width: 34px; height: 44px; }
+  .msubtabs { padding-block: 5px; }
+  .msubtabs__item { min-height: 38px; border-radius: 11px; }
+  .mtabbar__item { font-size: .75rem; line-height: 1.25; gap: 3px; }
+  .mtabbar__item.is-active { background: var(--nav-active); }
+  .mtabbar__badge:is(.is-warn,.is-run) { color: var(--btn-ink); }
+  /* A duplicate floating launcher may otherwise cover the last row or Save.
+     Keep the deck available from the mobile header and its independent portal. */
+  .app-shell.is-subpage:has(.mbar__cta) > .ghosyn-pet { display: none; }
+}
+@media (max-width: 359px) {
+  .mbar { padding-inline: 6px; gap: 3px; }
+  .mbar__left, .mbar__titlewrap { gap: 4px; }
+  .mbar__cta { padding-inline: 6px; font-size: .75rem; }
+  .mbar__tools { gap: 0; }
+  .mbar__title { font-size: .875rem; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  :is(.aside__item, .subbar__tabs a, .msubtabs__item, .mtabbar__item) {
+    transition: background-color 150ms ease, color 130ms ease, box-shadow 160ms var(--ease);
+  }
+  .mtabbar__item.is-active .mtabbar__ic { animation: shell-nav-in 170ms var(--ease); }
+  @keyframes shell-nav-in {
+    from { transform: translateY(2px) scale(.94); }
+    to { transform: none; }
+  }
+}
+@media (forced-colors: active) {
+  :is(.aside__item, .msubtabs__item, .mtabbar__item).is-active,
+  .subbar__tabs a[aria-current="page"] { border: 1px solid Highlight; }
+  :is(button, a, summary, select):focus-visible { outline-color: Highlight !important; }
+}

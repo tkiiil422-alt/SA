@@ -26,7 +26,7 @@ import {
 } from './store.ts'
 import { normalizeSyncTools, type SkillRecord, type SkillScope, type SkillStore } from '../skills/store.ts'
 import { issuesOf } from '../admin/http.ts'
-import { planDirectorMemoryAndSkills } from '../director/context-plan.ts'
+import { planDirectorMemoryAndSkills, type PlannedMemoryAndSkillsResult } from '../director/context-plan.ts'
 import { buildOwnerIntentProfile } from '../director/intent-learner.ts'
 
 export const MEMORY_SECTION_MAX_CHARS = 2_400
@@ -47,6 +47,7 @@ export interface MemoryPluginPromptStats {
 
 interface MemoryPluginInternalHandle {
   getStats: () => MemoryPluginPromptStats
+  recordPlan: (planned: PlannedMemoryAndSkillsResult) => void
   compact: (opts?: MemoryCompactOptions) => MemoryCompactResult
   memories: MemoryStore
   skills: SkillStore
@@ -63,6 +64,11 @@ export function getMemoryPluginStats(plugin: SubsystemPlugin | undefined): Memor
 export function getMemoryPluginStores(plugin: SubsystemPlugin | undefined): { memories: MemoryStore; skills: SkillStore } | undefined {
   const handle = plugin ? PLUGIN_HANDLES.get(plugin) : undefined
   return handle ? { memories: handle.memories, skills: handle.skills } : undefined
+}
+
+/** Update counters from the same final selection that Director sent, without invoking another recall. */
+export function recordMemoryPluginPlan(plugin: SubsystemPlugin | undefined, planned: PlannedMemoryAndSkillsResult): void {
+  if (plugin) PLUGIN_HANDLES.get(plugin)?.recordPlan(planned)
 }
 
 /** 通过插件实例触发记忆 Compaction 整理并累计 `compactedCount`。 */
@@ -823,11 +829,7 @@ export function createMemoryAndSkillsPlugin(deps: MemoryPluginDeps): SubsystemPl
         recordUse: ctx.recordUse === true,
       })
 
-      statsState.pinnedInjected = planned.selectedMandatoryIds.length + planned.selectedHabitIds.length
-      statsState.recalledInjected = planned.selectedOptionalIds.length
-      statsState.skillsIndexed = planned.indexedSkillCount
-      statsState.skillsLoadedFull = planned.selectedSkillIds.length
-      statsState.activeMemories = memories.stats().total
+      recordMemoryPluginPlan(plugin, planned)
 
       return planned.sections.combinedMemorySkillSection || undefined
     },
@@ -1053,6 +1055,12 @@ export function createMemoryAndSkillsPlugin(deps: MemoryPluginDeps): SubsystemPl
   PLUGIN_HANDLES.set(plugin, {
     memories,
     skills,
+    recordPlan: planned => {
+      statsState.pinnedInjected = planned.selectedMandatoryIds.length + planned.selectedHabitIds.length
+      statsState.recalledInjected = planned.selectedOptionalIds.length
+      statsState.skillsIndexed = planned.indexedSkillCount
+      statsState.skillsLoadedFull = planned.selectedSkillIds.length
+    },
     getStats: () => ({
       ...statsState,
       activeMemories: memories.stats().total,

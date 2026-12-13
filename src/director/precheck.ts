@@ -7,6 +7,7 @@
  * 3. `DirectorService.chat` 直通派单（`/直通`）与自动续做（`triggerAutoFollowup`）。
  */
 import type { AdminHost } from '../admin/host.ts'
+import type { GoalService } from '../goal/service.ts'
 import { getMemoryPluginStores } from '../memory/plugin.ts'
 import type { MemoryRecord, MemoryStore } from '../memory/store.ts'
 import type { PluginRegistry } from '../plugins/registry.ts'
@@ -16,6 +17,8 @@ import type { DirectorSession, DirectorStore, PendingActionMeta, SessionConstrai
 const READ_ONLY_CORE_ACTIONS = new Set<string>([
   'discover_capabilities',
   'platform_overview', 'system_status', 'tickets_list', 'ticket_detail', 'ticket_activity',
+  'project_files', 'project_read_file', 'ticket_files', 'task_route', 'runner_models', 'workbench_fleet', 'mcp_list_tools',
+  'system_issues_list',
   'ticket_workspace_files', 'ticket_read_file', 'ticket_receipt', 'ticket_evidences', 'ticket_diagnose',
   'projects_list', 'project_detail', 'project_deliverables', 'usage_summary', 'usage_calls',
   'events_recent', 'secrets_list', 'secret_requests_list', 'ssh_connections_list',
@@ -36,6 +39,7 @@ export interface PrecheckDeps {
   plugins?: PluginRegistry
   memories?: MemoryStore
   projects?: ProjectService
+  goals?: Pick<GoalService, 'view'> & Partial<Pick<GoalService, 'currentEvidence'>>
 }
 
 export interface ActionExecutionOutcomeRecord {
@@ -197,7 +201,10 @@ export function resolveActionDescriptor(
   deps: PrecheckDeps,
 ): ResolvedActionDescriptor {
   const memStore = resolveMemoryStore(deps)
-  const isReadOnly = isReadOnlyUnpackedAction(toolName, deps.plugins)
+  // snapshotDiff 不传 to 会创建新快照，只有两个明确快照之间的比较是纯查询。
+  const isReadOnly = toolName === 'project_snapshot_diff'
+    ? [args.from, args.to].every(v => typeof v === 'string' && /^[0-9a-f]{7,40}$/.test(v))
+    : isReadOnlyUnpackedAction(toolName, deps.plugins)
   const actionCategory = isReadOnly ? 'other' : inferActionCategory(toolName, args)
 
   const argTicket = typeof args.ticketId === 'string' && args.ticketId.trim()
@@ -214,7 +221,8 @@ export function resolveActionDescriptor(
 
   const trustedOwner = !session.userId.startsWith('group:') && session.userId !== 'anonymous'
   const ownerKey = trustedOwner ? session.userId : undefined
-  const targetVersion = isReadOnly ? undefined : resolveTargetVersion(args, ticketId, projectId, deps, memStore)
+  const targetVersion = isReadOnly ? undefined : resolveTargetVersion(args, ticketId, projectId, deps,
+    actionCategory === 'release' ? undefined : memStore)
   const constraintVersion = memStore
     ? memStore.getScopeVersion({ ownerKey, projectId, ticketId })
     : 0
@@ -232,49 +240,30 @@ export function resolveActionDescriptor(
   }
 }
 
-function checkVersionedVerificationEvidence(input: {
-  requirementLabel: string
-  targetKind: 'mobile' | 'general'
-  targetVersion?: string
-  projectId?: string
-  ticketId?: string
-  args: Record<string, unknown>
-  memStore?: MemoryStore
-}): { satisfied: boolean; oldVersionsFound: string[] } {
-  const { targetKind, targetVersion, projectId, ticketId, memStore } = input
-  const records: MemoryRecord[] = memStore
-    ? memStore.list({
-        ...(projectId ? { projectId } : {}),
-        limit: 60,
-      }).items.filter(m =>
-        (m.kind === 'fact' || m.kind === 'retro' || m.kind === 'decision')
-        && (!ticketId || !m.ticketId || m.ticketId === ticketId),
-      )
-    : []
+/** 不解析记忆文字或调用者自填的“通过”；只认目标工单当前代次的实际浏览器回执。 */
+function hasMobileReceipt(descriptor: ResolvedActionDescriptor, deps: PrecheckDeps): boolean {
+  const { ticketId, targetVersion, projectId } = descriptor
+  if (!ticketId || !targetVersion || !projectId || deps.projects?.ticketProject(ticketId)?.id !== projectId) return false
+  const latest = deps.goals?.currentEvidence?.(ticketId)
+    .filter(e => e.kind === 'browser' && e.source === 'browser' && e.criterionId === 'release.precheck.mobile')
+    .at(-1)
+  return Boolean(latest?.passed && latest.ticketId === ticketId && latest.mobileViewport
+    && latest.observedVersion?.toLowerCase() === targetVersion.toLowerCase())
+}
 
-  const mobileCue = /(?:手机|移动|iPhone|Android|mobile)/i
-  const passCue = /(?:通过|完成|合格|正常|已验证|passed|verified|met|ok)/i
-  const failCue = /(?:未通过|失败|缺少|不通过|failed|unmet)/i
-
-  const oldVersionsFound: string[] = []
-  for (const rec of records) {
-    const blob = `${rec.title} ${rec.content} ${rec.tags.join(' ')} ${rec.evidenceRef ?? ''}`
-    if (targetKind === 'mobile' && !mobileCue.test(blob)) continue
-    if (!passCue.test(blob) || failCue.test(blob)) continue
-
-    const versionsInRec = extractVersionTokens(blob)
-    if (!targetVersion) {
-      return { satisfied: true, oldVersionsFound: [] }
+function confirmedOutcome(output: string, descriptor: ResolvedActionDescriptor): boolean {
+  try {
+    const data = JSON.parse(output) as Record<string, unknown>
+    if (!data || data.ok !== true || data.alreadyEffective === false || data.error || data.pending) return false
+    if (data.ticketId !== undefined && data.ticketId !== descriptor.ticketId) return false
+    if (data.projectId !== undefined && data.projectId !== descriptor.projectId) return false
+    const version = descriptor.targetVersion?.toLowerCase()
+    for (const value of [data.version, data.targetVersion, data.publishedVersion]) {
+      if (value !== undefined && (typeof value !== 'string' || value.toLowerCase() !== version)) return false
     }
-    if (versionsInRec.some(v => v.toLowerCase() === targetVersion.toLowerCase())) {
-      return { satisfied: true, oldVersionsFound: [] }
-    }
-    for (const oldV of versionsInRec) {
-      if (!oldVersionsFound.includes(oldV)) oldVersionsFound.push(oldV)
-    }
-  }
-
-  return { satisfied: false, oldVersionsFound }
+    return !!version && ((typeof data.receiptId === 'string' && !!data.receiptId.trim())
+      || (descriptor.actionCategory === 'release' && typeof data.publishedVersion === 'string'))
+  } catch { return false }
 }
 
 function extractSuggestedParamKeys(text: string): string[] {
@@ -303,6 +292,10 @@ export class DirectorActionPrechecker {
     return `${sessionId}::${toolName}::${targetVersion ?? ''}::${stableArgsSignature(args)}`
   }
 
+  private scopeKey(sessionId: string, name: string, args: Record<string, unknown>, descriptor: ResolvedActionDescriptor): string {
+    return JSON.stringify([this.makeAttemptKey(sessionId, name, args, descriptor.targetVersion), descriptor.projectId, descriptor.ticketId])
+  }
+
   recordOutcome(
     sessionId: string,
     toolName: string,
@@ -314,7 +307,7 @@ export class DirectorActionPrechecker {
     if (descriptor.isReadOnly) return
     // 记忆/技能自身的元数据更新不阻塞同参数后续更新
     if (toolName.startsWith('memory_') || toolName.startsWith('skill_')) return
-    const key = this.makeAttemptKey(sessionId, toolName, args, descriptor.targetVersion)
+    const key = this.scopeKey(sessionId, toolName, args, descriptor)
     this.executionHistory.set(key, {
       ok,
       output,
@@ -351,18 +344,30 @@ export class DirectorActionPrechecker {
       }
     }
 
+    if (descriptor.actionCategory === 'release' && descriptor.ticketId) {
+      const currentProject = deps.projects?.ticketProject?.(descriptor.ticketId)?.id
+      const currentVersion = resolveTargetVersion({}, descriptor.ticketId, currentProject, deps, undefined)
+      if ((currentProject && currentProject !== descriptor.projectId)
+        || (currentVersion && currentVersion.toLowerCase() !== descriptor.targetVersion?.toLowerCase())) {
+        return {
+          kind: 'block', code: 'STALE_APPROVAL_VERSION_CHANGED', descriptor,
+          message: '发布请求与当前工单的项目或版本不一致，请重新核验目标并确认。',
+        }
+      }
+    }
+
     // 2. 批准后执行（decidePendingAction）：核对批准时锁定的目标对象与版本是否已发生漂移
     if (input.bypassConfirm && input.approvedMeta) {
       if (
-        input.approvedMeta.targetVersion
-        && descriptor.targetVersion
-        && input.approvedMeta.targetVersion.toLowerCase() !== descriptor.targetVersion.toLowerCase()
+        (input.approvedMeta.targetVersion && input.approvedMeta.targetVersion.toLowerCase() !== descriptor.targetVersion?.toLowerCase())
+        || (input.approvedMeta.projectId && input.approvedMeta.projectId !== descriptor.projectId)
+        || (input.approvedMeta.ticketId && input.approvedMeta.ticketId !== descriptor.ticketId)
       ) {
         return {
           kind: 'block',
           code: 'STALE_APPROVAL_VERSION_CHANGED',
           descriptor,
-          message: `目标版本已从确认时的 ${input.approvedMeta.targetVersion} 变更为 ${descriptor.targetVersion}，旧确认不能沿用。请核验 ${descriptor.targetVersion} 的前置验证证据后重新发起确认。`,
+          message: `目标工单、项目或版本已变化（${input.approvedMeta.targetVersion ?? '未指定'} → ${descriptor.targetVersion ?? '未知'}），旧确认不能沿用。请复核后重新发起确认。`,
         }
       }
     }
@@ -383,7 +388,7 @@ export class DirectorActionPrechecker {
     const sessionConstraints: SessionConstraintRecord[] = deps.store.listSessionConstraints(session.id, {
       ...(descriptor.projectId ? { projectId: descriptor.projectId } : {}),
       ...(descriptor.ticketId ? { ticketId: descriptor.ticketId } : {}),
-    })
+    }).filter(c => (!c.projectId || c.projectId === descriptor.projectId) && (!c.ticketId || c.ticketId === descriptor.ticketId))
 
     // 3. 核验强制前置验证证据（例如商城发布前必须完成当前版本的手机端验证）
     if (descriptor.actionCategory === 'release') {
@@ -397,24 +402,12 @@ export class DirectorActionPrechecker {
       )
 
       if (mobileRule) {
-        const evCheck = checkVersionedVerificationEvidence({
-          requirementLabel: '手机端验证',
-          targetKind: 'mobile',
-          ...(descriptor.targetVersion ? { targetVersion: descriptor.targetVersion } : {}),
-          ...(descriptor.projectId ? { projectId: descriptor.projectId } : {}),
-          ...(descriptor.ticketId ? { ticketId: descriptor.ticketId } : {}),
-          args,
-          ...(memStore ? { memStore } : {}),
-        })
-        if (!evCheck.satisfied) {
-          const oldHint = evCheck.oldVersionsFound.length > 0
-            ? `（仅查到历史版本 ${evCheck.oldVersionsFound.join('/')} 的验证记录，旧版本证据不能用于 ${descriptor.targetVersion ?? '当前版本'}）`
-            : ''
+        if (!hasMobileReceipt(descriptor, deps)) {
           return {
             kind: 'block',
             code: 'MISSING_PRECONDITION_EVIDENCE',
             descriptor,
-            message: `前置强制条件未满足：缺少 ${descriptor.targetVersion ?? '当前版本'} 的手机端验证通过证据${oldHint}，操作「${toolName}」未执行。`,
+            message: `前置强制条件未满足：缺少 ${descriptor.targetVersion ?? '当前版本'} 的手机端验证通过证据，请先获取对应版本的浏览器回执，操作「${toolName}」未执行。`,
           }
         }
       }
@@ -463,10 +456,10 @@ export class DirectorActionPrechecker {
 
     // 5. 相同参数与版本已成功回执幂等直返 / 相同错误未变参数防盲目重复执行
     if (!toolName.startsWith('memory_') && !toolName.startsWith('skill_')) {
-      const attemptKey = this.makeAttemptKey(session.id, toolName, args, descriptor.targetVersion)
+      const attemptKey = this.scopeKey(session.id, toolName, args, descriptor)
       const prior = this.executionHistory.get(attemptKey)
       if (prior) {
-        if (prior.ok && /"receiptId"|"publishedVersion"|"alreadyEffective"/.test(prior.output)) {
+        if (prior.ok && prior.constraintVersion === descriptor.constraintVersion && confirmedOutcome(prior.output, descriptor)) {
           return {
             kind: 'already_effective',
             descriptor,
@@ -478,6 +471,13 @@ export class DirectorActionPrechecker {
                 try { return JSON.parse(prior.output) } catch { return prior.output }
               })(),
             }, null, 2),
+          }
+        }
+        // 超时表示结果未知，不能按“没执行”处理，也不能经确认绕过再次写入。
+        if (/(?:timed?\s*out|ETIMEDOUT|超时|结果未知)/i.test(prior.output) && !confirmedOutcome(prior.output, descriptor)) {
+          return {
+            kind: 'block', code: 'DUPLICATE_FAILED_ATTEMPT', descriptor,
+            message: `上次动作「${toolName}」结果未知。请先向目标服务核对实际状态或回执，不要重复执行。`,
           }
         }
         if (!prior.ok && !input.bypassConfirm && prior.constraintVersion === descriptor.constraintVersion) {

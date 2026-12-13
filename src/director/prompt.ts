@@ -9,6 +9,7 @@
  * 5) 会话上下文与工具速查注入（含 projectId / customDir / preferredRunner / thinkingLevel / permissionMode）
  */
 import type { RunnerPermissionMode, ThinkingLevel } from '../shared/api-types.ts'
+import { PROGRAM_DIAGNOSTICS } from '../shared/program-diagnostics.ts'
 import type { DirectorFollowup, DirectorSession, PendingAction } from './store.ts'
 
 const PERMISSION_MODE_PROMPT_DESC: Record<RunnerPermissionMode, string> = {
@@ -97,6 +98,7 @@ export function buildDirectorSystemPrompt(ctx: PromptContext): string {
     '',
     '## 3. 意图分类与自主决策边界',
     '- **直答 / 即时排障**：状态/进度/费用/日志/知识问答 → 直接利用态势快照或只读工具核实后作答，不建多余工单。',
+    ...(ctx.omitToolCheatSheet ? [] : [`- ${PROGRAM_DIAGNOSTICS}`]),
     '- **原地续做 vs 分叉 vs 新建工单**：',
     '  * 主人对旧任务追问/返工且原工作区还在 → `ticket_manage(ticket_reply)` 原地重开续接；',
     '  * 原工作区已清理或需独立新分支延伸 → `dispatch_ticket(fromTicketId)` 分叉承接；',

@@ -12,6 +12,7 @@ import { randomBytes } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import type { RunnerPermissionMode, ThinkingLevel } from '../shared/api-types.ts'
 import type { ToolCall } from './llm.ts'
+import { DirectorTurnWakes } from './turn-wakes.ts'
 
 export type DirectorChannel = 'wechat' | 'web' | 'feishu' | 'qq'
 
@@ -395,10 +396,12 @@ export function extractSessionConstraintsFromText(text: string): ExtractedSessio
 
 export class DirectorStore {
   private readonly now: () => Date
+  readonly turnWakes: DirectorTurnWakes
 
   constructor(private readonly db: DatabaseSync, opts: { now?: () => Date } = {}) {
     this.now = opts.now ?? (() => new Date())
     this.db.exec(SCHEMA)
+    this.turnWakes = new DirectorTurnWakes(db)
     const pendingCols = new Set(
       (this.db.prepare('PRAGMA table_info(director_pending_actions)').all() as unknown as { name: string }[]).map(c => c.name),
     )
@@ -775,6 +778,7 @@ export class DirectorStore {
   }
 
   resetSession(sessionId: string, clearSummary = true): void {
+    this.turnWakes.cancel(sessionId)
     this.archiveMessages(sessionId)
     if (clearSummary) {
       this.db.prepare("UPDATE director_session_constraints SET status = 'resolved', updated_at = ? WHERE session_id = ? AND status = 'active'")
@@ -955,13 +959,13 @@ export class DirectorStore {
 
   // --- 工单关联与离线补报队列 ---
 
-  linkTicket(ticketId: string, session: Pick<DirectorSession, 'id' | 'channel' | 'userId'>): void {
+  linkTicket(ticketId: string, session: Pick<DirectorSession, 'id' | 'channel' | 'userId'>, opts?: { preserveFocus?: boolean }): void {
     const now = this.now().toISOString()
     this.db.prepare(`
       INSERT OR IGNORE INTO director_ticket_links (ticket_id, session_id, channel, user_id, created_at)
       VALUES (?, ?, ?, ?, ?)
     `).run(ticketId, session.id, session.channel, session.userId, now)
-    this.updateSession(session.id, { focusTicketId: ticketId })
+    if (!opts?.preserveFocus) this.updateSession(session.id, { focusTicketId: ticketId })
   }
 
   /** 本会话关联过的工单编号，最近关联的在前（用于任务路由预分析）。 */

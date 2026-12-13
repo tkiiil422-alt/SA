@@ -12,9 +12,10 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import { API, del, get, patch, post, put } from './api'
 import './director.css'
 import { usePluginState } from './components/AppShell'
+import { WechatConversation } from './components/WechatConversation'
 import { usePoll, ago, money } from './hooks'
 import { useLive } from './useLive'
-import { Icon } from './icons'
+import { GhosynMark, Icon } from './icons'
 import { Empty, Markdown, Sheet, bytes, confirmAction, toast, useAction } from './ui'
 import { LiveProgressPanel } from './live-progress'
 import type {
@@ -318,30 +319,30 @@ function parseUserMessageDisplay(m: DirMessage): { body: string; metaTags: strin
   return { body: cleanBody, metaTags, legacyHints }
 }
 
-const STARTER_CARDS: { title: string; desc: string; tag: string; prompt: string; sendNow?: boolean }[] = [
+const STARTER_CARDS: { title: string; desc: string; icon: string; prompt: string; sendNow?: boolean }[] = [
   {
-    title: '多步 DAG 拆解与并发开发',
-    desc: '出方案 → 并行 worktree 子任务 → 汇总测试 → 人工批准',
-    tag: 'DAG 编排',
+    title: '拆解任务，分头开发',
+    desc: '用 DAG 安排并行任务，汇总测试后等你批准',
+    icon: 'missions',
     prompt: '请先分析需求并用 DAG 任务计划拆解：出方案 → 并行子任务（使用 worktree 隔离分支） → 汇总测试 → 等我批准。具体需求如下：\n',
   },
   {
-    title: '网页改动 + 浏览器自检交付',
-    desc: '修改功能并运行 browser_verify 留证截图与交付回执',
-    tag: '研发工厂',
+    title: '修改网页并验证效果',
+    desc: '在浏览器里检查改动，附上截图和验证结果',
+    icon: 'globe',
     prompt: '请修改指定项目的网页功能，要求提交表单后刷新页面数据仍然存在，并运行 browser_verify 完成断言与截图留证，最后提交审查与交付回执。具体修改：\n',
   },
   {
-    title: '全平台健康与花费体检',
-    desc: '一键排查活跃工单、定时巡检、主机负载与今日花费',
-    tag: '秒查现状',
+    title: '查看运行状态与花费',
+    desc: '汇总进行中的任务、巡检、异常和今日花费',
+    icon: 'pulse',
     prompt: '请排查当前所有进行中任务、定时巡检状态、今日花费与异常告警，给我一份简明汇总。',
     sendNow: true,
   },
   {
-    title: '沉淀我的偏好与工作口径',
-    desc: '告诉 GY 智能体 长期习惯，自动写入主人意图画像并持续遵循',
-    tag: '越用越懂',
+    title: '记住我的工作习惯',
+    desc: '例如先说结论，修改代码时附上测试结果',
+    icon: 'memory',
     prompt: '记住我的长期习惯：以后所有汇报先给核心结论再列明细，修改代码前必须先跑单测并附验证结果。',
   },
 ]
@@ -1622,6 +1623,7 @@ const DirectorComposer = memo(function DirectorComposer({
             />
             <textarea
               ref={textareaRef}
+              aria-label="给 GY 智能体的消息"
               rows={1}
               value={input}
               onChange={e => { setSlashDismissed(false); setInput(e.target.value) }}
@@ -1671,7 +1673,7 @@ const DirectorComposer = memo(function DirectorComposer({
                   ? '发消息给 GY 智能体（输入 / 查看快捷命令，支持粘贴截图/拖入日志，同步推送飞书）…'
                   : activeChannel === 'qq'
                     ? '发消息给 GY 智能体（输入 / 查看快捷命令，支持粘贴截图/拖入日志，同步推送 QQ）…'
-                    : '向 GY 智能体 下达目标（输入 / 查看命令，粘贴截图或拖入日志文件）…'
+                    : '向 GY 智能体 下达目标，/ 看命令'
               }
             />
             <div className="dir-box__bar">
@@ -1757,7 +1759,8 @@ export function Director() {
   const [fullTools, setFullTools] = useState(false)
   const [detail, setDetail] = useState<SessionDetailState | null>(null)
   const [detailErr, setDetailErr] = useState('')
-  const [syncChannel, setSyncChannel] = useState(true)
+  const [syncOtherChannel, setSyncOtherChannel] = useState(true)
+  const [wechatSyncId, setWechatSyncId] = useState('')
   const [sending, setSending] = useState(false)
   const [liveTurn, setLiveTurn] = useState<LiveTurnState | null>(null)
   const [draftSeed, setDraftSeed] = useState<{ id: number; text: string } | null>(null)
@@ -1768,7 +1771,7 @@ export function Director() {
   const [mobileProgressOpen, setMobileProgressOpen] = useState(false)
   const [sessionsOpen, setSessionsOpen] = useState(false)
   const [newChatOpen, setNewChatOpen] = useState(false)
-  const [newChatChannel, setNewChatChannel] = useState<'web' | 'feishu' | 'qq'>('web')
+  const [newChatChannel, setNewChatChannel] = useState<SessionItem['channel']>('web')
   const [newChatTitle, setNewChatTitle] = useState('')
   const [feishuTarget, setFeishuTarget] = useState('')
   const [feishuReset, setFeishuReset] = useState(false)
@@ -2233,6 +2236,12 @@ export function Director() {
   }, [])
 
   const activeSession = matchedDetail?.session ?? items.find(s => s.id === selectedId) ?? (!selectedId ? detail?.session : undefined)
+  // Never carry the QQ/Feishu forwarding preference into a WeChat conversation.
+  const syncChannel = activeSession?.channel === 'wechat' ? wechatSyncId === activeSession.id : syncOtherChannel
+  const setSyncChannel = (checked: boolean) => {
+    if (activeSession?.channel === 'wechat') setWechatSyncId(checked ? activeSession.id : '')
+    else setSyncOtherChannel(checked)
+  }
   const messages = matchedDetail?.messages ?? []
   const visibleMessages = useMemo(() => messages.filter(m => m.role !== 'tool'), [messages])
   const lastMsgId = visibleMessages.length > 0 ? visibleMessages[visibleMessages.length - 1]!.id : 0
@@ -2306,6 +2315,7 @@ export function Director() {
   }
 
   const createNewConversation = async () => {
+    if (newChatChannel === 'wechat') return // only the checked, bound identity flow may open WeChat
     if (newChatChannel === 'feishu' && !feishuTarget.trim()) {
       toast('请选择已有飞书会话，或输入飞书接收者 ID（open_id / chat_id）', true)
       return
@@ -2332,7 +2342,7 @@ export function Director() {
         setDetail(null)
         selectedIdRef.current = res.session.id
         setSelectedId(res.session.id)
-        if (newChatChannel === 'feishu' || newChatChannel === 'qq') setSyncChannel(true)
+        if (newChatChannel === 'feishu' || newChatChannel === 'qq') setSyncOtherChannel(true)
         await loadDetail(res.session.id, 60, true, false)
       }
       setNewChatOpen(false)
@@ -3405,9 +3415,9 @@ export function Director() {
             {visibleMessages.length === 0 && !sendingCurrent && !showLiveTurn && (!selectedId || matchedDetail !== null) && (
               <div className="dir-hero">
                 <div className="dir-hero__head">
-                  <span className="dir-hero__eyebrow">✦ GY 智能体 · 先查证再回答 · 多引擎协同</span>
+                  <GhosynMark size={44} className="dir-hero__mark" />
                   <h1>有什么可以帮你？</h1>
-                  <p className="meta">直接交代目标、查询进度或沉淀偏好。我会结合实时工位、项目代码与你的长期习惯自动推进。</p>
+                  <p className="meta">查资料、整理文件，或把一个项目交给我。</p>
                 </div>
                 <div className="dir-starters">
                   {STARTER_CARDS.map(card => (
@@ -3426,11 +3436,14 @@ export function Director() {
                         }
                       }}
                     >
-                      <div className="dir-starter__top">
+                      <Icon name={card.icon} size={20} />
+                      <span className="dir-starter__body">
                         <b>{card.title}</b>
-                        <span className="meta">{card.tag}</span>
-                      </div>
-                      <span className="meta">{card.desc}</span>
+                        <span className="meta">{card.desc}</span>
+                      </span>
+                      <span className="dir-starter__action">
+                        {card.sendNow ? <><span>立即查</span><Icon name="send" size={15} /></> : <Icon name="arrowUp" size={16} />}
+                      </span>
                     </button>
                   ))}
                 </div>
@@ -3603,7 +3616,7 @@ export function Director() {
       <Sheet title={`GY 智能体对话列表 (${items.length})`} onClose={() => { setSessionsOpen(false); setManageSessions(false); setPickedSessions([]); setRenamingId('') }}>
         <div className="dir-sheethead">
           <button type="button" className="primary small" onClick={() => { setSessionsOpen(false); openNewChatModal() }}>
-            <Icon name="new" size={14} />新建智能体（网页 / 飞书 / QQ）
+            <Icon name="new" size={14} />新建智能体（网页 / 微信 / 飞书 / QQ）
           </button>
           {items.length > 0 && (
             <button
@@ -3743,7 +3756,7 @@ export function Director() {
       </Sheet>
     )}
 
-    {/* 新建智能体通道选择弹窗（网页对话 / 飞书对话 / QQ 对话） */}
+    {/* 新建智能体通道选择弹窗（网页 / 微信 / 飞书 / QQ） */}
     {newChatOpen && (
       <Sheet title="新建智能体" onClose={() => setNewChatOpen(false)}>
         <div className="dir-newmodal">
@@ -3762,6 +3775,22 @@ export function Director() {
                   <span className="dir-chancard__dot" aria-hidden="true">{newChatChannel === 'web' && <Icon name="check" size={11} stroke={2.8} />}</span>
                 </div>
                 <span className="meta">独立控制台上下文，适合深度交互与拆解复杂任务</span>
+              </div>
+            </button>
+            <button
+              type="button"
+              role="radio"
+              aria-checked={newChatChannel === 'wechat'}
+              className={newChatChannel === 'wechat' ? 'dir-chancard is-on' : 'dir-chancard'}
+              onClick={() => setNewChatChannel('wechat')}
+            >
+              <Icon name="wechat" size={18} />
+              <div className="dir-chancard__body">
+                <div className="dir-chancard__top">
+                  <b>微信对话</b>
+                  <span className="dir-chancard__dot" aria-hidden="true">{newChatChannel === 'wechat' && <Icon name="check" size={11} stroke={2.8} />}</span>
+                </div>
+                <span className="meta">使用已接入的微信身份，继续同一段对话</span>
               </div>
             </button>
             <button
@@ -3798,6 +3827,20 @@ export function Director() {
             </button>
           </div>
 
+          {newChatChannel === 'wechat' ? (
+            <WechatConversation
+              sessions={items}
+              directorEnabled={st?.enabled === true}
+              refresh={sessionsPoll.reload}
+              onClose={() => setNewChatOpen(false)}
+              onOpen={id => {
+                setWechatSyncId('')
+                pickSession(id)
+                setNewChatOpen(false)
+                setFocusNonce(n => n + 1)
+              }}
+            />
+          ) : <>
           <label className="field">
             <span>对话标题（可选）</span>
             <input
@@ -3883,6 +3926,7 @@ export function Director() {
               {busy ? '创建中…' : (newChatChannel === 'feishu' ? '开启飞书对话' : newChatChannel === 'qq' ? '开启 QQ 对话' : '开启网页对话')}
             </button>
           </div>
+          </>}
         </div>
       </Sheet>
     )}

@@ -197,8 +197,8 @@ export function CommandPalette({
         id: 'act-new-chat',
         group: '快捷操作',
         icon: 'new',
-        label: '新建智能体（网页 / 飞书 / QQ）',
-        hint: '创建独立网页对话或绑定即时通信通道 · Alt+N',
+        label: '新建智能体（网页 / 微信 / 飞书 / QQ）',
+        hint: '创建网页对话或打开即时通信会话 · Alt+N',
         action: () => { onClose(); onNewChat() },
       },
       {

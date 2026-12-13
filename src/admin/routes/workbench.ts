@@ -3,15 +3,17 @@
  *
  * 提供：
  * - `GET /workbench/fleet`：跨引擎（`pi` / `claude-code` / `codex` / `opencode` / `script`）并发工单舰队快照；
+ * - `GET /workbench/history`：按需分页查询完整会话索引，不计算 Diff 或实时日志；
  * - `POST /workbench/compare`：同一目标一键并行派发给多个执行引擎进行同题对比实验；
  * - `POST /workbench/tickets/:id/steer`：运行中实时改向（`steer`）或排队追加指令（`follow_up`）；
  * - `POST /workbench/tickets/:id/handoff`：开放或已完结工单热切换/分叉交接至另一执行引擎；
  * - `POST /workbench/design-feedback`：预览页面元素批注定位直接回传给当前工单执行引擎。
  */
+import { createHash } from 'node:crypto'
 import { createReadStream } from 'node:fs'
 import { z } from 'zod'
-import { AdminError, type AdminHost } from '../host.ts'
-import { SECURITY_HEADERS, decodeSegment, encodeRFC5987, header, invalid, issuesOf, labelSummary, parseJsonBody, sendJson } from '../http.ts'
+import { AdminError, type AdminHost, type TicketProjectView, type TicketSummaryView } from '../host.ts'
+import { SECURITY_HEADERS, clampInt, decodeSegment, encodeRFC5987, header, invalid, issuesOf, labelSummary, parseJsonBody, sendJson } from '../http.ts'
 import {
   MAX_WORKBENCH_ATTACHMENT_BYTES,
   readRawBinaryBody,
@@ -21,8 +23,10 @@ import {
 } from '../workbench-attachments.ts'
 import { findModel, parseRef } from '../options.ts'
 import { validateCustomDir } from '../../shared/path-guard.ts'
-import type { RunnerPermissionMode, ThinkingLevel, WorkbenchFleetItem, WorkbenchFleetResponse } from '../../shared/api-types.ts'
+import type { RunnerPermissionMode, ThinkingLevel, WorkbenchFleetItem, WorkbenchFleetResponse, WorkbenchHistoryResponse } from '../../shared/api-types.ts'
 import type { AdminRouteDeps, AdminRouteRequest } from './types.ts'
+import { projectRunRecord } from '../project-run-records.ts'
+import type { ProjectRunRecordsResponse } from '../../shared/api-types.ts'
 
 const ThinkingLevelSchema = z.enum(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
 const PermissionModeSchema = z.enum(['plan', 'manual', 'acceptEdits', 'auto', 'bypassPermissions', 'dontAsk'])
@@ -103,6 +107,58 @@ function invalidateDiffCache(host: AdminHost, ticketId: string): void {
 function isValidRunnerId(deps: AdminRouteDeps, runnerId: string): boolean {
   if (runnerId === 'pi') return true
   return Boolean(deps.runners?.get(runnerId))
+}
+
+type HistoryPosition = Pick<TicketSummaryView, 'updatedAt' | 'id'>
+
+/** Keep queries and paths out of the token. The checksum guards against stale filters, not access. */
+function historyCursor(scope: string, { updatedAt, id }: HistoryPosition): string {
+  const checksum = createHash('sha256').update(JSON.stringify([1, scope, updatedAt, id])).digest('base64url')
+  return Buffer.from(JSON.stringify([updatedAt, id, checksum])).toString('base64url')
+}
+
+function readHistoryCursor(scope: string, token: string): HistoryPosition | undefined {
+  if (token.length > 512) return undefined
+  try {
+    const data: unknown = JSON.parse(Buffer.from(token, 'base64url').toString('utf8'))
+    if (!Array.isArray(data) || typeof data[0] !== 'string' || typeof data[1] !== 'string') return undefined
+    const position = { updatedAt: data[0], id: data[1] }
+    return historyCursor(scope, position) === token ? position : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** History and live results use the same project mapping and engine preference precedence. */
+function workbenchRow({ host, multiRunner }: AdminRouteDeps, raw: TicketSummaryView, proj?: TicketProjectView): WorkbenchFleetItem {
+  const meta = multiRunner?.getRunnerMeta(raw.id)
+  const prefs = host.ticketPrefs?.(raw.id)
+  const model = meta?.model ?? prefs?.model
+  const thinkingLevel = meta?.thinkingLevel ?? prefs?.thinkingLevel
+  const permissionMode = meta?.permissionMode ?? prefs?.permissionMode
+  const cwd = meta?.cwd ?? prefs?.cwd ?? prefs?.customDir
+  return {
+    ticketId: raw.id,
+    title: raw.title,
+    status: raw.status,
+    stage: typeof raw.stage === 'string'
+      ? raw.stage
+      : ('action' in raw.stage && raw.stage.action ? `${raw.stage.stage}:${raw.stage.action}` : raw.stage.stage),
+    stageLabel: labelSummary(raw).stageLabel,
+    needsPerson: raw.needsPerson,
+    ...(raw.question ? { question: raw.question } : {}),
+    ...(raw.outcome ? { outcome: raw.outcome } : {}),
+    runnerId: meta?.runnerId ?? prefs?.runnerId ?? 'pi',
+    ...(meta?.externalSessionId ? { externalSessionId: meta.externalSessionId } : {}),
+    ...(model ? { model } : {}),
+    ...(thinkingLevel ? { thinkingLevel } : {}),
+    ...(permissionMode ? { permissionMode } : {}),
+    ...(cwd ? { cwd } : {}),
+    ...(proj ? { projectId: proj.id, projectName: proj.name, ...(proj.mode ? { projectMode: proj.mode } : {}) } : {}),
+    createdAt: raw.createdAt,
+    updatedAt: raw.updatedAt,
+    costUsd: raw.costUsd,
+  }
 }
 
 export async function handleWorkbenchRoutes(deps: AdminRouteDeps, { req, res, url, method, route }: AdminRouteRequest): Promise<boolean> {
@@ -197,6 +253,80 @@ export async function handleWorkbenchRoutes(deps: AdminRouteDeps, { req, res, ur
     return true
   }
 
+  if (route === '/workbench/project-records' && method === 'GET') {
+    if (!host.projectRuns) throw new AdminError('not_found', '当前未启用项目任务记录。', 404)
+    const params = url.searchParams
+    const projectId = params.get('projectId') ?? ''
+    if (params.getAll('projectId').length !== 1 || !/^p_[A-Za-z0-9]{1,32}$/.test(projectId)) {
+      invalid(res, [{ path: 'projectId', message: '请选择一个有效项目。' }])
+      return true
+    }
+    const limit = clampInt(params.get('limit'), 20, 1, 50)
+    const scope = 'project-records:' + projectId
+    const token = params.get('cursor')
+    const after = token ? readHistoryCursor(scope, token) : undefined
+    if (token !== null && (!after || params.getAll('cursor').length !== 1)) {
+      invalid(res, [{ path: 'cursor', message: '翻页位置无效或项目已变化，请重新加载。' }])
+      return true
+    }
+    const { rows, hasMore } = host.projectRuns({
+      projectId, limit, ...(after ? { after: { at: after.updatedAt, id: after.id } } : {}),
+    })
+    const items = rows.map(row => projectRunRecord(row, deps.goals, deps.redact))
+    const last = items.at(-1)
+    const payload: ProjectRunRecordsResponse = {
+      projectId, items,
+      nextCursor: last && hasMore ? historyCursor(scope, { id: last.ticketId, updatedAt: last.endedAt ?? last.dispatchedAt }) : null,
+    }
+    sendJson(res, 200, payload)
+    return true
+  }
+
+  if (route === '/workbench/history' && method === 'GET') {
+    const params = url.searchParams
+    const status = params.get('status') ?? 'all'
+    if (status !== 'all' && status !== 'open' && status !== 'ended' && status !== 'needs-person') {
+      invalid(res, [{ path: 'status', message: '请选择有效的会话状态。' }])
+      return true
+    }
+    const limit = clampInt(params.get('limit'), 30, 1, 100)
+    const requestedOffset = clampInt(params.get('offset'), 0, 0, Number.MAX_SAFE_INTEGER)
+    const q = params.get('q')?.trim().slice(0, 200).toLowerCase() || undefined
+    const projectId = params.get('projectId')?.trim() || undefined
+    const runner = params.get('runner')?.trim() || undefined
+    const selection = params.get('ids')?.split(',')
+    if (selection && (selection.length > 30 || selection.some(id => !/^[A-Za-z0-9_-]{1,64}$/.test(id)))) {
+      invalid(res, [{ path: 'ids', message: '请提供 1 至 30 个有效的会话编号，用逗号隔开。' }])
+      return true
+    }
+    const ids = selection ? [...new Set(selection)].sort() : undefined
+    const scope = JSON.stringify({ status, q, projectId, runner, ids })
+    const token = params.get('cursor')
+    const after = token ? readHistoryCursor(scope, token) : undefined
+    if (token !== null && (!after || requestedOffset !== 0)) {
+      invalid(res, [{ path: 'cursor', message: '翻页位置无效或筛选条件已变化，请从第一页重新加载。' }])
+      return true
+    }
+    const { items, total, offset = requestedOffset } = host.listTickets({
+      status, limit, offset: requestedOffset, ...(q ? { q } : {}),
+      workbench: {
+        ...(projectId ? { projectId: projectId === '__none__' ? null : projectId } : {}),
+        ...(runner ? { runner } : {}),
+        ...(ids ? { ids } : {}),
+        ...(after ? { after } : {}),
+      },
+    })
+    const last = items.at(-1)
+    const hasMore = !!last && offset + items.length < total
+    const payload: WorkbenchHistoryResponse = {
+      items: items.map(raw => workbenchRow(deps, raw, projects?.ticketProject(raw.id))),
+      total, offset, limit, hasMore,
+      nextCursor: hasMore ? historyCursor(scope, last) : null,
+    }
+    sendJson(res, 200, payload)
+    return true
+  }
+
   if (route === '/workbench/fleet' && method === 'GET') {
     const runnerFilter = (url.searchParams.get('runner') ?? '').trim()
     const includeEnded = url.searchParams.get('includeEnded') !== '0'
@@ -208,19 +338,13 @@ export async function handleWorkbenchRoutes(deps: AdminRouteDeps, { req, res, ur
     const runningMap = new Map((overview.runningSteps ?? []).map(s => [s.id, s]))
 
     const mapped = await Promise.all(combined.map(async raw => {
-      const labeled = labelSummary(raw)
-      const meta = multiRunner?.getRunnerMeta(raw.id)
-      const prefs = host.ticketPrefs?.(raw.id)
-      const runnerId = meta?.runnerId ?? prefs?.runnerId ?? 'pi'
-      if (runnerFilter && runnerId !== runnerFilter) return undefined
-
       const proj = projects?.ticketProject(raw.id)
+      const base = workbenchRow(deps, raw, proj)
+      if (runnerFilter && base.runnerId !== runnerFilter) return undefined
+
       const step = activity?.list(raw.id, 0, 1).items.at(-1)
       const runInfo = runningMap.get(raw.id)
-      const thinkingLevel = meta?.thinkingLevel ?? prefs?.thinkingLevel
-      const permissionMode = meta?.permissionMode ?? prefs?.permissionMode
-      const cwd = meta?.cwd ?? prefs?.cwd ?? prefs?.customDir
-      const resolvedModel = meta?.model ?? prefs?.model ?? runInfo?.model ?? step?.model
+      const resolvedModel = base.model ?? runInfo?.model ?? step?.model
 
       let diffStats: WorkbenchFleetItem['diffStats'] | undefined
       if (raw.status === 'open' && proj && projects) {
@@ -264,27 +388,9 @@ export async function handleWorkbenchRoutes(deps: AdminRouteDeps, { req, res, ur
       }
 
       const item: WorkbenchFleetItem = {
-        ticketId: raw.id,
-        title: raw.title,
-        status: raw.status,
-        stage: typeof raw.stage === 'string'
-          ? raw.stage
-          : ('action' in raw.stage && raw.stage.action ? `${raw.stage.stage}:${raw.stage.action}` : raw.stage.stage),
-        stageLabel: labeled.stageLabel,
-        needsPerson: raw.needsPerson,
-        ...(raw.question ? { question: raw.question } : {}),
-        ...(raw.outcome ? { outcome: raw.outcome } : {}),
-        runnerId,
-        ...(meta?.externalSessionId ? { externalSessionId: meta.externalSessionId } : {}),
+        ...base,
         ...(resolvedModel ? { model: resolvedModel } : {}),
-        ...(thinkingLevel ? { thinkingLevel } : {}),
-        ...(permissionMode ? { permissionMode } : {}),
-        ...(cwd ? { cwd } : {}),
-        ...(proj ? { projectId: proj.id, projectName: proj.name, ...(proj.mode ? { projectMode: proj.mode } : {}) } : {}),
-        createdAt: raw.createdAt,
-        updatedAt: raw.updatedAt,
         ...(runInfo?.since ? { startedAt: runInfo.since } : {}),
-        costUsd: raw.costUsd,
         ...(step ? {
           currentStep: {
             summary: step.summary,

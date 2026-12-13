@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { post } from './api'
+import { piLauncherLabel } from './pi-launcher'
 import { usePoll, ago } from './hooks'
 import { toast, useAction, Empty, confirmAction, bytes, Loading } from './ui'
 
@@ -64,9 +65,12 @@ interface HostToolchainInfo {
 
 /* ---------- 开发环境：执行者容器里预装的工具链与跨任务共享缓存 ---------- */
 export function DevEnv() {
-  const s = usePoll<any>('api/devenv/status', 5000)
+  const [readBackup, setReadBackup] = useState(false)
+  const s = usePoll<any>(readBackup ? 'api/devenv/status?includePiContainer=1' : 'api/devenv/status', 5000)
   const { busy, run } = useAction()
   const d = s.d
+  const hostPi = d?.piLauncherMode === 'host'
+  const showImages = !hostPi || readBackup
   const job = d?.job
   const building = job?.state === 'running'
   const shared: SharedEnvInfo | undefined = d?.shared
@@ -78,7 +82,7 @@ export function DevEnv() {
   const [seeded, setSeeded] = useState(false)
 
   useEffect(() => {
-    if (d && !seeded) {
+    if (d && showImages && !seeded) {
       if (d.base) {
         setPackages((d.packages || []).join(' '))
         setFeatures(d.features || [])
@@ -89,7 +93,7 @@ export function DevEnv() {
       }
       setSeeded(true)
     }
-  }, [d, seeded])
+  }, [d, seeded, showImages])
 
   const toggle = (f: string) => setFeatures(x => x.includes(f) ? x.filter(y => y !== f) : [...x, f])
 
@@ -117,8 +121,8 @@ export function DevEnv() {
   }
 
   const apply = async (image: string) => {
-    if (!await confirmAction(`让新任务改用 ${image}？正在跑的任务不受影响，要回退时在「AI 工具版本」页（Pi 容器镜像页签）切回原来的镜像即可。`, { title: '切换开发环境', okLabel: '确认切换' })) return
-    run(async () => { await post('api/devenv/apply', { image }); toast('新任务改用新开发环境') }, undefined, s.reload)
+    if (!await confirmAction(hostPi ? `将 ${image} 设为备用镜像？这不会改变当前宿主机运行模式。` : `让容器任务改用 ${image}？正在跑的任务不受影响，要回退时在「AI 工具版本」页（Pi 容器镜像页签）切回原来的镜像即可。`, { title: '切换开发环境', okLabel: '确认切换' })) return
+    run(async () => { await post('api/devenv/apply', { image }); toast(hostPi ? '已更新备用镜像，Pi 仍在宿主机运行' : '新容器任务改用新开发环境') }, undefined, s.reload)
   }
 
   const cleanCache = async (bucket: string, label: string) => {
@@ -152,17 +156,37 @@ export function DevEnv() {
     <header className="phead">
       <div>
         <h1>开发环境与共享缓存</h1>
-        <p className="phead__sub">只读容器与宿主机 AI 引擎共用的工具链、跨工单共享下载缓存（Node / Python / Go / Rust / Playwright）与全局复用工具</p>
+        <p className="phead__sub">开发工具链与跨任务下载缓存（Node / Python / Go / Rust / Playwright）</p>
       </div>
     </header>
 
     <Loading d={d} err={s.err} />
+    {readBackup && !d && s.err && <button type="button" onClick={() => setReadBackup(false)}>返回共享开发环境</button>}
     {d && <>
-      {!d.base && d.recommendedDev && !building && (
+      <section className="card" aria-label="Pi 运行环境">
+        <div className="headrow">
+          <div>
+            <h2>Pi 运行环境</h2>
+            <strong>{piLauncherLabel(d.piLauncherMode, d.piSharedEnabled ?? shared?.enabled)}</strong>
+          </div>
+          <a href="#/tools">AI 工具版本 →</a>
+        </div>
+        {hostPi && <>
+          <p className="meta">当前 Pi 启动器不依赖独立镜像。要切回容器，请先将服务的 Pi 启动器改回容器模式并重启服务。仅选择镜像不会切换模式。</p>
+          <div className="actions">
+            <button type="button" onClick={() => setReadBackup(!readBackup)}>
+              {readBackup ? '收起备用开发镜像' : '手动读取备用开发镜像'}
+            </button>
+            <a href="#/pi">管理备用 Pi 镜像 →</a>
+          </div>
+        </>}
+      </section>
+
+      {showImages && !d.base && d.recommendedDev && !building && (
         <div className="alert" data-lv="warn">
           <div className="headrow">
             <span>
-              <b>当前执行者镜像没有开发环境底座</b>（可能刚升级了精简版 Pi）。
+              <b>所选容器镜像没有开发环境底座</b>（可能刚升级了精简版 Pi）。
               本机保留历史开发镜像 <b className="mono">{d.recommendedDev.tag}</b>（{d.recommendedDev.size}，组件：{formatFeatures(d.recommendedDev.features)}），可直接极速复用。
             </span>
             <button className="primary" disabled={busy} onClick={() => void repack(d.recommendedDev.image, d.recommendedDev.tag)}>
@@ -172,23 +196,23 @@ export function DevEnv() {
         </div>
       )}
 
-      <div className="card">
-        <h2>当前镜像状态</h2>
+      {showImages && <div className="card">
+        <h2>{hostPi ? '备用镜像状态' : '当前镜像状态'}</h2>
         <dl className="kvs">
-          <dt>执行者镜像</dt><dd className="mono">{d.image}</dd>
+          <dt>{hostPi ? '备用镜像' : '执行者镜像'}</dt><dd className="mono">{d.image}</dd>
           <dt>开发底座</dt><dd className="mono">{d.base || <span className="warn">（未基于开发镜像构建）</span>}</dd>
           <dt>额外系统包</dt><dd>{(d.packages || []).join(' ') || '—'}</dd>
           <dt>可选组件</dt><dd>{formatFeatures(d.features)}</dd>
         </dl>
         {d.imagesError && <p className="warn">{d.imagesError}</p>}
-      </div>
+      </div>}
 
       {shared && <section className="card env-shared" aria-label="跨任务共享环境">
         <div className="headrow">
           <div>
             <h2>跨任务共享缓存与全局工具链</h2>
             <p className="meta">
-              任一工单或 AI 引擎（Pi 容器 / Claude Code / Codex / OpenCode / AGY）下载的依赖包与全局 CLI 工具自动持久化到宿主机，后续所有引擎秒级复用，大幅降低重复下载耗时。
+              {shared.enabled ? 'Pi、Claude Code、Codex、OpenCode 和 AGY 可复用宿主机上的依赖缓存与全局 CLI 工具。' : '已关闭共享缓存。下面列出宿主机上已有的缓存与工具。'}
             </p>
           </div>
           <div className="actions">
@@ -221,7 +245,7 @@ export function DevEnv() {
           <div className="kpi-cell">
             <span>已安装共享 CLI</span>
             <b>{shared.tools.length} 个</b>
-            <small>自动注入容器与宿主机 AI 引擎 PATH</small>
+            <small>{shared.enabled ? '可在 AI 引擎中复用' : '共享未启用'}</small>
           </div>
         </div>
 
@@ -251,13 +275,13 @@ export function DevEnv() {
           <div className="env-browser">
             <div className="headrow">
               <div>
-                <h4>共享测试浏览器（容器与宿主机 AI 引擎共用）</h4>
+                <h4>共享测试浏览器</h4>
                 <p className="meta">
                   {shared.browser.available
                     ? <>Chromium 已就绪（<code className="mono">{shared.browser.chromiumPath}</code>）；{shared.browser.playwrightCliPath ? <>Playwright CLI 已就绪（<code className="mono">playwright</code> / <code className="mono">chromium</code> 可直接调用）</> : '可点击右侧同步补齐共享 Playwright CLI'}。</>
-                    : shared.browser.containerHasBrowser
+                    : !hostPi && shared.browser.containerHasBrowser
                       ? '检测到容器开发镜像已预装 Chromium，但宿主机共享缓存目录尚未同步；点击右侧按钮可免下载直接导出供 Claude Code / Codex / AGY 等引擎识别调用。'
-                      : '宿主机共享缓存中尚未安装 Chromium；点击右侧按钮安装后，容器与宿主机全部 AI 引擎即可共享复用。'}
+                      : '宿主机共享缓存中尚未安装 Chromium，可按需安装。'}
                 </p>
               </div>
               <div className="actions">
@@ -279,7 +303,7 @@ export function DevEnv() {
 
         {shared.tools.length > 0 && (
           <div className="env-tools">
-            <h4>已共享全局 CLI（容器 <span className="mono">/opt/sa</span> 与宿主机 <span className="mono">~/superagent-tools</span>）</h4>
+            <h4>共享全局 CLI（<span className="mono">{shared.toolsDir}</span>）</h4>
             <div className="env-toollist">
               {shared.tools.map(t => <code key={t} className="env-tool">{t}</code>)}
             </div>
@@ -331,7 +355,7 @@ export function DevEnv() {
         </div>
       </section>}
 
-      <div className="card">
+      {showImages && <><div className="card">
         <h2>重建开发环境镜像</h2>
         {seededFrom && !d.base && <p className="meta">已自动带入历史开发镜像 <span className="mono">{seededFrom}</span> 的组件与系统包配置，避免丢失原有选配。</p>}
         <label className="field"><span>额外系统包</span><small className="hint">Debian 包名，空格分开，比如 libmagic1 ffmpeg imagemagick</small>
@@ -347,14 +371,14 @@ export function DevEnv() {
             {job.mode === 'repack' ? '极速复用封装 ' : ''}<span className="mono">{job.piImage || job.devImage}</span>：{job.state === 'running' ? `进行中，已开始 ${ago(job.startedAt)}` : job.state === 'done' ? `已完成 ${ago(job.endedAt)}` : <span className="warn">失败：{job.error}</span>}
           </p>
           <pre>{job.log.slice(-40).join('\n') || '…'}</pre>
-          {job.state === 'done' && job.piImage && job.piImage !== d.image && <button className="primary" disabled={busy} onClick={() => void apply(job.piImage)}>让新任务改用这个环境</button>}
+          {job.state === 'done' && job.piImage && job.piImage !== d.image && <button className="primary" disabled={busy} onClick={() => void apply(job.piImage)}>{hostPi ? '设为备用镜像' : '让新容器任务改用这个环境'}</button>}
         </>}
       </div>
 
       <h2>本机开发镜像（可直接极速复用）</h2>
       {(d.devImages || []).map((i: any) => <div className="row env-imgrow" key={i.image}>
         <div>
-          <b className="mono">{i.tag}{i.image === d.base ? '（当前在用）' : ''}</b>
+          <b className="mono">{i.tag}{i.image === d.base ? (hostPi ? '（已选备用）' : '（当前在用）') : ''}</b>
           <span className="meta">
             {i.size} · {ago(i.createdAt)} · 组件：{formatFeatures(i.features)}{i.packages?.length ? ` · 额外包：${i.packages.join(' ')}` : ''}
           </span>
@@ -365,7 +389,8 @@ export function DevEnv() {
           {i.image !== d.base && <button className="ghost danger" disabled={busy || building} onClick={() => void removeDev(i)}>删除</button>}
         </div>
       </div>)}
-      {!(d.devImages || []).length && <Empty>还没有构建过开发镜像。</Empty>}
+      {!(d.devImages || []).length && !d.imagesError && <Empty>还没有构建过开发镜像。</Empty>}
+      </>}
     </>}
   </div>
 }

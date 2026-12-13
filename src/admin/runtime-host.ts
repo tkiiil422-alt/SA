@@ -42,6 +42,7 @@ import type { TicketLinks } from './links.ts'
 import type { PreviewStore } from './preview.ts'
 import type { ProjectService } from '../projects/service.ts'
 import { listDeliverables } from '../projects/deliverables.ts'
+import { readProjectRuns } from './project-run-records.ts'
 import {
   AdminError,
   type AdminHost,
@@ -757,8 +758,14 @@ export function createRuntimeAdminHost(deps: RuntimeAdminDeps): AdminHost {
       }
     },
 
+    projectRuns(query) {
+      if (!deps.projects) throw new AdminError('not_found', '当前未启用项目库。', 404)
+      return readProjectRuns(deps.repo, query)
+    },
+
     listTickets(query: TicketListQuery): TicketListResult {
       const needle = query.q?.trim().toLowerCase()
+      const { workbench } = query
       const matches = (ticket: Ticket): boolean => {
         switch (query.status) {
           case 'open': return !ticket.ended
@@ -767,15 +774,41 @@ export function createRuntimeAdminHost(deps: RuntimeAdminDeps): AdminHost {
           case 'all': return true
         }
       }
-      const filtered = deps.repo.tickets.list()
+      // A saved selection is bounded and can use primary-key lookups instead of loading the archive.
+      const tickets = workbench?.ids
+        ? workbench.ids.map(id => deps.repo.tickets.get(id)).filter(ticket => ticket !== undefined)
+        : deps.repo.tickets.list()
+      type Position = Pick<Ticket, 'updatedAt' | 'id'>
+      const compare = (a: Position, b: Position): number =>
+        b.updatedAt.localeCompare(a.updatedAt) || (workbench ? a.id.localeCompare(b.id) : 0)
+      const filtered = tickets
         .filter(matches)
-        .filter(ticket => needle === undefined || needle === ''
-          || ticket.title.toLowerCase().includes(needle)
-          || ticket.id.toLowerCase().includes(needle))
-        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
-      const offset = Math.max(0, query.offset)
+        .filter(ticket => {
+          const title = workbench && needle ? plainTitle(ticket.title) : ticket.title
+          const byText = !needle || title.toLowerCase().includes(needle) || ticket.id.toLowerCase().includes(needle)
+          if (!workbench) return byText
+          // Resolve only the dimensions required by this search; ledger summaries stay page-sized.
+          const project = workbench.projectId !== undefined || !byText
+            ? deps.projects?.ticketProject(ticket.id) : undefined
+          if (workbench.projectId !== undefined && (project?.id ?? null) !== workbench.projectId) return false
+          const byProject = !byText && !!needle && (project
+            ? project.name.toLowerCase().includes(needle) || project.id.toLowerCase().includes(needle)
+            : '未分配项目'.includes(needle) || '未关联项目'.includes(needle))
+          if (!workbench.runner && (byText || byProject)) return true
+          const prefs = deps.getTicketPrefs?.(ticket)
+          const runner = prefs?.runnerId ?? 'pi'
+          if (workbench.runner && runner !== workbench.runner) return false
+          if (byText || byProject || !needle) return true
+          return runner.toLowerCase().includes(needle) || (prefs?.cwd ?? prefs?.customDir ?? '').toLowerCase().includes(needle)
+        })
+        .sort(compare)
+      // Resume strictly after the original sort key, even if its ticket was updated or removed.
+      const after = workbench?.after
+      const start = after ? filtered.findIndex(ticket => compare(ticket, after) > 0) : Math.max(0, query.offset)
+      const offset = start < 0 ? filtered.length : start
       return {
         total: filtered.length,
+        ...(workbench ? { offset } : {}),
         items: filtered.slice(offset, offset + Math.max(0, query.limit)).map(summary),
       }
     },

@@ -44,7 +44,14 @@ function requireCouncils(deps: AdminRouteDeps): CouncilService {
 }
 
 export async function handleCouncilsAndRuntimeRoutes(deps: AdminRouteDeps, { req, res, url, method, route }: AdminRouteRequest): Promise<boolean> {
-  const { host, piVersions, aiTools, devEnv } = deps
+  const { host, piVersions, aiTools, devEnv, piLauncherMode } = deps
+  // 仅已确认宿主机模式时跳过常规镜像探测。旧 API/未知启动器保留原有行为。
+  const hostPi = piLauncherMode === 'host'
+  const launcher = {
+    ...(piLauncherMode ? { piLauncherMode } : {}),
+    ...(hostPi && devEnv ? { piSharedEnabled: devEnv.sharingEnabled } : {}),
+  }
+  const includeImages = !hostPi || url.searchParams.get('includePiContainer') === '1'
 
   if (route.startsWith('/tools/')) {
     if (aiTools === undefined) throw new AdminError('not_found', '多 AI 工具版本管理未开启。', 404)
@@ -60,9 +67,9 @@ export async function handleCouncilsAndRuntimeRoutes(deps: AdminRouteDeps, { req
       await runTools(async () => {
         const [cli, piContainer] = await Promise.all([
           aiTools.status(force),
-          piVersions ? piVersions.status(force).catch(() => undefined) : Promise.resolve(undefined),
+          includeImages ? piVersions?.status(force).catch(() => undefined) : undefined,
         ])
-        return { ...cli, ...(piContainer !== undefined ? { piContainer } : {}) }
+        return { ...cli, ...launcher, ...(piContainer !== undefined ? { piContainer } : {}) }
       })
       return true
     }
@@ -73,13 +80,10 @@ export async function handleCouncilsAndRuntimeRoutes(deps: AdminRouteDeps, { req
       await runTools(async () => {
         const [cli, piContainer] = await Promise.all([
           aiTools.check(parsed.data.toolId),
-          parsed.data.includePiContainer && piVersions
-            ? piVersions.check().catch(() => undefined)
-            : piVersions
-              ? piVersions.status().catch(() => undefined)
-              : Promise.resolve(undefined),
+          hostPi || !piVersions ? undefined
+            : (parsed.data.includePiContainer ? piVersions.check() : piVersions.status()).catch(() => undefined),
         ])
-        return { ...cli, ...(piContainer !== undefined ? { piContainer } : {}) }
+        return { ...cli, ...launcher, ...(piContainer !== undefined ? { piContainer } : {}) }
       })
       return true
     }
@@ -143,7 +147,13 @@ export async function handleCouncilsAndRuntimeRoutes(deps: AdminRouteDeps, { req
         throw e
       }
     }
-    if (route === '/devenv/status' && method === 'GET') { await dev(() => devEnv.status()); return true }
+    if (route === '/devenv/status' && method === 'GET') {
+      await dev(async () => ({
+        ...(includeImages ? await devEnv.status() : devEnv.hostStatus()),
+        ...launcher,
+      }))
+      return true
+    }
     if (route === '/devenv/build' && method === 'POST') {
       const body = await parseJsonBody(req)
       const input = body && typeof body === 'object' && !Array.isArray(body) ? body as Record<string, unknown> : {}
@@ -183,7 +193,7 @@ export async function handleCouncilsAndRuntimeRoutes(deps: AdminRouteDeps, { req
     if (route === '/devenv/browser/sync' && method === 'POST') {
       const body = await parseJsonBody(req)
       const force = body && typeof body === 'object' ? Boolean((body as Record<string, unknown>).force) : false
-      await dev(() => devEnv.syncHostBrowser({ force }))
+      await dev(() => devEnv.syncHostBrowser({ force, ...(hostPi ? { hostOnly: true } : {}) }))
       return true
     }
     sendJson(res, 404, { error: 'not_found', message: '没有这个接口。' })

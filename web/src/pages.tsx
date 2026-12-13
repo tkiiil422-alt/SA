@@ -2,11 +2,13 @@ import { useEffect, useState } from 'react'
 import { API, get, post, put, del, uploadProject } from './api'
 import { usePoll, ago, money } from './hooks'
 import { useLive } from './useLive'
-import { toast, useAction, Empty, Tabs, bytes, Sheet, Markdown, QrSvg, confirmAction, safeDecode, Loading } from './ui'
+import { toast, useAction, Empty, Tabs, bytes, Sheet, Markdown, QrSvg, confirmAction, safeDecode, Loading, useMediaQuery } from './ui'
 import { Icon } from './icons'
 import { GoalFields, emptyGoal, goalPayload } from './goal'
 import { NAV_GROUPS_ORDER, NAV_ITEMS, isNavVisible } from './nav'
 import { useDisabledPlugins } from './components/AppShell'
+import { SystemIssues } from './components/SystemIssues'
+import { EventFeed } from './components/EventsPanel'
 
 /** Path segments after the page key, e.g. #/councils/c_1 → ['c_1']. */
 const segs = () => location.hash.replace(/^#\//, '').split('?')[0]!.split('/').slice(1).map(safeDecode)
@@ -159,6 +161,7 @@ const PSOURCE: Record<string, string> = { github: 'GitHub 同步', local: '本�
 
 export function Projects() {
   const { d, err, reload } = usePoll<any>('api/projects', 5000)
+  const wide = useMediaQuery('(min-width: 1080px)')
   const ghSources = usePoll<any>('api/projects/github-sources', 30000)
   const [sourceMode, setSourceMode] = useState<'upload' | 'github'>('upload')
   const [file, setFile] = useState<File | null>(null)
@@ -248,12 +251,13 @@ export function Projects() {
     void run(() => del(`api/projects/${encodeURIComponent(p.id)}`), '已删除', reload)
   }
 
-  return <><h1>项目</h1>
-    <div className="card">
-      <div className="headrow" style={{ marginBottom: 10 }}>
-        <h2>添加项目代码</h2>
-        <span className="meta">手动选择上传压缩包或从 GitHub 同步</span>
-      </div>
+  return <div className="project-library">
+    <header className="phead">
+      <h1>项目{d && <small className="portal-count" aria-label={`项目数 ${items.length}`}>{items.length}</small>}</h1>
+    </header>
+    <div className="project-library__grid">
+    <details className="card project-library__import" open={wide || (Boolean(d) && !items.length)}>
+      <summary><Icon name="new" size={17} />添加项目代码<Icon name="chev" size={15} /></summary>
       <Tabs
         value={sourceMode}
         onChange={v => setSourceMode(v === 'github' ? 'github' : 'upload')}
@@ -262,8 +266,8 @@ export function Projects() {
 
       {sourceMode === 'upload' ? (
         <div style={{ marginTop: 12 }}>
-          <input type="file" accept=".zip" onChange={e => setFile(e.target.files?.[0] || null)} />
-          <p className="meta" style={{ margin: '6px 0 8px' }}>仅支持 `.zip` 压缩包（含 GitHub 下载的 zip）</p>
+          <input type="file" aria-label="上传项目压缩包" accept=".zip" onChange={e => setFile(e.target.files?.[0] || null)} />
+          <p className="meta">仅支持 `.zip` 压缩包（含 GitHub 下载的 zip）</p>
           <label className="field">项目名（可选）<input value={name} onChange={e => setName(e.target.value)} placeholder={file?.name.replace(/\.zip$/i, '') || ''} /></label>
           {prog && <div className="bar"><span style={{ width: `${Math.round(prog[0] / Math.max(1, prog[1]) * 100)}%` }} /></div>}
           {prog && <p className="meta">{bytes(prog[0])} / {bytes(prog[1])}</p>}
@@ -333,20 +337,21 @@ export function Projects() {
           </button>
         </div>
       )}
-    </div>
-
+    </details>
+    <section className="project-library__list" aria-label="项目列表">
     <Loading d={d} err={err} />
-    {items.map(p => <div className="row" key={p.id}>
+    {items.map(p => <article className="row" key={p.id}>
       <div className="headrow">
-        <b>{p.name || p.id}</b>
-        <span className="tag" data-tone={p.sourceType === 'github' ? 'run' : undefined}>
+        <h2><Icon name="projects" size={19} />{p.name || p.id}</h2>
+        <span className="tag" data-tone={p.status === 'ready' ? 'run' : p.status === 'failed' ? 'bad' : 'human'}>{PSTATUS[p.status] || p.status}</span>
+      </div>
+        <span className="project-library__source">
           {p.sourceType === 'github' && p.githubRepo
             ? `GitHub · ${p.githubRepo}${p.githubBranch ? `@${p.githubBranch}` : ''}`
             : (PSOURCE[p.sourceType] || '压缩包上传')}
         </span>
-      </div>
       <span className="meta">
-        {PSTATUS[p.status] || p.status} · {p.files ?? 0} 个文件 · {bytes(p.bytes)}
+        {p.files ?? 0} 个文件 · {bytes(p.bytes)}
         {p.lastCommit ? ` · 提交 ${String(p.lastCommit).slice(0, 8)}` : ''}
         {p.lastSyncedAt ? ` · 同步于 ${ago(p.lastSyncedAt)}` : ` · 创建于 ${ago(p.createdAt)}`}
       </span>
@@ -379,8 +384,10 @@ export function Projects() {
         <button className="ghost danger" disabled={busy} onClick={() => void removeProject(p)}>删除</button>
       </span>
       {p.status === 'ready' && <ProjectSnapshots id={p.id} name={p.name} />}
-    </div>)}
-    {d && !items.length && <Empty>还没有项目。上传一个压缩包或从 GitHub 同步仓库，发任务时就能带上它。</Empty>}
+    </article>)}
+    {d && !items.length && <Empty><Icon name="projects" size={26} />还没有项目。上传压缩包或同步 GitHub 仓库后，就能在发任务时选择项目。</Empty>}
+    </section>
+    </div>
 
     {bindTarget && (
       <Sheet title={`为项目「${bindTarget.name}」绑定 GitHub 同步`} onClose={() => setBindTarget(null)}>
@@ -430,7 +437,7 @@ export function Projects() {
         </div>
       </Sheet>
     )}
-  </>
+  </div>
 }
 /** 项目原件的快照历史：「直接修改原件」的任务前后、每次同步都会拍一张，可查看差异、回滚或删除旧快照。 */
 function ProjectSnapshots({ id, name }: { id: string; name: string }) {
@@ -566,14 +573,9 @@ export function Usage() {
 
 /* ---------- 事件 / 判断记录 ---------- */
 export function Events() {
-  const [level, setLevel] = useState('')
-  const { d, err } = usePoll<any>(`api/events?limit=100${level ? `&level=${level}` : ''}`, 10000)
-  return <><h1>事件</h1>
-    <Tabs value={level} onChange={setLevel} items={[['', '全部'], ['warn', '警告'], ['error', '错误']]} />
-    <Loading d={d} err={err} />
-    {(d?.items || []).map((e: any, i: number) => <div className="row" key={e.id ?? i} data-lv={e.level}><span>{e.text}</span><span className="meta">{ago(e.at)} · {e.kind}{e.ticketId ? <> · <a href={`#/tickets/${encodeURIComponent(e.ticketId)}`}>任务</a></> : null}</span></div>)}
-    {d && !(d.items || []).length && <Empty>没有事件。</Empty>}</>
+  return segs()[0] === 'issues' ? <SystemIssues /> : <EventFeed />
 }
+
 export function Decisions() {
   const { d, err } = usePoll<any>('api/decisions?limit=50', 15000)
   return <><h1>判断记录</h1><Loading d={d} err={err} />

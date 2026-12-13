@@ -76,8 +76,9 @@ export interface PiRpcClientOptions {
   /** Arguments in launch order. Nothing is added implicitly. */
   args: string[]
   cwd?: string
-  /** Extra environment variables merged over `process.env`. */
+  /** Extra environment variables, or the complete child environment when inheritEnv is false. */
   env?: Record<string, string>
+  inheritEnv?: boolean
   /** Deadline for each command response. Default: 30s. */
   requestTimeoutMs?: number
 }
@@ -188,7 +189,7 @@ export class PiRpcClient {
 
     const child = spawn(this.options.command, this.options.args, {
       cwd: this.options.cwd,
-      env: { ...process.env, ...this.options.env },
+      env: this.options.inheritEnv === false ? (this.options.env ?? {}) : { ...process.env, ...this.options.env },
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     })

@@ -24,6 +24,7 @@ export interface PiLaunch {
   args: string[]
   cwd?: string
   env?: Record<string, string>
+  inheritEnv?: boolean
 }
 
 /**
@@ -375,6 +376,7 @@ export class PiExecutor implements Executor {
       args: launch.args,
       ...(launch.cwd !== undefined ? { cwd: launch.cwd } : {}),
       ...(launch.env !== undefined ? { env: launch.env } : {}),
+      ...(launch.inheritEnv === false ? { inheritEnv: false } : {}),
     })
     const entry: ClientEntry = { ticketId: ticket.id, assignmentId: assignment.id, client, streaming: false, stopped: false, pendingRead: [] }
     client.onEvent(event => this.onEvent(entry, event))

@@ -13,6 +13,7 @@ import { callToolModel } from '../src/director/llm.ts'
 import { DirectorService } from '../src/director/service.ts'
 import { DirectorStore } from '../src/director/store.ts'
 import { DirectorWatchdog } from '../src/director/watchdog.ts'
+import { GoalService } from '../src/goal/service.ts'
 import { EventLog } from '../src/ledger/events.ts'
 import { Ledger } from '../src/ledger/ledger.ts'
 import type { ActivityLog, ActivityView } from '../src/executor/activity.ts'
@@ -155,7 +156,15 @@ function makeHarness(overrides?: {
     }),
   }
 
+  const goals = new GoalService({
+    db, ticket: id => ({ triggerId: id, ended: true, waitsForPerson: false, undelivered: 0 }),
+    spend: () => 0, settings: () => ({ maxRounds: 1, maxHours: 1, maxUsd: 0, commandTimeoutSec: 1, judge: null }),
+    run: async () => { throw new Error('unexpected command') },
+    judge: async () => { throw new Error('unexpected judge') },
+    report: () => undefined, artifactVersion: () => 'sha256:' + 'a'.repeat(64),
+  })
   const director = new DirectorService({
+    goals,
     host,
     options,
     ledger,
@@ -195,6 +204,7 @@ function makeHarness(overrides?: {
     plugins,
     director,
     bridge,
+    goals,
     savedMemories,
     mocks: {
       sendFeishu,
@@ -433,7 +443,27 @@ describe('P1 + P2: 主动盯盘看门狗、故障自愈闭环、解决后汇报�
     // 验证：磁盘不足 <2GB 触发预警
     expect(JSON.stringify(h.mocks.sendFeishu.mock.calls)).toContain('磁盘剩余空间不足')
 
-    // 2. 模拟自愈后的工单最终成功完工 -> 触发自愈闭环战报 + 自动兜底沉淀避坑经验到长期记忆
+    // 仅凭模型声明、手填通过或旧产物都不能完成自愈，也不能写入记忆。
+    const tid = 'tk_stalled_1'
+    const digest = 'sha256:' + 'a'.repeat(64)
+    const check = { kind: 'data', runId: 'report', artifactVersion: digest, passed: true, summary: '核对完成' } as const
+    h.goals.recordEvidence(tid, check)
+    h.goals.recordEvidence(tid, { ...check, at: '2020-01-01T00:00:00.000Z' }, {
+      source: 'verifier', attemptId: h.goals.evidenceAttempt(tid), artifactDigest: digest,
+    })
+    const session = h.store.getOrCreateSession('feishu', 'ou_owner')
+    const before = callTool.mock.calls.length
+    expect(await h.director.triggerHealResolvedReport({
+      sessionId: session.id, ticketId: tid, targetKey: 'ticket:' + tid, title: '订单页改造与自检',
+      priorReason: '卡住', priorAction: '重跑', noticeText: '测试全部通过', pushReply: false,
+    })).toBe(false)
+    expect(callTool.mock.calls).toHaveLength(before)
+    expect(h.store.getHealState('ticket:' + tid)?.status).not.toBe('resolved')
+    expect(h.savedMemories).toHaveLength(0)
+    // 故障发生后的同版客观复验才允许进入成功分支。
+    h.goals.recordEvidence(tid, check, {
+      source: 'verifier', attemptId: h.goals.evidenceAttempt(tid), artifactDigest: digest,
+    })
     await h.bridge.notify({
       kind: 'ticket.ended',
       ticketId: 'tk_stalled_1',

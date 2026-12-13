@@ -11,6 +11,7 @@ import type { ProjectService } from '../../projects/service.ts'
 import type { CouncilService } from '../../council/service.ts'
 import type { ActivityLog } from '../../executor/activity.ts'
 import type { PiVersionService } from '../../executor/pi-versions.ts'
+import type { PiLauncherMode } from '../../shared/api-types.ts'
 import type { AiToolVersionService } from '../../executor/ai-tool-versions.ts'
 import type { DevEnvService } from '../../executor/dev-env.ts'
 import type { GoalService } from '../../goal/service.ts'
@@ -41,6 +42,7 @@ export interface AdminRouteDeps {
   activity?: Pick<ActivityLog, 'list'> & Partial<Pick<ActivityLog, 'subscribe' | 'getTerminal' | 'note'>>
   runners?: RunnerRegistry
   multiRunner?: MultiRunnerExecutor
+  piLauncherMode?: PiLauncherMode
   piVersions?: PiVersionService
   aiTools?: AiToolVersionService
   devEnv?: DevEnvService

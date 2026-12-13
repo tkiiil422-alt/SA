@@ -59,6 +59,10 @@ export type PlatformNoticeEvent =
     title: string
     idleMinutes: number
     stage: string
+    /** Silence is not proof of failure. Never route these notices to a mutating repair or retry button. */
+    diagnosticOnly?: boolean
+    fingerprint?: string
+    kicked?: boolean
     lastStep?: string
   }
   | {
@@ -233,7 +237,7 @@ export class DirectorBridge {
     let pushedToIm = false
 
     for (const target of targets) {
-      if (ticketId) {
+      if (ticketId && !(event.kind === 'ticket.stalled' && event.diagnosticOnly) && event.kind !== 'milestone.progress') {
         store.updateSession(target.session.id, { focusTicketId: ticketId })
       }
       const isImPush = target.push && (target.session.channel === 'wechat' || target.session.channel === 'feishu' || target.session.channel === 'qq')
@@ -450,7 +454,7 @@ export class DirectorBridge {
         ...(event.question ? { question: event.question } : {}),
       }
     }
-    if (event.kind === 'ticket.stalled') {
+    if (event.kind === 'ticket.stalled' && !event.diagnosticOnly) {
       return {
         targetKey: `ticket:${event.ticketId}`,
         incidentKind: 'ticket_stalled',
@@ -477,6 +481,7 @@ export class DirectorBridge {
     fallbackBody: string,
     exhaustedAttempts: number,
   ): Record<string, unknown> | undefined {
+    if (event.kind === 'ticket.stalled' && event.diagnosticOnly) return undefined
     if (event.kind === 'mission.waiting_approval') {
       return buildMissionApprovalCard({
         missionId: event.missionId,
@@ -571,6 +576,7 @@ export class DirectorBridge {
     fallbackBody: string,
     exhaustedAttempts: number,
   ): QqRichMessagePayload {
+    if (event.kind === 'ticket.stalled' && event.diagnosticOnly) return { text: formatTextForQq(fallbackBody) }
     if (event.kind === 'mission.waiting_approval') {
       return buildQqMissionApprovalPayload({
         missionId: event.missionId,
@@ -839,6 +845,15 @@ export class DirectorBridge {
     }
 
     if (event.kind === 'ticket.stalled') {
+      if (event.diagnosticOnly) {
+        return [
+          `任务进度提醒：${event.title}`,
+          `${event.ticketId} · ${event.stage}，已持续 ${event.idleMinutes} 分钟。`,
+          event.kicked
+            ? '我已提醒调度器检查原队列，没有重复派发。是否启动还需看后续进展。'
+            : '尚不能确认执行器已停止。我没有中断或重复派发任务，会继续检查进展。',
+        ].join('\n')
+      }
       return [
         `⏱️ 任务长时间无进展（疑似卡死）：${event.title}`,
         `编号：${event.ticketId}｜停滞 ${event.idleMinutes} 分钟｜阶段：${event.stage}`,
@@ -923,7 +938,7 @@ export class DirectorBridge {
     switch (event.kind) {
       case 'ticket.ended': return `ended:${event.ticketId}:${event.outcome}`
       case 'ticket.attention': return `attn:${event.ticketId}:${event.state}:${(event.question ?? event.summary).slice(0, 80)}`
-      case 'ticket.stalled': return `stalled:${event.ticketId}:${Math.floor(event.idleMinutes / 5)}`
+      case 'ticket.stalled': return event.fingerprint ?? `stalled:${event.ticketId}:${Math.floor(event.idleMinutes / 5)}`
       case 'mission.waiting_approval': return `mis_wait:${event.missionId}:${event.nodeKey}:v${event.planVersion}`
       case 'mission.failed': return `mis_fail:${event.missionId}:${event.failedNodes.map(n => n.key).join(',')}`
       case 'milestone.progress': return `milestone:${event.ticketId}:${Math.floor(event.elapsedMinutes / 5)}`

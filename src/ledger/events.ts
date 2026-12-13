@@ -7,6 +7,7 @@
  */
 import type { DatabaseSync, StatementSync } from 'node:sqlite'
 import type { DomainEvent } from '../core/ports.ts'
+import { SystemIssueStore } from './system-issues.ts'
 
 export type EventLevel = 'info' | 'warn' | 'error'
 
@@ -78,6 +79,7 @@ Omit<EventInput, 'data'> & { data?: unknown } => ({
 })
 
 export class EventLog {
+  readonly issues: SystemIssueStore
   private readonly now: () => Date
   private readonly keep: number
   private readonly insert: StatementSync
@@ -91,6 +93,8 @@ export class EventLog {
     this.now = options.now ?? (() => new Date())
     this.keep = Math.max(1, Math.trunc(options.keep ?? KEEP))
     db.exec(SCHEMA)
+    this.issues = new SystemIssueStore(db, this.now)
+    this.onAdd(event => this.issues.observe(event))
     this.insert = db.prepare('INSERT INTO events (at, kind, ticket_id, level, text, data) VALUES (?, ?, ?, ?, ?, ?)')
     // The keep-th newest id: deleting up to it leaves exactly `keep` newer rows, and deletes nothing while there are fewer.
     this.trimOnce = db.prepare('DELETE FROM events WHERE id <= (SELECT id FROM events ORDER BY id DESC LIMIT 1 OFFSET ?)')

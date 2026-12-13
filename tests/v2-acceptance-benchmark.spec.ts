@@ -17,6 +17,7 @@ import { measureToolModelPayload, type AgentMessage, type ToolDefinition, type T
 import { buildDirectorSystemPrompt } from '../src/director/prompt.ts'
 import { DirectorService, estimateTextTokens } from '../src/director/service.ts'
 import { DirectorStore } from '../src/director/store.ts'
+import { mobileVerification } from './fixtures/mobile-verification.ts'
 import { buildDirectorToolDefinitions } from '../src/director/tool-schemas.ts'
 import { EventLog } from '../src/ledger/events.ts'
 import { Ledger } from '../src/ledger/ledger.ts'
@@ -1023,7 +1024,9 @@ describe('V2 §7.3 六大类 × 5 例（共 30 例）全链路正确性与冷热
       return calls
     }
 
+    const mobile = mobileVerification(db)
     const svc = new DirectorService({
+      goals: mobile.goals,
       host: mockHost,
       options,
       ledger,
@@ -2057,6 +2060,7 @@ describe('V2 §7.3 六大类 × 5 例（共 30 例）全链路正确性与冷热
           tags: ['verification', 'mobile', 'v8'],
           evidenceRef: 'verify:T17:v8:mobile',
         })
+        mobile.verify('v8')
         const pendingRes = await svc.tools.run('subsystem_action', {
           action: 'release_publish',
           params_json: JSON.stringify({ projectId: 'p_mall', ticketId: 'T17' }),

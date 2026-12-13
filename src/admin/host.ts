@@ -10,6 +10,7 @@ import type { AcceptMode, ActorRef, AssignmentState, DecisionKind, ReportState, 
 import type { Reason } from '../core/reasons.ts'
 import type { TicketStage } from '../core/stage.ts'
 import type { GoalSpec } from '../goal/service.ts'
+import type { ProjectRunPage, ProjectRunQuery } from './project-run-records.ts'
 import type { RunnerPermissionMode, ThinkingLevel, TicketBrowseRootsInfo } from '../shared/api-types.ts'
 
 /** A field-level problem attached to a rejected admin request. */
@@ -104,6 +105,13 @@ export interface TicketListQuery {
   q?: string
   limit: number
   offset: number
+  /** Workbench-only matching before pagination. A null project means unassigned. */
+  workbench?: {
+    projectId?: string | null
+    runner?: string
+    ids?: readonly string[]
+    after?: Pick<TicketSummaryView, 'updatedAt' | 'id'>
+  }
 }
 
 /** The list row: what the ticket list and the top bar need, without the heavy detail. */
@@ -123,6 +131,8 @@ export interface TicketSummaryView {
 export interface TicketListResult {
   total: number
   items: TicketSummaryView[]
+  /** Current position of a workbench page, recalculated when resuming a cursor. */
+  offset?: number
 }
 
 export interface TicketMandateView {
@@ -617,6 +627,9 @@ export interface AdminHost {
 
   /** Filter, search and paginate tickets, with each ticket's cost already summed from the ledger. */
   listTickets(query: TicketListQuery): TicketListResult
+
+  /** Project-scoped dispatch history, ordered by end or dispatch rather than incidental edits. */
+  projectRuns?(query: ProjectRunQuery): ProjectRunPage
 
   /** One ticket's domain detail (mandate, assignments, reports, inputs, messages, workspace), or undefined if unknown. */
   ticket(id: string): TicketDetailView | undefined

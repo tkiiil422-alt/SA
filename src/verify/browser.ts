@@ -8,7 +8,7 @@
  * - 无论哪种引擎，都严格执行操作步骤与断言，记录控制台/页面错误、快照/截图与失败 trace，
  *   并可一键写入 `GoalService.recordEvidence()` 供目标门禁直接消费（断言失败绝不放行）。
  */
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type {
@@ -31,7 +31,7 @@ export interface BrowserVerifyInput {
   ticketId?: string
   criterionId?: string
   artifactVersion?: string
-  goals?: Pick<GoalService, 'recordEvidence'>
+  goals?: Pick<GoalService, 'recordEvidence'> & Partial<Pick<GoalService, 'evidenceAttempt'>>
   fetchImpl?: typeof fetch
 }
 
@@ -128,12 +128,19 @@ function extractFieldKey(step: BrowserVerifyStep): string {
   return sel
 }
 
+type ObservedResult = BrowserVerifyResult & {
+  artifactDigest: string
+  observedVersion?: string
+  mobileViewport?: boolean
+}
+const pageDigest = (html: string) => 'sha256:' + createHash('sha256').update(html).digest('hex')
+
 /** 尝试动态加载已安装的 Playwright Chromium；未安装或无法启动时返回 undefined。 */
 async function tryPlaywrightRun(
   runId: string,
   input: BrowserVerifyInput,
   started: number,
-): Promise<BrowserVerifyResult | undefined> {
+): Promise<ObservedResult | undefined> {
   if (input.preferPlaywright === false) return undefined
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   let pw: any
@@ -167,7 +174,11 @@ async function tryPlaywrightRun(
   let tracePath: string | undefined
 
   try {
-    const context = await browser.newContext()
+    // 专用手机端检验必须真正使用移动视口。HTTP 文本回退不能满足这个要求。
+    const mobileViewport = input.criterionId === 'release.precheck.mobile'
+    const context = await browser.newContext(mobileViewport
+      ? { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true }
+      : {})
     await context.tracing.start({ screenshots: true, snapshots: true })
     const page = await context.newPage()
     page.setDefaultTimeout(timeoutMs)
@@ -270,6 +281,11 @@ async function tryPlaywrightRun(
       runId,
       ok: allPassed,
       engine: 'playwright',
+      artifactDigest: pageDigest(await page.content()),
+      // 版本来自被测页面本身，不用模型提交的 artifactVersion 代替。
+      observedVersion: await page.locator('meta[name="ghosyn-version"]').first()
+        .evaluateAll((els: { content?: string }[]) => els[0]?.content?.trim()).catch(() => undefined),
+      mobileViewport,
       url: input.url,
       finalUrl,
       statusCode,
@@ -290,7 +306,7 @@ async function runHttpDomVerify(
   runId: string,
   input: BrowserVerifyInput,
   started: number,
-): Promise<BrowserVerifyResult> {
+): Promise<ObservedResult> {
   const doFetch = input.fetchImpl ?? globalThis.fetch.bind(globalThis)
   const timeoutMs = Math.max(2000, Math.min(60_000, input.timeoutMs ?? 15_000))
   const outDir = input.outputDir
@@ -463,6 +479,7 @@ async function runHttpDomVerify(
     runId,
     ok: allPassed,
     engine: 'http-dom',
+    artifactDigest: pageDigest(html),
     url: input.url,
     finalUrl: currentUrl,
     statusCode,
@@ -479,17 +496,27 @@ async function runHttpDomVerify(
 export async function runBrowserVerify(input: BrowserVerifyInput): Promise<BrowserVerifyResult> {
   const started = Date.now()
   const runId = `bv_${randomBytes(4).toString('hex')}`
+  const attemptId = input.ticketId ? input.goals?.evidenceAttempt?.(input.ticketId) : undefined
   const pwResult = await tryPlaywrightRun(runId, input, started)
   const result = pwResult ?? await runHttpDomVerify(runId, input, started)
 
   if (input.goals && input.ticketId) {
+    const asserted = result.assertions.some(a => a.action.startsWith('assert'))
+    const mobile = input.criterionId === 'release.precheck.mobile'
+    const qualified = asserted && (!mobile || (result.mobileViewport && !!result.observedVersion
+      && result.observedVersion.toLowerCase() === input.artifactVersion?.trim().toLowerCase()
+      && result.assertions.some(a => a.action === 'assertVisible' || a.action === 'assertValue' || a.action === 'assertText')))
+    if (mobile && result.ok && !qualified) {
+      result.ok = false
+      result.summary = '尚未验证：需要 Playwright 手机视口、同版页面标记和有效的界面断言。'
+    }
     input.goals.recordEvidence(input.ticketId, {
       kind: 'browser',
       ...(input.criterionId ? { criterionId: input.criterionId } : {}),
       runId: result.runId,
-      artifactVersion: input.artifactVersion || 'working-tree',
-      passed: result.ok,
-      summary: result.summary,
+      artifactVersion: result.observedVersion || input.artifactVersion || result.artifactDigest,
+      passed: result.ok && !!qualified,
+      summary: qualified || !result.ok ? result.summary : '仅打开页面或缺少同版移动视口断言，尚未验证',
       detail: JSON.stringify({
         engine: result.engine,
         finalUrl: result.finalUrl,
@@ -499,6 +526,9 @@ export async function runBrowserVerify(input: BrowserVerifyInput): Promise<Brows
         screenshots: result.screenshots,
         tracePath: result.tracePath,
       }),
+    }, {
+      source: 'browser', attemptId: attemptId ?? '', artifactDigest: result.artifactDigest,
+      observedVersion: result.observedVersion, mobileViewport: result.mobileViewport,
     })
   }
 

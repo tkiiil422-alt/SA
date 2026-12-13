@@ -14,12 +14,13 @@ import { execFileSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { chmodSync, closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
+import { dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import { applyPendingRestoreIfAny, createBackup, listBackups } from './admin/backup.ts'
 import { ApiKeyStore } from './admin/api-keys.ts'
 import { WebhookService } from './admin/webhooks.ts'
 import { ModelHealthTracker } from './gateway/health.ts'
 import { ExternalMcpManager } from './mcp/external.ts'
+import { buildPiMcpConfig, resolveHostCacheRoot, resolveHostToolsRoot } from './mcp/pi-mcp-config.ts'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { fileURLToPath } from 'node:url'
 import { Engine, UserError, canRetry, key, latestAssignment, latestReport, threadKey, ticketStage, waitsForPerson } from './core/index.ts'
@@ -55,6 +56,10 @@ import { allowedSender, assessmentOutcome, settingsPolicy } from './policy.ts'
 import { SqliteRepositories } from './store/sqlite.ts'
 import { Effects } from './effects/effects.ts'
 import { PiExecutor } from './executor/pi-executor.ts'
+import {
+  buildPiHostLaunch, guardPiHostMcp, piHostBaseEnv, piHostGrants, preparePiHostWorkspace,
+  resolvePiHostScope, resolvePiLauncherMode, sharedCliEnvironment,
+} from './executor/pi-host.ts'
 import { copyLatestSessionForFork } from './executor/pi-sessions.ts'
 import { MultiRunnerExecutor, type TicketRunnerSelection, type ToolProviderRuntimeConfig } from './executor/runner-executor.ts'
 import { ALL_SYNC_TOOLS, ToolSyncService, normalizeSyncToolId } from './tools/sync-service.ts'
@@ -284,6 +289,12 @@ export async function createRuntime(config: Config): Promise<Runtime> {
     const ledger = new Ledger(repo.db)
     const events = new EventLog(repo.db)
     const modelHealth = new ModelHealthTracker()
+    const piLauncherMode = resolvePiLauncherMode(config.launcher.command)
+    const nativePi = piLauncherMode === 'host'
+    const protectedPorts: number[] = []
+    if (piLauncherMode === 'custom') {
+      events.add({ kind: 'system.launcher', level: 'info', text: 'Pi 使用自定义启动器，沿用原有环境，不自动切换为宿主机模式。' })
+    }
     modelHealth.seedFromSqlite(repo.db)
     const apiKeys = new ApiKeyStore(stateDir)
     // The vault owns encrypted values, per-ticket grants and AI requests; events carry names only.
@@ -717,6 +728,21 @@ export async function createRuntime(config: Config): Promise<Runtime> {
     let engine!: Engine
     let executor!: PiExecutor
     let multiRunner!: MultiRunnerExecutor
+    const usesNativePi = (id: string): boolean => nativePi && !multiRunner?.handlesTicketId(id)
+    const piScope = (ticketId: string) => {
+      const row = repo.tickets.get(ticketId)
+      if (!row) throw new Error('找不到当前工单')
+      return resolvePiHostScope({
+        stateDir, projectsRoot, workspaceRoot, ticketId,
+        customDir: launchPrefs.getByTicketId(ticketId, row.origin.triggerId)?.customDir,
+        project: projects.ticketProject(ticketId, row.origin.triggerId),
+      })
+    }
+    const piCwd = (id: string): string | undefined => {
+      if (!usesNativePi(id)) return undefined
+      try { return piScope(id).cwd } catch { return undefined } // not prepared or already removed
+    }
+    const ticketGitRoot = (id: string) => usesNativePi(id) ? piCwd(id) : join(workspaceRoot, id, 'project')
     // Preview links and their host ports live beside the tickets; `isRunning` reads both Pi and MultiRunner executors.
     const previews = new PreviewStore({
       db: repo.db,
@@ -1083,8 +1109,8 @@ export async function createRuntime(config: Config): Promise<Runtime> {
     let councilsRef: CouncilService | undefined
     let gatewayUrlRef = ''
     const ticketCommitSha = (ticketId: string): string | undefined => {
-      const wsProj = join(workspaceRoot, ticketId, 'project')
-      if (!existsSync(join(wsProj, '.git'))) return undefined
+      const wsProj = ticketGitRoot(ticketId)
+      if (!wsProj || !existsSync(join(wsProj, '.git'))) return undefined
       try {
         const sha = execFileSync('git', ['-C', wsProj, 'rev-parse', 'HEAD'], { encoding: 'utf8', timeout: 3000, windowsHide: true }).trim()
         return sha || undefined
@@ -1698,7 +1724,7 @@ export async function createRuntime(config: Config): Promise<Runtime> {
 
     // Ticket goals: a goal must be reached before the ticket ends (see src/goal/service.ts). Acceptance commands run in the
     // worker's own container when workers run in containers, else in the ticket's workspace on this machine.
-    const goalsInContainers = basename(config.launcher.command) === 'pi-container.sh'
+    const goalsInContainers = piLauncherMode === 'container'
     const judgeGoal = async (input: JudgeInput): Promise<JudgeResult> => {
       const models = optionsStore.get().models
       const configured = optionsStore.get().goal.judge
@@ -1736,8 +1762,13 @@ export async function createRuntime(config: Config): Promise<Runtime> {
       const verdict = parseVerdict(result.text)
       return verdict ? { ok: true, verdict } : { ok: false, error: `判定模型的回答不是合法的 JSON：${result.text.slice(0, 120)}` }
     }
-    const goalWorkspace = (ticketId: string): string => multiRunner?.getRunnerMeta(ticketId)?.cwd || join(workspaceRoot, ticketId)
-    const goalHostRun = localRunner(goalWorkspace)
+    const goalWorkspace = (ticketId: string) => usesNativePi(ticketId)
+      ? piScope(ticketId)
+      : multiRunner?.getRunnerMeta(ticketId)?.cwd || join(workspaceRoot, ticketId)
+    const goalHostRun = localRunner(ticketId => {
+      const target = goalWorkspace(ticketId)
+      return typeof target === 'string' ? target : { cwd: target.cwd, env: piHostBaseEnv(target, config.launcher.env) }
+    })
     const goalContainerRun = containerRunner()
     const goalHostFiles = localFiles(goalWorkspace)
     const goalContainerFiles = containerFiles()
@@ -1783,8 +1814,8 @@ export async function createRuntime(config: Config): Promise<Runtime> {
         try { engine.note(id, text) } catch { /* the ticket moved on */ }
       },
       artifactVersion: ticketId => {
-        const wsProj = join(workspaceRoot, ticketId, 'project')
-        if (existsSync(join(wsProj, '.git'))) {
+        const wsProj = ticketGitRoot(ticketId)
+        if (wsProj && existsSync(join(wsProj, '.git'))) {
           try {
             const sha = execFileSync('git', ['-C', wsProj, 'rev-parse', '--short=12', 'HEAD'], { encoding: 'utf8', timeout: 3000 }).trim()
             if (sha) return `git:${sha}`
@@ -1961,6 +1992,7 @@ export async function createRuntime(config: Config): Promise<Runtime> {
       launcher: async (ticket, assignment, context) => {
         // A redeploy between launches can drop the mode again; fixing it here costs one stat per launch.
         ensureLauncherExecutable(config.launcher.command)
+        if (nativePi) preparePiHostWorkspace({ stateDir, workspaceRoot, ticketId: ticket.id })
         invalidateAssignment(assignment.id)
         const token = randomBytes(32).toString('base64url')
         tokens.set(token, { ticketId: ticket.id, assignmentId: assignment.id, role: 'worker' })
@@ -1973,35 +2005,32 @@ export async function createRuntime(config: Config): Promise<Runtime> {
         }
         const goalCmdTimeoutSec = optionsStore.get().goal.commandTimeoutSec ?? 180
         const mcpTimeoutSec = Math.max(3600, goalCmdTimeoutSec * 2)
-        const extraPiMcps: Record<string, unknown> = {}
-        const mcpOpts = optionsStore.get().mcp
-        if (mcpOpts.enabled) {
-          for (const srv of mcpOpts.servers) {
-            if (!srv.enabled || srv.id === 'superagent' || !(srv.tools ?? []).includes('pi')) continue
-            if (srv.transport === 'stdio') {
-              extraPiMcps[srv.id] = {
-                command: srv.command,
-                args: [...srv.args],
-                ...(Object.keys(srv.env ?? {}).length > 0 ? { env: { ...srv.env } } : {}),
-              }
-            } else {
-              extraPiMcps[srv.id] = {
-                type: srv.transport,
-                url: srv.url,
-                ...(Object.keys(srv.headers ?? {}).length > 0 ? { headers: { ...srv.headers } } : {}),
-              }
-            }
-          }
-        }
-        const mcpConfig = {
-          mcpServers: {
-            ...extraPiMcps,
-            // `sa_report` 内部可能执行长耗时目标验收命令，默认保留 3600 秒并随 goal.commandTimeoutSec 动态放大
-            superagent: { url: mcpUrl, headers: { Authorization: 'Bearer ${SA_TICKET_TOKEN}' }, exposure: 'direct', timeout: mcpTimeoutSec },
-          },
+        const hostHomeDir = process.env.HOME || homedir()
+        const launcherEnv = config.launcher.env
+        const proxyCtrlPort = parseLocalProxyPort(optionsStore.get().proxy.controllerUrl)
+        const blockedLoopbackPorts = [
+          ...(config.adminPort ? [config.adminPort] : []),
+          ...(proxyCtrlPort !== undefined ? [proxyCtrlPort] : []),
+        ]
+        const piMcpBuilt = buildPiMcpConfig({
+          mcp: optionsStore.get().mcp,
+          superagentUrl: mcpUrl,
+          superagentTimeoutSec: mcpTimeoutSec,
+          inContainer: goalsInContainers,
+          toolsRoot: resolveHostToolsRoot(launcherEnv, hostHomeDir),
+          cacheRoot: resolveHostCacheRoot(launcherEnv, hostHomeDir),
+          workspaceDir: join(workspaceRoot, ticket.id),
+          piConfigDir: directory,
+          homeDir: hostHomeDir,
+          devShared: (launcherEnv?.SA_DEV_SHARED ?? process.env.SA_DEV_SHARED ?? '1') !== '0',
+          blockedLoopbackPorts,
+        })
+        if (nativePi) guardPiHostMcp(piMcpBuilt, [...blockedLoopbackPorts, ...protectedPorts])
+        for (const warn of piMcpBuilt.warnings) {
+          console.warn(`superagentd: pi mcp (${ticket.id}): ${warn}`)
         }
         writeFileSync(join(directory, 'models.json'), `${JSON.stringify(models, null, 2)}\n`)
-        writeFileSync(join(directory, 'mcp.json'), `${JSON.stringify(mcpConfig, null, 2)}\n`)
+        writeFileSync(join(directory, 'mcp.json'), `${JSON.stringify(piMcpBuilt.config, null, 2)}\n`)
         // Pi writes its session under PI_CODING_AGENT_DIR (mounted per ticket), so `--continue` picks the same
         // conversation up again after the worker exited when idle.
         const picked = resolveTicketModel(ticket)
@@ -2016,7 +2045,7 @@ export async function createRuntime(config: Config): Promise<Runtime> {
           }
         }
         // Enabling GitHub grants its token to every new launch; the container's git helper reads `GITHUB_TOKEN`.
-        if (optionsStore.get().github.enabled && vault.has('GITHUB_TOKEN')) {
+        if (!nativePi && optionsStore.get().github.enabled && vault.has('GITHUB_TOKEN')) {
           try {
             vault.grant(ticket.id, 'GITHUB_TOKEN')
           } catch (error) {
@@ -2040,7 +2069,8 @@ export async function createRuntime(config: Config): Promise<Runtime> {
           } catch { /* best effort */ }
         }
         // Granted secrets ride in the launch environment only: not in the workspace, Pi config, logs or events.
-        const secretEnv = vault.launchEnv(ticket.id)
+        const grantedSecrets = vault.launchEnv(ticket.id)
+        const secretEnv = nativePi ? piHostGrants(grantedSecrets) : grantedSecrets
         const usedAt = new Date().toISOString()
         for (const name of secretEnv.names) vault.markUsed(name, usedAt, ticket.id)
         // Collaboration: Pi discovers the extension in its config directory; `collab.json` carries the role table and
@@ -2082,19 +2112,21 @@ export async function createRuntime(config: Config): Promise<Runtime> {
         }
         // SSH: each connection's key goes to a one-off file the container's entry script loads into ssh-agent and
         // deletes before Pi starts (never an environment variable). Only tickets allowed the connection get it.
-        try {
-          const sshOptions = optionsStore.get().ssh
-          const granted = new Set(vault.grants(ticket.id))
-          const allowed = sshOptions.connections.filter(c => sshOptions.allTickets || granted.has(keySecretName(c.name)))
-          const loaded = writeSshFiles(directory, allowed, name => {
-            const secret = keySecretName(name)
-            try { return vault.has(secret) ? vault.reveal(secret) : undefined } catch { return undefined }
-          })
-          const usedAtSsh = new Date().toISOString()
-          for (const name of loaded) vault.markUsed(keySecretName(name), usedAtSsh, ticket.id)
-        } catch (error) {
-          rmSync(join(directory, 'ssh'), { recursive: true, force: true })
-          console.error(`superagentd: ssh setup failed: ${error instanceof Error ? error.message : String(error)}`)
+        if (!nativePi) {
+          try {
+            const sshOptions = optionsStore.get().ssh
+            const granted = new Set(vault.grants(ticket.id))
+            const allowed = sshOptions.connections.filter(c => sshOptions.allTickets || granted.has(keySecretName(c.name)))
+            const loaded = writeSshFiles(directory, allowed, name => {
+              const secret = keySecretName(name)
+              try { return vault.has(secret) ? vault.reveal(secret) : undefined } catch { return undefined }
+            })
+            const usedAtSsh = new Date().toISOString()
+            for (const name of loaded) vault.markUsed(keySecretName(name), usedAtSsh, ticket.id)
+          } catch (error) {
+            rmSync(join(directory, 'ssh'), { recursive: true, force: true })
+            console.error(`superagentd: ssh setup failed: ${error instanceof Error ? error.message : String(error)}`)
+          }
         }
         // Preview ports are allocated before the container starts; pasta forwards them from the host's loopback.
         const previewOptions = optionsStore.get().preview
@@ -2141,6 +2173,18 @@ export async function createRuntime(config: Config): Promise<Runtime> {
         const pickedModelEntry = findModel(optionsStore.get().models, picked.ref, { enabledOnly: true })?.model
         const piThinking = resolvePiThinkingLevel(ticketLaunchPrefs?.thinkingLevel, pickedModelEntry?.thinkingLevelMap)
         const piPermissionMode = ticketLaunchPrefs?.permissionMode ?? optionsStore.get().executor.defaultPermissionMode
+        const args = [
+          ...launchArgs(config.launcher.args, picked.ref, context.resume, piThinking, piPermissionMode),
+          ...forkArgs, ...goalArgs(ticket.id), ...collabPromptArgs, ...pluginPromptArgs,
+        ]
+        if (nativePi) {
+          return buildPiHostLaunch({
+            scope: piScope(ticket.id), command: config.launcher.command, args, launcherEnv,
+            grants: secretEnv, ticketToken: token, mcpUrl, gatewayUrl, previewPorts,
+            idleTimeoutMs: Math.max(0, optionsStore.get().executor.idleTimeoutMin ?? 120) * 60_000,
+            proxyEnv: proxyCfg.enabled && proxyCfg.applyToHostExec ? buildProxyEnv(proxyCfg) : undefined,
+          })
+        }
         let customWorkdir: string | undefined
         let customDirPromptArgs: string[] = []
         if (ticketLaunchPrefs?.customDir && !preparedProject.directTree) {
@@ -2158,14 +2202,7 @@ export async function createRuntime(config: Config): Promise<Runtime> {
         return {
           command: config.launcher.command,
           ...(!goalsInContainers && customWorkdir ? { cwd: customWorkdir } : {}),
-          args: [
-            ...launchArgs(config.launcher.args, picked.ref, context.resume, piThinking, piPermissionMode),
-            ...forkArgs,
-            ...goalArgs(ticket.id),
-            ...collabPromptArgs,
-            ...pluginPromptArgs,
-            ...customDirPromptArgs,
-          ],
+          args: [...args, ...customDirPromptArgs],
           env: {
             ...config.launcher.env,
             // The console's Pi version page switches this; it wins over the config file so the switch takes effect.
@@ -2178,6 +2215,7 @@ export async function createRuntime(config: Config): Promise<Runtime> {
             SA_COLLAB_IDLE_TIMEOUT_MS: String(Math.max(0, optionsStore.get().executor.idleTimeoutMin ?? 120) * 60_000),
             PI_CODING_AGENT_DIR: directory,
             ...(previewOptions.enabled ? { SA_PREVIEW_PORTS: previewPorts.join(',') } : {}),
+            ...(piMcpBuilt.forwardLoopbackPorts.length > 0 ? { SA_EXTRA_MCP_PORTS: piMcpBuilt.forwardLoopbackPorts.join(',') } : {}),
             ...(proxyPort !== undefined ? { SA_PROXY_PORT: String(proxyPort), SA_PROXY_URL: containerProxyUrl, SA_NO_PROXY: proxyCfg.noProxy } : {}),
             ...(preparedProject.directTree ? { SA_PROJECT_DIR: preparedProject.directTree, SA_PROJECTS_ROOT: projectsRoot } : {}),
             ...(preparedProject.worktreeGitDir ? { SA_WORKTREE_GIT_DIR: preparedProject.worktreeGitDir, SA_PROJECTS_ROOT: projectsRoot } : {}),
@@ -2216,6 +2254,7 @@ export async function createRuntime(config: Config): Promise<Runtime> {
       afterCommit: fn => repo.afterCommit(fn),
       stateDir,
       workspaceRoot,
+      ...(nativePi ? { sharedDevEnv: () => sharedCliEnvironment(config.launcher.env).env } : {}),
       prepareProject: async (ticketId, triggerIds) => {
         materializePendingWorkbenchAttachments(ticketId, triggerIds)
         return projects.prepareWorkspace(ticketId, triggerIds)
@@ -2383,7 +2422,12 @@ export async function createRuntime(config: Config): Promise<Runtime> {
 
     const deployDir = join(dirname(fileURLToPath(import.meta.url)), '..', 'deploy')
     // 开发环境 page: build or repack the worker toolchain image, self-test it, rebuild Pi on top, switch new tickets over.
+    const sharedHost = nativePi ? sharedCliEnvironment(config.launcher.env, process.env, false) : undefined
     const devEnv = new DevEnvService({
+      ...(sharedHost ? {
+        cacheDir: sharedHost.cacheDir, toolsDir: sharedHost.toolsDir,
+        sharedEnabled: sharedHost.enabled, mirrorsEnabled: sharedHost.mirrorsEnabled,
+      } : {}),
       getImage: () => optionsStore.get().executor.image,
       setImage: image => { optionsStore.update('executor', { ...optionsStore.get().executor, image }) },
       devContainerfile: join(deployDir, 'Containerfile.dev'),
@@ -2393,7 +2437,7 @@ export async function createRuntime(config: Config): Promise<Runtime> {
       note: (level, text, data) => { try { events.add({ kind: 'system.devenv', level, text, ...(data ? { data } : {}) }) } catch { /* best effort */ } },
     })
     // 若容器镜像已启用浏览器测试特性但宿主机共享缓存尚空，启动后在后台自动免下载同步 Chromium 与 Playwright CLI
-    {
+    if (!nativePi) {
       const bootCacheDir = process.env.SA_CACHE_ROOT ?? join(homedir(), 'superagent-cache')
       const bootToolsDir = process.env.SA_TOOLS_ROOT ?? join(homedir(), 'superagent-tools')
       const bootBrowser = detectSharedBrowser(bootCacheDir, bootToolsDir)
@@ -2897,7 +2941,7 @@ export async function createRuntime(config: Config): Promise<Runtime> {
         const thinkingLevel = meta?.thinkingLevel ?? eff.thinkingLevel
         const permissionMode = meta?.permissionMode ?? eff.permissionMode
         const customDir = meta?.customDir ?? eff.customDir
-        const cwd = meta?.cwd ?? customDir
+        const cwd = meta?.cwd ?? piCwd(ticket.id) ?? customDir
         const model = meta?.model ?? eff.model
         return {
           runnerId,
@@ -3128,6 +3172,7 @@ export async function createRuntime(config: Config): Promise<Runtime> {
     const directorWatchdog = new DirectorWatchdog({
       bridge: directorBridge,
       host: adminHost,
+      effects,
       options: optionsStore,
       events,
       activity,
@@ -3173,6 +3218,7 @@ export async function createRuntime(config: Config): Promise<Runtime> {
       activity,
       runners,
       multiRunner,
+      piLauncherMode,
       piVersions,
       aiTools,
       goals,
@@ -3218,6 +3264,7 @@ export async function createRuntime(config: Config): Promise<Runtime> {
     })
     cleanup.push(() => adminServer.close())
     const adminPort = (await adminServer.listen()).port
+    protectedPorts.push(adminPort)
     const adminUrl = `http://127.0.0.1:${adminPort}`
     await plugins.startAll()
     cleanup.push(() => plugins.stopAll())
@@ -3235,6 +3282,7 @@ export async function createRuntime(config: Config): Promise<Runtime> {
     }, { token: cliToken })
     cleanup.push(() => control.close())
     const controlPort = (await control.listen()).port
+    protectedPorts.push(controlPort)
     const controlUrl = `http://127.0.0.1:${controlPort}`
     const controlFile = join(stateDir, CONTROL_FILE)
     writeFileSync(controlFile, `${JSON.stringify({

@@ -113,7 +113,7 @@ export interface PlanDirectorMemoryInput {
   taskType?: string | null
   ephemeralDirectives?: readonly EphemeralTurnDirective[]
   session?: DirectorSession
-  memories: MemoryStore
+  memories?: MemoryStore
   skills?: SkillStore
   store?: DirectorStore
   knownProjects?: readonly KnownProjectRef[]
@@ -135,6 +135,10 @@ export interface PlanDirectorContextInput extends PlanDirectorMemoryInput {
   liveSnapshot?: string
   routingAdvice?: string
   otherPluginSections?: readonly string[]
+  /** Production registry allocates whole optional partitions after reserving core plugin space. */
+  collectPlugins?: (optional: readonly string[]) => { sections: string[]; acceptedMemory?: string[] }
+  thinkingLevel?: Parameters<typeof buildDirectorSystemPrompt>[0]['thinkingLevel']
+  omitToolCheatSheet?: boolean
   messages?: readonly AgentMessage[]
   tools?: readonly ToolDefinition[]
   intentAnalysis?: UserIntentAnalysis
@@ -254,7 +258,7 @@ function packLinesWithinTokenCap(
   return { section: lines.join('\n'), includedIds, excludedIds }
 }
 
-function deduplicateMemoryRecords(records: readonly MemoryRecord[]): {
+function deduplicateMemoryRecords(records: readonly MemoryRecord[], allowFuzzy = true): {
   kept: MemoryRecord[]
   dropped: Array<{ id: string; reason: string }>
 } {
@@ -295,7 +299,7 @@ function deduplicateMemoryRecords(records: readonly MemoryRecord[]): {
     }
     const norm = normalizeSimilarityText(rec.content)
     const isContentDup = norm.length > 0 && seenNorms.some(prevNorm =>
-      prevNorm === norm || (norm.length >= 12 && computeTextSimilarity(prevNorm, norm) >= 0.88),
+      prevNorm === norm || (allowFuzzy && norm.length >= 12 && computeTextSimilarity(prevNorm, norm) >= 0.88),
     )
     if (isContentDup) {
       dropped.push({ id: rec.id, reason: 'duplicate_normalized_content' })
@@ -354,7 +358,7 @@ export function planDirectorMemoryAndSkills(input: PlanDirectorMemoryInput): Pla
   const userNorm = normalizeSimilarityText(rawMessage)
 
   // 1. 常驻个人基础习惯（<= 400 token，允许 0）
-  const userVisiblePrefs = trustedOwner
+  const userVisiblePrefs = trustedOwner && input.memories
     ? input.memories.list({
         scope: 'user',
         ...(ownerKey ? { ownerKey } : {}),
@@ -405,7 +409,7 @@ export function planDirectorMemoryAndSkills(input: PlanDirectorMemoryInput): Pla
   // 独立问候快速收口：不加载业务偏好、项目避坑、历史摘要、实时快照，也不扫描技能库！
   if (intentKind === 'greeting') {
     if (input.recordUse && habitPack.includedIds.length > 0) {
-      input.memories.markUsed(habitPack.includedIds, now)
+      input.memories?.markUsed(habitPack.includedIds, now)
     }
     const selectedHabitRecords = sortedHabits.filter(m => habitPack.includedIds.includes(m.id))
     return {
@@ -442,18 +446,18 @@ export function planDirectorMemoryAndSkills(input: PlanDirectorMemoryInput): Pla
   }
 
   // 2. 必要强制约束与本轮临时要求（独立保底，不受可选 4 条 / 600 token 挤出）
-  const rawMandatory = input.memories.list({
-    ...(ownerKey ? { ownerKey } : {}),
-    trustedOwner,
-    ...(resolvedProjectId ? { projectId: resolvedProjectId } : {}),
-    ...(resolvedTicketId ? { ticketId: resolvedTicketId } : {}),
-    effect: 'mandatory',
-    enforceVisibility: true,
-    now,
-    limit: 30,
-  }).items.filter(m => isMemoryVisible(m, visCtx))
-
-  const dedupedMandatory = deduplicateMemoryRecords(rawMandatory)
+  // Page through every visible hard rule; similar wording can still mean different limits.
+  const rawMandatory: MemoryRecord[] = []
+  if (input.memories) {
+    let offset = 0
+    for (;;) {
+      const page = input.memories.list({ ...visCtx, effect: 'mandatory', enforceVisibility: true, limit: 200, offset })
+      rawMandatory.push(...page.items.filter(m => isMemoryVisible(m, visCtx)))
+      offset += page.items.length
+      if (!page.items.length || offset >= page.total) break
+    }
+  }
+  const dedupedMandatory = deduplicateMemoryRecords(rawMandatory, false)
   for (const d of dedupedMandatory.dropped) {
     decisions.push({ id: d.id, source: 'memory', included: false, partition: 'mandatory', reason: d.reason })
   }
@@ -462,7 +466,8 @@ export function planDirectorMemoryAndSkills(input: PlanDirectorMemoryInput): Pla
     ? input.store.listSessionConstraints(input.session.id, {
         ...(resolvedProjectId ? { projectId: resolvedProjectId } : {}),
         ...(resolvedTicketId ? { ticketId: resolvedTicketId } : {}),
-      })
+      }).filter(sc => (!sc.projectId || sc.projectId === resolvedProjectId)
+        && (!sc.ticketId || sc.ticketId === resolvedTicketId))
     : []
 
   const mandatoryLines: string[] = []
@@ -478,13 +483,20 @@ export function planDirectorMemoryAndSkills(input: PlanDirectorMemoryInput): Pla
     const norm = normalizeSimilarityText(m.content)
     if (norm) occupiedNorms.add(norm)
     selectedMandatoryIds.push(m.id)
-    mandatoryLines.push(formatCompactMemoryLine(m, 220))
+    mandatoryLines.push(formatCompactMemoryLine(m, Infinity))
     decisions.push({ id: m.id, source: 'memory', included: true, partition: 'mandatory', reason: 'mandatory_constraint_floor' })
   }
 
+  const hardContents = new Set(dedupedMandatory.kept.map(m => m.content.trim()))
   for (const sc of sessionConstraints) {
+    const sameSource = dedupedMandatory.kept.some(m =>
+      m.sourceMessageId === `${input.session?.id}:${sc.sourceMsgId}` && m.content.includes(sc.content))
+    if (hardContents.has(sc.content.trim()) || sameSource) {
+      decisions.push({ id: sc.id, source: 'session_constraint', included: false, partition: 'mandatory', reason: 'duplicate_hard_constraint' })
+      continue
+    }
+    hardContents.add(sc.content.trim())
     const norm = normalizeSimilarityText(sc.content)
-    if (norm && occupiedNorms.has(norm)) continue
     if (norm) occupiedNorms.add(norm)
     mandatoryLines.push(`- [会话任务约束#${sc.sourceMsgId}] ${sc.content}`)
     decisions.push({ id: sc.id, source: 'session_constraint', included: true, partition: 'mandatory', reason: 'persisted_session_constraint' })
@@ -511,7 +523,7 @@ export function planDirectorMemoryAndSkills(input: PlanDirectorMemoryInput): Pla
   const onDemandMemoryEnabled = effectiveFlags.enableOnDemandMemory !== false && effectiveFlags.enableV2Ranking !== false
   const skillDiscoveryEnabled = effectiveFlags.enableSkillDiscovery !== false && effectiveFlags.enableOnDemandSkills !== false
 
-  if (rawMessage && onDemandMemoryEnabled) {
+  if (input.memories && rawMessage && onDemandMemoryEnabled) {
     const byTaskType = taskType
       ? input.memories.list({
           ...(ownerKey ? { ownerKey } : {}),
@@ -642,7 +654,7 @@ export function planDirectorMemoryAndSkills(input: PlanDirectorMemoryInput): Pla
     const toExpand = strongHits.slice(0, maxExpand).map(d => d.skill)
 
     if (toExpand.length > 0) {
-      const l2Lines: string[] = ['### 本轮按需激活的技能 SOP（L2 完整指令）']
+      const l2Lines: string[] = ['### 本轮按需激活的技能 SOP（L2 完整指令以 skill_get 返回的对应版本为准）']
       let usedChars = l2Lines[0]!.length
       for (const sk of toExpand) {
         const header = `#### [${sk.slug}] ${sk.name} (v${sk.activeVersion})`
@@ -651,7 +663,9 @@ export function planDirectorMemoryAndSkills(input: PlanDirectorMemoryInput): Pla
           decisions.push({ id: sk.id, source: 'skill', included: false, partition: 'skill_body', reason: 'skill_l2_char_budget_exhausted' })
           continue
         }
-        const body = sk.content.trim().slice(0, remain)
+        const full = sk.content.trim()
+        const note = '\n…（节选，执行前用 skill_get 读取完整步骤并核对版本）'
+        const body = full.length > remain ? full.slice(0, Math.max(0, remain - note.length)) + note : full
         l2Lines.push(header, body)
         usedChars += header.length + body.length + 2
         selectedSkillIds.push(sk.id)
@@ -690,7 +704,7 @@ export function planDirectorMemoryAndSkills(input: PlanDirectorMemoryInput): Pla
   const finalMemoryIds = [...new Set([...selectedMandatoryIds, ...habitPack.includedIds, ...optionalPack.includedIds])]
   if (input.recordUse) {
     if (finalMemoryIds.length > 0) {
-      input.memories.markUsed(finalMemoryIds, now)
+      input.memories?.markUsed(finalMemoryIds, now)
     }
     if (input.skills && selectedSkillIds.length > 0) {
       input.skills.markUsed(selectedSkillIds, now)
@@ -709,21 +723,25 @@ export function planDirectorMemoryAndSkills(input: PlanDirectorMemoryInput): Pla
     rawContent: r.content.trim(),
     markers: extractBracketMarkers(r.content),
   }))
+  for (const sc of sessionConstraints) {
+    dedupFingerprints.push({
+      id: sc.id, normContent: normalizeSimilarityText(sc.content),
+      rawContent: sc.content.trim(), markers: extractBracketMarkers(sc.content),
+    })
+  }
 
   // 清理旧会话摘要中与现行记忆重复的行，以及版本过期后可能把已纠正/撤销偏好改回去的旧偏好描述
   const rawSummary = input.session?.summary?.trim() ?? ''
   let sanitizedSummary = ''
   if (rawSummary) {
     const latestBatch = input.store && input.session ? input.store.latestCompactionBatch(input.session.id) : undefined
-    const currentGlobalVer = input.memories.getScopeVersion({})
+    const currentGlobalVer = input.memories?.getScopeVersion({}) ?? 0
     const batchMatchesSummary = Boolean(latestBatch && latestBatch.summaryText.trim() === rawSummary)
     const ruleVersionAdvanced = !batchMatchesSummary
       || (currentGlobalVer > 0 && latestBatch!.ruleVersion < currentGlobalVer)
 
     // 收集当前不可见（跨项目/跨工单）、已被替代/撤销、被临时要求覆盖，或属于其他任务类型的偏好记忆指纹，防止旧摘要把失效或串任务偏好带回上下文
-    const blockedSummaryFingerprints = input.memories
-      .list({ includeSuperseded: true, limit: 200 })
-      .items
+    const blockedSummaryFingerprints = (input.memories?.list({ includeSuperseded: true, limit: 200 }).items ?? [])
       .filter(m => {
         if (!isMemoryVisible(m, visCtx)) return true
         if (m.ruleKey && overriddenRuleKeys.has(m.ruleKey)) return true
@@ -831,7 +849,7 @@ export function planDirectorMemoryAndSkills(input: PlanDirectorMemoryInput): Pla
   }
 }
 
-function deduplicateHistoryMessages(
+export function deduplicateHistoryMessages(
   messages: readonly AgentMessage[],
   fingerprints: PlannedMemoryAndSkillsResult['dedupFingerprints'],
 ): AgentMessage[] {
@@ -869,22 +887,48 @@ function deduplicateHistoryMessages(
  * 统一规划单次发送给主助手模型的完整请求（`system` + `messages` + `tools`）与各分区用量明细。
  */
 export function planDirectorContext(input: PlanDirectorContextInput): PlanDirectorContextResult {
-  const memPlan = planDirectorMemoryAndSkills(input)
+  const memPlan = planDirectorMemoryAndSkills({ ...input, recordUse: false })
   const isGreeting = memPlan.intentKind === 'greeting'
-  const isPureWriting = memPlan.intentKind === 'writing' && !/(?:工单|任务|项目|发版|上线|日志|状态)/.test(input.userMessage)
-
+  const isPureWriting = memPlan.intentKind === 'writing' && !/(?:工单|任务|项目|发版|上线|日志|状态|进度)/.test(input.userMessage)
   const effectiveLiveSnapshot = isGreeting || isPureWriting ? '' : (input.liveSnapshot?.trim() ?? '')
   const effectiveRoutingAdvice = isGreeting || isPureWriting ? '' : (input.routingAdvice?.trim() ?? '')
-  const effectiveOtherPlugins = isGreeting ? [] : [...(input.otherPluginSections ?? [])].filter(s => s.trim().length > 0)
+  const parts = memPlan.sections
+  const optional = [
+    parts.habitsSection, parts.optionalMemoriesSection, parts.skillsBodySection, parts.skillsIndexSection,
+  ].filter(Boolean)
+  const collected = input.collectPlugins?.(optional)
+  const accepted = new Set(collected?.acceptedMemory ?? optional)
+  const delivered = new Set<ContextSelectionDecision['partition']>()
+  if (parts.mandatorySection) delivered.add('mandatory')
+  if (accepted.has(parts.habitsSection)) delivered.add('habits')
+  else { parts.habitsSection = ''; memPlan.selectedHabitIds = [] }
+  if (accepted.has(parts.optionalMemoriesSection)) delivered.add('optional_memory')
+  else { parts.optionalMemoriesSection = ''; memPlan.selectedOptionalIds = [] }
+  if (accepted.has(parts.skillsBodySection)) delivered.add('skill_body')
+  else { parts.skillsBodySection = ''; memPlan.selectedSkillIds = []; memPlan.selectedSkillSlugs = [] }
+  if (accepted.has(parts.skillsIndexSection)) delivered.add('skill_index')
+  else { parts.skillsIndexSection = ''; memPlan.indexedSkillCount = 0 }
 
-  const pluginSections = [
-    ...(memPlan.sections.combinedMemorySkillSection ? [memPlan.sections.combinedMemorySkillSection] : []),
-    ...effectiveOtherPlugins,
-  ]
+  memPlan.decisions = memPlan.decisions.map(d => d.included && !delivered.has(d.partition)
+    ? { ...d, included: false, reason: 'omitted_by_plugin_budget' } : d)
+  const usedIds = new Set(memPlan.decisions.filter(d => d.included && d.source !== 'skill').map(d => d.id))
+  memPlan.dedupFingerprints = memPlan.dedupFingerprints.filter(fp => usedIds.has(fp.id))
+  if (input.recordUse) {
+    const ids = [...memPlan.selectedMandatoryIds, ...memPlan.selectedHabitIds, ...memPlan.selectedOptionalIds]
+    if (ids.length) input.memories?.markUsed(ids, input.now)
+    if (memPlan.selectedSkillIds.length) input.skills?.markUsed(memPlan.selectedSkillIds, input.now)
+  }
+  // Hard limits bypass the optional plugin quota and are never truncated by the registry.
+  const effectiveOtherPlugins = collected
+    ? collected.sections.filter(section => !accepted.has(section))
+    : isGreeting ? [] : [...(input.otherPluginSections ?? [])].filter(s => s.trim().length > 0)
+  if (collected) parts.combinedMemorySkillSection = [parts.mandatorySection, ...accepted].filter(Boolean).join('\n\n')
+  const pluginSections = [parts.combinedMemorySkillSection, ...effectiveOtherPlugins].filter(Boolean)
 
   const sessionForPrompt: DirectorSession = {
     ...input.session,
     summary: isGreeting ? '' : memPlan.sections.sanitizedSummary,
+    ...(isGreeting ? { focusTicketId: '' } : {}),
   }
 
   const system = buildDirectorSystemPrompt({
@@ -897,6 +941,8 @@ export function planDirectorContext(input: PlanDirectorContextInput): PlanDirect
     ...(input.confirmHighRisk !== undefined ? { confirmHighRisk: input.confirmHighRisk } : {}),
     ...(input.systemAutonomy ? { systemAutonomy: input.systemAutonomy } : {}),
     ...(input.sessionContext ? { sessionContext: input.sessionContext } : {}),
+    ...(input.thinkingLevel ? { thinkingLevel: input.thinkingLevel } : {}),
+    ...(input.omitToolCheatSheet ? { omitToolCheatSheet: true } : {}),
     ...(effectiveLiveSnapshot ? { liveSnapshot: effectiveLiveSnapshot } : {}),
     ...(effectiveRoutingAdvice ? { routingAdvice: effectiveRoutingAdvice } : {}),
     ...(pluginSections.length > 0 ? { pluginSections } : {}),
@@ -982,7 +1028,7 @@ export interface LegacyVsV2SelectionDiff {
  * - 不请求模型、不执行任何外部工具、强制 `recordUse: false` 不增加任何记忆或技能使用计数。
  */
 export function compareLegacyAndV2ContextSelection(
-  input: Omit<PlanDirectorMemoryInput, 'recordUse'>,
+  input: Omit<PlanDirectorMemoryInput, 'recordUse'> & { memories: MemoryStore },
 ): LegacyVsV2SelectionDiff {
   const v2 = planDirectorMemoryAndSkills({ ...input, recordUse: false })
   const allMemories = input.memories.list({ limit: 100 }).items

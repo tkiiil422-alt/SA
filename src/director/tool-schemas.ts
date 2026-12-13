@@ -9,6 +9,8 @@ import type { ToolDefinition } from './llm.ts'
 import type { PluginRegistry } from '../plugins/registry.ts'
 import type { DirectorTurnIntentKind } from '../plugins/types.ts'
 import { analyzeUserIntent } from './intent-learner.ts'
+import { asksForIssueSummary, explicitIssueDescription } from './system-issue-intent.ts'
+import { capabilityDomain, offlineOnly, selectReadCapabilities, sourcePreference, type CapabilityAvailability } from './capability-selection.ts'
 
 export const BASE_QUERY_ACTIONS = [
   'discover_capabilities',
@@ -23,7 +25,7 @@ export const BASE_QUERY_ACTIONS = [
   'models_list', 'model_test', 'model_discover', 'channel_test', 'wechat_qr_status', 'secrets_overview', 'ssh_list', 'policy_get', 'settings_get',
   'followups_list',
   'web_search',
-  'mcp_list_tools',
+  'mcp_list_tools', 'system_issues_list',
 ] as const
 
 export const BASE_SUBSYSTEM_ACTIONS = [
@@ -37,7 +39,7 @@ export const BASE_SUBSYSTEM_ACTIONS = [
   'security_add_finding', 'security_update_finding', 'security_send_report',
   'followup_set', 'followup_cancel',
   'channel_reconnect', 'wechat_qr_start', 'wechat_qr_verify', 'email_send', 'wechat_send',
-  'system_backup',
+  'system_backup', 'system_issue_report',
 ] as const
 
 export const BASE_HIGH_RISK_ACTIONS = [
@@ -82,6 +84,10 @@ export interface BuildDirectorToolOptions {
   compact?: boolean
   readOnly?: boolean
   intentKind?: DirectorTurnIntentKind
+  availability?: CapabilityAvailability
+  /** 仅用于排序，不将用户目录、任务 ID 写入模型工具定义。 */
+  projectId?: string
+  ticketId?: string
 }
 
 export function buildDirectorToolDefinitions(
@@ -244,11 +250,34 @@ export function buildDirectorToolDefinitions(
     return []
   }
 
+  const recordIssue = !effectiveReadOnly && !analyzed?.quotedOrHypothetical && !!explicitIssueDescription(userMsg)
+  const listIssues = !analyzed?.quotedOrHypothetical && asksForIssueSummary(userMsg)
+  // 只带本次所需的一个动作。不得将“总结问题”误解释为保存聊天或直接修复。
+  if (recordIssue || listIssues) {
+    return [{
+      name: recordIssue ? 'subsystem_action' : 'platform_query',
+      description: recordIssue
+        ? '仅登记当前用户原句中的单条系统问题。参数传 "{}"，不转述，不附日志，不执行修复。'
+        : '查看本机系统问题，按问题种数、出现次数、最近时间和解决状态总结。可传 resolved / limit / offset。',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', enum: [recordIssue ? 'system_issue_report' : 'system_issues_list'] },
+          params_json: { type: 'string', description: 'JSON 对象字符串；无参传 "{}"' },
+        },
+        required: ['action', 'params_json'],
+      },
+    }]
+  }
+
+  const domain = capabilityDomain(userMsg)
   const isPureTextRewrite = Boolean(userMsg) && (
-    (PURE_TEXT_REWRITE_RE.test(userMsg) && !/(?:工单|项目库|平台|周报|本周总结)/.test(userMsg))
+    /^(?:请|帮我|麻烦|请帮我)?\s*(?:润色|改写|翻译|转述|纠错|扩写|缩写)(?:这|以下|下面|[:：])/i.test(userMsg)
+    || (PURE_TEXT_REWRITE_RE.test(userMsg) && !/(?:工单|项目库|平台|周报|本周总结)/.test(userMsg))
     || (
       effectiveIntent === 'writing'
       && taskType !== 'weekly_report'
+      && !domain
       && !/(?:工单|项目|发版|上线|部署|周报|本周总结|日报|月报|状态|花费|预算|日志|快照|记忆|技能|巡检)/.test(userMsg)
     )
   )
@@ -261,18 +290,37 @@ export function buildDirectorToolDefinitions(
   const showCouncil = showAll || /(?:council|会商|圆桌|多方评审)/i.test(domainText)
   const showEnv = showAll || /(?:ai_tool|pi_status|pi_build|pi_apply|devenv|orphan|host_dirs|开发环境|镜像|孤儿|版本检测|安装cli)/i.test(domainText)
   const showChannelSettings = showAll || /(?:channel|wechat|feishu|qq|email|ssh|secret|policy|settings|model_test|model_discover|微信|飞书|邮件|邮箱|通道|扫码|密钥|设置|预算|模型测试|模型探测)/i.test(domainText)
-  const showWebMcp = showAll || /(?:web_search|mcp|联网|搜索网页|外网|外部工具)/i.test(domainText)
+  const offline = offlineOnly(userMsg)
+  const availability = opts.availability
+  const showWebMcp = !offline && (showAll || /(?:web_search|mcp|联网|搜索网页|外网|外部工具)/i.test(domainText))
+  const source = sourcePreference(userMsg, availability?.servers ?? [])
+  const activeDomain = domain ?? (opts.focusDomains?.includes('discover_capabilities') ? capabilityDomain(domainText) : undefined)
+  const selection = activeDomain && availability ? selectReadCapabilities({
+    domain: activeDomain, text: userMsg, available: availability, pluginQueries: extraQueries, serverId: source,
+    projectId: opts.projectId, ticketId: opts.ticketId,
+  }) : undefined
+  const queryHint = selection?.clarification
+    ? '先按需求查询 discover_capabilities，区分候选来源后再继续。'
+    : selection?.recommended
+      ? '建议先查 ' + selection.recommended + '；缺少来源或参数时用 discover_capabilities 查候选。'
+      : selection?.hint
   const showScheduleMission = showAll || !userMsg || /(?:schedule|mission|dag|定时|巡检|每天|每周|计划|排期|拆解)/i.test(domainText)
   const showHostOps = showAll || /(?:host_ops|host_inspect|host_logs|host_files|host_read_file|host_exec|host_processes|host_net_diag|host_http_probe|podman|docker|systemd|service_status|service_control|service_list|proxy_status|proxy_control|ssh_exec|宿主机|服务器|容器|服务状态|重启服务|端口|进程|磁盘|内存|代理节点|系统日志|journalctl)/i.test(domainText)
   const showHighRisk = showAll || /(?:high_risk|secret_request|secret_manage|ticket_secrets|ticket_delete|tickets_batch_delete|cleanup_workspaces|cleanup_orphans|platform_set_paused|budget_update|settings_update|ssh_manage|wechat_qr_logout|ai_tool_install|pi_apply|pi_remove|devenv_apply|devenv_remove|project_delete|project_restore|project_snapshot_delete|security_delete_engagement|密钥|清理工作区|清理孤儿|暂停接单|恢复接单|改预算|修改预算|修改设置|更新设置|删工单|批量删除|删除项目|回滚项目|退出微信)/i.test(domainText)
 
   const allowCompactQuery = (name: string): boolean => {
+    if (availability?.projects === false && ['project_files', 'project_read_file'].includes(name)) return false
+    if (availability?.ticketFiles === false && ['ticket_files', 'ticket_read_file'].includes(name)) return false
     if (COMPACT_CORE_QUERIES.has(name)) return true
     if (/^(?:pentest_|security_)/.test(name)) return showSecurity
     if (/^council/.test(name)) return showCouncil
     if (['ai_tools_status', 'pi_status', 'devenv_status', 'orphans_list', 'plugins_list', 'host_dirs'].includes(name)) return showEnv
     if (['model_test', 'model_discover', 'channel_test', 'wechat_qr_status', 'secrets_overview', 'ssh_list', 'policy_get', 'settings_get'].includes(name)) return showChannelSettings
-    if (['web_search', 'mcp_list_tools', 'ticket_session_history'].includes(name)) return showWebMcp
+    if (name === 'web_search') return !source && !offline && availability?.web !== false
+      && (showWebMcp || activeDomain === 'research') && selection?.recommended !== 'mcp_list_tools'
+    if (name === 'mcp_list_tools') return !offline && (!availability || availability.servers.length > 0)
+      && (showWebMcp || selection?.recommended === name || Boolean(selection?.serverIds?.length))
+    if (name === 'ticket_session_history') return showWebMcp
     if (/^(?:schedule|mission)/i.test(name)) return showScheduleMission
     // 其它已启用插件注入的只读查询默认保留
     return !BASE_QUERY_ACTIONS.includes(name as (typeof BASE_QUERY_ACTIONS)[number])
@@ -285,7 +333,8 @@ export function buildDirectorToolDefinitions(
     if (['channel_reconnect', 'wechat_qr_start', 'wechat_qr_verify', 'email_send', 'wechat_send', 'system_backup'].includes(name)) {
       return showChannelSettings || /备份|backup/i.test(domainText)
     }
-    if (name === 'mcp_call_tool') return showWebMcp
+    if (name === 'system_issue_report') return false
+    if (name === 'mcp_call_tool') return showWebMcp && (!availability || availability.servers.length > 0)
     return true
   }
 
@@ -296,7 +345,7 @@ export function buildDirectorToolDefinitions(
 
   const compactPlatformQuery: ToolDefinition = {
     name: 'platform_query',
-    description: '只读查询平台、工单、项目、费用、日志、记忆与技能；若当前工具集缺少宿主机运维/高危配置/安全扫描等能力，调用 action="discover_capabilities"（参数 {"domain":"?","keyword":"?"}）按需解锁。',
+    description: (queryHint ?? '只读查询平台、工单、项目、费用、日志、记忆与技能。') + '用 discover_capabilities 查所需能力（{"keyword":"任务目标","domain":"可选"}）。发现不等于授权。',
     parameters: {
       type: 'object',
       properties: {
@@ -330,7 +379,10 @@ export function buildDirectorToolDefinitions(
     && !showHighRisk
     && !showSecurity
 
-  if (onlyReadQueryGroup) {
+  // 研究与资料查询不因「对比」「最新」等描述额外放开派单或写操作。
+  const plainLookup = domain && !showAll && !showHostOps && !showHighRisk && !showSecurity
+    && !/(?:派单|派发|执行|开发|编写|修复|重构|改代码|修改|保存|写入|新建|删除|发送|发邮件|同步|定时|交接|部署|发布|运行|调用|定期|每[天周月])/i.test(userMsg)
+  if (onlyReadQueryGroup || plainLookup) {
     return [compactPlatformQuery]
   }
 

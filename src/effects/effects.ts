@@ -161,6 +161,7 @@ export class Effects {
   private readonly pendingAny: StatementSync
   private readonly pendingKind: StatementSync
   private readonly pendingKey: StatementSync
+  private readonly waitingLaunch: StatementSync
   private readonly failuresOfKind: StatementSync
   private readonly failuresOfAll: StatementSync
 
@@ -197,6 +198,7 @@ export class Effects {
     this.pendingAny = db.prepare('SELECT 1 AS present FROM effects LIMIT 1')
     this.pendingKind = db.prepare('SELECT 1 AS present FROM effects WHERE kind = ? LIMIT 1')
     this.pendingKey = db.prepare('SELECT 1 AS present FROM effects WHERE kind = ? AND item_key = ? LIMIT 1')
+    this.waitingLaunch = db.prepare("SELECT payload FROM effects WHERE kind = 'launch' AND item_key = ? AND due <= ? AND attempts = 0")
     this.failuresOfKind = db.prepare(
       'SELECT kind, item_key, attempts, error, due FROM effects WHERE kind = ? AND attempts >= ? ORDER BY seq',
     )
@@ -244,6 +246,31 @@ export class Effects {
     if (kind === undefined) return this.pendingAny.get() !== undefined
     if (key === undefined) return this.pendingKind.get(kind) !== undefined
     return this.pendingKey.get(kind, key) !== undefined
+  }
+
+  /**
+   * Wake the regular scheduler, never enqueue or run a second launch. pending() alone
+   * includes in-flight rows. Do not advance backoff, change generation, or skip FIFO.
+   */
+  kickWaitingLaunch(ticketId: string, assignmentId: string): boolean {
+    if (!ticketId || !assignmentId || !this.started || this.stopped || this.scheduled) return false
+    const handler = this.handlers.get('launch')
+    if (!handler) return false
+    let active = 0
+    for (const task of this.tasks) {
+      if (task.kind !== 'launch') continue
+      if (task.key === ticketId) return false
+      active++
+    }
+    if (active >= resolveLimit(handler.limit)) return false
+    const row = this.waitingLaunch.get(ticketId, this.now()) as { payload: string } | undefined
+    if (!row) return false
+    try {
+      const data = JSON.parse(row.payload)
+      if (data?.ticketId !== ticketId || data.assignmentId !== assignmentId) return false
+    } catch { return false }
+    this.kick()
+    return true
   }
 
   /** Rows of a kind (or of every kind) that failed {@link FAILURES_BEFORE_ERROR} times in a row. */

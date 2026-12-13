@@ -155,36 +155,17 @@
   opacity: .85;
 }
 
-/* Grok 式「思考与行动轨」 */
-@keyframes dir-shimmer {
-  0% { background-position: 200% 0; }
-  100% { background-position: -200% 0; }
-}
+/* 可展开执行记录：只在运行状态使用强调色。 */
 .dir-track {
   width: 100%;
-  margin-bottom: 8px;
-  border-radius: 13px;
+  margin-bottom: 2px;
+  border-radius: 12px;
   border: 1px solid var(--line);
-  background: color-mix(in srgb, var(--surface) 88%, var(--sunk));
-  box-shadow: inset 0 1px 0 var(--spec, transparent);
+  background: var(--dir-tint, var(--surface));
   overflow: hidden;
-  transition: border-color .18s ease, box-shadow .18s ease;
+  transition: border-color .18s ease;
 }
-.dir-track.is-live {
-  border-color: var(--accent-border);
-  background-image: linear-gradient(
-    110deg,
-    transparent 25%,
-    color-mix(in srgb, var(--accent) 9%, transparent) 50%,
-    transparent 75%
-  );
-  background-size: 220% 100%;
-  animation: dir-shimmer 2.4s linear infinite;
-  box-shadow: inset 0 1px 0 var(--spec, transparent), 0 0 0 1px color-mix(in srgb, var(--accent) 16%, transparent), 0 6px 20px rgba(0, 0, 0, .14);
-}
-@media (prefers-reduced-motion: reduce) {
-  .dir-track.is-live { animation: none; background-image: none; }
-}
+.dir-track.is-live { border-color: var(--accent-border); }
 .dir-track.is-error {
   border-color: color-mix(in srgb, var(--bad) 45%, var(--line));
 }
@@ -405,7 +386,7 @@
 /* 增强 Markdown 代码块与高对比决策按钮 */
 .dir-prose .md__code {
   border-color: var(--line2);
-  box-shadow: 0 2px 10px rgba(0, 0, 0, .12);
+  box-shadow: none;
 }
 .dir-prose .md__codebar {
   background: color-mix(in srgb, var(--surface) 75%, var(--sunk));
@@ -423,12 +404,7 @@
   color: var(--accent-hi);
 }
 .dir-choice {
-  transition: transform .12s ease, background .14s ease, border-color .14s ease, box-shadow .14s ease;
-  box-shadow: 0 1px 4px rgba(0, 0, 0, .12);
-}
-.dir-choice:hover:not(:disabled) {
-  transform: translateY(-1px);
-  box-shadow: 0 4px 12px color-mix(in srgb, var(--accent) 26%, transparent);
+  transition: background-color .16s ease, border-color .16s ease;
 }
 
 /* 输入框上方上下文胶囊与可展开设置面板 */
@@ -657,28 +633,7 @@
   white-space: nowrap;
 }
 
-/* Grok 风格空状态精修 */
-.dir-hero {
-  padding: 36px 4px 14px;
-}
-.dir-hero__eyebrow {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 3px 10px;
-  border-radius: 999px;
-  background: var(--accent-bg);
-  border: 1px solid var(--accent-border);
-  color: var(--accent-hi);
-  font-size: .74rem;
-  font-weight: 600;
-  margin-bottom: 10px;
-}
-
 @media (max-width: 959px) {
-  .dir-starters {
-    grid-template-columns: 1fr;
-  }
   .dir-ctxpanel {
     max-height: min(38vh, calc(var(--app-vh, 100dvh) * 0.36));
     max-width: 100%;
@@ -739,4 +694,288 @@
   .dir-renameform input {
     width: 140px;
   }
+}
+
+/* Director • 一条主阅读轴，任务进度是辅助区。按实际聊天列宽度响应，不用屏宽猜列宽。 */
+.studio-dir {
+  --dir-column: 48rem;
+  --dir-muted: color-mix(in srgb, var(--mute) 52%, var(--ink2));
+  --dir-tint: color-mix(in srgb, var(--surface) 70%, var(--canvas));
+  --dir-focus: color-mix(in srgb, var(--accent) 70%, var(--ink));
+  --dir-ease: 180ms cubic-bezier(.2,.7,.2,1);
+}
+.studio-dir .dir-stage { container: director / inline-size; }
+.studio-dir :where(.dir-feed__inner,.dir-dock__inner) { min-width: 0; }
+.studio-dir .dir-feed__inner,
+.studio-dir .dir-dock__inner { max-width: var(--dir-column); }
+.studio-dir .dir-feed__inner { gap: 22px; }
+.studio-dir :is(.dir-bar,.dir-dock,.dir-feed) { padding-inline: clamp(14px, 3.6cqi, 32px); }
+.studio-dir .dir-bar { gap: 14px; padding-block: 8px; }
+.studio-dir .dir-bar__left { flex-direction: column; align-items: stretch; gap: 2px; }
+.studio-dir .dir-renamewrap { gap: 3px; }
+.studio-dir .dir-sessbtn {
+  border-color: transparent;
+  background: transparent;
+  padding-inline: 0 4px;
+  gap: 8px;
+}
+.studio-dir .dir-sessbtn b { font-size: 15px; letter-spacing: 0; }
+.studio-dir .dir-bar__meta { font: 12px/1.5 var(--sans); color: var(--dir-muted); }
+.studio-dir .dir-bar :is(.dir-thinksel,.dir-modelsel) {
+  min-width: 0;
+  min-height: 34px;
+  max-width: 10.25rem;
+  font: 13px/1.5 var(--sans);
+  padding-inline: 8px;
+  border-color: var(--line);
+  background-color: var(--dir-tint);
+  text-overflow: ellipsis;
+}
+.studio-dir .dir-bar :is(.dir-newbtn,.dir-iconbtn) { min-height: 34px; }
+.studio-dir .dir-iconbtn.is-active { background: var(--accent-bg); color: var(--accent-hi); }
+
+@media (min-width: 960px) {
+  .app-shell .studio-dir.has-progress { grid-template-columns: minmax(0, 1fr) clamp(276px, 24vw, 364px); }
+  @container director (max-width: 720px) {
+    .studio-dir .dir-bar { display: grid; grid-template-columns: minmax(0,1fr); gap: 6px; }
+    .studio-dir .dir-bar__left { flex-direction: row; align-items: center; gap: 12px; }
+    .studio-dir .dir-renamewrap { flex: 1 1 auto; }
+    .studio-dir .dir-bar__meta { max-width: 42%; }
+    .studio-dir .dir-bar__right { flex-wrap: wrap; gap: 4px; }
+    .studio-dir .dir-bar__right .dir-modelsel { flex: 1 1 96px; max-width: none; }
+    .studio-dir .dir-bar__right .dir-thinksel { max-width: 100px; }
+    .studio-dir .dir-bar__right .dir-sync { margin-right: 4px; }
+    .studio-dir .dir-bar__right .dir-iconbtn:first-of-type { margin-left: auto; }
+  }
+}
+
+/* 原有四个入口，明确区分立即查询与填入草稿。短窗口只滚动消息区。 */
+.studio-dir .dir-feed__inner:has(> .dir-hero:only-child) { min-height: 100%; }
+.studio-dir .dir-hero {
+  width: min(100%, 34rem);
+  margin: auto;
+  padding: 18px 0 28px;
+  gap: 28px;
+}
+.studio-dir .dir-hero__head { text-align: center; }
+.studio-dir .dir-hero__mark { display: block; margin: 0 auto 14px; }
+.studio-dir .dir-hero__head h1 {
+  margin: 0 0 8px;
+  font: 650 clamp(24px, 4cqi, 32px)/1.35 var(--sans);
+  letter-spacing: -.025em;
+  color: var(--ink);
+}
+.studio-dir .dir-hero__head p { margin: 0; font-size: 15px; line-height: 1.6; color: var(--ink2); }
+.studio-dir .dir-starters { display: flex; flex-direction: column; gap: 0; }
+.studio-dir .dir-starter {
+  position: relative;
+  display: grid;
+  grid-template-columns: 28px minmax(0,1fr) auto;
+  gap: 14px;
+  align-items: center;
+  width: 100%;
+  padding: 14px;
+  border: 0;
+  border-radius: 12px;
+  background: transparent;
+  box-shadow: none;
+  color: var(--ink);
+  transition: background-color var(--dir-ease);
+}
+.studio-dir .dir-starter + .dir-starter::before {
+  content: "";
+  height: 1px;
+  position: absolute;
+  inset: 0 12px auto 56px;
+  background: var(--line);
+}
+.studio-dir .dir-starter > .ic { justify-self: center; color: var(--accent-hi); }
+.dir-starter__body { display: grid; gap: 3px; line-height: 1.5; }
+.dir-starter__body b { font-size: 15px; font-weight: 600; }
+.dir-starter__body .meta { font-size: 13px; color: var(--dir-muted); line-height: 1.55; }
+.dir-starter__action {
+  display: inline-flex;
+  gap: 4px;
+  align-items: center;
+  font-size: 12px;
+  color: var(--ink2);
+  transition: transform var(--dir-ease), color var(--dir-ease);
+}
+.dir-starter__action .ic:only-child { transform: rotate(45deg); }
+.studio-dir .dir-starter:is(:hover,:focus-visible) { background: var(--surface); }
+.studio-dir .dir-starter:is(:hover,:focus-visible) .dir-starter__action {
+  transform: translateX(2px);
+  color: var(--accent-hi);
+}
+
+/* 对话、表格、文件：避免长路径把整列撑宽，表格在自身区域滚动。 */
+.studio-dir .dir-turn { min-width: 0; gap: 7px; }
+.studio-dir .dir-userbubble {
+  padding: 11px 16px;
+  border: 0;
+  border-radius: 18px 18px 6px;
+  background: color-mix(in srgb, var(--accent) 10%, var(--surface));
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+.studio-dir :is(.dir-userbubble,.dir-prose,.dir-prose .md) { font-size: 16px; line-height: 1.65; }
+.studio-dir .dir-prose { min-width: 0; max-width: 100%; }
+.studio-dir .dir-prose .md > :last-child { margin-bottom: 0; }
+.studio-dir .dir-prose .md__tblwrap { margin-block: 14px; background: var(--surface); border-radius: 12px; }
+.studio-dir .dir-prose .md table { font-size: 14px; font-variant-numeric: tabular-nums; }
+.studio-dir .dir-prose .md :is(th,td) { padding: 9px 13px; }
+.studio-dir .dir-prose .md th { color: var(--ink2); background: var(--dir-tint); }
+.studio-dir .dir-turn__foot { gap: 10px; max-width: 100%; overflow-wrap: anywhere; }
+.studio-dir :is(.dir-turn__time,.dir-turn__foot .meta,.dir-copy) { color: var(--dir-muted); font-size: 12px; }
+.studio-dir .dir-copy { flex: none; min-height: 30px; }
+.studio-dir :is(.dir-att,.dir-msg-att,.dir-msg-ctxchip,.dir-ctxchip) { max-width: 100%; min-width: 0; overflow-wrap: anywhere; }
+.studio-dir .dir-msg-att { background: var(--surface); color: var(--ink2); padding: 5px 8px; }
+.studio-dir :is(.dir-note,.dir-event,.dir-actcard) { font-size: 14px; line-height: 1.6; overflow-wrap: anywhere; }
+.studio-dir .dir-pendingwrap { max-height: 28%; overflow-y: auto; }
+.studio-dir .dir-track__head { min-height: 38px; font-size: 13px; }
+.studio-dir .dir-track.is-history:not(.is-open,.is-error) { background: transparent; border-color: transparent; }
+.studio-dir .dir-track.is-history:not(.is-open) .dir-track__head { padding-inline: 3px; }
+.studio-dir .dir-track.is-history:not(.is-open) .dir-track__badge { font-weight: 500; color: var(--ink2); }
+.studio-dir .dir-track__body { background: transparent; }
+.studio-dir .dir-tl-step:not(.is-err) { background: transparent; border-color: transparent; }
+.studio-dir .dir-tl-name { max-width: 44%; white-space: normal; overflow-wrap: anywhere; }
+.studio-dir .dir-tl-json { background: var(--sunk); color: var(--ink); font-size: 13px; }
+.studio-dir .dir-tl-json pre { background: transparent; }
+.studio-dir .dir-tl-json__lbl { color: var(--ink2); }
+.studio-dir .dir-choices .dir-choice { border-radius: 9px; padding: 8px 14px; font-size: 14px; }
+
+/* 输入面板：让焦点落在编辑区域，常用操作不分别加底框。 */
+.studio-dir .dir-dock { padding-block: 8px 18px; border-top: 0; }
+.studio-dir .dir-box { border-radius: 18px; box-shadow: 0 2px 6px rgb(0 0 0 / 5%); }
+.studio-dir .dir-box:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-bg); }
+.studio-dir .dir-box textarea { padding: 14px 16px 6px; font-size: 16px; line-height: 1.6; }
+.studio-dir .dir-box textarea::placeholder { color: var(--dir-muted); }
+.studio-dir .dir-box__bar { padding: 6px 10px 10px; }
+.studio-dir .dir-box__chips { gap: 3px; scrollbar-width: thin; }
+.studio-dir .dir-chip {
+  min-height: 34px;
+  font-size: 13px;
+  padding: 0 8px;
+  border-radius: 8px;
+  transition: color var(--dir-ease), background-color var(--dir-ease);
+}
+.studio-dir .dir-chip:not(.is-on) { background: transparent; border-color: transparent; }
+.studio-dir .dir-chip:hover:not(:disabled) { color: var(--ink); background: var(--elev); }
+.studio-dir .dir-send {
+  width: 40px;
+  height: 40px;
+  min-height: 40px;
+  border-radius: 50%;
+  transition: transform var(--dir-ease), background-color var(--dir-ease);
+}
+.studio-dir .dir-send:disabled { color: var(--mute); background: var(--elev); opacity: 1; }
+.studio-dir .dir-send:active:not(:disabled) { transform: scale(.95); }
+.studio-dir .dir-atts { max-height: min(22dvh, 10rem); overflow-y: auto; }
+.studio-dir .dir-ctxbar { max-height: 74px; overflow-y: auto; }
+.studio-dir .dir-ctxpanel { max-height: min(36dvh, 18rem); overflow-y: auto; }
+.studio-dir .dir-ctxpanel :is(select,input,.dir-ctxfield) { min-width: 0; max-width: 100%; }
+
+/* 右侧保留原有执行与交付入口，层级用留白与分隔线表达。 */
+.studio-dir .dir-progress { background: var(--dir-tint); }
+.studio-dir .lp__head { padding: 14px 16px; }
+.studio-dir .lp__titlerow h2 { font-size: 15px; font-weight: 620; }
+.studio-dir .lp__body { padding: 0 16px 18px; gap: 0; }
+.studio-dir .lp__card {
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  background: transparent;
+  padding: 17px 0;
+  border-radius: 0;
+  gap: 12px;
+}
+.studio-dir .lp__seclabel { font-size: 14px; color: var(--ink); }
+.studio-dir :is(.lp__lane,.lp__mcard,.lp__ended) { background: var(--surface); border-color: var(--line); }
+.studio-dir .lp__ended { min-height: 42px; padding-inline: 9px; }
+.studio-dir :is(.lp__endedtitle,.lp__lanetitle) { font-size: 14px; }
+.studio-dir .lp__idle { text-align: left; padding: 4px 0; }
+.studio-dir :is(.lp__empty,.lp__idle .meta,.lp__footlinks a) { color: var(--dir-muted); font-size: 13px; }
+.studio-dir .lp__footlinks { padding-block: 14px; gap: 6px; }
+
+.studio-dir :is(button,a,summary,select,[role="button"]):focus-visible {
+  outline: 2px solid var(--dir-focus);
+  outline-offset: -2px;
+}
+@media (max-width: 959px) {
+  /* 仅隐藏移动端浮球；顶栏随身舱由独立 portal 渲染。 */
+  .app-shell.is-director > .ghosyn-pet { display: none; }
+  .studio-dir .dir-bar { padding: 2px 10px; gap: 8px; }
+  .studio-dir :is(.dir-sessbtn,.dir-bar .dir-iconbtn,.dir-send,.dir-mstrip__btn,.dir-chip,.dir-choice,.dir-menu > .ghost,.dir-slashitem,.dir-track__head,.dir-copy) { min-height: 44px; }
+  .studio-dir :is(.dir-bar .dir-iconbtn,.dir-send) { min-width: 44px; width: 44px; height: 44px; }
+  .studio-dir .dir-feed { padding: 12px 14px 16px; }
+  .studio-dir .dir-feed__inner { gap: 16px; }
+  .studio-dir .dir-hero { gap: 18px; padding: 10px 0 14px; }
+  .studio-dir .dir-hero__mark { width: 34px; height: 34px; margin-bottom: 10px; }
+  .studio-dir .dir-hero__head h1 { font-size: 24px; margin-bottom: 5px; }
+  .studio-dir .dir-hero__head p { font-size: 14px; }
+  .studio-dir .dir-starter { grid-template-columns: 20px minmax(0,1fr) auto; gap: 10px; padding: 12px 4px; }
+  .studio-dir .dir-starter + .dir-starter::before { left: 34px; right: 4px; }
+  .studio-dir .dir-starter__body .meta { font-size: 12.5px; }
+  .studio-dir .dir-dock { padding: 4px 10px 9px; }
+  .studio-dir .dir-box { border-radius: 16px; }
+  .studio-dir .dir-box textarea { padding: 10px 12px 4px; max-height: min(26dvh, 9rem); }
+  .studio-dir .dir-box__bar { padding: 1px 7px 6px; gap: 4px; }
+  .studio-dir .dir-box__chips { gap: 1px; }
+  .studio-dir .dir-prose .md :is(th,td) { padding: 7px 8px; white-space: nowrap; }
+  .studio-dir .dir-userbubble { padding: 9px 13px; max-width: 90%; }
+  .studio-dir .dir-tl-row { gap: 6px; }
+  .studio-dir .dir-track__body { padding: 6px; }
+  .studio-dir .dir-mprogress { max-height: min(36dvh, 16rem); }
+  .studio-dir .dir-renameform { flex-wrap: wrap; }
+  .studio-dir .dir-renameform input { flex: 1; min-width: 74px; }
+}
+@media (max-width: 959px) and (max-height: 550px) {
+  .studio-dir .dir-menu,
+  .studio-dir .dir-mprogress,
+  .studio-dir .dir-ctxpanel { max-height: 22dvh; }
+  .studio-dir .dir-box textarea { max-height: 19dvh; }
+  .studio-dir .dir-ctxbar, .studio-dir .dir-atts { max-height: 38px; }
+  .studio-dir .dir-pendingwrap { max-height: 20%; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .studio-dir *, .studio-dir *::before, .studio-dir *::after {
+    animation: none !important;
+    transition: none !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* Four channel choices in the new-agent sheet; the message composer is not affected. */
+.dir-newmodal .dir-chanpick {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.dir-newmodal .dir-chancard {
+  min-width: 0;
+  gap: 8px;
+  transition: background .16s, border-color .16s;
+}
+.dir-newmodal .dir-chancard > .ic { flex: none; margin-top: 2px; color: var(--ink2); }
+.dir-newmodal .dir-chancard.is-on > .ic { color: var(--accent-hi); }
+.dir-newmodal .dir-chancard__top { font-size: .9rem; }
+.dir-newmodal .dir-chancard__dot { flex: none; }
+.dir-newmodal .dir-chancard .meta {
+  margin-top: 5px;
+  white-space: normal;
+  line-height: 1.55;
+  font-size: .78rem;
+  color: var(--ink2);
+}
+.dir-wechat { margin-top: 4px; border-top: 1px solid var(--line); padding-top: 12px; }
+.dir-wechat .headrow { font-size: .9rem; line-height: 1.6; gap: 6px; margin-bottom: 4px; }
+.dir-wechat .headrow b { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.dir-wechat p { margin: 4px 0 10px; line-height: 1.6; font-size: .85rem; }
+.dir-wechat .meta { color: var(--ink2); }
+.dir-wechat .field select { max-width: 100%; text-overflow: ellipsis; }
+@media (max-width: 520px) {
+  .dir-newmodal .dir-chancard { align-items: center; gap: 6px; padding: 12px 9px; min-height: 54px; }
+  .dir-newmodal .dir-chancard .meta { display: none; }
+  .dir-newmodal .dir-chancard__top { gap: 4px; font-size: .85rem; }
+  .dir-newmodal .dir-chancard > .ic { margin: 0; }
+  .dir-newmodal .dialog__actions > :is(a, button) { min-height: 42px; }
 }

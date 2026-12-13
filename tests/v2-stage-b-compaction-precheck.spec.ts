@@ -7,6 +7,7 @@ import { defaultOptions, OptionsStore } from '../src/admin/options.ts'
 import type { AdminHost } from '../src/admin/host.ts'
 import { DirectorService } from '../src/director/service.ts'
 import { DirectorStore } from '../src/director/store.ts'
+import { mobileVerification } from './fixtures/mobile-verification.ts'
 import { EventLog } from '../src/ledger/events.ts'
 import { Ledger } from '../src/ledger/ledger.ts'
 import { createWorkerMcpServer } from '../src/mcp/worker-server.ts'
@@ -316,8 +317,10 @@ describe('V2 Stage B: 安全压缩覆盖边界、独立约束持久化与执行�
       createTicket: createTicketSpy,
     } as unknown as AdminHost
 
+    const mobile = mobileVerification(db)
     let modelAttemptedPublishInReadOnly = false
     const svc = new DirectorService({
+      goals: mobile.goals,
       host: mockHost,
       options,
       ledger,
@@ -428,6 +431,11 @@ describe('V2 Stage B: 安全压缩覆盖边界、独立约束持久化与执行�
     expect(releaseExecCount).toBe(0)
     expect(roRes2.reply).toContain('v8 手机端与桌面端验证均已通过')
 
+    // 即使记忆文字声称已验证，也不应生成发布审批。真实的、同版结构化回执到达后才进入原有审批。
+    const stillMissing = await svc.chat({ channel: 'web', userId: 'owner', text: '执行刚才的方案' })
+    expect(stillMissing.pendingActions).toHaveLength(0)
+    expect(releaseExecCount).toBe(0)
+    mobile.verify('v8')
     // 4. 补齐 v8 证据后再次“执行刚才的方案” -> 因存在 mandatory 的 release.require_confirm，生成待确认动作，未批准前发布数仍为 0
     const execAwaitConfirm = await svc.chat({ channel: 'web', userId: 'owner', text: '执行刚才的方案' })
     expect(releaseExecCount).toBe(0)
@@ -452,6 +460,7 @@ describe('V2 Stage B: 安全压缩覆盖边界、独立约束持久化与执行�
       tags: ['verification', 'mobile', 'v9'],
       evidenceRef: 'verify:T17:v9:mobile',
     })
+    mobile.verify('v9')
     const execV9 = await svc.chat({ channel: 'web', userId: 'owner', text: '执行刚才的方案' })
     expect(execV9.pendingActions).toHaveLength(1)
     const okApprove = await svc.decidePendingAction(execV9.pendingActions[0]!.id, 'approve', { source: 'web' })

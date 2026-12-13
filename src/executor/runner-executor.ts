@@ -129,7 +129,7 @@ export interface MultiRunnerExecutorDeps {
   ledger: Ledger
   events: EventLog
   activity?: ActivityLog
-  goals?: () => Pick<GoalService, 'gate' | 'recordEvidence'> | undefined
+  goals?: () => (Pick<GoalService, 'gate' | 'recordEvidence'> & Partial<Pick<GoalService, 'beginEvidenceAttempt'>>) | undefined
   afterCommit?: (fn: () => void) => void
   stateDir?: string
   workspaceRoot: string
@@ -1048,6 +1048,7 @@ export class MultiRunnerExecutor implements Executor {
           : nextPrompt
 
         const recoveryId = `exec_${ticket.id}_${assignment.id}_t${turn}`
+        const attemptId = this.deps.goals?.()?.beginEvidenceAttempt?.(ticket.id)
         let proxyEnv = this.deps.proxyEnv?.() ? { ...this.deps.proxyEnv()! } : undefined
         const sharedEnv = adapter.kind === 'agent'
           ? (this.deps.sharedDevEnv ? this.deps.sharedDevEnv() : buildSharedHostDevEnv({ ensureDirs: true }).env)
@@ -1239,14 +1240,6 @@ export class MultiRunnerExecutor implements Executor {
           try { this.deps.checkBudget?.(ticket.id) } catch { /* best effort */ }
         }
 
-        this.deps.goals?.()?.recordEvidence(ticket.id, {
-          kind: adapter.kind === 'script' ? 'data' : 'command',
-          runId: recoveryId,
-          artifactVersion: result.artifacts[0] || `runner:${sel.runnerId}`,
-          passed: result.ok,
-          summary: `[${sel.runnerId}${sel.scriptId ? `:${sel.scriptId}` : ''}] ${(result.stdout || result.stderr || (result.ok ? '执行通过' : '执行失败')).slice(0, 320)}`,
-        })
-
         if (active.stoppedByUser) return
 
         await publishDiscoveredPreview(turnStartedAt)
@@ -1282,7 +1275,16 @@ export class MultiRunnerExecutor implements Executor {
           artifacts: result.artifacts,
           hadSubstantiveTools: turnHadTool,
         })
-        const effectiveOk = result.ok && !fakeSuccessReason
+        const effectiveOk = result.ok && !result.timedOut && !fakeSuccessReason
+        // 任务执行状态不是独立验收。只在排除中止、改向、旧执行和假成功后记录遥测。
+        if (active.stoppedByUser || this.running.get(ticket.id) !== active) return
+        this.deps.goals?.()?.recordEvidence(ticket.id, {
+          kind: adapter.kind === 'script' ? 'data' : 'command',
+          runId: recoveryId,
+          artifactVersion: 'unverified',
+          passed: effectiveOk,
+          summary: `[${sel.runnerId}${sel.scriptId ? `:${sel.scriptId}` : ''}·仅执行记录] ${(fakeSuccessReason || result.stdout || result.stderr || (effectiveOk ? '运行结束' : '执行失败')).slice(0, 320)}`,
+        }, { source: 'runner', attemptId: attemptId ?? '' })
         const durLabel = result.durationMs >= 60_000 ? formatDurationZh(result.durationMs) : `${result.durationMs}ms`
         const statusText = effectiveOk
           ? '执行完成'
@@ -1312,6 +1314,7 @@ export class MultiRunnerExecutor implements Executor {
         }
 
         const decision = await goals.gate(ticket.id, report)
+        if (active.stoppedByUser || this.running.get(ticket.id) !== active) return
         if (decision.action === 'pass') {
           this.updateStatus(triggerId, ticket.id, effectiveOk ? 'completed' : 'failed')
           this.reportSafely(ticket.id, report)

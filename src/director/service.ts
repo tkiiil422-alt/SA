@@ -14,7 +14,7 @@ import { costOf } from '../gateway/pricing.ts'
 import type { Usage } from '../gateway/usage.ts'
 import type { EventLog } from '../ledger/events.ts'
 import type { Ledger } from '../ledger/ledger.ts'
-import { callToolModel, measureToolModelPayload, type AgentMessage, type DirectorAttachment, type ToolCall } from './llm.ts'
+import { callToolModel, measureToolModelPayload, type AgentMessage, type DirectorAttachment, type ToolCall, type ToolModelRequest } from './llm.ts'
 import { buildDirectorSystemPrompt } from './prompt.ts'
 import { routeTask } from './router.ts'
 import { redactPendingAction, redactToolCallArgs } from './settings-patch.ts'
@@ -22,7 +22,7 @@ import { DirectorStore, stripMissedNoticePrefix, type DirectorChannel, type Dire
 import { DirectorToolExecutor, type DirectorToolsDeps, type ToolRunResult } from './tools.ts'
 import type { DirectorProgressEvent, MemoryContextStats, RunnerPermissionMode, ThinkingLevel } from '../shared/api-types.ts'
 import { normalizePermissionMode } from '../executor/cli-compat.ts'
-import { compactMemoryPlugin, getMemoryPluginStats } from '../memory/plugin.ts'
+import { compactMemoryPlugin, getMemoryPluginStats, getMemoryPluginStores, recordMemoryPluginPlan } from '../memory/plugin.ts'
 import { computeTextSimilarity, MEMORY_SIMILARITY_THRESHOLD } from '../memory/store.ts'
 import { TOTAL_PLUGIN_SECTIONS_MAX_CHARS } from '../plugins/registry.ts'
 import {
@@ -41,11 +41,13 @@ import {
 } from '../sources/qq-cards.ts'
 import type { QqInteractionEvent, QqInteractionResponse } from '../sources/qq.ts'
 import { detectToolResultFailure } from './command-outcome.ts'
-import { planDirectorContext, planDirectorMemoryAndSkills, type ContextPlanPartitionReport } from './context-plan.ts'
+import { planDirectorContext, deduplicateHistoryMessages, type ContextPlanPartitionReport } from './context-plan.ts'
 import { analyzeUserIntent, type UserIntentAnalysis } from './intent-learner.ts'
-import { resolveMemoryStore } from './precheck.ts'
+import { isReadOnlyUnpackedAction, resolveMemoryStore } from './precheck.ts'
+import type { TurnWake } from './turn-wakes.ts'
 
 export interface DirectorServiceDeps extends Omit<DirectorToolsDeps, 'store' | 'onAudit'> {
+  goals?: NonNullable<DirectorToolsDeps['goals']> & Partial<Pick<import('../goal/service.ts').GoalService, 'currentEvidence'>>
   store: DirectorStore
   sendWechat?: (input: { to?: string; title?: string; text: string }) => Promise<void>
   sendWechatTyping?: (to?: string, status?: 1 | 2) => Promise<void>
@@ -131,7 +133,7 @@ export interface DirectorChatInput {
   /** 从控制台向微信/飞书会话发消息时，是否同步把 SA助手回复推送到该通道。 */
   deliverToWechat?: boolean
   /** 内部使用：由任务/会商完成、故障自愈、定时巡检、DAG 节点或闭环汇报事件自动唤醒 SA助手。 */
-  autoTrigger?: { eventKind: FollowupTriggerKind | 'auto_heal' | 'heal_resolved' | 'turn_resume' | 'schedule' | 'mission_node'; targetId: string; followupIds?: string[]; resumeDepth?: number }
+  autoTrigger?: { eventKind: FollowupTriggerKind | 'auto_heal' | 'heal_resolved' | 'turn_resume' | 'schedule' | 'mission_node'; targetId: string; followupIds?: string[]; resumeDepth?: number; resumeGeneration?: number; resumeSourceId?: number }
   /** 实时流式思考与工具调用进度回调（供 SSE `/api/director/chat/stream` 消费）。 */
   onProgress?: (ev: DirectorProgressEvent) => void
   /** 客户端断开或点击停止时触发中止。 */
@@ -1052,6 +1054,7 @@ export class DirectorService {
       onAudit: event => this.logEvent(event.kind, event.level, event.text, event.data),
     })
     this.maybeCompactMemoriesIfNeeded(true)
+    for (const wake of this.store.turnWakes.pending(Date.now())) this.armTurnWake(wake)
   }
 
   close(): void {
@@ -1492,10 +1495,12 @@ export class DirectorService {
       await new Promise(resolve => setTimeout(resolve, 80))
     }
 
-    // 用户发来新消息时取消该会话尚未执行的自动续跑，避免与新指令冲突
-    if (!input.autoTrigger) {
-      const pendingResume = this.resumeTimers.get(session.id)
-      if (pendingResume) { clearTimeout(pendingResume); this.resumeTimers.delete(session.id) }
+    // 只读追问不改变原请求；新指令使旧代次失效。停止/重置由下方 abortSession 统一处理。
+    if (!input.autoTrigger && text && !STOP_RE.test(text) && !RESET_RE.test(text)
+      && !STATUS_RE.test(text) && !HELP_RE.test(text) && !PLANS_RE.test(text) && !aliasSolo
+      && !this.activeTurns.has(session.id) && this.store.turnWakes.get(session.id)) {
+      const replacement = /(?:改成|改为|改做|不要再|先别|停止|中止|撤销|取消|换成|别再)/.test(text)
+      if (replacement || !analyzeUserIntent(text).readOnly) this.cancelTurnWake(session.id)
     }
 
     // 拉取此前推送失败的离线积压通知，附在回复顶部确保不漏重要动态
@@ -1593,6 +1598,7 @@ export class DirectorService {
           ...(this.deps.plugins ? { plugins: this.deps.plugins } : {}),
           ...(this.deps.memories ? { memories: this.deps.memories } : {}),
           ...(this.deps.projects ? { projects: this.deps.projects } : {}),
+          ...(this.deps.goals ? { goals: this.deps.goals } : {}),
         },
       })
       if (directPrecheck.kind === 'block') {
@@ -1733,6 +1739,11 @@ export class DirectorService {
       }))
       : undefined
     let turnIntentAnalysis: UserIntentAnalysis | undefined
+    let resumeSourceId = input.autoTrigger?.resumeSourceId
+    if (input.autoTrigger?.eventKind === 'turn_resume') {
+      // A wake carries no new permission. Never redispatch a write from replayed history.
+      turnIntentAnalysis = { ...analyzeUserIntent(text), readOnly: true, intentKind: 'status_query' }
+    }
     if (input.autoTrigger) {
       this.store.addMessage({
         sessionId: session.id,
@@ -1752,7 +1763,27 @@ export class DirectorService {
         targetId: input.autoTrigger.targetId,
       })
     } else {
+      // Preserve the scope that produced each message. Later compaction must not rebind it
+      // to whatever happens to be the current project at that time.
+      const focus = rawContext?.focusTicketId?.trim() || session.focusTicketId
+      const focusProject = focus ? this.deps.projects?.ticketProject?.(focus)?.id : undefined
+      const currentSessionProjectId = typeof session.preferences.projectId === 'string'
+        ? session.preferences.projectId : focusProject
+      const known = this.deps.projects?.list?.() ?? []
+      const knownProjects = known.map(({ id, name }) => ({
+        id, name: known.some(other => other.id !== id && other.name === name) ? '' : name,
+      }))
+      const intentAnalysis = analyzeUserIntent(text, {
+        knownProjects: structuredContext?.projectId !== undefined ? [] : knownProjects,
+        currentProjectId: structuredContext?.projectId ?? currentSessionProjectId ?? null,
+      })
+      turnIntentAnalysis = intentAnalysis
+      const activeProjForConstraints = structuredContext?.projectId ?? intentAnalysis.projectId ?? currentSessionProjectId ?? null
+      const activeFocusForConstraints = structuredContext?.projectId === ''
+        || (activeProjForConstraints && focusProject && activeProjForConstraints !== focusProject) ? null : focus || null
       const userMeta: Record<string, unknown> = {
+        turnScope: { projectId: activeProjForConstraints, ticketId: activeFocusForConstraints,
+          extractConstraints: !intentAnalysis.quotedOrHypothetical && !intentAnalysis.readOnly },
         ...(attachmentMeta ? { attachments: attachmentMeta } : {}),
         ...(structuredContext ? { context: structuredContext } : {}),
         ...(effectiveThinkingLevel ? { thinkingLevel: effectiveThinkingLevel } : {}),
@@ -1763,6 +1794,7 @@ export class DirectorService {
         content: text,
         ...(Object.keys(userMeta).length > 0 ? { meta: userMeta } : {}),
       })
+      resumeSourceId = userMsg.id
       if (rawContext?.focusTicketId && rawContext.focusTicketId.trim()) {
         this.store.updateSession(session.id, { focusTicketId: rawContext.focusTicketId.trim() })
       }
@@ -1784,24 +1816,12 @@ export class DirectorService {
         ...(attachmentMeta ? { attachmentCount: attachmentMeta.length } : {}),
       })
       // 0 Token 意图分析与同步落库：区分身份范围、项目绑定、撤销指令、临时指示与持久化偏好/强制约束
-      const knownProjects = this.deps.projects?.list?.()?.map(p => ({ id: p.id, name: p.name })) ?? []
-      const curSessAfterMerge = this.store.getSession(session.id) ?? session
-      const currentSessionProjectId = typeof curSessAfterMerge.preferences.projectId === 'string'
-        ? curSessAfterMerge.preferences.projectId
-        : undefined
-      const intentAnalysis = analyzeUserIntent(text, {
-        knownProjects,
-        currentProjectId: structuredContext?.projectId ?? currentSessionProjectId ?? null,
-      })
-      turnIntentAnalysis = intentAnalysis
-      if (intentAnalysis.projectId && !structuredContext?.projectId) {
+      if (intentAnalysis.projectId && structuredContext?.projectId === undefined) {
         this.store.mergeSessionContextPreferences(session.id, {
           projectId: intentAnalysis.projectId,
           ...(intentAnalysis.projectName ? { projectName: intentAnalysis.projectName } : {}),
         })
       }
-      const activeProjForConstraints = intentAnalysis.projectId ?? structuredContext?.projectId ?? currentSessionProjectId ?? null
-      const activeFocusForConstraints = (this.store.getSession(session.id) ?? session).focusTicketId || null
       if (!intentAnalysis.quotedOrHypothetical && !intentAnalysis.readOnly) {
         this.store.extractAndSaveMessageConstraints(session.id, {
           id: userMsg.id,
@@ -1817,7 +1837,7 @@ export class DirectorService {
       const trustedOwner = !input.userId.startsWith('group:') && input.userId !== 'anonymous'
       const learningDisabled = Boolean((this.store.getSession(session.id) ?? session).preferences.learningDisabled)
       if (this.deps.plugins && trustedOwner && !learningDisabled) {
-        const activeProjId = intentAnalysis.projectId ?? structuredContext?.projectId ?? currentSessionProjectId ?? null
+        const activeProjId = activeProjForConstraints
         const pCtx = {
           sessionId: session.id,
           channel: input.channel,
@@ -1825,7 +1845,7 @@ export class DirectorService {
           ownerKey: input.userId,
           trustedOwner,
           projectId: activeProjId,
-          focusTicketId: (this.store.getSession(session.id) ?? session).focusTicketId,
+          focusTicketId: activeFocusForConstraints ?? '',
         }
         for (const rev of intentAnalysis.revokeSignals) {
           await this.deps.plugins.dispatchDirectorAction(
@@ -1848,10 +1868,17 @@ export class DirectorService {
         let learnedThisTurn = 0
         for (const sig of intentAnalysis.saveSignals) {
           if (learnedThisTurn >= 4) break
-          const dedupKey = `${session.id}:${sig.kind}:${sig.ruleKey ?? sig.content.toLowerCase()}`
+          // A task prohibition is not a global personal habit just because its text
+          // omitted the project name. Prefer the bound ticket unless a project was named.
+          const taskBound = sig.effect === 'mandatory' || sig.kind === 'pitfall' || sig.kind === 'decision'
+          const targetTicketId = taskBound && !sig.projectId ? activeFocusForConstraints : null
+          const targetProjectId = sig.projectId ?? (taskBound ? activeProjId : null)
+          const targetScope = targetTicketId ? 'ticket' : targetProjectId ? 'project' : 'user'
+          const learnedScope = JSON.stringify([session.id, targetProjectId, targetTicketId])
+          const dedupKey = `${learnedScope}:${sig.kind}:${sig.ruleKey ?? sig.content.toLowerCase()}`
           const alreadyRecent = !sig.ruleKey && [...this.recentAutoIntents.values()].some(
             entry =>
-              entry.sessionId === session.id
+              entry.sessionId === learnedScope
               && nowMs - entry.at <= cooldownMs
               && computeTextSimilarity(entry.content, sig.content) >= MEMORY_SIMILARITY_THRESHOLD,
           )
@@ -1860,12 +1887,10 @@ export class DirectorService {
             const oldestKey = this.recentAutoIntents.keys().next().value
             if (oldestKey) this.recentAutoIntents.delete(oldestKey)
           }
-          this.recentAutoIntents.set(dedupKey, { sessionId: session.id, content: sig.content, at: nowMs })
+          this.recentAutoIntents.set(dedupKey, { sessionId: learnedScope, content: sig.content, at: nowMs })
           learnedThisTurn += 1
 
           const allowPin = sig.pinned && (sig.tags.includes('redline') || sig.tags.includes('explicit_pin'))
-          const targetProjectId = sig.projectId ?? null
-          const targetScope = targetProjectId ? 'project' : 'user'
           try {
             const r = await this.deps.plugins.dispatchDirectorAction(
               'memory_save',
@@ -1874,6 +1899,7 @@ export class DirectorService {
                 kind: sig.kind,
                 ...(targetScope === 'user' ? { ownerKey: input.userId } : {}),
                 ...(targetProjectId ? { projectId: targetProjectId } : {}),
+                ...(targetTicketId ? { ticketId: targetTicketId } : {}),
                 ...(sig.ruleKey ? { ruleKey: sig.ruleKey } : {}),
                 ...(sig.taskType ? { taskType: sig.taskType } : {}),
                 ...(sig.effect ? { effect: sig.effect } : {}),
@@ -1908,284 +1934,198 @@ export class DirectorService {
 
     let activeModel = resolved
     let ctxBudget = computeDirectorContextBudget(activeModel, cfg)
-    const pendingBefore = this.store.listPendingActions(session.id, true)
-    const pendingFollowups = this.store.listFollowups(session.id, true)
     const freshSession = this.store.getSession(session.id) ?? session
-
-    // V2 第四章：将范围解析、任务意图与数据需求判断前移到插件组装与实时快照之前
     const trustedOwnerForPrompt = !input.userId.startsWith('group:') && input.userId !== 'anonymous'
     const ownerKeyForPrompt = trustedOwnerForPrompt ? input.userId : undefined
     const autoTriggerTicketId = input.autoTrigger?.eventKind === 'ticket.ended' && input.autoTrigger.targetId
       ? input.autoTrigger.targetId.trim()
       : undefined
-    const autoTriggerProjectId = autoTriggerTicketId
-      ? this.deps.projects?.ticketProject?.(autoTriggerTicketId)?.id
-      : undefined
-    const explicitClearedProject = structuredContext?.projectId === ''
-    let activeProjectIdForPrompt = explicitClearedProject
-      ? undefined
-      : (autoTriggerProjectId
-          || structuredContext?.projectId
-          || (typeof freshSession.preferences.projectId === 'string' && freshSession.preferences.projectId ? freshSession.preferences.projectId : undefined)
-          || (freshSession.focusTicketId ? this.deps.projects?.ticketProject?.(freshSession.focusTicketId)?.id : undefined))
-    const focusTicketProjectId = freshSession.focusTicketId
-      ? this.deps.projects?.ticketProject?.(freshSession.focusTicketId)?.id
-      : undefined
-    let effectiveFocusTicketId = autoTriggerTicketId
-      ? autoTriggerTicketId
-      : (
-          freshSession.focusTicketId
-          && !explicitClearedProject
-          && !(activeProjectIdForPrompt && focusTicketProjectId && activeProjectIdForPrompt !== focusTicketProjectId)
-        )
-          ? freshSession.focusTicketId
-          : undefined
-    const scopedSessionForPrompt: DirectorSession = effectiveFocusTicketId === freshSession.focusTicketId
-      ? freshSession
-      : { ...freshSession, focusTicketId: effectiveFocusTicketId ?? '' }
+    // A background completion never inherits a foreground project, even if its own project disappeared.
+    const resolveTurnScope = (current: DirectorSession) => {
+      const prefs = { ...current.preferences }
+      const focus = autoTriggerTicketId || current.focusTicketId || undefined
+      const linked = focus ? this.deps.projects?.ticketProject?.(focus) : undefined
+      const cleared = structuredContext?.projectId === ''
+      const selected = typeof prefs.projectId === 'string' ? prefs.projectId.trim() : ''
+      const projectId = autoTriggerTicketId ? linked?.id
+        : cleared ? undefined : structuredContext?.projectId || selected || linked?.id
+      const ticketId = autoTriggerTicketId || (cleared || (projectId && linked?.id && projectId !== linked.id) ? undefined : focus)
+      if (autoTriggerTicketId || cleared || (selected && selected !== projectId)) {
+        for (const key of ['projectId', 'projectName', 'projectMode', 'customDir']) delete prefs[key]
+        if (autoTriggerTicketId) delete prefs.permissionMode
+      }
+      if (projectId) prefs.projectId = projectId
+      if (autoTriggerTicketId && linked?.name) prefs.projectName = linked.name
+      const changedProject = typeof session.preferences.projectId === 'string' && session.preferences.projectId !== projectId
+      if (changedProject && projectId && !structuredContext?.projectName) {
+        prefs.projectName = this.deps.projects?.list?.().find(project => project.id === projectId)?.name
+      }
+      const scopedSession: DirectorSession = {
+        ...current, preferences: prefs, focusTicketId: ticketId ?? '',
+        ...(autoTriggerTicketId || changedProject ? { summary: '' } : {}),
+      }
+      return { projectId, ticketId, session: scopedSession, changedProject }
+    }
+    let scope = resolveTurnScope(freshSession)
     const effectiveIntent = turnIntentAnalysis ?? analyzeUserIntent(text, {
       knownProjects: this.deps.projects?.list?.()?.map(p => ({ id: p.id, name: p.name })) ?? [],
-      currentProjectId: activeProjectIdForPrompt ?? null,
+      currentProjectId: scope.projectId ?? null,
     })
     const isGreetingTurn = !input.autoTrigger && effectiveIntent.intentKind === 'greeting'
     const isPureWritingTurn = !input.autoTrigger
       && effectiveIntent.intentKind === 'writing'
       && !/(?:工单|任务|项目|发版|上线|日志|状态|进度)/.test(text)
-
-    // 1. 仅在非问候、非纯文本写作时才计算任务路由与拉取平台实时态势快照
-    let routingAdvice: string | undefined
-    if (!input.autoTrigger && !isGreetingTurn && !isPureWritingTurn && text.length >= 4 && !text.startsWith('/')) {
-      try {
-        routingAdvice = routeTask({
-          host: this.deps.host,
-          text,
-          ...(effectiveFocusTicketId ? { focusTicketId: effectiveFocusTicketId } : {}),
-          linkedTicketIds: this.store.linkedTicketIds(session.id),
-          ...(activeProjectIdForPrompt ? { projectId: activeProjectIdForPrompt } : {}),
-          ...(this.deps.projects?.ticketProject
-            ? { resolveTicketProjectId: (id: string) => this.deps.projects?.ticketProject?.(id)?.id }
-            : {}),
-          readOnly: effectiveIntent.readOnly,
-          now: this.doNow(),
-        }).prompt
-      } catch { /* 路由预分析只是辅助，任何异常都不能影响对话 */ }
-    }
-    const liveSnapshot = (isGreetingTurn || isPureWritingTurn)
-      ? ''
-      : await this.buildLiveSnapshot({
-          ...(activeProjectIdForPrompt ? { projectId: activeProjectIdForPrompt } : {}),
-          ...(effectiveFocusTicketId ? { focusTicketId: effectiveFocusTicketId } : {}),
-        })
-
-    // 2. 向插件注入可信范围与任务意图（单逻辑轮次仅对人类交互轮记录一次热度）
-    const pluginSections = this.deps.plugins?.collectDirectorPromptSections({
-      channel: input.channel,
-      userId: input.userId,
-      ...(ownerKeyForPrompt ? { ownerKey: ownerKeyForPrompt } : {}),
-      trustedOwner: trustedOwnerForPrompt,
-      ...(activeProjectIdForPrompt ? { projectId: activeProjectIdForPrompt } : {}),
-      ...(effectiveFocusTicketId ? { ticketId: effectiveFocusTicketId } : {}),
+    const turnNow = this.doNow()
+    const toolsUsed: DirectorToolAudit[] = []
+    const toolsForScope = () => isGreetingTurn ? [] : this.tools.definitions({
       userMessage: text,
-      focusTicketId: effectiveFocusTicketId ?? '',
-      intentKind: effectiveIntent.intentKind,
-      taskType: effectiveIntent.taskType,
+      projectId: scope.projectId,
+      ticketId: scope.ticketId,
+      focusDomains: this.collectFocusDomains(scope.session, text, toolsUsed, !autoTriggerTicketId && !scope.changedProject),
+      compact: true,
       readOnly: effectiveIntent.readOnly,
-      quotedOrHypothetical: effectiveIntent.quotedOrHypothetical,
-      ephemeralDirectives: effectiveIntent.ephemeralDirectives,
-      recordUse: !input.autoTrigger,
+      intentKind: effectiveIntent.intentKind,
     })
-
-    // 3. 跨来源去重与旧摘要偏好净化（若启用了记忆存储）
-    const memStoreForPlan = resolveMemoryStore({
-      ...(this.deps.memories ? { memories: this.deps.memories } : {}),
-      ...(this.deps.plugins ? { plugins: this.deps.plugins } : {}),
-    })
-    let memDedupPlan = memStoreForPlan
-      ? planDirectorMemoryAndSkills({
-          userMessage: text,
-          channel: input.channel,
-          userId: input.userId,
-          ...(ownerKeyForPrompt ? { ownerKey: ownerKeyForPrompt } : {}),
-          trustedOwner: trustedOwnerForPrompt,
-          ...(activeProjectIdForPrompt ? { projectId: activeProjectIdForPrompt } : {}),
-          ...(effectiveFocusTicketId ? { ticketId: effectiveFocusTicketId } : {}),
-          focusTicketId: effectiveFocusTicketId ?? '',
-          intentKind: effectiveIntent.intentKind,
-          taskType: effectiveIntent.taskType,
-          ephemeralDirectives: effectiveIntent.ephemeralDirectives,
-          session: scopedSessionForPrompt,
-          memories: memStoreForPlan,
-          ...(this.deps.skills ? { skills: this.deps.skills } : {}),
-          store: this.store,
-          recordUse: false,
-          now: this.doNow(),
-        })
-      : undefined
-
-    const sessionForSystemPrompt: DirectorSession = isGreetingTurn
-      ? { ...scopedSessionForPrompt, summary: '', focusTicketId: '' }
-      : memDedupPlan
-        ? { ...scopedSessionForPrompt, summary: memDedupPlan.sections.sanitizedSummary }
-        : scopedSessionForPrompt
-
-    const initialToolsUsed: DirectorToolAudit[] = []
-    const initialTools = isGreetingTurn
-      ? []
-      : this.tools.definitions({
-          userMessage: text,
-          focusDomains: this.collectFocusDomains(freshSession, text, initialToolsUsed),
-          compact: true,
-          readOnly: effectiveIntent.readOnly,
-          intentKind: effectiveIntent.intentKind,
-        })
-
-    const turnNowIso = this.doNow().toISOString()
-    let systemPrompt = buildDirectorSystemPrompt({
-      nowIso: turnNowIso,
-      channel: input.channel,
-      session: sessionForSystemPrompt,
-      pendingActions: isGreetingTurn ? [] : pendingBefore,
-      pendingFollowups: isGreetingTurn ? [] : pendingFollowups,
-      extraPrompt: cfg.extraPrompt,
-      confirmHighRisk: cfg.confirmHighRisk,
-      systemAutonomy: cfg.systemAutonomy,
-      ...(isGreetingTurn || initialTools.length === 0 ? { omitToolCheatSheet: true } : {}),
-      ...(effectiveThinkingLevel ? { thinkingLevel: effectiveThinkingLevel } : {}),
-      ...(structuredContext ? {
-        sessionContext: {
-          ...(structuredContext.projectId ? { projectId: structuredContext.projectId } : {}),
-          ...(structuredContext.projectName ? { projectName: structuredContext.projectName } : {}),
-          ...(structuredContext.projectMode ? { projectMode: structuredContext.projectMode } : {}),
-          ...(structuredContext.customDir ? { customDir: structuredContext.customDir } : {}),
-          ...(structuredContext.runnerId ? { preferredRunner: structuredContext.runnerId } : {}),
-          ...(structuredContext.model ? { preferredModel: structuredContext.model } : {}),
-          ...(structuredContext.permissionMode ? { permissionMode: structuredContext.permissionMode } : {}),
-          ...(structuredContext.strategy ? { strategy: structuredContext.strategy } : {}),
-          ...(structuredContext.requireVerify !== undefined ? { requireVerify: structuredContext.requireVerify } : {}),
-          ...(structuredContext.pageRoute ? { pageRoute: structuredContext.pageRoute } : {}),
-          ...(structuredContext.pageLabel ? { pageLabel: structuredContext.pageLabel } : {}),
-        },
-      } : {}),
-      ...(liveSnapshot ? { liveSnapshot } : {}),
-      ...(routingAdvice ? { routingAdvice } : {}),
-      ...(pluginSections && pluginSections.length > 0 ? { pluginSections } : {}),
-    })
-    const computeScopeStateTag = (sess: DirectorSession, projId?: string, focusTid?: string): string => {
-      const memVer = memStoreForPlan
-        ? memStoreForPlan.getScopeVersion({
-            ...(ownerKeyForPrompt ? { ownerKey: ownerKeyForPrompt } : {}),
-            ...(projId ? { projectId: projId } : {}),
-            ...(focusTid ? { ticketId: focusTid } : {}),
-          })
-        : 0
-      return `${memVer}|${projId ?? ''}|${focusTid ?? ''}|${sess.summary.length}`
+    const initialTools = toolsForScope()
+    const memoryPlugin = this.deps.plugins?.get('memory-skills')
+    const pluginStores = getMemoryPluginStores(memoryPlugin)
+    const memories = this.deps.memories ?? pluginStores?.memories
+    const skills = this.deps.skills ?? pluginStores?.skills
+    const usedMemories = new Set<string>()
+    const usedSkills = new Set<string>()
+    let routingAdvice: string | undefined
+    let liveSnapshot = ''
+    const refreshScopeFacts = async (includeSnapshot = true) => {
+      routingAdvice = undefined
+      liveSnapshot = ''
+      if (isGreetingTurn || isPureWritingTurn || autoTriggerTicketId) return
+      if (!input.autoTrigger && text.length >= 4 && !text.startsWith('/')) {
+        try {
+          routingAdvice = routeTask({
+            host: this.deps.host,
+            text,
+            ...(scope.ticketId ? { focusTicketId: scope.ticketId } : {}),
+            linkedTicketIds: this.store.linkedTicketIds(session.id),
+            ...(scope.projectId ? { projectId: scope.projectId } : {}),
+            ...(this.deps.projects?.ticketProject
+              ? { resolveTicketProjectId: (id: string) => this.deps.projects?.ticketProject?.(id)?.id }
+              : {}),
+            readOnly: effectiveIntent.readOnly,
+            now: this.doNow(),
+          }).prompt
+        } catch { /* 路由预分析只是辅助，任何异常都不能影响对话 */ }
+      }
+      if (includeSnapshot) liveSnapshot = await this.buildLiveSnapshot({ projectId: scope.projectId, focusTicketId: scope.ticketId })
     }
-    let lastScopeStateTag = computeScopeStateTag(freshSession, activeProjectIdForPrompt, effectiveFocusTicketId)
-    let diagHabitsTokens = memDedupPlan ? estimateTextTokens(memDedupPlan.sections.habitsSection) : 0
-    let diagMandatoryTokens = memDedupPlan ? estimateTextTokens(memDedupPlan.sections.mandatorySection) : 0
-    let diagOptionalMemoryTokens = memDedupPlan ? estimateTextTokens(memDedupPlan.sections.optionalMemoriesSection) : 0
-    let diagSkillsTokens = memDedupPlan
-      ? estimateTextTokens([memDedupPlan.sections.skillsIndexSection, memDedupPlan.sections.skillsBodySection].filter(Boolean).join('\n\n'))
-      : 0
-    let diagSummaryTokens = estimateTextTokens(sessionForSystemPrompt.summary)
-    const diagLiveSnapshotTokens = estimateTextTokens(liveSnapshot)
-    let diagTotalPluginTokens = pluginSections && pluginSections.length > 0
-      ? estimateTextTokens(pluginSections.join('\n\n'))
-      : 0
-    let diagMemSkillTokens = memDedupPlan
-      ? estimateTextTokens(memDedupPlan.sections.combinedMemorySkillSection)
-      : 0
-    let diagOtherPluginsTokens = Math.max(0, diagTotalPluginTokens - diagMemSkillTokens)
-    let diagSystemOnlyTokens = estimateTextTokens(systemPrompt)
-    let diagBaseSystemTokens = Math.max(
-      0,
-      diagSystemOnlyTokens
-        - diagHabitsTokens
-        - diagMandatoryTokens
-        - diagOptionalMemoryTokens
-        - diagSkillsTokens
-        - diagSummaryTokens
-        - diagLiveSnapshotTokens
-        - diagOtherPluginsTokens,
-    )
-    const updateTurnDiagnostics = (
-      measured: { utf8Bytes: number; estimatedInputTokens: number },
-      msgs: readonly AgentMessage[],
-      toolDefs: readonly unknown[],
-      actuallySent: boolean,
-    ): void => {
-      const toolsTokens = toolDefs.length > 0 ? estimateTextTokens(JSON.stringify(toolDefs)) : 0
-      const historyTokens = msgs.reduce(
-        (sum, m) => sum
-          + estimateTextTokens(m.content)
-          + ('toolCalls' in m && m.toolCalls ? estimateTextTokens(JSON.stringify(m.toolCalls)) : 0)
-          + 12,
-        0,
-      )
-      this.lastContextDiagnostics.set(session.id, {
-        tokenMethod: 'estimated',
-        actuallySent,
-        baseSystemTokens: diagBaseSystemTokens,
-        habitsTokens: diagHabitsTokens,
-        mandatoryTokens: diagMandatoryTokens,
-        optionalMemoryTokens: diagOptionalMemoryTokens,
-        skillsTokens: diagSkillsTokens,
-        summaryTokens: diagSummaryTokens,
-        liveSnapshotTokens: diagLiveSnapshotTokens,
-        otherPluginsTokens: diagOtherPluginsTokens,
-        toolsTokens,
-        historyTokens,
-        totalInputTokens: measured.estimatedInputTokens,
-        utf8Bytes: measured.utf8Bytes,
-        skillsScanned: memDedupPlan?.skillsScanned ?? false,
-        decisions: memDedupPlan?.decisions
-          ? memDedupPlan.decisions.map(d => ({ ...d, actuallySent: actuallySent && d.included }))
-          : [],
+    await refreshScopeFacts()
+
+    // Resolve one final selection for both the provider and diagnostics; plugin preview is not delivery.
+    const assemble = (tools: typeof initialTools) => {
+      const pluginEnabled = !memoryPlugin || this.deps.plugins?.isEnabled(memoryPlugin)
+      const inject = {
+        channel: input.channel,
+        userId: input.userId,
+        ownerKey: ownerKeyForPrompt,
+        trustedOwner: trustedOwnerForPrompt,
+        projectId: scope.projectId,
+        ticketId: scope.ticketId,
+        focusTicketId: scope.ticketId ?? '',
+        userMessage: text,
+        intentKind: effectiveIntent.intentKind,
+        taskType: effectiveIntent.taskType,
+        readOnly: effectiveIntent.readOnly,
+        quotedOrHypothetical: effectiveIntent.quotedOrHypothetical,
+        ephemeralDirectives: effectiveIntent.ephemeralDirectives,
+        recordUse: false,
+      }
+      const registry = this.deps.plugins
+      return planDirectorContext({
+        ...inject,
+        session: scope.session, store: this.store,
+        memories: pluginEnabled ? memories : undefined, skills: pluginEnabled ? skills : undefined,
+        now: turnNow, tools, liveSnapshot, routingAdvice,
+        pendingActions: autoTriggerTicketId ? [] : this.store.listPendingActions(session.id, true),
+        pendingFollowups: autoTriggerTicketId ? [] : this.store.listFollowups(session.id, true),
+        extraPrompt: cfg.extraPrompt, confirmHighRisk: cfg.confirmHighRisk, systemAutonomy: cfg.systemAutonomy,
+        omitToolCheatSheet: !tools.length,
+        thinkingLevel: effectiveThinkingLevel,
+        ...(registry ? { collectPlugins: (optional: readonly string[]) =>
+          registry.collectDirectorPromptSectionsWithStats(inject, TOTAL_PLUGIN_SECTIONS_MAX_CHARS, optional) } : {}),
+        ...(!autoTriggerTicketId && structuredContext ? {
+          sessionContext: {
+            ...(structuredContext.projectId ? { projectId: structuredContext.projectId } : {}),
+            ...(structuredContext.projectName ? { projectName: structuredContext.projectName } : {}),
+            ...(structuredContext.projectMode ? { projectMode: structuredContext.projectMode } : {}),
+            ...(structuredContext.customDir ? { customDir: structuredContext.customDir } : {}),
+            ...(structuredContext.runnerId ? { preferredRunner: structuredContext.runnerId } : {}),
+            ...(structuredContext.model ? { preferredModel: structuredContext.model } : {}),
+            ...(structuredContext.permissionMode ? { permissionMode: structuredContext.permissionMode } : {}),
+            ...(structuredContext.strategy ? { strategy: structuredContext.strategy } : {}),
+            ...(structuredContext.requireVerify !== undefined ? { requireVerify: structuredContext.requireVerify } : {}),
+            ...(structuredContext.pageRoute ? { pageRoute: structuredContext.pageRoute } : {}),
+            ...(structuredContext.pageLabel ? { pageLabel: structuredContext.pageLabel } : {}),
+          },
+        } : {}),
       })
     }
-
-    const toolDefsJson = initialTools.length > 0 ? JSON.stringify(initialTools) : ''
-    const systemTokens = diagSystemOnlyTokens + (toolDefsJson ? estimateTextTokens(toolDefsJson) : 0)
+    let planned = assemble(initialTools)
+    const updateTurnDiagnostics = (
+      measured: { utf8Bytes: number; estimatedInputTokens: number },
+      req: ToolModelRequest,
+      actuallySent: boolean,
+    ): void => {
+      const historyTokens = req.messages.reduce(
+        (sum, m) => sum + estimateTextTokens(m.content)
+          + (m.role === 'assistant' && m.toolCalls ? estimateTextTokens(JSON.stringify(m.toolCalls)) : 0) + 12, 0,
+      )
+      this.lastContextDiagnostics.set(session.id, {
+        ...planned.report,
+        actuallySent,
+        toolsTokens: req.tools.length ? estimateTextTokens(JSON.stringify(req.tools)) : 0,
+        historyTokens, totalInputTokens: measured.estimatedInputTokens, utf8Bytes: measured.utf8Bytes,
+        decisions: planned.report.decisions.map(d => ({ ...d, actuallySent: actuallySent && d.included })),
+      })
+      if (!actuallySent) return
+      recordMemoryPluginPlan(memoryPlugin, planned)
+      if (input.autoTrigger) return
+      const memoryIds = [...planned.selectedMandatoryIds, ...planned.selectedHabitIds, ...planned.selectedOptionalIds]
+        .filter(id => !usedMemories.has(id))
+      const skillIds = planned.selectedSkillIds.filter(id => !usedSkills.has(id))
+      if (memoryIds.length) memories?.markUsed(memoryIds, this.doNow())
+      if (skillIds.length) skills?.markUsed(skillIds, this.doNow())
+      memoryIds.forEach(id => usedMemories.add(id))
+      skillIds.forEach(id => usedSkills.add(id))
+    }
+    const fitsMandatoryEnvelope = (payload: { utf8Bytes: number; estimatedInputTokens: number }) =>
+      !planned.sections.mandatorySection || (payload.utf8Bytes <= resolveRuntimePromptByteCeiling(ctxBudget, cfg)
+        && payload.estimatedInputTokens <= ctxBudget.effectiveContextTokens)
+    const tooLarge = '当前模型的上下文预算不足以安全保留全部强制约束，已暂停后续操作。请缩小本次任务范围或改用更大上下文的模型。'
+    const toolDefsJson = initialTools.length ? JSON.stringify(initialTools) : ''
+    const systemTokens = estimateTextTokens(planned.system) + (toolDefsJson ? estimateTextTokens(toolDefsJson) : 0)
     const historyTokenBudget = Math.max(2_048, ctxBudget.effectiveContextTokens - systemTokens)
-    const fixedPromptBytes = utf8Bytes(systemPrompt) + utf8Bytes(toolDefsJson) + 4_096
+    let fixedPromptBytes = utf8Bytes(planned.system) + utf8Bytes(toolDefsJson) + 4_096
     const effectivePromptByteCeiling = resolveRuntimePromptByteCeiling(ctxBudget, cfg)
     let runtimeByteBudget: number | undefined = Math.max(8_192, effectivePromptByteCeiling - fixedPromptBytes)
-    const active = isGreetingTurn
-      ? this.store.activeMessages(session.id, 1)
-      : this.store.activeMessages(session.id, ctxBudget.maxHistoryMessages + 40)
-    const rawConversation = buildConversationWindow(active, {
+    const recent = this.store.activeMessages(session.id, isGreetingTurn || autoTriggerTicketId ? 1 : ctxBudget.maxHistoryMessages + 40)
+    let visible = !scope.changedProject
+    const active = recent.filter(message => {
+      if (message.role === 'user') {
+        const binding = (message.meta?.turnScope ?? message.meta?.context) as { projectId?: string; ticketId?: string } | undefined
+        visible = (!binding?.projectId || binding.projectId === scope.projectId)
+          && (!binding?.ticketId || binding.ticketId === scope.ticketId)
+          && (!scope.changedProject || binding?.projectId === (scope.projectId ?? ''))
+      } else if (message.role === 'event' && message.meta?.autoTrigger) {
+        visible = message.meta.eventKind !== 'ticket.ended' || message.meta.targetId === scope.ticketId
+      }
+      return visible
+    })
+    // Deduplicate archived context only. Never alter current tool replies or their evidence.
+    const conversation = deduplicateHistoryMessages(buildConversationWindow(active, {
       maxItems: isGreetingTurn ? 1 : ctxBudget.maxHistoryMessages,
       maxTokens: historyTokenBudget,
       maxBytes: runtimeByteBudget,
       maxToolOutputChars: ctxBudget.toolOutputHistoryChars,
-    })
-    // 对历史工具输出/助手消息中与本轮已注入记忆完全相同的重复文本做跨来源去重（保护用户当前原文不改动）
-    const initialDedupFingerprints = memDedupPlan?.dedupFingerprints ?? []
-    const conversation = (() => {
-      if (initialDedupFingerprints.length === 0) return rawConversation
-      let lastUserIdx = -1
-      for (let i = rawConversation.length - 1; i >= 0; i -= 1) {
-        if (rawConversation[i]?.role === 'user') { lastUserIdx = i; break }
-      }
-      return rawConversation.map((m, idx) => {
-        if (idx === lastUserIdx || m.role === 'user') return m
-        let next = m.content
-        let changed = false
-        for (const fp of initialDedupFingerprints) {
-          if (fp.rawContent.length >= 8 && next.includes(fp.rawContent)) {
-            next = next.split(fp.rawContent).join(`[已合并至现行记忆 ${fp.id}]`)
-            changed = true
-          }
-          for (const mk of fp.markers) {
-            if (next.includes(mk)) {
-              next = next.split(mk).join(`[引用 ${fp.id}]`)
-              changed = true
-            }
-          }
-        }
-        return changed ? { ...m, content: next } : m
-      })
-    })()
+    }), planned.dedupFingerprints)
     if (incomingAttachments.length > 0) {
       for (let i = conversation.length - 1; i >= 0; i -= 1) {
         const msg = conversation[i]
@@ -2196,7 +2136,6 @@ export class DirectorService {
       }
     }
 
-    const toolsUsed: DirectorToolAudit[] = []
     const maxRetries = Math.max(0, Math.min(20, cfg.maxRetries ?? 5))
     // 支持高推理模型长时间思考：单步上限最高 1 小时；若用户将 firstByteTimeoutSec 设为 0 则同步关闭流式空闲看门狗
     const stepTimeoutMs = Math.max(30_000, Math.min(3_600_000, (cfg.stepTimeoutSec ?? 1800) * 1000))
@@ -2221,7 +2160,6 @@ export class DirectorService {
     let modelFailed = false
     /** 本轮提前中断原因：超时 / 模型失败，用于决定是否自动续跑。 */
     let interruptedBy: 'deadline' | 'model_failed' | undefined
-    let lastModelError = ''
     let toolsUnsupportedHit = false
     const readOnlyPollMap = new Map<string, { totalCount: number; sameOutputCount: number; lastNormalizedOutput: string }>()
 
@@ -2248,7 +2186,7 @@ export class DirectorService {
     this.beginTurnStream(session.id)
     this.notifyTurnStateChange()
     try {
-      for (let step = 0; step <= maxSteps; step += 1) {
+      steps: for (let step = 0; step <= maxSteps; step += 1) {
         if (turnAbort.signal.aborted) {
           finalReply = '已按你的操作中止本轮推理。'
           break
@@ -2296,20 +2234,11 @@ export class DirectorService {
           step: step + 1,
           message: step === 0 ? '正在结合实时态势、项目背景与长期偏好理解需求…' : `第 ${step + 1} 轮综合工具结果继续研判…`,
         })
-        const hasCapabilityDiscovery = toolsUsed.some(t => t.args?.action === 'discover_capabilities')
-        const currentToolDefs = allowTools && !isGreetingTurn
-          ? this.tools.definitions({
-              userMessage: text,
-              focusDomains: this.collectFocusDomains(freshSession, text, toolsUsed),
-              compact: true,
-              readOnly: hasCapabilityDiscovery ? false : effectiveIntent.readOnly,
-              intentKind: effectiveIntent.intentKind,
-            })
-          : []
+        const currentToolDefs = allowTools ? planned.tools : []
         let stepReasoning = ''
         const primaryReq = {
           model: activeModel.model,
-          system: systemPrompt,
+          system: planned.system,
           messages: callMessages,
           tools: currentToolDefs,
           maxTokens: ctxBudget.effectiveOutputTokens,
@@ -2339,9 +2268,10 @@ export class DirectorService {
           onTextDelta: (delta: string) => emitProgress({ type: 'text_delta', step: step + 1, delta }),
         }
         const measuredPrimary = measureToolModelPayload(activeModel.target, primaryReq, primaryOpts)
-        updateTurnDiagnostics(measuredPrimary, callMessages, currentToolDefs, false)
+        updateTurnDiagnostics(measuredPrimary, primaryReq, false)
+        if (!fitsMandatoryEnvelope(measuredPrimary)) { finalReply = tooLarge; break }
         let result = await this.doCallTool(activeModel.target, primaryReq, primaryOpts)
-        updateTurnDiagnostics(measuredPrimary, callMessages, currentToolDefs, true)
+        updateTurnDiagnostics(measuredPrimary, primaryReq, result.ok || (result.status ?? 0) > 0)
 
         this.recordUsage(activeModel.provider, activeModel.model, result.status ?? 0, result.usage, result.latencyMs, {
           estimatedInputTokens: measuredPrimary.estimatedInputTokens,
@@ -2392,7 +2322,7 @@ export class DirectorService {
           stepReasoning = ''
           const fallbackReq = {
             model: activeModel.model,
-            system: systemPrompt,
+            system: planned.system,
             messages: altMessages,
             tools: currentToolDefs,
             maxTokens: ctxBudget.effectiveOutputTokens,
@@ -2422,9 +2352,10 @@ export class DirectorService {
             onTextDelta: (delta: string) => emitProgress({ type: 'text_delta', step: step + 1, delta }),
           }
           const measuredFallback = measureToolModelPayload(activeModel.target, fallbackReq, fallbackOpts)
-          updateTurnDiagnostics(measuredFallback, altMessages, currentToolDefs, false)
+          updateTurnDiagnostics(measuredFallback, fallbackReq, false)
+          if (!fitsMandatoryEnvelope(measuredFallback)) { finalReply = tooLarge; break steps }
           result = await this.doCallTool(activeModel.target, fallbackReq, fallbackOpts)
-          updateTurnDiagnostics(measuredFallback, altMessages, currentToolDefs, true)
+          updateTurnDiagnostics(measuredFallback, fallbackReq, result.ok || (result.status ?? 0) > 0)
           this.recordUsage(activeModel.provider, activeModel.model, result.status ?? 0, result.usage, result.latencyMs, {
             estimatedInputTokens: measuredFallback.estimatedInputTokens,
             usageKnown: Boolean(result.usage),
@@ -2446,7 +2377,6 @@ export class DirectorService {
 
         if (!result.ok) {
           modelFailed = true
-          lastModelError = result.error ?? ''
           toolsUnsupportedHit = Boolean(result.toolsUnsupported)
           this.logEvent('director.model_failed', 'warn', `SA助手模型调用失败（${activeModel.ref}）：${(result.error ?? '未知错误').slice(0, 120)}`, {
             sessionId: session.id,
@@ -2606,7 +2536,10 @@ export class DirectorService {
             ? { ok: false, output: '已按你的操作中止该工具调用。' }
             : await runToolWithAbort(
                 this.tools.run(tc.name, tc.arguments, {
-                  session: this.store.getSession(session.id) ?? session,
+                  session: scope.session,
+                  turnToken: toolsUsed,
+                  ...(autoTriggerTicketId ? { backgroundTicketId: autoTriggerTicketId } : {}),
+                  ...(!input.autoTrigger ? { userMessage: text } : {}),
                   confirmHighRisk: cfg.confirmHighRisk,
                   systemAutonomy: cfg.systemAutonomy,
                   ...(turnIntentAnalysis?.readOnly ? { readOnly: true } : {}),
@@ -2686,130 +2619,17 @@ export class DirectorService {
             isError: !runRes.ok,
           })
         }
-        // V2 第 5.2 节（按步骤更新）：若工具执行导致记忆版本、聚焦工单或会话项目发生变化，重算受影响的动态上下文分区，保留 turnNowIso 稳定前缀且不叠加旧画像
-        const latestSessAfterStep = this.store.getSession(session.id) ?? freshSession
-        const nextProjectId = explicitClearedProject
-          ? undefined
-          : (autoTriggerProjectId
-              || structuredContext?.projectId
-              || (typeof latestSessAfterStep.preferences.projectId === 'string' && latestSessAfterStep.preferences.projectId ? latestSessAfterStep.preferences.projectId : undefined)
-              || (latestSessAfterStep.focusTicketId ? this.deps.projects?.ticketProject?.(latestSessAfterStep.focusTicketId)?.id : undefined))
-        const nextFocusProjId = latestSessAfterStep.focusTicketId
-          ? this.deps.projects?.ticketProject?.(latestSessAfterStep.focusTicketId)?.id
-          : undefined
-        const nextFocusTicketId = autoTriggerTicketId
-          ? autoTriggerTicketId
-          : (
-              latestSessAfterStep.focusTicketId
-              && !explicitClearedProject
-              && !(nextProjectId && nextFocusProjId && nextProjectId !== nextFocusProjId)
-            )
-              ? latestSessAfterStep.focusTicketId
-              : undefined
-        const nextScopeTag = computeScopeStateTag(latestSessAfterStep, nextProjectId, nextFocusTicketId)
-        if (!isGreetingTurn && nextScopeTag !== lastScopeStateTag) {
-          lastScopeStateTag = nextScopeTag
-          activeProjectIdForPrompt = nextProjectId
-          effectiveFocusTicketId = nextFocusTicketId
-          const nextScopedSess: DirectorSession = nextFocusTicketId === latestSessAfterStep.focusTicketId
-            ? latestSessAfterStep
-            : { ...latestSessAfterStep, focusTicketId: nextFocusTicketId ?? '' }
-          const refreshedPluginSections = this.deps.plugins?.collectDirectorPromptSections({
-            channel: input.channel,
-            userId: input.userId,
-            ...(ownerKeyForPrompt ? { ownerKey: ownerKeyForPrompt } : {}),
-            trustedOwner: trustedOwnerForPrompt,
-            ...(nextProjectId ? { projectId: nextProjectId } : {}),
-            ...(nextFocusTicketId ? { ticketId: nextFocusTicketId } : {}),
-            userMessage: text,
-            focusTicketId: nextFocusTicketId ?? '',
-            intentKind: effectiveIntent.intentKind,
-            taskType: effectiveIntent.taskType,
-            readOnly: effectiveIntent.readOnly,
-            quotedOrHypothetical: effectiveIntent.quotedOrHypothetical,
-            ephemeralDirectives: effectiveIntent.ephemeralDirectives,
-            recordUse: false,
-          })
-          memDedupPlan = memStoreForPlan
-            ? planDirectorMemoryAndSkills({
-                userMessage: text,
-                channel: input.channel,
-                userId: input.userId,
-                ...(ownerKeyForPrompt ? { ownerKey: ownerKeyForPrompt } : {}),
-                trustedOwner: trustedOwnerForPrompt,
-                ...(nextProjectId ? { projectId: nextProjectId } : {}),
-                ...(nextFocusTicketId ? { ticketId: nextFocusTicketId } : {}),
-                focusTicketId: nextFocusTicketId ?? '',
-                intentKind: effectiveIntent.intentKind,
-                taskType: effectiveIntent.taskType,
-                ephemeralDirectives: effectiveIntent.ephemeralDirectives,
-                session: nextScopedSess,
-                memories: memStoreForPlan,
-                ...(this.deps.skills ? { skills: this.deps.skills } : {}),
-                store: this.store,
-                recordUse: false,
-                now: this.doNow(),
-              })
-            : undefined
-          const nextSessionForPrompt: DirectorSession = memDedupPlan
-            ? { ...nextScopedSess, summary: memDedupPlan.sections.sanitizedSummary }
-            : nextScopedSess
-          systemPrompt = buildDirectorSystemPrompt({
-            nowIso: turnNowIso,
-            channel: input.channel,
-            session: nextSessionForPrompt,
-            pendingActions: this.store.listPendingActions(session.id, true),
-            pendingFollowups: this.store.listFollowups(session.id, true),
-            extraPrompt: cfg.extraPrompt,
-            confirmHighRisk: cfg.confirmHighRisk,
-            systemAutonomy: cfg.systemAutonomy,
-            ...(effectiveThinkingLevel ? { thinkingLevel: effectiveThinkingLevel } : {}),
-            ...(structuredContext ? {
-              sessionContext: {
-                ...(structuredContext.projectId ? { projectId: structuredContext.projectId } : {}),
-                ...(structuredContext.projectName ? { projectName: structuredContext.projectName } : {}),
-                ...(structuredContext.projectMode ? { projectMode: structuredContext.projectMode } : {}),
-                ...(structuredContext.customDir ? { customDir: structuredContext.customDir } : {}),
-                ...(structuredContext.runnerId ? { preferredRunner: structuredContext.runnerId } : {}),
-                ...(structuredContext.model ? { preferredModel: structuredContext.model } : {}),
-                ...(structuredContext.permissionMode ? { permissionMode: structuredContext.permissionMode } : {}),
-                ...(structuredContext.strategy ? { strategy: structuredContext.strategy } : {}),
-                ...(structuredContext.requireVerify !== undefined ? { requireVerify: structuredContext.requireVerify } : {}),
-                ...(structuredContext.pageRoute ? { pageRoute: structuredContext.pageRoute } : {}),
-                ...(structuredContext.pageLabel ? { pageLabel: structuredContext.pageLabel } : {}),
-              },
-            } : {}),
-            ...(liveSnapshot ? { liveSnapshot } : {}),
-            ...(routingAdvice ? { routingAdvice } : {}),
-            ...(refreshedPluginSections && refreshedPluginSections.length > 0 ? { pluginSections: refreshedPluginSections } : {}),
-          })
-          diagHabitsTokens = memDedupPlan ? estimateTextTokens(memDedupPlan.sections.habitsSection) : 0
-          diagMandatoryTokens = memDedupPlan ? estimateTextTokens(memDedupPlan.sections.mandatorySection) : 0
-          diagOptionalMemoryTokens = memDedupPlan ? estimateTextTokens(memDedupPlan.sections.optionalMemoriesSection) : 0
-          diagSkillsTokens = memDedupPlan
-            ? estimateTextTokens([memDedupPlan.sections.skillsIndexSection, memDedupPlan.sections.skillsBodySection].filter(Boolean).join('\n\n'))
-            : 0
-          diagSummaryTokens = estimateTextTokens(nextSessionForPrompt.summary)
-          diagTotalPluginTokens = refreshedPluginSections && refreshedPluginSections.length > 0
-            ? estimateTextTokens(refreshedPluginSections.join('\n\n'))
-            : 0
-          diagMemSkillTokens = memDedupPlan
-            ? estimateTextTokens(memDedupPlan.sections.combinedMemorySkillSection)
-            : 0
-          diagOtherPluginsTokens = Math.max(0, diagTotalPluginTokens - diagMemSkillTokens)
-          diagSystemOnlyTokens = estimateTextTokens(systemPrompt)
-          diagBaseSystemTokens = Math.max(
-            0,
-            diagSystemOnlyTokens
-              - diagHabitsTokens
-              - diagMandatoryTokens
-              - diagOptionalMemoryTokens
-              - diagSkillsTokens
-              - diagSummaryTokens
-              - diagLiveSnapshotTokens
-              - diagOtherPluginsTokens,
-          )
+        // Session-only constraints can change without a memory version bump. Reuse the assembler,
+        // not stale partitions; fetch a fresh live snapshot only when the task scope changes.
+        const previous = scope
+        scope = resolveTurnScope(this.store.getSession(session.id) ?? freshSession)
+        if (scope.projectId !== previous.projectId || scope.ticketId !== previous.ticketId) {
+          await refreshScopeFacts(scope.projectId !== previous.projectId)
         }
+        planned = assemble(toolsForScope())
+        fixedPromptBytes = utf8Bytes(planned.system) + (planned.tools.length ? utf8Bytes(JSON.stringify(planned.tools)) : 0) + 4_096
+        runtimeByteBudget = Math.min(runtimeByteBudget ?? Infinity,
+          Math.max(8_192, resolveRuntimePromptByteCeiling(ctxBudget, cfg) - fixedPromptBytes))
 
         // 工具批处理完成后为下一步模型推理续期，避免长耗时 host_exec / ssh_exec 跑完后因原 deadline 耗尽被直接中止
         deadline = Math.min(turnStartedAt + turnHardCapMs, Math.max(deadline, Date.now() + stepTimeoutMs + 60_000))
@@ -2824,22 +2644,35 @@ export class DirectorService {
         && !this.closed
         && (!input.autoTrigger || input.autoTrigger.eventKind === 'turn_resume')
       let resumeScheduled = false
-      if (resumable && interruptedBy) {
+      if (resumable && interruptedBy && resumeSourceId !== undefined) {
         if (resumeDepth < MAX_TURN_RESUMES) {
           const nextDepth = resumeDepth + 1
           const delayMs = interruptedBy === 'model_failed' ? Math.min(120_000, 30_000 * nextDepth) : 2_000
-          this.scheduleTurnResume({
+          // A successful tool return is not an idempotency receipt. Until an external
+          // effect can be reconciled, pause instead of automatically repeating it.
+          const uncertainWrite = toolsUsed.some(t => !isReadOnlyToolCall({ id: '', name: t.name, arguments: t.args })
+            && !isReadOnlyUnpackedAction(t.name, this.deps.plugins))
+          const wake = this.store.turnWakes.schedule({
             sessionId: session.id,
+            sourceId: resumeSourceId,
+            previousGeneration: input.autoTrigger?.resumeGeneration,
             reason: interruptedBy,
             depth: nextDepth,
-            delayMs,
-            errorText: lastModelError,
-            doneTools: toolsUsed.map(t => `${t.name}${typeof t.args.action === 'string' ? `(${t.args.action})` : ''}:${t.ok ? 'ok' : 'err'}`),
+            dueAt: Date.now() + delayMs,
+            uncertainWrite,
           })
-          resumeScheduled = true
-          finalReply += interruptedBy === 'model_failed'
-            ? `已安排 ${Math.round(delayMs / 1000)} 秒后自动重试（第 ${nextDepth}/${MAX_TURN_RESUMES} 次），无需你重发，成功后会直接汇报。`
-            : `我已自动在后台续跑剩余步骤（第 ${nextDepth}/${MAX_TURN_RESUMES} 次），完成后会直接向你汇报，无需重发。`
+          if (wake?.state === 'pending') {
+            this.armTurnWake(wake)
+            this.logEvent('director.turn_resume_scheduled', 'info', `SA助手已安排第 ${nextDepth} 次续跑`, {
+              sessionId: session.id, reason: wake.reason, depth: wake.depth, generation: wake.generation,
+            })
+            resumeScheduled = true
+            finalReply += interruptedBy === 'model_failed'
+              ? `已安排 ${Math.round(delayMs / 1000)} 秒后自动重试（第 ${nextDepth}/${MAX_TURN_RESUMES} 次），无需你重发，成功后会直接汇报。`
+              : `我已自动在后台续跑剩余步骤（第 ${nextDepth}/${MAX_TURN_RESUMES} 次），完成后会直接向你汇报，无需重发。`
+          } else if (wake?.state === 'paused') {
+            finalReply += '已暂停自动续跑。上一轮可能产生了外部变更，需先核对执行结果，避免重复操作。'
+          }
         } else {
           finalReply += interruptedBy === 'model_failed'
             ? `已自动重试 ${MAX_TURN_RESUMES} 轮仍未恢复。你可以稍后重试，或发 /状态 查看实时面板。`
@@ -2917,69 +2750,67 @@ export class DirectorService {
     }
   }
 
-  /** 排队一次延迟续跑：同一会话仅保留最新一个待执行续跑，用户发新消息时自动取消。 */
-  private scheduleTurnResume(input: {
-    sessionId: string
-    reason: 'deadline' | 'model_failed'
-    depth: number
-    delayMs: number
-    errorText: string
-    doneTools: string[]
-  }): void {
-    const prev = this.resumeTimers.get(input.sessionId)
-    if (prev) clearTimeout(prev)
-    const timer = setTimeout(() => {
-      this.resumeTimers.delete(input.sessionId)
-      void this.runTurnResume(input)
-    }, input.delayMs)
-    timer.unref?.()
-    this.resumeTimers.set(input.sessionId, timer)
-    this.logEvent('director.turn_resume_scheduled', 'info', `SA助手本轮中断（${input.reason === 'deadline' ? '耗时上限' : '模型故障'}），${Math.round(input.delayMs / 1000)} 秒后自动续跑（第 ${input.depth} 次）`, {
-      sessionId: input.sessionId,
-      reason: input.reason,
-      depth: input.depth,
-    })
+  private cancelTurnWake(sessionId: string): boolean {
+    const timer = this.resumeTimers.get(sessionId)
+    if (timer) clearTimeout(timer)
+    this.resumeTimers.delete(sessionId)
+    return this.store.turnWakes.cancel(sessionId)
   }
 
-  private async runTurnResume(input: {
-    sessionId: string
-    reason: 'deadline' | 'model_failed'
-    depth: number
-    errorText: string
-    doneTools: string[]
-  }): Promise<void> {
+  /** Timer is only a hint. Durable ownership is acquired after the per-user queue drains. */
+  private armTurnWake(wake: TurnWake): void {
+    const prev = this.resumeTimers.get(wake.sessionId)
+    if (prev) clearTimeout(prev)
+    const timer = setTimeout(() => {
+      if (this.closed || this.resumeTimers.get(wake.sessionId) !== timer) return
+      this.resumeTimers.delete(wake.sessionId)
+      void this.runTurnResume(wake).catch(err => this.deps.onError?.(err))
+    }, Math.max(0, wake.dueAt - Date.now()))
+    timer.unref?.()
+    this.resumeTimers.set(wake.sessionId, timer)
+  }
+
+  private async runTurnResume(wake: TurnWake): Promise<void> {
     if (this.closed) return
-    const session = this.store.getSession(input.sessionId)
+    const session = this.store.getSession(wake.sessionId)
     if (!session) return
-    const rawErr = input.errorText.trim().slice(0, 140)
-    const cleanErr = (rawErr.replace(/[（(][^）)]*$/, '').trim() || rawErr.replace(/[（(\s]+$/, '')) || '连接中断'
-    const text = [
-      `[系统自动续跑 · 第 ${input.depth}/${MAX_TURN_RESUMES} 次] 上一轮处理因${input.reason === 'deadline' ? '单轮耗时达到上限' : `模型上游连接故障（${cleanErr}）`}被中断。`,
-      '请回看上方对话中主人最近的原始需求和已有的工具结果，继续完成尚未做完的部分。',
-      '注意：已经成功执行的步骤（尤其是已派发的工单、已创建的计划）不要重复执行，先用只读查询确认现状再往下推进。',
-      `上一轮已执行的工具：${input.doneTools.length > 0 ? input.doneTools.slice(-10).join('、') : '（无）'}`,
-      '做完后用简短中文汇报：完成了什么、工单/计划编号与交付物位置、是否需要主人拍板。',
-    ].join('\n')
     const queueKey = `${session.channel}:${session.userId}`
     const prev = this.userQueues.get(queueKey) ?? Promise.resolve()
     const task = prev.catch(() => undefined).then(async () => {
-      if (this.closed) return
+      while (!this.closed && this.activeTurns.has(session.id)) await this.activeTurns.get(session.id)?.done
+      if (this.closed || !this.store.turnWakes.claim(wake, Date.now())) return
       try {
+        const source = this.store.turnWakes.sourceText(wake)
+        if (!source || !this.deps.options.get().director.enabled) {
+          this.store.turnWakes.finish(wake, 'paused')
+          return
+        }
+        const text = [
+          `[系统自动续跑 · 第 ${wake.depth}/${MAX_TURN_RESUMES} 次] 继续原始请求 #${wake.sourceId}，不要把后续状态查询当作新任务。`,
+          '本次只能查询状态、核对已有结果或整理回复，不能派单、写入、提交或发送外部消息。未完成的动作请报告，禁止声称已执行。',
+          source,
+        ].join('\n')
         const res = await this.chat({
           channel: session.channel,
           userId: session.userId,
+          sessionId: session.id,
           text,
-          autoTrigger: { eventKind: 'turn_resume', targetId: session.id, resumeDepth: input.depth },
+          autoTrigger: {
+            eventKind: 'turn_resume', targetId: session.id, resumeDepth: wake.depth,
+            resumeGeneration: wake.generation, resumeSourceId: wake.sourceId,
+          },
         })
-        // 仍会继续自动重试且尚无任何成果时保持静默，避免刷屏；有结果或已彻底放弃则推送给主人
-        if (res.resumeScheduled && res.modelFailed) return
+        if (this.closed || res.resumeScheduled) return
+        const settled = this.store.turnWakes.finish(wake, res.modelFailed || !res.model ? 'paused' : 'completed')
+        if (!settled && this.store.turnWakes.get(session.id)?.state !== 'paused') return
         if (res.reply && this.canDeliver(session.channel)) {
           await this.deliverTo(session.channel, session.userId, res.reply, undefined, this.createdActionsOf(res)).catch(err => {
-            this.store.addUndelivered(session, res.reply)
+            if (!this.closed) this.store.addUndelivered(session, res.reply)
             this.deps.onError?.(err)
           })
         }
       } catch (error) {
+        if (!this.closed) this.store.turnWakes.finish(wake, 'paused')
         this.deps.onError?.(error)
       }
     })
@@ -3887,6 +3718,22 @@ export class DirectorService {
     if (this.closed) return false
     const session = this.store.getSession(input.sessionId)
     if (!session) return false
+    // A completion notification is not a recovery check. Only current, post-incident verifier results count.
+    const incident = this.store.getHealState(input.targetKey)
+    if (!incident || incident.status === 'resolved' || input.targetKey !== 'ticket:' + input.ticketId) return false
+    const verified = () => {
+      const { goals, contracts } = this.deps
+      const contract = contracts?.get('ticket', input.ticketId)
+      const receipt = goals?.buildReceipt?.(input.ticketId, {
+        deliverables: [], contractVersion: contract?.version ?? null,
+        ...(contract?.criteria ? { contractCriteria: contract.criteria } : {}),
+      })
+      if (receipt?.status !== 'verified' || receipt.needsDecision) return false
+      const fresh = goals?.currentEvidence?.(input.ticketId)
+        .filter(e => e.passed && Date.parse(e.at) >= Date.parse(incident.updatedAt))
+      return !!fresh?.length && receipt.criteria.every(c => !c.required || fresh.some(e => e.criterionId === c.id))
+    }
+    if (!verified()) return false
     this.store.markHealResolved(input.targetKey, `已解决并验收通过：${input.title}`)
 
     const cfg = this.deps.options.get().director
@@ -3910,7 +3757,7 @@ export class DirectorService {
       const queueKey = `${session.channel}:${session.userId}`
       const prev = this.userQueues.get(queueKey) ?? Promise.resolve()
       const task = prev.catch(() => undefined).then(async () => {
-        if (this.closed) return
+        if (this.closed || !verified() || this.store.getHealState(input.targetKey)?.status !== 'resolved') return
         try {
           const res = await this.chat({
             channel: session.channel,
@@ -3918,7 +3765,7 @@ export class DirectorService {
             text: prompt,
             autoTrigger: { eventKind: 'heal_resolved', targetId: input.ticketId },
           })
-          if (res.modelFailed) return
+          if (res.modelFailed || !verified() || this.store.getHealState(input.targetKey)?.status !== 'resolved') return
           // 兜底经验反哺：如果 SA助手本轮没有显式调用 memory_save，自动写入一条带工单来源的避坑记忆
           const savedMemory = res.toolsUsed.some(t => t.name === 'subsystem_action' && t.args?.action === 'memory_save' && t.ok)
           if (!savedMemory && this.deps.plugins && input.priorReason) {
@@ -4226,13 +4073,9 @@ export class DirectorService {
 
   /** 主动中止指定会话当前正在进行的推理轮次（同时取消待执行的自动续跑）。 */
   abortSession(sessionId: string): boolean {
-    const pendingResume = this.resumeTimers.get(sessionId)
-    if (pendingResume) {
-      clearTimeout(pendingResume)
-      this.resumeTimers.delete(sessionId)
-    }
+    const pendingResume = this.cancelTurnWake(sessionId)
     const ctl = this.activeControllers.get(sessionId)
-    if (!ctl) return Boolean(pendingResume)
+    if (!ctl) return pendingResume
     this.activeControllers.delete(sessionId)
     ctl.abort(new Error('user_abort'))
     this.logEvent('director.turn_aborted', 'info', `已主动中止 SA助手会话 ${sessionId} 当前进行中的推理`, { sessionId })
@@ -4499,6 +4342,7 @@ export class DirectorService {
     session: DirectorSession,
     text: string,
     toolsUsed: readonly DirectorToolAudit[],
+    includeRecent = true,
   ): string[] {
     const hints: string[] = [text]
     for (const t of toolsUsed) {
@@ -4508,6 +4352,7 @@ export class DirectorService {
       if (typeof t.args?.keyword === 'string' && t.args.keyword) hints.push(t.args.keyword)
       if (typeof t.args?.params_json === 'string' && t.args.params_json) hints.push(t.args.params_json.slice(0, 300))
     }
+    if (!includeRecent) return hints
     try {
       const recent = this.store.activeMessages(session.id, 4)
       for (const m of recent) hints.push(m.content.slice(0, 200))
@@ -4917,11 +4762,13 @@ export class DirectorService {
 
       msgCoverage.set(m.id, { covered: true })
       if (m.role === 'user') {
+        const bound = m.meta?.turnScope as { projectId?: string; ticketId?: string; extractConstraints?: boolean } | undefined
+        if (bound?.extractConstraints === false) continue
         constraintMessages.push({
           id: m.id,
           content: m.content,
-          projectId: sessionProjectId,
-          ticketId: sessionTicketId,
+          projectId: bound ? bound.projectId || null : sessionProjectId,
+          ticketId: bound ? bound.ticketId || null : sessionTicketId,
         })
       }
     }

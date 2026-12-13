@@ -27,6 +27,7 @@ import {
 } from '../http.ts'
 import { decisionKindLabel, reasonLabels, ticketStatusLabel } from '../labels.ts'
 import type { EventLevel } from '../../ledger/events.ts'
+import { SystemIssueInputError, validateSystemIssueDescription } from '../../ledger/system-issues.ts'
 import type { UsageRange } from '../../ledger/ledger.ts'
 import { GoalError, resolveGoal, type GoalSpec } from '../../goal/service.ts'
 import { readLatestPiSession } from '../../executor/pi-sessions.ts'
@@ -1107,6 +1108,51 @@ export async function handleTicketsAndAuditRoutes(deps: AdminRouteDeps, { req, r
         ...(before === undefined ? {} : { before }),
       }),
     })
+    return true
+  }
+
+  // Local-only issue register. Do not echo unknown body fields or forward feedback to the event stream.
+  if (route === '/events/issues' && method === 'GET') {
+    const filter = url.searchParams.get('status') ?? 'all'
+    if (filter !== 'all' && filter !== 'open' && filter !== 'resolved') {
+      sendJson(res, 400, { error: 'invalid', message: '问题状态无效。' })
+      return true
+    }
+    const limit = clampInt(url.searchParams.get('limit'), 100, 1, 500)
+    const offset = clampInt(url.searchParams.get('offset'), 0, 0, Number.MAX_SAFE_INTEGER)
+    const resolved = filter === 'all' ? undefined : filter === 'resolved'
+    sendJson(res, 200, {
+      items: events.issues.list({ limit, offset, resolved }),
+      open: events.issues.count(false),
+      resolved: events.issues.count(true),
+    }, { 'cache-control': 'no-store' })
+    return true
+  }
+  if (route === '/events/issues' && method === 'POST') {
+    const parsed = z.object({ description: z.string() }).strict().safeParse(await parseJsonBody(req, 4096))
+    try {
+      if (!parsed.success) throw new SystemIssueInputError()
+      const description = validateSystemIssueDescription(parsed.data.description)
+      if (redact && redact(description) !== description) throw new SystemIssueInputError()
+      sendJson(res, 200, { item: events.issues.report(description) })
+    } catch (error) {
+      if (!(error instanceof SystemIssueInputError)) throw error
+      sendJson(res, 400, { error: 'invalid', message: error.message })
+    }
+    return true
+  }
+  const issueMatch = /^\/events\/issues\/([1-9]\d*)$/.exec(route)
+  if (issueMatch && method === 'PUT') {
+    const id = Number(issueMatch[1])
+    const parsed = z.object({ resolved: z.boolean(), expectedCount: z.number().int().positive() }).strict()
+      .safeParse(await parseJsonBody(req, 4096))
+    if (!Number.isSafeInteger(id) || !parsed.success) {
+      sendJson(res, 400, { error: 'invalid', message: '请提供有效的问题编号、状态和当前次数。' })
+      return true
+    }
+    const item = events.issues.setResolved(id, parsed.data.resolved, parsed.data.expectedCount)
+    if (!item) sendJson(res, 409, { error: 'changed', message: '问题已变化，请刷新后再次确认。' })
+    else sendJson(res, 200, { item })
     return true
   }
 

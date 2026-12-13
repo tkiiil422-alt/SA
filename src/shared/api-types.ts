@@ -423,6 +423,39 @@ export interface WorkbenchFleetResponse {
   items: WorkbenchFleetItem[]
 }
 
+/** On-demand search over saved tickets; live telemetry stays on /workbench/fleet. */
+export interface WorkbenchHistoryResponse {
+  items: WorkbenchFleetItem[]
+  total: number
+  /** Current rank, not a stable continuation when the archive changes. */
+  offset: number
+  limit: number
+  hasMore: boolean
+  /** Pass as cursor with the same filters instead of offset. Null at end; absent on older servers. */
+  nextCursor?: string | null
+}
+
+/** Project history projects one row per ticket from its latest actual dispatch, never a chat transcript. */
+export type ProjectRunStatus = 'dispatched' | 'running' | 'waiting' | 'completed' | 'partial' | 'stopped' | 'failed' | 'unverified'
+
+export interface ProjectRunRecord {
+  id: string
+  ticketId: string
+  title: string
+  dispatchedAt: string
+  /** A failed attempt can remain open for retry. Only a real ticket end has a timestamp. */
+  endedAt: string | null
+  status: ProjectRunStatus
+  statusLabel: string
+  result: string
+}
+
+export interface ProjectRunRecordsResponse {
+  projectId: string
+  items: ProjectRunRecord[]
+  nextCursor: string | null
+}
+
 export interface AgentPresetRecord {
   id: string
   name: string
@@ -901,11 +934,16 @@ export interface AiToolStatusView {
   compat?: RunnerCompatInfo
 }
 
-/** `GET /api/tools/status` 统一响应（含宿主机 AI CLI 工具与 Podman Pi 容器镜像状态）。 */
+/** 实际启动命令的分类；不传命令、PATH 或敏感环境变量。 */
+export type PiLauncherMode = 'host' | 'container' | 'custom'
+
+/** `GET /api/tools/status` 统一响应。旧版可能未报告模式，缺省不推断。 */
 export interface AiToolsStatusResponse {
   npmPrefix?: string
   checkedAt: string
   tools: AiToolStatusView[]
+  piLauncherMode?: PiLauncherMode
+  piSharedEnabled?: boolean
   piContainer?: unknown
 }
 

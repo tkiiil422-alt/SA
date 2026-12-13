@@ -1046,6 +1046,35 @@ describe('admin API reads', () => {
     }
   })
 
+  it('keeps issue reports user-authored and protected by login, CSRF and occurrence checks', async () => {
+    const h = await setup()
+    try {
+      const url = '/events/issues'
+      const body = { description: '切换会话时输入框闪动' }
+      expect((await h.api(url, { cookie: null })).status).toBe(401)
+      expect((await h.api(url, { method: 'POST', body, csrf: false })).status).toBe(403)
+      expect((await h.api(url, { method: 'POST', body: { ...body, source: 'system' } })).status).toBe(400)
+      const invalid = await h.api(url, { method: 'POST', body: { description: 'api_key=private' } })
+      expect(invalid.status).toBe(400)
+      expect(invalid.text).not.toContain('private')
+      const saved = await h.api(url, { method: 'POST', body })
+      expect(saved.json.item).toMatchObject({ ...body, source: 'user', count: 1, resolved: false })
+      expect(h.events.issues.report(body.description).count).toBe(2)
+      const path = url + '/' + saved.json.item.id
+      const resolve = (expectedCount: number) => h.api(path, { method: 'PUT', body: { resolved: true, expectedCount } })
+      expect((await resolve(1)).status).toBe(409)
+      expect((await resolve(2)).json.item.resolved).toBe(true)
+      h.events.add({ kind: 'scheduler.failed', level: 'warn', text: 'private' })
+      const open = await h.api(url + '?status=open')
+      expect(open.json).toMatchObject({ open: 1, resolved: 1, items: [{ source: 'system', kind: 'scheduler.failed' }] })
+      expect(open.text).not.toContain('private')
+      expect((await h.api(url + '?status=resolved')).json.items).toMatchObject([{ ...body, count: 2 }])
+      expect((await h.api(url + '?status=other')).status).toBe(400)
+    } finally {
+      await h.close()
+    }
+  })
+
   it('reports generated passwords', async () => {
     const harness = await setup({ generated: true })
     try {

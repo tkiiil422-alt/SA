@@ -89,6 +89,12 @@ export interface SharedBrowserView {
   containerHasBrowser?: boolean
 }
 
+interface HostBrowserSyncOptions {
+  force?: boolean
+  sourceImage?: string
+  hostOnly?: boolean
+}
+
 export interface HostBrowserSyncResult {
   ok: true
   source: 'cached' | 'container' | 'npx'
@@ -158,6 +164,9 @@ export interface DevEnvDeps {
   run?: Runner
   now?: () => Date
   note?: (level: 'info' | 'warn' | 'error', text: string, data?: Record<string, unknown>) => void
+  /** Effective settings from the daemon's launcher, when overridden. */
+  sharedEnabled?: boolean
+  mirrorsEnabled?: boolean
   /** Override host shared cache directory (default: SA_CACHE_ROOT or ~/superagent-cache). */
   cacheDir?: string
   /** Override host shared global tools directory (default: SA_TOOLS_ROOT or ~/superagent-tools). */
@@ -766,19 +775,35 @@ export class DevEnvService {
     return this.deps.toolsDir ?? process.env.SA_TOOLS_ROOT ?? join(homedir(), 'superagent-tools')
   }
 
+  /** Effective launcher setting, without scanning the cache for CLI status polls. */
+  get sharingEnabled(): boolean {
+    return this.deps.sharedEnabled ?? (process.env.SA_DEV_SHARED !== '0')
+  }
+
+  private sharedStatus(): SharedEnvView {
+    const shared = inspectSharedEnv(this.resolveCacheDir(), this.resolveToolsDir())
+    shared.enabled = this.sharingEnabled
+    shared.mirrorsEnabled = this.deps.mirrorsEnabled ?? shared.mirrorsEnabled
+    return shared
+  }
+
+  /** The host-only view never resolves an image or calls the container runner. */
+  hostStatus(): { shared: SharedEnvView; hostTools: HostToolchainView } {
+    return { shared: this.sharedStatus(), hostTools: inspectHostToolchain(homedir(), this.resolveToolsDir()) }
+  }
+
   async status(): Promise<DevStatusView> {
     const image = this.deps.getImage()
     const [labels, devList] = await Promise.all([this.labels(image), this.listDevImages()])
     const base = labels['io.superagent.base']
     const hasBase = Boolean(base && base.startsWith(`${DEV_REPO}:`))
     const recommendedDev = !hasBase ? pickRecommendedDev(devList.items) : undefined
-    const shared = inspectSharedEnv(this.resolveCacheDir(), this.resolveToolsDir())
+    const { shared, hostTools } = this.hostStatus()
     const activeFeatures = words(labels['io.superagent.dev.features'])
     const containerHasBrowser = activeFeatures.includes('browser') || devList.items.some(i => i.features.includes('browser'))
     if (shared.browser) {
       shared.browser.containerHasBrowser = containerHasBrowser
     }
-    const hostTools = inspectHostToolchain(homedir(), this.resolveToolsDir())
     return {
       image,
       ...(hasBase ? { base } : {}),
@@ -798,7 +823,7 @@ export class DevEnvService {
    * 同步/安装宿主机共享测试浏览器（Chromium + Playwright CLI）到 `~/superagent-cache/playwright` 与 `~/superagent-tools`，
    * 优先从本地含 `browser` 特性的容器镜像免下载导出 /opt/playwright，未命中时再走 npm/playwright 安装。
    */
-  async syncHostBrowser(opts?: { force?: boolean; sourceImage?: string }): Promise<HostBrowserSyncResult> {
+  async syncHostBrowser(opts?: HostBrowserSyncOptions): Promise<HostBrowserSyncResult> {
     if (this.browserSyncing) return this.browserSyncing
     const task = this.syncHostBrowserInner(opts).finally(() => {
       if (this.browserSyncing === task) this.browserSyncing = undefined
@@ -807,7 +832,7 @@ export class DevEnvService {
     return task
   }
 
-  private async syncHostBrowserInner(opts?: { force?: boolean; sourceImage?: string }): Promise<HostBrowserSyncResult> {
+  private async syncHostBrowserInner(opts?: HostBrowserSyncOptions): Promise<HostBrowserSyncResult> {
     const cacheDir = this.resolveCacheDir()
     const toolsDir = this.resolveToolsDir()
     const playwrightDir = join(cacheDir, 'playwright')
@@ -820,12 +845,12 @@ export class DevEnvService {
 
     let browser = detectSharedBrowser(cacheDir, toolsDir)
     let source: HostBrowserSyncResult['source'] = 'cached'
-    const registry = (process.env.SA_DEV_MIRRORS ?? '1') !== '0' ? 'https://registry.npmmirror.com' : ''
+    const registry = (this.deps.mirrorsEnabled ?? (process.env.SA_DEV_MIRRORS !== '0')) ? 'https://registry.npmmirror.com' : ''
 
     if (!browser.available || opts?.force) {
       let exported = false
-      let candidateImage = opts?.sourceImage?.trim()
-      if (!candidateImage) {
+      let candidateImage = opts?.hostOnly ? undefined : opts?.sourceImage?.trim()
+      if (!opts?.hostOnly && !candidateImage) {
         const current = this.deps.getImage()
         const curLabels = await this.labels(current)
         if (words(curLabels['io.superagent.dev.features']).includes('browser')) {
@@ -890,7 +915,7 @@ export class DevEnvService {
       browser = detectSharedBrowser(cacheDir, toolsDir)
     }
 
-    const shared = inspectSharedEnv(cacheDir, toolsDir)
+    const shared = this.sharedStatus()
     this.deps.note?.('info', `共享测试浏览器同步就绪（来源：${source}）`, {
       source,
       available: browser.available,
@@ -901,14 +926,13 @@ export class DevEnvService {
 
   cleanSharedCache(bucket: string): { ok: true; cleaned: string[]; freedBytes: number; shared: SharedEnvView } {
     const cacheDir = this.resolveCacheDir()
-    const toolsDir = this.resolveToolsDir()
     const result = cleanSharedCache(cacheDir, bucket)
     this.deps.note?.('info', `清理共享缓存（${bucket}），释放 ${Math.round(result.freedBytes / 1024)} KB`, {
       bucket,
       cleaned: result.cleaned.join(','),
       freedBytes: result.freedBytes,
     })
-    return { ok: true, ...result, shared: inspectSharedEnv(cacheDir, toolsDir) }
+    return { ok: true, ...result, shared: this.sharedStatus() }
   }
 
   /** Starts a full dev+Pi build in the background; one at a time. */

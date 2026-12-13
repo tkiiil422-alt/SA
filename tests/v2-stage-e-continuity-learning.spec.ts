@@ -745,7 +745,8 @@ describe('V2 Stage E — §6.3 六轮连续对话主场景（覆盖四态恢复�
         })
         const erpReq = capturedRequests.find(r => r.turn === 'post_turn6_unrelated_project')!
         expect(erpReq.systemPrompt).not.toContain('商城')
-        expect(erpReq.systemPrompt).not.toContain('T17')
+        // The ISO timestamp itself contains "T17" every day between 17:00 and 17:59 UTC.
+        expect(erpReq.systemPrompt.replace(/^- 当前时间：\d{4}-\d{2}-\d{2}T[\d:.]+Z$/m, '')).not.toContain('T17')
 
         const erpWorkerPrompt = stack.plugins.collectWorkerPromptSections({
           ticketId: 'T_ERP_1',

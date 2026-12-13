@@ -13,6 +13,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { post, put } from './api'
 import { ago, usePoll } from './hooks'
+import { piLauncherLabel } from './pi-launcher'
 import { Empty, Loading, Tabs, confirmAction, toast, useAction } from './ui'
 import './styles/tools-sync.css'
 import type {
@@ -663,13 +664,17 @@ export function ToolProviderPolicyPanel({
 }
 
 export function AiToolsPage({ initialTab = 'cli' }: { initialTab?: 'cli' | 'pi-container' }) {
-  const s = usePoll<AiToolsStatusResponse>('api/tools/status', 4000)
+  // The old #/pi bookmark remains usable without polling Podman on the CLI page.
+  const [readBackup, setReadBackup] = useState(false)
+  const backup = initialTab === 'pi-container' && readBackup
+  const s = usePoll<AiToolsStatusResponse>(backup ? 'api/tools/status?includePiContainer=1' : 'api/tools/status', 4000)
   const syncPoll = usePoll<ToolSyncStateResponse>('api/tools/sync/state', 15_000)
   const modelsPoll = usePoll<{ providers?: ToolProviderOption[] }>('api/settings/models', 60_000)
   const { busy, run } = useAction()
   const [tab, setTab] = useState<'cli' | 'pi-container'>(initialTab)
   useEffect(() => {
     setTab(initialTab)
+    setReadBackup(false)
   }, [initialTab])
 
   // CLI 多工具安装控制状态
@@ -697,7 +702,9 @@ export function AiToolsPage({ initialTab = 'cli' }: { initialTab?: 'cli' | 'pi-c
 
   const d = s.d
   const tools = d?.tools ?? []
-  const pi = (d?.piContainer ?? undefined) as any
+  const hostPi = d?.piLauncherMode === 'host'
+  const activeTab = hostPi ? (backup ? 'pi-container' : 'cli') : tab
+  const pi = (hostPi && !backup ? undefined : d?.piContainer) as any
   const job = pi?.job
   const piBuilding = job?.state === 'running'
   const piTarget = piPick || pi?.upgrade || pi?.latest || ''
@@ -762,9 +769,9 @@ export function AiToolsPage({ initialTab = 'cli' }: { initialTab?: 'cli' | 'pi-c
   }, [syncState, assignmentsDirty])
 
   const checkAll = () => run(async () => {
-    await post('api/tools/check', { includePiContainer: true })
+    await post('api/tools/check', { includePiContainer: !hostPi })
     await s.reload()
-  }, '已向 npm 查询全部 AI 工具与容器最新版本')
+  }, hostPi ? '已检查宿主机 AI 工具更新' : '已向 npm 查询全部 AI 工具与容器最新版本')
 
   const installTool = async (t: AiToolStatusView, chosenVer: string) => {
     const isBinary = t.installKind === 'binary'
@@ -904,10 +911,10 @@ export function AiToolsPage({ initialTab = 'cli' }: { initialTab?: 'cli' | 'pi-c
   }
 
   const applyPi = async (image: string, version?: string) => {
-    if (!await confirmAction(`让新任务改用 ${image}${version ? `（Pi ${version}）` : ''}？正在跑的任务不受影响，回退时切回原镜像即可。`, { title: '切换 Pi 容器镜像', okLabel: '确认切换' })) return
+    if (!await confirmAction(hostPi ? `将 ${image} 设为备用镜像？这不会改变当前宿主机运行模式。` : `让容器任务改用 ${image}${version ? `（Pi ${version}）` : ''}？正在跑的任务不受影响，回退时切回原镜像即可。`, { title: '切换 Pi 容器镜像', okLabel: '确认切换' })) return
     await run(async () => {
       const r = await post('api/pi/apply', { image })
-      toast(`新任务改用 Pi ${r.version}`)
+      toast(hostPi ? '已更新备用镜像，Pi 仍在宿主机运行' : `新容器任务改用 Pi ${r.version}`)
       await s.reload()
     })
   }
@@ -937,13 +944,14 @@ export function AiToolsPage({ initialTab = 'cli' }: { initialTab?: 'cli' | 'pi-c
           </p>
         </div>
         <div className="actions">
-          <button type="button" className="btn" disabled={busy || anyCliRunning} onClick={checkAll}>
+          <button type="button" className="btn" disabled={!d || busy || anyCliRunning} onClick={checkAll}>
             检查全部更新
           </button>
         </div>
       </header>
 
       <Loading d={d} err={s.err} />
+      {backup && !d && s.err && <button type="button" onClick={() => setReadBackup(false)}>返回宿主机工具</button>}
 
       {d && (
         <>
@@ -964,22 +972,31 @@ export function AiToolsPage({ initialTab = 'cli' }: { initialTab?: 'cli' | 'pi-c
               <small>{syncState?.lastSyncedAt ? `上次同步 ${ago(syncState.lastSyncedAt)}` : '支持 5 工具逐项分发'}</small>
             </div>
             <div className="kpi-cell">
-              <span>Pi 容器镜像</span>
-              <b>{pi?.version ? `v${pi.version}` : '—'}</b>
-              <small>{pi?.upgrade ? `有新版 ${pi.upgrade}` : pi?.base ? '已继承开发底座' : '容器隔离执行器'}</small>
+              <span>Pi 运行环境</span>
+              <b style={{ fontSize: '1rem' }}>{piLauncherLabel(d.piLauncherMode, d.piSharedEnabled)}</b>
+              <small>{hostPi ? <a href="#/devenv">开发环境与共享缓存 →</a>
+                : pi?.version ? `镜像 v${pi.version}${pi.upgrade ? ` · 可升级至 ${pi.upgrade}` : ''}` : '镜像版本未确认'}</small>
             </div>
           </div>
 
-          <Tabs
+          {hostPi && initialTab === 'pi-container' && (
+            <div className="headrow">
+              <p className="meta">Pi 正在宿主机运行。管理备用镜像不会切换启动方式。</p>
+              <button type="button" onClick={() => setReadBackup(!backup)}>
+                {backup ? '返回宿主机工具' : '手动读取备用镜像'}
+              </button>
+            </div>
+          )}
+          {!hostPi && <Tabs
             value={tab}
             onChange={v => setTab(v as 'cli' | 'pi-container')}
             items={[
               ['cli', 'AI 命令行工具'],
               ['pi-container', 'Pi 容器镜像（Podman）'],
             ]}
-          />
+          />}
 
-          {tab === 'cli' && (
+          {activeTab === 'cli' && (
             <section className="aitools-sec" aria-label="AI 命令行工具版本">
               <div className="aitools-toolbar">
                 <label className="check" style={{ margin: 0 }}>
@@ -1034,7 +1051,7 @@ export function AiToolsPage({ initialTab = 'cli' }: { initialTab?: 'cli' | 'pi-c
                         <span className="pill" data-tone={tone || undefined}>{badgeText}</span>
                       </div>
 
-                      <p className="meta aitool-card__desc">{t.description}</p>
+                      <p className="meta aitool-card__desc">{hostPi && t.id === 'pi-cli' ? '在宿主机直接运行，使用本机安装的 Pi 命令行工具。' : t.description}</p>
 
                       <dl className="kvs aitool-card__kvs">
                         <dt>当前版本</dt>
@@ -1616,7 +1633,7 @@ export function AiToolsPage({ initialTab = 'cli' }: { initialTab?: 'cli' | 'pi-c
             </section>
           )}
 
-          {tab === 'pi-container' && (
+          {activeTab === 'pi-container' && (
             <section className="aitools-sec" aria-label="Pi 容器镜像管理">
               {!pi ? (
                 <Empty>当前环境未启用 Podman Pi 容器镜像管理（主机直跑 CLI 仍可正常使用）。</Empty>
@@ -1628,13 +1645,13 @@ export function AiToolsPage({ initialTab = 'cli' }: { initialTab?: 'cli' | 'pi-c
 
                   <div className="card">
                     <div className="headrow">
-                      <h2>当前容器镜像</h2>
+                      <h2>{hostPi ? '备用容器镜像' : '当前容器镜像'}</h2>
                       <button type="button" disabled={busy} onClick={checkPiOnly}>刷新容器检查</button>
                     </div>
                     <dl className="kvs">
                       <dt>Pi 版本</dt>
                       <dd>{pi.version ? <b className="mono">{pi.version}</b> : <span className="warn">{pi.versionError || '未知'}</span>}</dd>
-                      <dt>在用镜像</dt>
+                      <dt>{hostPi ? '已选镜像' : '在用镜像'}</dt>
                       <dd className="mono aitool-card__path">{pi.image}</dd>
                       <dt>开发底座</dt>
                       <dd>
@@ -1653,7 +1670,7 @@ export function AiToolsPage({ initialTab = 'cli' }: { initialTab?: 'cli' | 'pi-c
 
                   {!pi.base && pi.recommendedBase && !piBuilding && (
                     <div className="alert" data-lv="warn">
-                      当前在用容器镜像缺少开发环境底座，本机保留了开发镜像 <b className="mono">{pi.recommendedBase.split(':').at(-1)}</b>。
+                      已选容器镜像缺少开发环境底座，本机保留了开发镜像 <b className="mono">{pi.recommendedBase.split(':').at(-1)}</b>。
                       下方已自动选中该底座，点「构建」约 20 秒即可恢复完整开发环境（或前往 <a href="#/devenv"><b>共享开发环境 →</b></a>）。
                     </div>
                   )}
@@ -1670,9 +1687,9 @@ export function AiToolsPage({ initialTab = 'cli' }: { initialTab?: 'cli' | 'pi-c
                         else void buildPi(pi.upgrade, b)
                       }}
                     >
-                      有新版本 Pi {pi.upgrade}（容器在用 {pi.version}）。
+                      有新版本 Pi {pi.upgrade}（所选镜像 {pi.version}）。
                       {hasExactImage(pi.upgrade, pi.base || pi.recommendedBase || '')
-                        ? '对应开发环境镜像已构建好，点此立即切换。'
+                        ? '对应开发环境镜像已构建好，点此选择镜像。'
                         : '点此保留开发环境并构建新镜像。'}
                     </a>
                   )}
@@ -1733,7 +1750,7 @@ export function AiToolsPage({ initialTab = 'cli' }: { initialTab?: 'cli' | 'pi-c
                         <pre className="aitool-log">{job.log.slice(-40).join('\n') || '…'}</pre>
                         {job.state === 'done' && job.image !== pi.image && (
                           <button type="button" className="primary" style={{ marginTop: 8 }} disabled={busy} onClick={() => void applyPi(job.image, job.version)}>
-                            让新任务改用 {job.image.split(':').at(-1)}
+                            {hostPi ? '备用镜像设为' : '让新容器任务改用'} {job.image.split(':').at(-1)}
                           </button>
                         )}
                       </div>
@@ -1746,7 +1763,7 @@ export function AiToolsPage({ initialTab = 'cli' }: { initialTab?: 'cli' | 'pi-c
                       <div className="aitool-imginfo">
                         <div>
                           <b className="mono">{i.tag}</b>
-                          {i.current && <span className="pill" data-tone="done" style={{ marginLeft: 8 }}>当前在用</span>}
+                          {i.current && <span className="pill" data-tone="done" style={{ marginLeft: 8 }}>{hostPi ? '已选备用' : '当前在用'}</span>}
                         </div>
                         <div className="meta">
                           Pi {i.version || '未知'} · {describeDevBrief(i.base, i.features, i.packages)} · {i.size} · {ago(i.createdAt)}
@@ -1754,7 +1771,7 @@ export function AiToolsPage({ initialTab = 'cli' }: { initialTab?: 'cli' | 'pi-c
                       </div>
                       {!i.current && (
                         <div className="actions">
-                          <button type="button" disabled={busy || piBuilding} onClick={() => void applyPi(i.image, i.version)}>切换到这个</button>
+                          <button type="button" disabled={busy || piBuilding} onClick={() => void applyPi(i.image, i.version)}>{hostPi ? '设为备用镜像' : '切换到这个'}</button>
                           <button type="button" className="ghost danger" disabled={busy} onClick={() => void removePi(i.image)}>删除</button>
                         </div>
                       )}

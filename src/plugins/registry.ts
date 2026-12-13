@@ -7,6 +7,7 @@
 import type { DatabaseSync } from 'node:sqlite'
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import type { DomainEvent } from '../core/index.ts'
+import { PROGRAM_DIAGNOSTICS } from '../shared/program-diagnostics.ts'
 import type {
   DirectorHighRiskPluginAction,
   DirectorPluginContext,
@@ -266,12 +267,15 @@ export class PluginRegistry {
   collectDirectorPromptSectionsWithStats(
     ctx: DirectorPromptInjectionContext,
     maxTotalChars = TOTAL_PLUGIN_SECTIONS_MAX_CHARS,
-  ): { sections: string[]; stats: DirectorPromptSectionStats } {
+    plannedMemory?: readonly string[],
+  ): { sections: string[]; stats: DirectorPromptSectionStats; acceptedMemory?: string[] } {
     const budget = Math.max(400, Math.floor(maxTotalChars))
     const rawEntries: { index: number; id: string; text: string }[] = []
 
     this.plugins.forEach((plugin, index) => {
       if (!plugin.directorPromptSection || !this.isEnabled(plugin)) return
+      // Director has already resolved memory against its session and scope. Never run it twice.
+      if (plannedMemory && plugin.id === TIER1_MEMORY_PLUGIN) return
       // 独立问候轮次仅放行 memory-skills 提取极简跨任务语言/称呼习惯，跳过无关业务与编排插件
       if (ctx.intentKind === 'greeting' && plugin.id !== TIER1_MEMORY_PLUGIN) return
       try {
@@ -333,7 +337,19 @@ export class PluginRegistry {
     }
 
     // 2. 第一梯队 memory-skills 保底配额（确保不被排在其后的 suites 等第二梯队插件挤出）
-    if (memoryEntry) {
+    const acceptedMemory: string[] = []
+    if (plannedMemory) {
+      // Keep exact, whole partitions. A string clipped in the middle cannot prove delivery of its records.
+      for (const text of plannedMemory) {
+        if (usedChars + (selected.length > 0 ? 2 : 0) + text.length > budget) continue
+        acceptedMemory.push(text)
+        pushSelected({ id: TIER1_MEMORY_PLUGIN, index: -1, text }, text)
+      }
+      if (acceptedMemory.length < plannedMemory.length) {
+        (acceptedMemory.length ? truncatedPlugins : omittedPlugins).push(TIER1_MEMORY_PLUGIN)
+      }
+      if (acceptedMemory.length) perPluginChars[TIER1_MEMORY_PLUGIN] = acceptedMemory.join('\n\n').length
+    } else if (memoryEntry) {
       const sep = selected.length > 0 ? 2 : 0
       const avail = Math.max(0, budget - usedChars - sep)
       if (avail >= memoryEntry.text.length) {
@@ -374,7 +390,7 @@ export class PluginRegistry {
       omittedPlugins,
     }
     this.lastPromptStats = stats
-    return { sections, stats }
+    return { sections, stats, ...(plannedMemory ? { acceptedMemory } : {}) }
   }
 
   /** 收集所有已启用插件向 Director 系统提示注入的片段（受分层预算与总上限约束）。 */
@@ -394,6 +410,8 @@ export class PluginRegistry {
         this.onError(plugin.id, 'workerPromptSection', error)
       }
     }
+    // Append only for concrete assignments, after existing plugin constraints.
+    if (ctx.promptText?.trim() || ctx.title?.trim()) sections.push(PROGRAM_DIAGNOSTICS)
     return sections
   }
 

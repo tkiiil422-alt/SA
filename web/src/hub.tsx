@@ -12,6 +12,7 @@ import { del, post, put } from './api'
 import { useDisabledPlugins } from './components/AppShell'
 import { usePoll } from './hooks'
 import { Empty, Sheet, Skeleton, confirmAction, toast, useAction } from './ui'
+import { Icon } from './icons'
 import type { AgentPresetRecord, HubSummaryResponse, PluginCategory, PluginDescriptor } from '../../src/shared/api-types.ts'
 
 const CATEGORY_LABEL: Record<string, string> = {
@@ -412,7 +413,6 @@ export function HubPage() {
       <div className="hub-header">
         <div>
           <h1>能力中心</h1>
-          <p className="meta">统一管理智能体对话渠道、Skill 技能、MCP 外部工具与自动化记忆链路。</p>
         </div>
         <div className="hub-header__stats mono">
           <span>可用插件 {plugins.filter(p => p.enabled).length}/{plugins.length}</span>
@@ -457,11 +457,11 @@ export function HubPage() {
             <span className="meta">微信、QQ、飞书与网页端共用同一套 GY 智能体上下文，随时跨端接力对话。</span>
             <a className="primary small" href="#/director">前往 GY 智能体</a>
           </div>
-          <div className="hub-grid">
+          <div className="hub-grid hub-grid--channels">
             {channelCards.map(ch => (
               <div key={ch.id} className={ch.online ? 'hub-card' : 'hub-card is-off'}>
                 <div className="hub-card__head">
-                  <b>{ch.name}</b>
+                  <b><Icon name={ch.id === 'web' ? 'director' : ch.id === 'wechat' ? 'wechat' : ch.id === 'qq' ? 'councils' : 'connections'} size={19} />{ch.name}</b>
                   <span className="wb-chip" data-tone={ch.online ? 'run' : undefined}>
                     {ch.badge}
                   </span>

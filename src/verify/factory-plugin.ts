@@ -6,6 +6,8 @@
  * - HTTP API：`/api/runners`（列出可用执行器与已登记脚本）、`/api/runners/run`（运行注册脚本或 CLI 适配器）
  * - Director 工具：`ticket_diff`、`ticket_review`、`ticket_merge`、`browser_verify`、`runners_list`、`runner_script_run`
  */
+import { createHash, randomBytes } from 'node:crypto'
+import { readFileSync, realpathSync, statSync } from 'node:fs'
 import { isAbsolute, join, resolve, sep } from 'node:path'
 import { z } from 'zod'
 import type { SubsystemPlugin } from '../plugins/types.ts'
@@ -14,7 +16,7 @@ import type { GoalService } from '../goal/service.ts'
 import type { AdminHost } from '../admin/host.ts'
 import type { RunnerDescriptor, RunnerModelOption, RunnerPermissionMode, ThinkingLevel } from '../shared/api-types.ts'
 import { AI_TOOL_COMPAT_PROFILES } from '../executor/cli-compat.ts'
-import type { RegisteredScriptRunner, RunnerRegistry } from '../executor/runner.ts'
+import type { RegisteredScriptRunner, RunnerRegistry, RunnerExecutionResult } from '../executor/runner.ts'
 import { runBrowserVerify } from './browser.ts'
 import { issuesOf } from '../admin/http.ts'
 
@@ -23,7 +25,7 @@ export interface EngineeringFactoryPluginDeps {
   scriptRunner: RegisteredScriptRunner
   workspaceRoot: string
   getProjects: () => ProjectService | undefined
-  getGoals: () => Pick<GoalService, 'recordEvidence' | 'view'> | undefined
+  getGoals: () => (Pick<GoalService, 'recordEvidence' | 'view'> & Partial<Pick<GoalService, 'evidenceAttempt'>>) | undefined
   getAdminHost: () => AdminHost | undefined
   createTicketPr?: (ticketId: string, input: { repo: string; head: string; base?: string; title: string; body: string }) => Promise<{ ok: true; url: string; number: number } | { ok: false; message: string }>
 }
@@ -58,6 +60,45 @@ export function resolveTicketWorkspace(workspaceRoot: string, ticketId?: string)
     throw new Error('任务工作区路径越界')
   }
   return target
+}
+
+/** 只读本次已登记核验脚本列出的结果，不扫描整个工作区，拒绝越界、缺失或过大的文件。 */
+function snapshotFiles(root: string, names: readonly string[]): string | undefined {
+  if (!names.length || names.length > 8) return undefined
+  try {
+    const base = realpathSync(root)
+    const hash = createHash('sha256')
+    let bytes = 0
+    for (const name of names) {
+      if (!name || isAbsolute(name) || name.split(/[\\/]/).includes('..')) return undefined
+      const file = realpathSync(resolve(base, name))
+      if (!file.startsWith(base + sep)) return undefined
+      const st = statSync(file)
+      bytes += st.size
+      if (!st.isFile() || !st.size || bytes > 8 * 1024 * 1024) return undefined
+      hash.update(JSON.stringify([name, st.size])).update(readFileSync(file))
+    }
+    return 'sha256:' + hash.digest('hex')
+  } catch { return undefined }
+}
+
+function recordRun(goals: ReturnType<EngineeringFactoryPluginDeps['getGoals']>, ticketId: string, runId: string,
+  attemptId: string, cwd: string, result: RunnerExecutionResult, criterionId?: string, scriptId?: string, inputFile?: string,
+) {
+  if (!goals) return
+  const names = [...(inputFile ? [inputFile] : []), ...result.artifacts.map(p => join('output', 'scripts', runId, p))]
+  const recheck = () => snapshotFiles(cwd, names)
+  const verifiedScript = scriptId === 'sales-report-check' && !!criterionId && !!inputFile
+    && result.artifacts.includes('sales-summary.json') && result.artifacts.length >= 2 && !!result.data
+  const artifactDigest = verifiedScript ? recheck() : undefined
+  const passed = result.ok && result.exitCode === 0 && !result.timedOut && !result.cancelled
+  goals.recordEvidence(ticketId, {
+    kind: scriptId ? 'data' : 'command', runId,
+    ...(criterionId ? { criterionId } : {}),
+    artifactVersion: artifactDigest ?? 'unverified',
+    passed,
+    summary: `[${result.runnerId}${scriptId ? ':' + scriptId : ''}${artifactDigest ? '' : '·仅执行记录'}] ${(result.stdout || result.stderr || (passed ? '运行结束' : '执行失败')).slice(0, 300)}`,
+  }, artifactDigest ? { source: 'verifier', attemptId, artifactDigest, recheck } : { source: 'runner', attemptId })
 }
 
 const RunnerRunSchema = z.object({
@@ -204,8 +245,11 @@ export function createEngineeringFactoryPlugin(deps: EngineeringFactoryPluginDep
           sendJson(res, 400, { error: 'invalid', message: err instanceof Error ? err.message : String(err) })
           return true
         }
+        const goals = deps.getGoals()
+        const attemptId = parsed.data.ticketId ? goals?.evidenceAttempt?.(parsed.data.ticketId) : undefined
+        const runId = `run_${randomBytes(10).toString('hex')}`
         const result = await runner.runOnce({
-          id: `run_${Date.now().toString(36)}`,
+          id: runId,
           cwd,
           ...(parsed.data.scriptId ? { scriptId: parsed.data.scriptId } : {}),
           ...(parsed.data.scriptParams ? { scriptParams: parsed.data.scriptParams } : {}),
@@ -217,14 +261,8 @@ export function createEngineeringFactoryPlugin(deps: EngineeringFactoryPluginDep
           ...(parsed.data.recoveryId ? { recoveryId: parsed.data.recoveryId } : {}),
         })
         if (parsed.data.ticketId) {
-          deps.getGoals()?.recordEvidence(parsed.data.ticketId, {
-            kind: runner.kind === 'script' ? 'data' : 'command',
-            ...(parsed.data.criterionId ? { criterionId: parsed.data.criterionId } : {}),
-            runId: parsed.data.recoveryId || `runner_${Date.now().toString(36)}`,
-            artifactVersion: result.artifacts[0] || 'working-tree',
-            passed: result.ok,
-            summary: `[${runner.id}${parsed.data.scriptId ? `:${parsed.data.scriptId}` : ''}] ${(result.stdout || result.stderr || (result.ok ? '成功' : '失败')).slice(0, 300)}`,
-          })
+          recordRun(goals, parsed.data.ticketId, runId, attemptId ?? '', cwd, result, parsed.data.criterionId,
+            runner === deps.scriptRunner ? parsed.data.scriptId : undefined, str(parsed.data.scriptParams?.inputFile))
         }
         sendJson(res, 200, { ok: result.ok, result })
         return true
@@ -334,8 +372,11 @@ export function createEngineeringFactoryPlugin(deps: EngineeringFactoryPluginDep
         if (!scriptId) throw new Error('runner_script_run 需要已登记的 scriptId')
         const ticketId = str(args.ticketId) || undefined
         const cwd = resolveTicketWorkspace(deps.workspaceRoot, ticketId)
+        const goals = deps.getGoals()
+        const attemptId = ticketId ? goals?.evidenceAttempt?.(ticketId) : undefined
+        const runId = `scr_${randomBytes(10).toString('hex')}`
         const result = await deps.scriptRunner.runOnce({
-          id: `scr_${Date.now().toString(36)}`,
+          id: runId,
           cwd,
           scriptId,
           scriptParams: (typeof args.scriptParams === 'object' && args.scriptParams !== null && !Array.isArray(args.scriptParams))
@@ -343,14 +384,8 @@ export function createEngineeringFactoryPlugin(deps: EngineeringFactoryPluginDep
             : {},
         })
         if (ticketId) {
-          deps.getGoals()?.recordEvidence(ticketId, {
-            kind: 'data',
-            ...(str(args.criterionId) ? { criterionId: str(args.criterionId) } : {}),
-            runId: `scr_${Date.now().toString(36)}`,
-            artifactVersion: result.artifacts[0] || 'working-tree',
-            passed: result.ok,
-            summary: `[script:${scriptId}] ${(result.stdout || result.stderr).slice(0, 300)}`,
-          })
+          recordRun(goals, ticketId, runId, attemptId ?? '', cwd, result, str(args.criterionId), scriptId,
+            str((args.scriptParams as Record<string, unknown> | undefined)?.inputFile))
         }
         return { ok: result.ok, result }
       },

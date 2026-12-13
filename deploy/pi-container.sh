@@ -47,6 +47,15 @@ MCP_PORT="$(port_of "$SA_MCP_URL")"
 # reachable through the admin proxy but never from the LAN. SA_PREVIEW_PORTS is a comma list from the runtime; only
 # integers in the allowed range are used, and SA_PI_NETWORK still overrides the whole network specification.
 PASTA_OPTIONS="--no-map-gw,-T,$GATEWAY_PORT,-T,$MCP_PORT"
+if [[ -n "${SA_EXTRA_MCP_PORTS:-}" ]]; then
+  # 仅转发用户在 MCP 设置里显式启用给 Pi 的本机 HTTP/SSE 外部 MCP 端口（由 runtime 预先剔除受保护控制端口）
+  IFS=',' read -r -a EXTRA_MCP_LIST <<< "$SA_EXTRA_MCP_PORTS"
+  for extra_mcp_port in "${EXTRA_MCP_LIST[@]}"; do
+    [[ "$extra_mcp_port" =~ ^[0-9]+$ ]] || continue
+    (( extra_mcp_port >= 1024 && extra_mcp_port <= 65535 )) || continue
+    PASTA_OPTIONS+=",-T,$extra_mcp_port"
+  done
+fi
 PROXY_ENV=()
 if [[ -n "${SA_PROXY_PORT:-}" && "${SA_PROXY_PORT}" =~ ^[0-9]+$ ]] && (( SA_PROXY_PORT >= 1 && SA_PROXY_PORT <= 65535 )); then
   # 仅按数据面端口转发宿主机代理（如 FlClash/Mihomo 7890），绝不转发 9090 控制端口，继续保持 --no-map-gw 隔离

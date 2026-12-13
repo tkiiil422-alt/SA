@@ -58,7 +58,8 @@ export function installMobileViewportLock(): () => void {
     try {
       target.scrollIntoView({ block: 'nearest', inline: 'nearest' })
     } catch { /* ignore */ }
-    const feed = document.querySelector('.dir-feed, .wb-feed') as HTMLElement | null
+    // 工作台由自身的 ResizeObserver 根据跟随状态处理，不能在阅读历史时强制吸底。
+    const feed = document.querySelector('.dir-feed') as HTMLElement | null
     if (feed && feed.scrollHeight - feed.scrollTop - feed.clientHeight < 260) {
       feed.scrollTop = feed.scrollHeight
     }

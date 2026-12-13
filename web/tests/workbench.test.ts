@@ -6,6 +6,7 @@ import { WorkbenchPage, buildConversationBlocks, groupConversationTurns } from '
 import { LiveContext } from '../src/useLive'
 import { DialogHost, ToastHost } from '../src/ui'
 import type { Step } from '../src/useSteps'
+import { installMobileViewportLock } from '../src/hooks/useViewportLock'
 
 describe('buildConversationBlocks (Claude Desktop × ORCA timeline)', () => {
   it('merges user steps, backfills historical prompt/inputs without duplicates, and groups ORCA traces', () => {
@@ -433,6 +434,51 @@ describe('WorkbenchPage 交互升级：模型选择、思考等级、自定义�
     expect(screen.getByRole('tab', { name: 'Diff' })).toBeTruthy()
     expect(screen.getByRole('tab', { name: '预览' })).toBeTruthy()
     expect(screen.queryByRole('tab', { name: '产物' })).toBeNull()
+  })
+
+  it('工作台输入聚焦不抢历史阅读位置，已贴底时随键盘或输入区高度变化继续跟随', async () => {
+    const originalMedia = window.matchMedia
+    vi.stubGlobal('innerWidth', 390)
+    vi.stubGlobal('matchMedia', (q: string) => ({ ...originalMedia(q), matches: q.includes('max-width: 959px') }))
+    let resizeFeed: (() => void) | undefined
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(private notify: () => void) {}
+      observe(target: Element) {
+        if (target.classList.contains('wb-feed')) resizeFeed = this.notify
+      }
+      disconnect() {}
+    })
+    const dispose = installMobileViewportLock()
+    try {
+      render(React.createElement(WorkbenchPage, { ticketId: 'tk_wb_1' }))
+      await screen.findByText('初始需求')
+      await new Promise(resolve => requestAnimationFrame(resolve))
+      const feed = document.querySelector('.wb-feed') as HTMLElement
+      Object.defineProperty(feed, 'scrollHeight', { configurable: true, value: 1200 })
+      Object.defineProperty(feed, 'clientHeight', { configurable: true, value: 400 })
+      // 离底 205px：不在工作台跟随区，却落在旧键盘逻辑强制贴底的 260px 范围内。
+      fireEvent.scroll(feed, { target: { scrollTop: 595 } })
+      const jump = screen.getByRole('button', { name: /回到底部/ })
+      vi.useFakeTimers()
+      const input = document.querySelector('.wb-composebox textarea') as HTMLTextAreaElement
+      input.focus()
+      vi.advanceTimersByTime(400)
+      expect(feed.scrollTop).toBe(595)
+      expect(resizeFeed).toBeDefined()
+      Object.defineProperty(feed, 'clientHeight', { configurable: true, value: 200 })
+      resizeFeed!()
+      expect(feed.scrollTop).toBe(595)
+      fireEvent.click(jump)
+      // jsdom 不会像浏览器一样自动把 scrollTop 限制在最大值。
+      feed.scrollTop = 1000
+      Object.defineProperty(feed, 'clientHeight', { configurable: true, value: 120 })
+      resizeFeed!()
+      expect(feed.scrollTop).toBe(1200)
+    } finally {
+      dispose()
+      vi.useRealTimers()
+      vi.unstubAllGlobals()
+    }
   })
 
   it('手机端渲染精简状态条与 4 视图（无产物页），并可通过配置抽屉切换模型与思考等级', async () => {

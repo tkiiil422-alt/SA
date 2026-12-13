@@ -7,7 +7,8 @@
  *   通过 `DirectorBridge.notify()` 精准触发主动自愈、飞书一键审批卡片或简洁进度播报。
  */
 import type { ActivityLog } from '../executor/activity.ts'
-import type { AdminHost } from '../admin/host.ts'
+import type { AdminHost, TicketSummaryView } from '../admin/host.ts'
+import type { Effects } from '../effects/effects.ts'
 import type { OptionsStore } from '../admin/options.ts'
 import type { EventLog } from '../ledger/events.ts'
 import type { PluginRegistry } from '../plugins/registry.ts'
@@ -16,7 +17,8 @@ import type { HostOpsService } from './host-ops.ts'
 
 export interface DirectorWatchdogDeps {
   bridge: DirectorBridge
-  host: Pick<AdminHost, 'overview' | 'listTickets'>
+  host: Pick<AdminHost, 'overview' | 'listTickets'> & Partial<Pick<AdminHost, 'ticket' | 'secretRequests'>>
+  effects?: Pick<Effects, 'kickWaitingLaunch'>
   options: OptionsStore
   events: EventLog
   activity?: Pick<ActivityLog, 'list'>
@@ -55,13 +57,18 @@ const DISK_ALERT_COOLDOWN_MS = 6 * 60 * 60_000
 const PROXY_ALERT_BASE_COOLDOWN_MS = 2 * 60 * 60_000
 const PROXY_ALERT_MAX_COOLDOWN_MS = 6 * 60 * 60_000
 const MAX_MILESTONES_PER_TICKET = 2
+const HOLD_NOTE = /(?:已达到预算上限|(?:额度|配额|预算|限流|quota|rate limit).{0,20}(?:等待|暂停|上限|耗尽|重试|exceeded)|等待(?:人工|授权|审批|确认|额度|配额)|已手动停止|已取消执行)/i
+const time = (iso?: string) => iso ? Date.parse(iso) || 0 : 0
+const stageOf = ({ stage }: TicketSummaryView): string => typeof stage === 'string'
+  ? stage : stage.stage === 'working' && stage.action === 'queued' ? 'queued' : stage.stage
 
 export class DirectorWatchdog {
   private readonly doNow: () => Date
   private readonly intervalMs: number
   private timer?: ReturnType<typeof setInterval>
   private ticking = false
-  private readonly stallNotifiedAt = new Map<string, number>()
+  private readonly stallNotifiedAt = new Map<string, { at: number; lastAt: number; fingerprint: string; resumed?: boolean }>()
+  private readonly pressure = new Set<string>()
   private readonly milestoneSent = new Map<string, { count: number; lastAt: number; lastStep?: string }>()
   private readonly missionApprovalSent = new Set<string>()
   private readonly missionFailedNotified = new Set<string>()
@@ -110,101 +117,133 @@ export class DirectorWatchdog {
   }
 
   private async checkOpenTickets(nowMs: number, stallMinutes: number, milestoneMinutes: number): Promise<void> {
-    const open = this.deps.host.listTickets({ status: 'open', limit: 30, offset: 0 }).items
-    const openIds = new Set(open.map(t => t.id))
-
-    for (const id of [...this.stallNotifiedAt.keys()]) {
-      if (!openIds.has(id)) this.stallNotifiedAt.delete(id)
-    }
-    for (const id of [...this.milestoneSent.keys()]) {
-      if (!openIds.has(id)) this.milestoneSent.delete(id)
-    }
-
     const stallMs = stallMinutes > 0 ? Math.max(2, stallMinutes) * 60_000 : 0
     const milestoneMs = milestoneMinutes > 0 ? milestoneMinutes * 60_000 : 0
+    if (!stallMs && !milestoneMs) return
 
-    for (const tk of open) {
-      // 等待人工回复或排队未开工的工单不算「卡死」
-      if (tk.needsPerson) continue
-      const stageName = tk.stage.stage === 'working' && tk.stage.action === 'queued' ? 'queued' : tk.stage.stage
-      if (stageName === 'queued' || stageName === 'idle' || stageName === 'ended') continue
+    // Newest-first lists otherwise leave the oldest, quietest tickets permanently invisible.
+    const { host, activity, events, effects } = this.deps
+    const overview = host.overview()
+    if (overview.paused) return
+    const running = new Map(overview.runningSteps?.map(r => [r.id, r]))
+    const awaitingGrant = new Set(host.secretRequests?.().filter(r => r.status === 'pending').map(r => r.ticketId))
+    const open = new Map<string, TicketSummaryView>()
+    for (let offset = 0; ; ) {
+      const page = host.listTickets({ status: 'open', limit: 100, offset })
+      const before = open.size
+      for (const ticket of page.items) open.set(ticket.id, ticket)
+      offset += page.items.length
+      if (offset >= page.total || open.size === before) break
+    }
+    for (const id of this.stallNotifiedAt.keys()) if (!open.has(id)) this.stallNotifiedAt.delete(id)
+    for (const id of this.milestoneSent.keys()) if (!open.has(id)) this.milestoneSent.delete(id)
+    for (const id of this.pressure.keys()) if (!open.has(id)) this.pressure.delete(id)
 
-      const act = this.deps.activity?.list(tk.id)
-      const actItems = act?.items ?? []
-      // 计算「本轮续跑」的实际启动时间：优先取最新一条 user 指令步进，其次才回退到「多执行器分流/开始执行」或 tk.createdAt，
-      // 既避免 3 小时前的重开工单刚续跑几秒就误报「已运行 172 分钟」，也避免中途重连会话重置计时。
-      let runStartIso = tk.createdAt
-      let latestUserAt: string | undefined
-      let latestDispatchAt: string | undefined
-      for (let i = actItems.length - 1; i >= 0; i -= 1) {
-        const it = actItems[i]!
-        if (!latestUserAt && it.kind === 'user') {
-          latestUserAt = it.at
-          break
+    for (const tk of open.values()) {
+      try {
+        const stage = stageOf(tk)
+        if (tk.status !== 'open' || tk.needsPerson || awaitingGrant.has(tk.id) || (stage !== 'working' && stage !== 'queued')) continue
+        const queued = stage === 'queued'
+        const step = running.get(tk.id)
+        if (queued && step) continue // inconsistent snapshot; let the scheduler settle
+        const act = activity?.list(tk.id)
+        const items = act?.items ?? []
+        const latestUser = items.findLast(e => e.kind === 'user' && e.tool !== 'follow_up')
+        const start = Math.max(time(tk.createdAt), time(step?.since), time(latestUser?.at),
+          queued || (!step?.since && !latestUser && !items.length) ? time(tk.updatedAt) : 0)
+        if (!Number.isFinite(Date.parse(tk.createdAt)) || nowMs < start) continue
+        const last = items.findLast(e => time(e.at) >= start && e.kind !== 'user' && e.phase !== 'usage'
+          && (e.kind !== 'turn' || e.phase === 'approval' || HOLD_NOTE.test(e.summary)))
+        if (last?.phase === 'approval' || (last?.kind === 'turn' && HOLD_NOTE.test(last.summary))) continue
+        const real = items.findLast(e => time(e.at) >= start && e.kind !== 'turn' && e.kind !== 'user' && e.phase !== 'usage')
+        const progress = Math.max(time(real?.at), time(act?.lastWorkerOutputAt))
+        const lastAt = Math.max(start, progress)
+        const idleMs = nowMs - lastAt
+        const elapsedMs = nowMs - start
+        const hasStarted = Boolean(real || act?.lastWorkerOutputAt) && progress >= start
+        const previous = this.stallNotifiedAt.get(tk.id)
+        if (!queued && previous && !previous.resumed && progress > previous.at && real?.status !== 'error') {
+          events.add({ kind: 'ticket.progress_resumed', level: 'info', ticketId: tk.id,
+            text: '执行器再次产生有效活动，任务结果仍待验收', data: { fingerprint: previous.fingerprint } })
+          previous.resumed = true
         }
-        if (!latestDispatchAt && it.kind === 'turn' && /(?:多执行器分流|开始执行)/.test(it.summary || '')) {
-          latestDispatchAt = it.at
-        }
-      }
-      if (latestUserAt) runStartIso = latestUserAt
-      else if (latestDispatchAt) runStartIso = latestDispatchAt
-      // 跳过纯系统启动样板提示（如「外部会话就绪」「多执行器分流」），挑选最新一条有实际语义的进展步骤
-      const isBoilerplateNote = (s: { kind: string; summary?: string }): boolean =>
-        s.kind === 'turn' && /(?:外部会话就绪|多执行器分流|这一轮结束|已接单)/.test(s.summary || '')
-      let lastSubstantiveStep: (typeof actItems)[number] | undefined
-      for (let i = actItems.length - 1; i >= 0; i -= 1) {
-        const it = actItems[i]!
-        if (it.kind === 'user' || isBoilerplateNote(it)) continue
-        lastSubstantiveStep = it
-        break
-      }
-      const lastStepItem = lastSubstantiveStep ?? actItems.at(-1)
-      const lastActivityIso = act?.updatedAt || tk.updatedAt || tk.createdAt
-      const lastActivityMs = new Date(lastActivityIso).getTime()
-      const runStartMs = new Date(runStartIso).getTime()
-      if (!Number.isFinite(lastActivityMs) || !Number.isFinite(runStartMs)) continue
+        // Tools can build silently for a long time. Even after the grace period, silence only warrants a check.
+        const grace = real?.kind === 'tool' && real.status === 'running' ? 2 * stallMs : stallMs
+        const saturated = queued && overview.slots && overview.slots.used >= overview.slots.max
+        if (!saturated) this.pressure.delete(tk.id)
+        if (stallMs && idleMs >= grace) {
+          if (saturated) {
+            if (!this.pressure.has(tk.id)) {
+              this.pressure.add(tk.id)
+              events.add({ kind: 'ticket.queue_pressure', ticketId: tk.id, level: 'info', text: '工位已满，任务仍在排队，未重派' })
+            }
+            continue
+          }
+          const reason = queued ? 'queue_stalled' : hasStarted ? 'progress_stalled' : 'launch_stalled'
+          if (previous && (lastAt <= previous.lastAt || nowMs - previous.at < STALL_COOLDOWN_MS)) continue
 
-      const idleMs = Math.max(0, nowMs - lastActivityMs)
-      const elapsedMs = Math.max(0, nowMs - runStartMs)
-      const lastStepText = lastStepItem
-        ? `${lastStepItem.tool ? `[${lastStepItem.tool}] ` : ''}${lastStepItem.summary || ''}`.trim()
-        : undefined
+          // Confirm against the current assignment before doing anything; the row may have changed
+          // during a prior notification. No inference from the presence of an external session ID.
+          const current = host.ticket?.(tk.id)
+          if (host.ticket && (!current || current.id !== tk.id || current.status !== 'open' || current.needsPerson
+            || stageOf(current) !== stage || current.outcome || current.attention || current.delivery)) continue
+          const assignment = current?.assignments.at(-1)
+          if (assignment && (assignment.state === 'ended' || (assignment.state === 'pending') !== queued
+            || time(assignment.startedAt ?? assignment.createdAt) > nowMs - grace)) continue
+          const currentAct = activity?.list(tk.id, 0, 1)
+          if (currentAct?.last !== act?.last || currentAct?.lastWorkerOutputAt !== act?.lastWorkerOutputAt) continue
+          const run = assignment?.id || String(start)
+          const fingerprint = `ticket:${tk.id}:${reason}:${run}`
+          const warnings = events.list({ ticketId: tk.id, level: 'warn', limit: 24 })
+          if (warnings.some(w => w.kind === 'budget.blocked' && time(w.at) >= start)) continue
+          // Reuse the persisted warning ledger after restart. A heartbeat is not a new episode.
+          const history = warnings.filter(w => w.kind === 'ticket.stalled' &&
+            (w.data as { fingerprint?: string } | undefined)?.fingerprint === fingerprint)
+          if (history.length >= 2 || history.some(w => time(w.at) >= lastAt || nowMs - time(w.at) < STALL_COOLDOWN_MS)) continue
 
-      // 1. 静默卡死判定 -> 唤醒 SA助手主动诊断并解决（stallMinutes=0 时关闭）
-      if (stallMs > 0 && idleMs >= stallMs) {
-        const lastAlert = this.stallNotifiedAt.get(tk.id) ?? 0
-        if (nowMs - lastAlert >= STALL_COOLDOWN_MS) {
-          this.stallNotifiedAt.set(tk.id, nowMs)
-          await this.deps.bridge.notify({
-            kind: 'ticket.stalled',
-            ticketId: tk.id,
-            title: tk.title,
-            idleMinutes: Math.max(1, Math.round(idleMs / 60_000)),
-            stage: stageName,
-            ...(lastStepText ? { lastStep: lastStepText } : {}),
+          const idleMinutes = Math.max(1, Math.floor(idleMs / 60_000))
+          const label = queued ? '排队尚未启动' : hasStarted ? '执行中未见新进展' : '启动后尚无有效输出'
+          // Only an unstarted, existing Pi launch may be nudged. Never retry an assignment,
+          // create a ticket or stop an external process to resolve uncertain delivery.
+          let kicked = false
+          if (queued && effects && current && assignment?.state === 'pending' && !assignment.startedAt && !assignment.report
+            && !current.assignments.some(a => a.state === 'running') && !current.canRetry
+            && Number.isFinite(Date.parse(assignment.createdAt)) && !current.assignments.some(a => a.id !== assignment.id && a.state === 'pending')
+            && !current.externalSessionId && (!current.runnerId || current.runnerId === 'pi')
+            && !current.project?.preparing && !hasStarted && history.length === 0
+            && this.deps.options.get().director.autoHeal && this.deps.options.get().director.maxAutoHealRounds > 0) {
+            const check = host.overview()
+            if (!check.paused && check.slots?.used < check.slots?.max && !check.runningSteps?.some(r => r.id === tk.id)
+              && !host.secretRequests?.().some(r => r.ticketId === tk.id && r.status === 'pending')) {
+              kicked = effects.kickWaitingLaunch(tk.id, assignment.id)
+            }
+          }
+          // Explicitly failed, retryable reports still use the pre-existing bounded repair policy.
+          const failed = !queued && current?.canRetry && !current.externalSessionId && !current.runnerId
+            && !step && !assignment && current.reports.at(-1)?.state === 'failed'
+          this.stallNotifiedAt.set(tk.id, { at: nowMs, lastAt, fingerprint })
+          events.add({
+            kind: 'ticket.stalled', ticketId: tk.id, level: 'warn', text: label,
+            data: { reason, fingerprint, idleMinutes, diagnosticOnly: !failed, kicked },
           })
+          await this.deps.bridge.notify({
+            kind: 'ticket.stalled', ticketId: tk.id, title: tk.title, idleMinutes,
+            stage: label, fingerprint, diagnosticOnly: !failed, kicked,
+          })
+          continue
         }
-        continue
-      }
 
-      // 2. 健康运行中的长耗时任务里程碑播报（按本轮耗时计时、跳过未出实质步骤的启动期、相同步骤不重复刷屏，每单最多 2 次）
-      if (milestoneMs > 0 && elapsedMs >= milestoneMs) {
+        if (queued || !real || !milestoneMs || elapsedMs < milestoneMs) continue
         const rec = this.milestoneSent.get(tk.id)
-        const count = rec?.count ?? 0
-        const sinceLast = rec ? nowMs - rec.lastAt : elapsedMs
-        const hasSubstantive = Boolean(lastSubstantiveStep) || actItems.length === 0
-        const repeatedStep = Boolean(rec?.lastStep && lastStepText && rec.lastStep === lastStepText)
-        if (count < MAX_MILESTONES_PER_TICKET && sinceLast >= milestoneMs && hasSubstantive && !repeatedStep) {
-          this.milestoneSent.set(tk.id, { count: count + 1, lastAt: nowMs, ...(lastStepText ? { lastStep: lastStepText } : {}) })
-          await this.deps.bridge.notify({
-            kind: 'milestone.progress',
-            ticketId: tk.id,
-            title: tk.title,
-            elapsedMinutes: Math.max(1, Math.round(elapsedMs / 60_000)),
-            stage: stageName,
-            ...(lastStepText ? { lastStep: lastStepText } : {}),
-          })
-        }
+        const lastStepText = real.kind === 'think' ? '正在分析' : `${real.tool ? `[${real.tool}] ` : ''}${real.summary || ''}`.trim()
+        if (rec && (rec.count >= MAX_MILESTONES_PER_TICKET || nowMs - rec.lastAt < milestoneMs || rec.lastStep === lastStepText)) continue
+        this.milestoneSent.set(tk.id, { count: (rec?.count ?? 0) + 1, lastAt: nowMs, lastStep: lastStepText })
+        await this.deps.bridge.notify({
+          kind: 'milestone.progress', ticketId: tk.id, title: tk.title,
+          elapsedMinutes: Math.max(1, Math.round(elapsedMs / 60_000)), stage, lastStep: lastStepText,
+        })
+      } catch (error) {
+        this.deps.onError?.(error) // a missing/failed snapshot must not blind the rest of the queue
       }
     }
   }
@@ -335,7 +374,7 @@ export class DirectorWatchdog {
   private pruneCaches(nowMs: number): void {
     if (this.missionApprovalSent.size > 300) this.missionApprovalSent.clear()
     if (this.missionFailedNotified.size > 300) this.missionFailedNotified.clear()
-    for (const [k, at] of this.stallNotifiedAt) {
+    for (const [k, { at }] of this.stallNotifiedAt) {
       if (nowMs - at > 24 * 60 * 60_000) this.stallNotifiedAt.delete(k)
     }
   }

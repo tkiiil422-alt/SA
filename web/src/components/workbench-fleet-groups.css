@@ -1,0 +1,103 @@
+.wb-fleetgroup, .wb-fleetgroup__bar { flex: none; min-width: 0; }
+.wb-fleetgroup__bar, .wb-fleetgroup__modes, .wb-fleetgroup__toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.wb-fleetgroup__bar {
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+.wb-fleetgroup__modes {
+  border-radius: 9px;
+  padding: 3px;
+  gap: 2px;
+  background: var(--sunk);
+  border: 0;
+}
+.wb-fleetgroup__bar button, .wb-fleetgroup__toggle {
+  color: var(--ink2);
+  background: transparent;
+  border: 0;
+  border-radius: 6px;
+  padding: 5px 8px;
+  cursor: pointer;
+  font: inherit;
+  font-size: .78rem;
+  line-height: 1.45;
+  font-weight: 500;
+  transition: background .15s ease, color .15s ease;
+}
+.wb-fleetgroup__bar button:hover, .wb-fleetgroup__toggle:hover { color: var(--ink); background: var(--elev); }
+.wb-fleetgroup__modes button[aria-pressed="true"] {
+  background: var(--elev);
+  color: var(--ink);
+  box-shadow: 0 1px 3px rgb(0 0 0 / 12%), 0 0 0 1px var(--line);
+}
+.wb-fleetgroup__toggle {
+  width: 100%;
+  padding: 6px 4px;
+  min-height: 34px;
+  font-size: 14px;
+  font-weight: 600;
+  text-align: left;
+}
+.wb-fleetgroup__toggle svg { flex: none; }
+.wb-fleetgroup__toggle svg:first-child { color: var(--mute); transition: transform .16s ease; }
+.wb-fleetgroup__toggle[aria-expanded="true"] svg:first-child { transform: rotate(90deg); }
+.wb-fleetgroup[data-current="true"] .wb-fleetgroup__toggle { color: var(--ink); }
+.wb-fleetgroup__name { flex: 1; min-width: 0; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+.wb-fleetgroup__count, .wb-fleetgroup__waiting { flex: none; font-size: .75rem; font-variant-numeric: tabular-nums; }
+.wb-fleetgroup__count { color: var(--ink2); min-width: 1.6em; text-align: center; border-radius: 6px; background: var(--sunk); }
+.wb-fleetgroup__waiting { color: var(--need); }
+.wb-fleetgroup__items:not([hidden]) { display: flex; flex-direction: column; gap: 3px; margin-top: 5px; }
+@media (max-width: 959px), (pointer: coarse) {
+  .wb-fleetgroup__bar button, .wb-fleetgroup__toggle { min-height: 44px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .wb-fleetgroup__bar button, .wb-fleetgroup__toggle, .wb-fleetgroup__toggle svg:first-child { transition: none; }
+}
+.wb-fleetgroup__history {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  font-size: .81rem;
+  color: var(--ink2);
+}
+.wb-fleetgroup__history:empty { display: none; }
+.wb-fleetgroup__history button { width: 100%; min-height: 38px; }
+@media (pointer: coarse) { .wb-fleetgroup__history button { min-height: 44px; } }
+
+/* 卡片的星标是独立按钮，触摸和键盘操作都不改变当前打开的会话。 */
+.wb-fleetgroup__bar button { padding-inline: 4px; }
+.wb-fleetgroup__tools, .wb-fleetgroup__saved {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.wb-fleetgroup__saved[aria-pressed="true"] { color: var(--accent-hi); background: var(--accent-bg); }
+.wb-fleetgroup .wb-card__top { min-height: 20px; flex-wrap: wrap; }
+.wb-fleetgroup .wb-fleetgroup__star {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  color: var(--mute);
+  background: transparent;
+  border: 0;
+  border-radius: 8px;
+  touch-action: manipulation;
+}
+.wb-fleetgroup .wb-fleetgroup__star[aria-pressed="true"] { color: var(--accent-hi); }
+@media (hover: hover) {
+  .wb-fleetgroup .wb-fleetgroup__star:hover { color: var(--accent-hi); background: var(--accent-bg); }
+}
+@media (max-width: 959px), (pointer: coarse) {
+  .wb-fleetgroup .wb-card__title { padding-inline-end: 38px; }
+  .wb-fleetgroup .wb-fleetgroup__star { width: 44px; height: 44px; top: 0; right: 0; }
+}
