@@ -178,7 +178,7 @@ describe('WorkbenchPage 交互升级：模型选择、思考等级、自定义�
             },
             {
               id: 'pi',
-              name: 'Pi 容器',
+              name: 'Pi（宿主机）',
               kind: 'agent',
               available: true,
               supportsThinking: true,
@@ -285,6 +285,7 @@ describe('WorkbenchPage 交互升级：模型选择、思考等级、自定义�
 
     // 1. 选择模型 sonnet 与思考等级 high
     const modelSelect = await screen.findByLabelText('选择模型')
+    await waitFor(() => expect(modelSelect.querySelector('option[value="sonnet"]')).toBeTruthy())
     fireEvent.change(modelSelect, { target: { value: 'sonnet' } })
 
     fireEvent.click(await screen.findByRole('button', { name: '高' }))
@@ -407,10 +408,10 @@ describe('WorkbenchPage 交互升级：模型选择、思考等级、自定义�
     // checks: 0=claude-code, 1=codex, 2=opencode, 3=pi
     fireEvent.click(checks[1]!) // 取消 codex
     fireEvent.click(checks[3]!) // 勾选 pi
-    expect(await screen.findByText(/Pi 容器仅使用已配置网关模型/)).toBeTruthy()
+    expect(await screen.findByText(/Pi 使用已配置网关模型/)).toBeTruthy()
 
     fireEvent.change(screen.getByLabelText('Claude Code 模型'), { target: { value: 'sonnet' } })
-    fireEvent.change(screen.getByLabelText('Pi 容器 模型'), { target: { value: 'p1/claude-sonnet' } })
+    fireEvent.change(screen.getByLabelText('Pi（宿主机） 模型'), { target: { value: 'p1/claude-sonnet' } })
 
     fireEvent.click(screen.getByRole('tab', { name: '宿主机目录' }))
     fireEvent.change(screen.getByPlaceholderText('/home/user/my-project'), { target: { value: '/home/dev/repo' } })

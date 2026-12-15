@@ -109,8 +109,7 @@ describe('ProjectService uploads', () => {
   })
 
   it('reports 409 with the committed length and accepts the retried chunk', async () => {
-    const { service, dir } = harness()
-    const zip = join(dir, 'demo.zip')
+    const { service } = harness()
     const data = Buffer.from('abcdefghij')
     const { uploadId } = service.createUpload({ name: 'demo.zip', size: data.length })
     await service.appendChunk(uploadId, 0, chunkRequest(data.subarray(0, 4)))

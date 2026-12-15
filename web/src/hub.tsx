@@ -14,7 +14,10 @@ import { usePoll } from './hooks'
 import { Empty, Sheet, Skeleton, confirmAction, toast, useAction } from './ui'
 import { Icon } from './icons'
 import { McpConnections } from './components/McpConnections'
-import type { AgentPresetRecord, HubSummaryResponse, PluginCategory, PluginDescriptor } from '../../src/shared/api-types.ts'
+import { ConnectorsHub } from './components/ConnectorsHub'
+import { RunnerModelSelect } from './components/RunnerModelSelect'
+import { TeamStudio } from './components/TeamStudio'
+import type { AgentPresetRecord, ConsoleModelOption, HubSummaryResponse, PluginCategory, PluginDescriptor, RunnerDescriptor } from '../../src/shared/api-types.ts'
 
 const CATEGORY_LABEL: Record<string, string> = {
   all: '全部',
@@ -31,7 +34,7 @@ const ENGINE_NAME: Record<string, string> = {
   'claude-code': 'Claude Code',
   codex: 'Codex',
   agy: 'Antigravity (AGY)',
-  pi: 'Pi 容器',
+  pi: 'Pi（宿主机）',
   opencode: 'OpenCode',
   script: '0 Token 脚本',
 }
@@ -111,7 +114,7 @@ export function HubPage() {
   const disabledPlugins = useDisabledPlugins()
   const { d, err, reload } = usePoll<HubSummaryResponse>('api/hub/summary', 15000)
   const runnersPoll = usePoll<{
-    items: { id: string; name: string; kind: string; available: boolean; detail?: string }[]
+    items: RunnerDescriptor[]
     scripts: { id: string; name?: string; description: string }[]
   }>('api/runners', 60000)
 
@@ -452,6 +455,7 @@ export function HubPage() {
               </div>
             ))}
           </div>
+          <ConnectorsHub showGlobalIm />
         </section>
       )}
 
@@ -568,6 +572,41 @@ export function HubPage() {
                         >
                           {p.enabled ? '点击停用' : '点击启用'}
                         </button>
+                        {p.enabled && p.id === 'connectors-hub' && (
+                          <button
+                            type="button"
+                            className="ghost small"
+                            onClick={() => {
+                              selectTab('channels')
+                              requestAnimationFrame(() => document.getElementById('connectors-hub')?.scrollIntoView({ behavior: 'smooth', block: 'start' }))
+                            }}
+                          >
+                            前往配置
+                          </button>
+                        )}
+                        {p.enabled && p.id === 'global-im-channels' && (
+                          <button
+                            type="button"
+                            className="ghost small"
+                            onClick={() => {
+                              selectTab('channels')
+                              requestAnimationFrame(() => document.getElementById('global-im-channels')?.scrollIntoView({ behavior: 'smooth', block: 'start' }))
+                            }}
+                          >
+                            前往配置
+                          </button>
+                        )}
+                        {p.enabled && p.id === 'chief-team' && (
+                          <button type="button" className="ghost small" onClick={() => selectTab('automation')}>
+                            前往配置
+                          </button>
+                        )}
+                        {p.enabled && (p.id === 'personal-knowledge' || p.id === 'memory-skills') && (
+                          <a className="ghost small" href="#/memory">前往配置</a>
+                        )}
+                        {p.enabled && p.id === 'personal-browser' && (
+                          <a className="ghost small" href="#/director">前往使用</a>
+                        )}
                         {isCustom && customManifest && (
                           <>
                             <button
@@ -881,6 +920,7 @@ export function HubPage() {
               </div>
             </>
           )}
+          <TeamStudio />
         </section>
       )}
       </>}
@@ -888,6 +928,7 @@ export function HubPage() {
       {launchPreset && (
         <HubLaunchModal
           preset={launchPreset}
+          runners={runnersPoll.d?.items ?? []}
           onClose={() => setLaunchPreset(null)}
           onLaunched={ticketId => {
             setLaunchPreset(null)
@@ -919,20 +960,25 @@ export function HubPage() {
 
 function HubLaunchModal({
   preset,
+  runners,
   onClose,
   onLaunched,
 }: {
   preset: AgentPresetRecord
+  runners: readonly RunnerDescriptor[]
   onClose: () => void
   onLaunched: (ticketId?: string) => void
 }) {
   const projects = usePoll<{ items?: Array<{ id: string; name: string; status?: string }> }>('api/projects', 60000)
+  const models = usePoll<{ default?: string; items?: ConsoleModelOption[] }>('api/models', 60000)
   const [prompt, setPrompt] = useState('')
   const [runnerId, setRunnerId] = useState(preset.defaultRunnerId || 'pi')
+  const [model, setModel] = useState(preset.defaultModel || '')
   const [permissionMode, setPermissionMode] = useState('')
   const [projectId, setProjectId] = useState('')
   const [projectMode, setProjectMode] = useState<'worktree' | 'copy' | 'direct'>('worktree')
   const { busy, run } = useAction()
+  const gatewayModels = models.d?.items ?? []
 
   const submit = () => {
     if (!prompt.trim()) return
@@ -941,6 +987,7 @@ function HubLaunchModal({
         presetId: preset.id,
         prompt: prompt.trim(),
         runnerId,
+        ...(model && runnerId !== 'script' ? { model } : {}),
         ...(permissionMode ? { permissionMode } : {}),
         ...(projectId ? { projectId, projectMode } : {}),
       }) as { ticketId?: string }
@@ -954,24 +1001,48 @@ function HubLaunchModal({
       <div className="wb-form2">
         <label className="field">
           <span>执行引擎</span>
-          <select value={runnerId} onChange={e => setRunnerId(e.target.value)}>
+          <select
+            value={runnerId}
+            onChange={e => {
+              const nextRunner = e.target.value
+              setRunnerId(nextRunner)
+              if (nextRunner === 'script') {
+                setModel('')
+              } else if (nextRunner === 'pi' && model && !gatewayModels.some(m => m.ref === model)) {
+                setModel('')
+              }
+            }}
+          >
             <option value="claude-code">Claude Code（擅长架构与编程设计）</option>
             <option value="codex">Codex（擅长定点修复与测试审查）</option>
             <option value="agy">Antigravity (AGY)（Google 代理编程与规划）</option>
-            <option value="pi">Pi 容器（全能安全沙箱与办公处理）</option>
+            <option value="pi">Pi（宿主机原生，共享全套编译工具链）</option>
             <option value="opencode">OpenCode CLI</option>
           </select>
         </label>
-        <label className="field">
-          <span>关联项目库（可选）</span>
-          <select value={projectId} onChange={e => setProjectId(e.target.value)}>
-            <option value="">独立空白工作区</option>
-            {(projects.d?.items ?? []).filter(p => p.status === 'ready').map(p => (
-              <option key={p.id} value={p.id}>{p.name}</option>
-            ))}
-          </select>
-        </label>
+        <div className="field">
+          <span>执行模型</span>
+          <RunnerModelSelect
+            runnerId={runnerId}
+            runners={runners}
+            gatewayModels={gatewayModels}
+            defaultGatewayModel={models.d?.default}
+            value={model}
+            onChange={setModel}
+            disabled={runnerId === 'script'}
+            ariaLabel="执行模型"
+          />
+        </div>
       </div>
+      <label className="field">
+        <span>关联项目库（可选）</span>
+        <select value={projectId} onChange={e => setProjectId(e.target.value)}>
+          <option value="">独立空白工作区</option>
+          {(projects.d?.items ?? []).filter(p => p.status === 'ready').map(p => (
+            <option key={p.id} value={p.id}>{p.name}</option>
+          ))}
+        </select>
+      </label>
       <label className="field">
         <span>AI 执行权限（最高完全权限）</span>
         <select value={permissionMode} onChange={e => setPermissionMode(e.target.value)}>
@@ -1039,7 +1110,7 @@ function NewPresetModal({ onClose, onSaved }: { onClose: () => void; onSaved: ()
           <option value="claude-code">Claude Code</option>
           <option value="codex">Codex</option>
           <option value="agy">Antigravity (AGY)</option>
-          <option value="pi">Pi 容器</option>
+          <option value="pi">Pi</option>
           <option value="opencode">OpenCode</option>
         </select>
       </label>

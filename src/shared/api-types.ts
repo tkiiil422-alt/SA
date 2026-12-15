@@ -36,6 +36,9 @@ export type MemoryStatus = 'active' | 'superseded' | 'revoked' | 'expired' | 'ca
 /** 记忆约束效力级别：跨任务常驻习惯 / 普通偏好 / 经验提醒 / 经确认强制限制。 */
 export type MemoryEffect = 'habit' | 'preference' | 'advisory' | 'mandatory'
 
+/** 不可信外部来源记忆污点标记级别：可信 / 未验证外部污点 / 经主人复核可信。 */
+export type MemoryTaintLevel = 'clean' | 'untrusted' | 'verified'
+
 /** 记忆按需加载时机标签。 */
 export type MemoryLoadTrigger = 'always' | 'task_match' | 'pre_action' | 'on_failure' | 'trace'
 
@@ -98,6 +101,13 @@ export interface MemoryRecord {
   supersededBy?: string | null
   /** 推断型经验关联的客观证据摘要。 */
   evidence?: string[]
+  /** 污点来源隔离等级（来自网页/邮件等不可信外部内容的记忆自动打污点并隔离）。 */
+  taintLevel?: MemoryTaintLevel
+  /** 污点来源标识（如 `web_page:https://...`、`email:sender@...`）。 */
+  taintOrigin?: string | null
+  /** 主人人工复核解除污点的时间与操作者。 */
+  taintVerifiedAt?: string | null
+  taintVerifiedBy?: string | null
   createdAt: string
   updatedAt: string
 }
@@ -187,7 +197,7 @@ export interface SkillListResponse {
 export type ScheduleTriggerKind = 'cron' | 'interval' | 'once'
 
 /** 主动调度执行动作类型。 */
-export type ScheduleActionKind = 'dispatch_ticket' | 'director_prompt' | 'http_watch'
+export type ScheduleActionKind = 'dispatch_ticket' | 'director_prompt' | 'http_watch' | 'browser_routine'
 
 /** 定时任务或条件巡检配置。 */
 export interface ScheduleRecord {
@@ -448,6 +458,13 @@ export interface ProjectRunRecord {
   status: ProjectRunStatus
   statusLabel: string
   result: string
+  runnerId?: string
+  runnerLabel?: string
+  durationSec?: number
+  durationText?: string
+  costUsd?: number
+  canAccept?: boolean
+  acceptanceMode?: 'manual' | 'ai' | 'command' | null
   /** Current workspace metadata only when explicitly requesting view=files. Not historical evidence. */
   files?: DeliveryReceipt['deliverables']
 }
@@ -527,7 +544,7 @@ export interface LiveBoardSnapshot {
   /** 全平台统一待人工拍板/审批聚合队列。 */
   approvals?: {
     total: number
-    directorActions: Array<{ id: string; sessionId: string; toolName: string; summary: string; expiresAt: string }>
+    directorActions: Array<{ id: string; sessionId: string; toolName: string; summary: string; expiresAt: string; rememberable?: boolean; rememberScopeSummary?: string }>
     missionNodes: Array<{ missionId: string; missionTitle: string; nodeKey: string; nodeTitle: string; planVersion: number; prompt?: string }>
     secretRequests: Array<{ id: string; ticketId: string; ticketTitle: string; name: string; why: string; existsInVault: boolean }>
     evolutionItems?: Array<{

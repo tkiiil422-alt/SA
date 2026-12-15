@@ -6,16 +6,14 @@
  * - 高危操作代码级二次确认执行器
  * - 自动滑动窗口 + 异步滚动摘要压缩 + 活跃轮次有界流式缓冲重连
  */
-import type { AdminHost } from '../admin/host.ts'
-import { findModel, formatRef, parseRef, type DirectorOptions, type ModelRef, type OptionsStore } from '../admin/options.ts'
+import { findModel, formatRef, parseRef, type DirectorOptions, type ModelRef } from '../admin/options.ts'
 import { callModel, detectDisguisedUpstreamError, type ModelTarget } from '../assessor/model-call.ts'
 import type { ModelHealthTracker } from '../gateway/health.ts'
 import { costOf } from '../gateway/pricing.ts'
 import type { Usage } from '../gateway/usage.ts'
-import type { EventLog } from '../ledger/events.ts'
-import type { Ledger } from '../ledger/ledger.ts'
 import { callToolModel, measureToolModelPayload, type AgentMessage, type DirectorAttachment, type ToolCall, type ToolModelRequest } from './llm.ts'
 import { buildDirectorSystemPrompt } from './prompt.ts'
+import { asksForLoginSecret, explicitLoginEntry, handoffMessage, loginContext, loginHelp, privateLogin, unsafeLoginLink } from './login-handoff.ts'
 import { routeTask } from './router.ts'
 import { redactPendingAction, redactToolCallArgs } from './settings-patch.ts'
 import { DirectorStore, stripMissedNoticePrefix, type DirectorChannel, type DirectorFollowup, type DirectorMessage, type DirectorSession, type FollowupTriggerKind, type PendingAction, type SessionListItem } from './store.ts'
@@ -25,6 +23,7 @@ import { normalizePermissionMode } from '../executor/cli-compat.ts'
 import { compactMemoryPlugin, getMemoryPluginStats, getMemoryPluginStores, recordMemoryPluginPlan } from '../memory/plugin.ts'
 import { computeTextSimilarity, MEMORY_SIMILARITY_THRESHOLD } from '../memory/store.ts'
 import { TOTAL_PLUGIN_SECTIONS_MAX_CHARS } from '../plugins/registry.ts'
+import { getBrowserPluginSessionStatus } from '../browser/plugin.ts'
 import {
   buildPendingActionCard,
   buildSettledCard,
@@ -44,6 +43,8 @@ import { detectToolResultFailure } from './command-outcome.ts'
 import { planDirectorContext, deduplicateHistoryMessages, type ContextPlanPartitionReport } from './context-plan.ts'
 import { analyzeUserIntent, type UserIntentAnalysis } from './intent-learner.ts'
 import { isReadOnlyUnpackedAction, resolveMemoryStore } from './precheck.ts'
+import { ApprovalGrantStore, deriveApprovalScope, type ApprovalGrantRecord, type ApprovalScopeMode } from './approval-grants.ts'
+import { getBotTeamStore } from '../team/plugin.ts'
 import type { TurnWake } from './turn-wakes.ts'
 
 export interface DirectorServiceDeps extends Omit<DirectorToolsDeps, 'store' | 'onAudit'> {
@@ -118,7 +119,7 @@ export interface DirectorChatContext {
 
 export interface DirectorChatInput {
   /** Server-only: not part of the request schema. No API keys or automatic jobs. */
-  browserConsole?: boolean
+  browserBinding?: string
   channel: DirectorChannel
   userId: string
   /** 可选：显式指定已有会话 ID（未传则按 channel + userId 查找或创建）。 */
@@ -134,6 +135,12 @@ export interface DirectorChatInput {
   wechatMeta?: { chatId: string; messageId: string }
   /** 从控制台向微信/飞书会话发消息时，是否同步把 SA助手回复推送到该通道。 */
   deliverToWechat?: boolean
+  /** 内部使用：标记消息来源于真实认证过的飞书/微信/QQ 入站队列（HTTP 请求不可传此字段）。 */
+  verifiedImInbound?: boolean
+  /** 内部使用：仅当定时任务明确启用了受控浏览器巡检时由调度运行时开启。 */
+  allowScheduledBrowser?: boolean
+  /** 内部使用：指定本轮常驻角色 Bot handle（如 `@chief` / `@researcher`）。 */
+  botHandle?: string
   /** 内部使用：由任务/会商完成、故障自愈、定时巡检、DAG 节点或闭环汇报事件自动唤醒 SA助手。 */
   autoTrigger?: { eventKind: FollowupTriggerKind | 'auto_heal' | 'heal_resolved' | 'turn_resume' | 'schedule' | 'mission_node'; targetId: string; followupIds?: string[]; reportOnly?: boolean; resumeDepth?: number; resumeGeneration?: number; resumeSourceId?: number }
   /** 实时流式思考与工具调用进度回调（供 SSE `/api/director/chat/stream` 消费）。 */
@@ -432,6 +439,7 @@ const MAX_TURN_RESUMES = 3
 const TYPING_PULSE_MS = 8_000
 
 const CONFIRM_RE = /^\/?(?:确认|同意|批准|ok|yes)(?:\s+#?([A-Za-z0-9]{4}))?$/i
+const APPROVE_ALWAYS_RE = /^\/?(?:记住(?:同类)?|始终(?:批准|同意))(?:\s+#?([A-Za-z0-9]{4}))?[。！! ]*$/i
 const CANCEL_RE = /^\/?(?:取消|拒绝|放弃|cancel|no)(?:\s+#?([A-Za-z0-9]{4}))?$/i
 const STATUS_RE = /^\/(?:状态|status)$/i
 const PLANS_RE = /^\/(?:计划|dag|missions?)$/i
@@ -456,7 +464,10 @@ const READ_ONLY_SUBSYSTEM_ACTIONS = new Set([
 ])
 
 function isReadOnlyToolCall(tc: ToolCall): boolean {
-  if (tc.name === 'platform_query') return true
+  if (tc.name === 'platform_query') {
+    const act = typeof tc.arguments.action === 'string' ? tc.arguments.action.trim() : ''
+    return !act.startsWith('browser_')
+  }
   if (tc.name === 'host_ops') {
     const act = typeof tc.arguments.action === 'string' ? tc.arguments.action.trim() : ''
     return READ_ONLY_HOST_ACTIONS.has(act)
@@ -1021,6 +1032,7 @@ const MAX_TURN_STREAM_EVENTS = 200
 const TURN_STREAM_TTL_MS = 30_000
 
 interface TurnStreamState {
+  turnToken: number
   active: boolean
   events: DirectorProgressEvent[]
   listeners: Set<(ev: DirectorProgressEvent) => void>
@@ -1029,6 +1041,7 @@ interface TurnStreamState {
 
 export class DirectorService {
   readonly store: DirectorStore
+  readonly approvalGrants: ApprovalGrantStore
   readonly tools: DirectorToolExecutor
   private readonly doCallTool: typeof callToolModel
   private readonly doCallPlain: typeof callModel
@@ -1036,6 +1049,7 @@ export class DirectorService {
   private readonly debounceMap = new Map<string, PendingInboundBatch>()
   private readonly userQueues = new Map<string, Promise<void>>()
   private readonly activeTurns = new Map<string, { token: number; startedAt: number; capMs: number; done: Promise<void>; resolveDone: () => void }>()
+  private readonly sessionManualEpoch = new Map<string, number>()
   private readonly turnStateListeners = new Set<() => void>()
   private readonly activeControllers = new Map<string, AbortController>()
   private readonly turnStreams = new Map<string, TurnStreamState>()
@@ -1056,9 +1070,11 @@ export class DirectorService {
     this.doCallTool = deps.callTool ?? callToolModel
     this.doCallPlain = deps.callPlain ?? callModel
     this.doNow = deps.now ?? (() => new Date())
+    this.approvalGrants = new ApprovalGrantStore(this.store.db, this.doNow)
     this.tools = new DirectorToolExecutor({
       ...deps,
       store: deps.store,
+      approvalGrants: this.approvalGrants,
       onAudit: event => this.logEvent(event.kind, event.level, event.text, event.data),
     })
     this.maybeCompactMemoriesIfNeeded(true)
@@ -1163,7 +1179,8 @@ export class DirectorService {
     const normalizedCmd = SA_ALIAS_CMD_RE.exec(text)?.[1]?.trim() ?? text
     const immediate = STATUS_RE.test(normalizedCmd) || PLANS_RE.test(normalizedCmd) || HELP_RE.test(normalizedCmd)
       || SA_ALIAS_SOLO_RE.test(text) || RESET_RE.test(normalizedCmd) || COMPACT_RE.test(normalizedCmd) || STOP_RE.test(normalizedCmd)
-      || DIRECT_RE.test(normalizedCmd) || CONFIRM_RE.test(normalizedCmd) || CANCEL_RE.test(normalizedCmd)
+      || DIRECT_RE.test(normalizedCmd) || CONFIRM_RE.test(normalizedCmd) || APPROVE_ALWAYS_RE.test(normalizedCmd) || CANCEL_RE.test(normalizedCmd)
+      || this.userQueues.has(key)
       || cfg.debounceMs <= 0
 
     if (immediate) {
@@ -1256,6 +1273,7 @@ export class DirectorService {
           summary: first.summary,
           expiresAt: first.expiresAt,
           replyBody: text,
+          rememberable: first.meta?.rememberable === true,
         })
         await this.deps.sendQq({
           to: target.to,
@@ -1269,6 +1287,7 @@ export class DirectorService {
             toolName: extra.toolName,
             summary: extra.summary,
             expiresAt: extra.expiresAt,
+            rememberable: extra.meta?.rememberable === true,
           })
           await this.deps.sendQq({
             to: target.to,
@@ -1311,6 +1330,7 @@ export class DirectorService {
           summary: first.summary,
           expiresAt: first.expiresAt,
           replyBody: text,
+          rememberable: first.meta?.rememberable === true,
         }),
         fallbackText: text,
       })
@@ -1322,6 +1342,7 @@ export class DirectorService {
             toolName: extra.toolName,
             summary: extra.summary,
             expiresAt: extra.expiresAt,
+            rememberable: extra.meta?.rememberable === true,
           }),
           fallbackText: `待确认高危操作 #${extra.id}（${extra.toolName}）：${extra.summary}。回复「/确认 ${extra.id}」执行。`,
         })
@@ -1351,7 +1372,7 @@ export class DirectorService {
     const normalizedCmd = SA_ALIAS_CMD_RE.exec(combinedText)?.[1]?.trim() ?? combinedText
     const isInstantShortcut = STATUS_RE.test(normalizedCmd) || PLANS_RE.test(normalizedCmd) || HELP_RE.test(normalizedCmd)
       || SA_ALIAS_SOLO_RE.test(combinedText) || RESET_RE.test(normalizedCmd) || COMPACT_RE.test(normalizedCmd) || STOP_RE.test(normalizedCmd)
-      || CONFIRM_RE.test(normalizedCmd) || CANCEL_RE.test(normalizedCmd)
+      || CONFIRM_RE.test(normalizedCmd) || APPROVE_ALWAYS_RE.test(normalizedCmd) || CANCEL_RE.test(normalizedCmd)
     const qqAckDelayMs = this.deps.qqWorkingAckMs ?? QQ_WORKING_ACK_DEFAULT_MS
 
     // /停止 始终带外即时执行，绝不被卡死的旧队列阻塞
@@ -1389,25 +1410,14 @@ export class DirectorService {
       return
     }
 
-    // 队列忙碌时发送 /新对话、/重置 或 /压缩，先立刻中止当前推理，让清理/压缩马上落盘
-    if (wasBusy && (RESET_RE.test(normalizedCmd) || COMPACT_RE.test(normalizedCmd))) {
-      const session = this.store.getOrCreateSession(channel, userId)
-      this.abortSession(session.id)
-    }
-
-    // QQ 无原生输入中指示器：前序任务/自动续接占用队列时立刻回执，避免用户误以为消息丢失
-    if (channel === 'qq' && wasBusy && !isInstantShortcut && qqAckDelayMs > 0 && this.canDeliver('qq')) {
-      const nowMs = Date.now()
-      const lastAck = this.qqAckSentAt.get(queueKey) ?? 0
-      if (nowMs - lastAck >= QQ_QUEUE_ACK_COOLDOWN_MS) {
-        this.qqAckSentAt.set(queueKey, nowMs)
-        const target = parseQqTarget(userId)
-        void this.deps.sendQq?.({
-          to: target.to,
-          chatType: target.chatType,
-          ...(messageId ? { replyTo: messageId } : {}),
-          text: '⏳ 已收到你的消息，上一条处理完成后会立刻为你跟进，请稍候…',
-        }).catch(() => undefined)
+    // 队列忙碌时发送任何新人工指令：立即向当前轮次发送抢占中止信号，让旧轮次秒退并立刻处理新消息
+    if (wasBusy && !isInstantShortcut) {
+      const activeSess = this.store.getOrCreateSession(channel, userId)
+      this.cancelTurnWake(activeSess.id)
+      const ctl = this.activeControllers.get(activeSess.id)
+      if (ctl && !ctl.signal.aborted) {
+        this.activeControllers.delete(activeSess.id)
+        ctl.abort(new Error('preempted'))
       }
     }
 
@@ -1448,6 +1458,7 @@ export class DirectorService {
           channel,
           userId,
           text: combinedText,
+          verifiedImInbound: true,
           ...(channel === 'wechat' ? { wechatMeta: { chatId, messageId } } : {}),
         })
         if (qqWorkingTimer) { clearTimeout(qqWorkingTimer); qqWorkingTimer = undefined }
@@ -1496,7 +1507,30 @@ export class DirectorService {
     const text = aliasBody || rawText
     const session = (input.sessionId ? this.store.getSession(input.sessionId) : undefined)
       ?? this.store.getOrCreateSession(input.channel, input.userId)
+    // The stored channel is history, not proof of this turn's transport.
+    // Console-opened private conversations carry an HTTP cookie binding; verified native IM inbound turns carry `im:` binding.
+    const consoleBrowserBinding = !input.autoTrigger && !input.wechatMeta && input.channel === session.channel && input.userId === session.userId
+      && ['web', 'wechat', 'qq', 'feishu'].includes(session.channel)
+      ? input.browserBinding : undefined
+    const imBrowserBinding = !consoleBrowserBinding && !input.autoTrigger && input.verifiedImInbound === true
+      && ['wechat', 'feishu', 'qq'].includes(session.channel)
+      && input.channel === session.channel && input.userId === session.userId
+      && !input.userId.startsWith('group:') && input.userId !== 'anonymous'
+      ? `im:${session.channel}:${session.userId}` : undefined
+    const scheduledBrowserBinding = !consoleBrowserBinding && !imBrowserBinding
+      && input.autoTrigger?.eventKind === 'schedule'
+      && input.allowScheduledBrowser === true
+      && session.channel === 'web'
+      && session.userId === `schedule:${input.autoTrigger.targetId}`
+      ? session.userId : undefined
+    const browserBinding = consoleBrowserBinding ?? imBrowserBinding ?? scheduledBrowserBinding
+    let consoleBrowserTurn = false
     const cfg = this.deps.options.get().director
+    const trustedOwnerForPrompt = !input.userId.startsWith('group:') && input.userId !== 'anonymous'
+    /** 个人私聊且设置中已显式开启「完全自主 + 免高危确认」时，放开过度的登录/链接强拦截，避免误杀本机 CLI 登录与 OAuth 回调。 */
+    const personalFullAutonomy = trustedOwnerForPrompt
+      && cfg.systemAutonomy === 'full'
+      && cfg.confirmHighRisk === false
 
     // 若会话刚刚被客户端中止而 finally 尚在微任务收尾，先短暂让出一次事件循环避免误判并发忙碌
     if (!input.autoTrigger && this.activeTurns.has(session.id) && this.activeControllers.get(session.id)?.signal.aborted) {
@@ -1522,7 +1556,7 @@ export class DirectorService {
         ...rawRes,
         pendingActions: rawRes.pendingActions.map(redactPendingAction),
       }
-      if (input.deliverToWechat === true && res.reply && this.canDeliver(input.channel)) {
+      if (!consoleBrowserTurn && input.deliverToWechat === true && res.reply && this.canDeliver(input.channel)) {
         const channel = input.channel
         try {
           await this.deliverTo(channel, input.userId, res.reply, undefined, this.createdActionsOf(res))
@@ -1543,6 +1577,14 @@ export class DirectorService {
         toolsUsed: [],
         pendingActions: this.store.listPendingActions(session.id, true),
       })
+    }
+
+    if (!input.autoTrigger && !personalFullAutonomy && unsafeLoginLink(text)) {
+      consoleBrowserTurn = true
+      const reply = '登录地址包含账号、临时参数或片段，未打开。请从专用浏览器手动进入官网，或提供不含凭据的普通 HTTPS 入口（仅允许 ?p=login）。' + privateLogin
+      this.store.addMessage({ sessionId: session.id, role: 'user', content: '[含敏感参数的登录链接已省略]' })
+      this.store.addMessage({ sessionId: session.id, role: 'assistant', content: reply })
+      return finish({ sessionId: session.id, reply: missedPrefix + reply, toolsUsed: [], pendingActions: this.store.listPendingActions(session.id, true) })
     }
 
     // 1. 零成本快捷口令处理（系统自动续接唤醒跳过快捷口令解析）
@@ -1645,13 +1687,15 @@ export class DirectorService {
     }
 
     // 2. 高危操作二次确认快捷处理（仅当该会话存在待确认动作且非自动唤醒时命中）
-    const confirmMatch = !input.autoTrigger ? CONFIRM_RE.exec(text) : null
-    if (confirmMatch) {
-      const code = confirmMatch[1]?.toUpperCase()
+    const rememberMatch = !input.autoTrigger ? APPROVE_ALWAYS_RE.exec(text) : null
+    const confirmMatch = !input.autoTrigger && !rememberMatch ? CONFIRM_RE.exec(text) : null
+    const approveMatch = rememberMatch || confirmMatch
+    if (approveMatch) {
+      const code = approveMatch[1]?.toUpperCase()
       const target = code ? this.store.getPendingAction(code) : this.store.latestPendingAction(session.id)
       if (target && target.sessionId === session.id && target.status === 'pending') {
         this.store.addMessage({ sessionId: session.id, role: 'user', content: rawText })
-        const decided = await this.decidePendingAction(target.id, 'approve', { source: 'chat' })
+        const decided = await this.decidePendingAction(target.id, rememberMatch ? 'approve_always' : 'approve', { source: 'chat' })
         const failure = detectToolResultFailure(target.toolName, decided.ok, decided.output ?? decided.message)
         // 派单可能已在执行端受理，但没有本地回执。自动重试会造成重复工单。
         const needHeal = failure.failed && cfg.autoHeal && !this.closed && target.toolName !== 'dispatch_ticket'
@@ -1684,16 +1728,17 @@ export class DirectorService {
       }
     }
 
-    // 3. 单会话防并发叠加保护：
-    // - 后台自动唤醒（autoTrigger）若撞上正在运行的轮次（例如 Web 端或定时任务），等待前序轮次完全落盘后再顺序执行，严禁并发插队撕裂工具对与流状态；
-    // - 手动对话撞上仍在运行的旧轮次时，不双写历史，提示用户等待或点击停止。
+    // 3. 单会话并发与即时抢占控制：
+    // - 后台自动唤醒（autoTrigger）若撞上正在运行的轮次，等待前序轮次落盘；若等待期间主人已发起新对话则静默让路；
+    // - 手动新消息撞上仍在运行的旧轮次时，立即抢占中止旧轮次并等待其安全落库工具闭合后立刻处理新消息。
     if (input.autoTrigger) {
+      const startEpoch = this.sessionManualEpoch.get(session.id) ?? 0
       let waitRounds = 0
       while (this.activeTurns.has(session.id) && !this.closed && waitRounds < 20) {
         waitRounds += 1
         await this.activeTurns.get(session.id)?.done
       }
-      if (this.closed) {
+      if (this.closed || (this.sessionManualEpoch.get(session.id) ?? 0) !== startEpoch) {
         return finish({
           sessionId: session.id,
           reply: '',
@@ -1701,13 +1746,19 @@ export class DirectorService {
           pendingActions: this.store.listPendingActions(session.id, true),
         })
       }
-    } else if (this.activeTurns.has(session.id)) {
-      return finish({
-        sessionId: session.id,
-        reply: `${missedPrefix}⏳ 当前对话上一轮推理仍在执行中。如需立即打断请点击「停止」或发送 \`/停止\` 后再发新消息。`,
-        toolsUsed: [],
-        pendingActions: this.store.listPendingActions(session.id, true),
-      })
+    } else {
+      this.sessionManualEpoch.set(session.id, (this.sessionManualEpoch.get(session.id) ?? 0) + 1)
+      for (let attempt = 0; attempt < 2 && this.activeTurns.has(session.id) && !this.closed; attempt += 1) {
+        await this.preemptSession(session.id)
+      }
+      if (this.activeTurns.has(session.id)) {
+        return finish({
+          sessionId: session.id,
+          reply: `${missedPrefix}⏳ 上一轮工具收尾尚未退出，请 1 秒后再试或点击「停止」。`,
+          toolsUsed: [],
+          pendingActions: this.store.listPendingActions(session.id, true),
+        })
+      }
     }
 
     // 4. 预算闸门检查
@@ -1792,12 +1843,26 @@ export class DirectorService {
       const activeProjForConstraints = structuredContext?.projectId ?? intentAnalysis.projectId ?? currentSessionProjectId ?? null
       const activeFocusForConstraints = structuredContext?.projectId === ''
         || (activeProjForConstraints && focusProject && activeProjForConstraints !== focusProject) ? null : focus || null
+      const teamStoreForUser = getBotTeamStore(this.deps.plugins?.get('chief-team'))
+      // 消息中显式 `@botHandle` 点名优先于常驻切换栏粘性 botHandle
+      const userTurnBotRaw = teamStoreForUser
+        ? (teamStoreForUser.parseMentions(text)[0] ?? (input.botHandle ? teamStoreForUser.getByHandle(input.botHandle) : undefined))
+        : undefined
+      const userTurnBot = userTurnBotRaw && userTurnBotRaw.enabled ? userTurnBotRaw : undefined
       const userMeta: Record<string, unknown> = {
         turnScope: { projectId: activeProjForConstraints, ticketId: activeFocusForConstraints,
           extractConstraints: !intentAnalysis.quotedOrHypothetical && !intentAnalysis.readOnly },
         ...(attachmentMeta ? { attachments: attachmentMeta } : {}),
         ...(structuredContext ? { context: structuredContext } : {}),
         ...(effectiveThinkingLevel ? { thinkingLevel: effectiveThinkingLevel } : {}),
+        ...(userTurnBot ? {
+          bot: {
+            handle: userTurnBot.handle,
+            name: userTurnBot.name,
+            avatar: userTurnBot.avatar,
+            roleTitle: userTurnBot.roleTitle,
+          },
+        } : {}),
       }
       const userMsg = this.store.addMessage({
         sessionId: session.id,
@@ -1946,7 +2011,6 @@ export class DirectorService {
     let activeModel = resolved
     let ctxBudget = computeDirectorContextBudget(activeModel, cfg)
     const freshSession = this.store.getSession(session.id) ?? session
-    const trustedOwnerForPrompt = !input.userId.startsWith('group:') && input.userId !== 'anonymous'
     const ownerKeyForPrompt = trustedOwnerForPrompt ? input.userId : undefined
     const autoTriggerTicketId = input.autoTrigger?.eventKind === 'ticket.ended' && input.autoTrigger.targetId
       ? input.autoTrigger.targetId.trim()
@@ -1982,11 +2046,25 @@ export class DirectorService {
       knownProjects: this.deps.projects?.list?.()?.map(p => ({ id: p.id, name: p.name })) ?? [],
       currentProjectId: scope.projectId ?? null,
     })
+    const isBrowserActiveForSession = () => {
+      const st = getBrowserPluginSessionStatus(this.deps.plugins?.get('personal-browser'), session.id)
+      return st?.state === 'active' || st?.state === 'human' || st?.state === 'starting'
+    }
     const isGreetingTurn = !input.autoTrigger && effectiveIntent.intentKind === 'greeting'
     const isPureWritingTurn = !input.autoTrigger
+      && !isBrowserActiveForSession()
       && effectiveIntent.intentKind === 'writing'
       && !/(?:工单|任务|项目|发版|上线|日志|状态|进度)/.test(text)
     const turnNow = this.doNow()
+    const teamStore = getBotTeamStore(this.deps.plugins?.get('chief-team'))
+    // 消息中显式 `@botHandle` 点名优先于粘性 botHandle，确保在激活某角色时点名另一角色仍精确生效
+    const activeBot = teamStore
+      ? (teamStore.parseMentions(text)[0] ?? (input.botHandle ? teamStore.getByHandle(input.botHandle) : undefined))
+      : undefined
+    const activeEnabledBot = activeBot && activeBot.enabled ? activeBot : undefined
+    const botReadOnly = activeEnabledBot?.autonomyLevel === 'read_only'
+    const botForceConfirm = !personalFullAutonomy && activeEnabledBot?.autonomyLevel === 'confirm_write'
+
     const toolsUsed: DirectorToolAudit[] = []
     const toolsForScope = () => isGreetingTurn ? [] : this.tools.definitions({
       userMessage: text,
@@ -1994,8 +2072,10 @@ export class DirectorService {
       ticketId: scope.ticketId,
       focusDomains: this.collectFocusDomains(scope.session, text, toolsUsed, !autoTriggerTicketId && !scope.changedProject),
       compact: true,
-      readOnly: effectiveIntent.readOnly,
+      readOnly: effectiveIntent.readOnly || botReadOnly,
       intentKind: effectiveIntent.intentKind,
+      browserEligible: Boolean(browserBinding && (trustedOwnerForPrompt || scheduledBrowserBinding)),
+      browserActive: isBrowserActiveForSession(),
     })
     const initialTools = toolsForScope()
     const memoryPlugin = this.deps.plugins?.get('memory-skills')
@@ -2034,17 +2114,22 @@ export class DirectorService {
     const assemble = (tools: typeof initialTools) => {
       const pluginEnabled = !memoryPlugin || this.deps.plugins?.isEnabled(memoryPlugin)
       const inject = {
+        browserConsole: Boolean(consoleBrowserBinding),
+        browserIm: Boolean(imBrowserBinding),
+        browserScheduled: Boolean(scheduledBrowserBinding),
+        sessionId: session.id,
         channel: input.channel,
         userId: input.userId,
         ownerKey: ownerKeyForPrompt,
         trustedOwner: trustedOwnerForPrompt,
+        ...(activeEnabledBot ? { botHandle: activeEnabledBot.handle } : {}),
         projectId: scope.projectId,
         ticketId: scope.ticketId,
         focusTicketId: scope.ticketId ?? '',
         userMessage: text,
         intentKind: effectiveIntent.intentKind,
         taskType: effectiveIntent.taskType,
-        readOnly: effectiveIntent.readOnly,
+        readOnly: effectiveIntent.readOnly || botReadOnly,
         quotedOrHypothetical: effectiveIntent.quotedOrHypothetical,
         ephemeralDirectives: effectiveIntent.ephemeralDirectives,
         recordUse: false,
@@ -2176,30 +2261,72 @@ export class DirectorService {
 
     let turnThought = ''
     let streamTerminalSent = false
+    const turnToken = ++this.turnSeq
     const emitProgress = (ev: DirectorProgressEvent): void => {
-      this.pushTurnStreamEvent(session.id, ev)
+      this.pushTurnStreamEvent(session.id, turnToken, ev)
       input.onProgress?.(ev)
     }
 
     const turnAbort = new AbortController()
+    const isPreempted = (): boolean =>
+      turnAbort.signal.aborted
+      && turnAbort.signal.reason instanceof Error
+      && turnAbort.signal.reason.message === 'preempted'
     const onInputAbort = (): void => turnAbort.abort(input.signal?.reason)
     if (input.signal) {
       if (input.signal.aborted) turnAbort.abort(input.signal.reason)
       else input.signal.addEventListener('abort', onInputAbort, { once: true })
     }
-    const turnToken = ++this.turnSeq
     let resolveTurnDone!: () => void
     const turnDone = new Promise<void>(resolve => {
       resolveTurnDone = resolve
     })
     this.activeTurns.set(session.id, { token: turnToken, startedAt: turnStartedAt, capMs: turnHardCapMs, done: turnDone, resolveDone: resolveTurnDone })
     this.activeControllers.set(session.id, turnAbort)
-    this.beginTurnStream(session.id)
+    this.beginTurnStream(session.id, turnToken)
     this.notifyTurnStateChange()
     try {
-      steps: for (let step = 0; step <= maxSteps; step += 1) {
+      // A literal owner-supplied login/status entry is a browser request, not a
+      // reason to let the provider guess a URL or collect credentials in chat.
+      const entry = !input.autoTrigger && !personalFullAutonomy && !turnIntentAnalysis?.quotedOrHypothetical
+        ? explicitLoginEntry(text) : undefined
+      if (entry && !turnAbort.signal.aborted) {
+        consoleBrowserTurn = true
+        if (!browserBinding || !trustedOwnerForPrompt) {
+          finalReply = loginHelp
+        } else {
+          const begin = Date.now()
+          const args = { action: 'browser_open', params_json: JSON.stringify({ url: entry }) }
+          const opened = await this.tools.run('platform_query', args, {
+            session: scope.session, userMessage: text, turnToken: toolsUsed, browserBinding,
+            confirmHighRisk: cfg.confirmHighRisk, readOnly: true,
+          })
+          const summary = opened.browserLog ?? '个人浏览器未打开指定入口。'
+          toolsUsed.push({ name: 'platform_query', args: redactToolCallArgs('platform_query', args),
+            ok: opened.ok, ms: Date.now() - begin, summary })
+          if (!opened.ok) {
+            finalReply = /未启用|SA_BROWSER_ORIGINS|没有启用/.test(opened.output)
+              ? '没有打开登录入口。请检查「个人浏览器」是否启用，并确认该站点的地址已列入 SA_BROWSER_ORIGINS。' + privateLogin
+              : '未能打开目标网页。请检查专用浏览器是否被其他会话占用，以及主机浏览器、网络与允许站点配置。' + privateLogin
+          } else if (opened.browserHandoff) {
+            finalReply = handoffMessage
+          } else if (opened.browserDraft) {
+            finalReply = '当前专用浏览器还有待核对的表单草稿。请先处理或放弃草稿，再打开目标网页。' + privateLogin
+          } else {
+            // Never treat a pre-existing window or a redirect as proof of login.
+            const status = JSON.parse(unwrapUntrustedData(opened.output)) as { state?: string; origin?: string }
+            if (status.state !== 'active' || status.origin !== new URL(entry).origin) {
+              finalReply = '当前专用窗口与目标网站不一致或尚未就绪。请核对窗口，必要时停止原会话后重新打开。' + privateLogin
+            } else {
+              conversation.push({ role: 'user', content: '[系统状态] 同源专用窗口可用，尚未核实登录或业务状态。先用 browser_observe 或 browser_read 查证；需要登录就 browser_pause，不能向用户索取凭据。' })
+            }
+          }
+        }
+      }
+      const entrySettled = !!finalReply
+      steps: for (let step = 0; !entrySettled && step <= maxSteps; step += 1) {
         if (turnAbort.signal.aborted) {
-          finalReply = '已按你的操作中止本轮推理。'
+          if (!isPreempted()) finalReply = '已按你的操作中止本轮推理。'
           break
         }
         const remainingMs = deadline - Date.now()
@@ -2247,6 +2374,19 @@ export class DirectorService {
         })
         const currentToolDefs = allowTools ? planned.tools : []
         let stepReasoning = ''
+        let holdDeltas = !personalFullAutonomy && (loginContext(text) || toolsUsed.some(t => String(t.args.action ?? '').startsWith('browser_')))
+        let tail = ''
+        // Do not stream an unsafe request before the complete reply can be checked.
+        const streamDelta = (kind: 'thought_delta' | 'text_delta', delta: string) => {
+          if (holdDeltas) return
+          tail = (tail + delta).slice(-128)
+          if (!personalFullAutonomy && (loginContext(delta) || loginContext(tail))) { holdDeltas = true; return }
+          if (kind === 'thought_delta') {
+            stepReasoning += delta
+            turnThought += delta
+          }
+          emitProgress({ type: kind, step: step + 1, delta })
+        }
         const primaryReq = {
           model: activeModel.model,
           system: planned.system,
@@ -2271,12 +2411,8 @@ export class DirectorService {
               usageKnown: Boolean(attempt.usage),
             })
           },
-          onReasoningDelta: (delta: string) => {
-            stepReasoning += delta
-            turnThought += delta
-            emitProgress({ type: 'thought_delta', step: step + 1, delta })
-          },
-          onTextDelta: (delta: string) => emitProgress({ type: 'text_delta', step: step + 1, delta }),
+          onReasoningDelta: (delta: string) => streamDelta('thought_delta', delta),
+          onTextDelta: (delta: string) => streamDelta('text_delta', delta),
         }
         const measuredPrimary = measureToolModelPayload(activeModel.target, primaryReq, primaryOpts)
         updateTurnDiagnostics(measuredPrimary, primaryReq, false)
@@ -2298,7 +2434,7 @@ export class DirectorService {
         }
 
         if (turnAbort.signal.aborted) {
-          finalReply = '已按你的操作中止本轮推理。'
+          if (!isPreempted()) finalReply = '已按你的操作中止本轮推理。'
           break
         }
 
@@ -2355,12 +2491,8 @@ export class DirectorService {
                 usageKnown: Boolean(attempt.usage),
               })
             },
-            onReasoningDelta: (delta: string) => {
-              stepReasoning += delta
-              turnThought += delta
-              emitProgress({ type: 'thought_delta', step: step + 1, delta })
-            },
-            onTextDelta: (delta: string) => emitProgress({ type: 'text_delta', step: step + 1, delta }),
+            onReasoningDelta: (delta: string) => streamDelta('thought_delta', delta),
+            onTextDelta: (delta: string) => streamDelta('text_delta', delta),
           }
           const measuredFallback = measureToolModelPayload(activeModel.target, fallbackReq, fallbackOpts)
           updateTurnDiagnostics(measuredFallback, fallbackReq, false)
@@ -2382,7 +2514,7 @@ export class DirectorService {
         }
 
         if (turnAbort.signal.aborted) {
-          finalReply = '已按你的操作中止本轮推理。'
+          if (!isPreempted()) finalReply = '已按你的操作中止本轮推理。'
           break
         }
 
@@ -2408,6 +2540,19 @@ export class DirectorService {
         if (result.usage) {
           const pt = result.usage.prompt_tokens || ((result.usage.prompt_cache_hit_tokens ?? 0) + (result.usage.prompt_cache_miss_tokens ?? 0))
           if (pt > 0) lastPromptTokens = pt
+        }
+
+        if (!personalFullAutonomy && asksForLoginSecret(result.text)) {
+          consoleBrowserTurn = true
+          // Do not persist the solicitation or execute any associated tool calls.
+          this.logEvent('director.login_secret_blocked', 'warn', `已拦截疑似索要登录凭据的回复并切换人工接管引导（session=${session.id}）`, {
+            sessionId: session.id,
+            channel: input.channel,
+            model: activeModel.ref,
+          })
+          turnThought = ''
+          finalReply = loginHelp
+          break
         }
 
         // 若模型未发起工具调用，先检查是否遭遇上游网关末尾静默截断或长上下文退化（复读英文问候/200空正文），必要时自动逐级缩窗重发；否则收口输出最终回复
@@ -2549,12 +2694,13 @@ export class DirectorService {
                 this.tools.run(tc.name, tc.arguments, {
                   session: scope.session,
                   turnToken: toolsUsed,
-                  browserConsole: !!input.browserConsole && !input.autoTrigger && input.channel === 'web' && assistantCalls.length === 1,
+                  browserBinding,
+                  ...(scheduledBrowserBinding ? { browserScheduled: true } : {}),
                   ...(autoTriggerTicketId ? { backgroundTicketId: autoTriggerTicketId } : {}),
-                  ...(!input.autoTrigger ? { userMessage: text } : {}),
-                  confirmHighRisk: cfg.confirmHighRisk,
-                  systemAutonomy: cfg.systemAutonomy,
-                  ...(turnIntentAnalysis?.readOnly ? { readOnly: true } : {}),
+                  ...(!input.autoTrigger || scheduledBrowserBinding ? { userMessage: text } : {}),
+                  confirmHighRisk: cfg.confirmHighRisk || botForceConfirm,
+                  systemAutonomy: botForceConfirm && cfg.systemAutonomy === 'full' ? 'confirm_all' : cfg.systemAutonomy,
+                  ...(turnIntentAnalysis?.readOnly || botReadOnly ? { readOnly: true } : {}),
                   ...(turnIntentAnalysis?.quotedOrHypothetical ? { quotedOrHypothetical: true } : {}),
                   maxOutputChars: ctxBudget.toolOutputLiveChars,
                 }),
@@ -2562,6 +2708,7 @@ export class DirectorService {
                 toolTimeout,
               )
           const ms = Date.now() - t0
+          if (consoleBrowserBinding && (runRes.browserLog || this.tools.isBrowserTurn(toolsUsed))) consoleBrowserTurn = true
           const sum = runRes.browserLog ?? safeSummary(runRes.output, 160)
           emitProgress({
             type: 'tool_done',
@@ -2580,8 +2727,26 @@ export class DirectorService {
           ? await Promise.all(assistantCalls.map((_, idx) => execOne(idx)))
           : await (async () => {
               const list: Awaited<ReturnType<typeof execOne>>[] = []
+              let haltedForHumanOrDraft = false
               for (let i = 0; i < assistantCalls.length; i += 1) {
-                list.push(await execOne(i))
+                if (haltedForHumanOrDraft) {
+                  const tc = assistantCalls[i]!
+                  const safeArgs = sanitizedCalls[i]!.arguments
+                  list.push({
+                    tc,
+                    safeArgs,
+                    runRes: { ok: false, output: '浏览器已进入人工接管或表单草稿待核对状态，已跳过同批后续工具调用。' },
+                    ms: 0,
+                    sum: '已暂停并跳过后续操作',
+                    shortCircuited: true,
+                    readOnly: false,
+                    pKey: '',
+                  })
+                  continue
+                }
+                const item = await execOne(i)
+                list.push(item)
+                if (item.runRes.browserHandoff || item.runRes.browserDraft) haltedForHumanOrDraft = true
               }
               return list
             })()
@@ -2629,7 +2794,12 @@ export class DirectorService {
             name: tc.name,
             content: runRes.output,
             isError: !runRes.ok,
+            ...(runRes.images && runRes.images.length > 0 ? { images: runRes.images } : {}),
           })
+        }
+        if (turnAbort.signal.aborted) {
+          if (!isPreempted()) finalReply = '已按你的操作中止本轮推理。'
+          break
         }
         // 登记待批准不是执行成功。直接用本轮的存储记录回执，不再让模型继续派单或虚报交付。
         const receipts: string[] = []
@@ -2646,7 +2816,9 @@ export class DirectorService {
             : `派单审批 #${action.id} 状态已变化，请查看最新记录。`)
         }
         if (outcomes.some(entry => entry.runRes.browserHandoff)) {
-          receipts.push('个人浏览器已暂停。请在浏览器面板接管，完成操作后点击「交还助手」并告诉我继续。')
+          receipts.push(imBrowserBinding && !consoleBrowserBinding
+            ? `${handoffMessage}\n\n[提示] 手机端或电脑端可打开 Ghosyn 控制台（或手机网页应用）进入当前对话，点击「打开远程画面」完成操作后再点「交还助手」。`
+            : handoffMessage)
         } else if (outcomes.some(entry => entry.runRes.browserDraft)) {
           receipts.push('表单草稿已准备好，尚未填入或提交。请在浏览器面板核对并点击「填入并接管」，再由你亲自提交。')
         }
@@ -2718,6 +2890,24 @@ export class DirectorService {
         }
       }
 
+      if (isPreempted()) {
+        streamTerminalSent = true
+        this.endTurnStream(session.id, turnToken, {
+          type: 'done',
+          result: { ok: true, sessionId: session.id, idle: true },
+          durationMs: Date.now() - turnStartedAt,
+          toolCallsCount: toolsUsed.length,
+          aborted: true,
+        })
+        this.logEvent('director.turn_preempted', 'info', `SA助手会话 ${session.id} 被主人新消息即时抢占中止`, { sessionId: session.id })
+        return {
+          sessionId: session.id,
+          reply: '',
+          toolsUsed,
+          pendingActions: this.store.listPendingActions(session.id, true),
+        }
+      }
+
       const cleanTurnThought = turnThought.trim() ? this.deps.redact(turnThought.trim()).slice(0, 16_000) : ''
       const cleanReply = this.deps.redact(finalReply)
       const safeReply = `${missedPrefix}${cleanReply}`
@@ -2732,6 +2922,14 @@ export class DirectorService {
           tools: toolsUsed.map(t => ({ name: t.name, ok: t.ok, ms: t.ms })),
           ...(lastPromptTokens ? { promptTokens: lastPromptTokens } : {}),
           ...(cleanTurnThought ? { thought: cleanTurnThought } : {}),
+          ...(activeEnabledBot ? {
+            bot: {
+              handle: activeEnabledBot.handle,
+              name: activeEnabledBot.name,
+              avatar: activeEnabledBot.avatar,
+              roleTitle: activeEnabledBot.roleTitle,
+            },
+          } : {}),
         },
       })
 
@@ -2746,7 +2944,7 @@ export class DirectorService {
       }
       const settledResult = await finish(finalResult)
       streamTerminalSent = true
-      this.endTurnStream(session.id, {
+      this.endTurnStream(session.id, turnToken, {
         type: 'done',
         result: { ok: true, ...settledResult },
         durationMs: Date.now() - turnStartedAt,
@@ -2757,7 +2955,7 @@ export class DirectorService {
     } catch (err) {
       if (!streamTerminalSent) {
         streamTerminalSent = true
-        this.endTurnStream(session.id, {
+        this.endTurnStream(session.id, turnToken, {
           type: 'error',
           message: this.deps.redact(err instanceof Error ? err.message : String(err)),
         })
@@ -2765,7 +2963,7 @@ export class DirectorService {
       throw err
     } finally {
       if (!streamTerminalSent) {
-        this.endTurnStream(session.id, {
+        this.endTurnStream(session.id, turnToken, {
           type: 'done',
           result: { ok: true, sessionId: session.id, idle: true },
         })
@@ -2859,12 +3057,12 @@ export class DirectorService {
     await task
   }
 
-  /** 批准或拒绝一条待确认的高危操作（供微信/QQ/飞书口令、交互按钮与后台页面共用）。 */
+  /** 批准（可选记住同类规则）或拒绝一条待确认的高危操作（供微信/QQ/飞书口令、交互按钮与后台页面共用）。 */
   async decidePendingAction(
     actionId: string,
-    decision: 'approve' | 'reject',
-    opts?: { source?: 'chat' | 'qq' | 'feishu' | 'web'; notifyChannel?: boolean },
-  ): Promise<{ ok: boolean; action?: PendingAction; message: string; output?: string }> {
+    decision: 'approve' | 'approve_always' | 'reject',
+    opts?: { source?: 'chat' | 'qq' | 'feishu' | 'web'; notifyChannel?: boolean; ttlHours?: number; scopeMode?: ApprovalScopeMode },
+  ): Promise<{ ok: boolean; action?: PendingAction; message: string; output?: string; grant?: ApprovalGrantRecord }> {
     const lockId = actionId.trim().toUpperCase()
     if (this.decidingActions.has(lockId)) {
       return { ok: false, message: `操作 #${lockId} 正在执行中，请稍候不要重复确认。` }
@@ -2938,12 +3136,39 @@ export class DirectorService {
       const failure = detectToolResultFailure(action.toolName, executed.ok, cleanOutput)
       const effectiveOk = executed.ok && !failure.failed
       const effectiveExecuted: ToolRunResult = { ...executed, ok: effectiveOk }
-      const resultMessage = formatPendingActionOutcome(action, effectiveExecuted, this.deps.redact)
+      let resultMessage = formatPendingActionOutcome(action, effectiveExecuted, this.deps.redact)
+      let savedGrant: ApprovalGrantRecord | undefined
+      if (decision === 'approve_always' && effectiveOk) {
+        const derived = deriveApprovalScope(action.toolName, action.args, opts?.scopeMode ?? 'auto')
+        if (derived.rememberable) {
+          const granted = this.approvalGrants.grant({
+            ownerKey: session.userId,
+            sessionId: session.id,
+            toolName: action.toolName,
+            args: action.args,
+            ttlHours: opts?.ttlHours,
+            scopeMode: opts?.scopeMode,
+          })
+          if (granted.ok) {
+            savedGrant = granted.grant
+            resultMessage += `\n\n📌 已记住同类授权规则（${Math.round((opts?.ttlHours ?? 168) / 24)} 天内免重复确认）：${granted.grant.patternSummary}`
+            this.logEvent('director.grant_created', 'info', `已建立记住同类授权规则：${granted.grant.patternSummary}`, {
+              grantId: granted.grant.id,
+              scopeKey: granted.grant.scopeKey,
+              toolName: action.toolName,
+              sessionId: session.id,
+            })
+          }
+        } else {
+          resultMessage += `\n\n⚠️ ${derived.reason}`
+        }
+      }
       this.store.setActionStatus(action.id, 'approved', cleanOutput.slice(0, 2000), safeAction.args)
       this.logEvent('director.confirm_approved', effectiveOk ? 'info' : 'warn', `${effectiveOk ? '已批准并执行' : '已批准但执行失败'}高危操作 #${action.id}`, {
         actionId: action.id,
         toolName: action.toolName,
         ok: effectiveOk,
+        ...(savedGrant ? { grantId: savedGrant.id } : {}),
         ...(failure.partialFailure ? { partialFailure: true } : {}),
       })
       const updated = this.store.getPendingAction(action.id)
@@ -2980,6 +3205,7 @@ export class DirectorService {
       return {
         ok: effectiveOk,
         ...(redactedUpdated ? { action: redactedUpdated } : {}),
+        ...(savedGrant ? { grant: savedGrant } : {}),
         message: resultMessage,
         output: cleanOutput.slice(0, 2000),
       }
@@ -3217,7 +3443,7 @@ export class DirectorService {
       const session = this.store.getSession(action.sessionId)
       const bgTask = (async () => {
         try {
-          const decided = await this.decidePendingAction(action.id, 'approve', { source: 'feishu' })
+          const decided = await this.decidePendingAction(action.id, val.decision, { source: 'feishu' })
           const failure = detectToolResultFailure(action.toolName, decided.ok, decided.output ?? decided.message)
           const ok = decided.ok && !failure.failed
           const finalCard = buildSettledCard({
@@ -3483,7 +3709,7 @@ export class DirectorService {
       const session = this.store.getSession(pending.sessionId)
       void (async () => {
         try {
-          const decided = await this.decidePendingAction(pending.id, 'approve', { source: 'qq' })
+          const decided = await this.decidePendingAction(pending.id, action.decision, { source: 'qq' })
           const failure = detectToolResultFailure(pending.toolName, decided.ok, decided.output ?? decided.message)
           const ok = decided.ok && !failure.failed
           if (session) {
@@ -3990,7 +4216,7 @@ export class DirectorService {
           ctl.abort(new Error('stale_turn_swept'))
         }
         this.flushDeferredEvents(sid)
-        this.endTurnStream(sid, {
+        this.endTurnStream(sid, info.token, {
           type: 'error',
           message: '当前轮次超出最长运行上限，已自动回收释放会话',
         })
@@ -4005,10 +4231,11 @@ export class DirectorService {
   }
 
   /** 为活跃进行中轮次初始化有界内存事件缓冲。 */
-  private beginTurnStream(sessionId: string): void {
+  private beginTurnStream(sessionId: string, turnToken: number): void {
     const prev = this.turnStreams.get(sessionId)
     if (prev?.cleanupTimer) clearTimeout(prev.cleanupTimer)
     this.turnStreams.set(sessionId, {
+      turnToken,
       active: true,
       events: [],
       listeners: prev?.listeners ? new Set(prev.listeners) : new Set(),
@@ -4016,9 +4243,9 @@ export class DirectorService {
   }
 
   /** 向活跃流缓冲追加进度事件（严格有界 ≤ 200 条）并实时推送给所有活跃订阅者。 */
-  private pushTurnStreamEvent(sessionId: string, ev: DirectorProgressEvent): void {
+  private pushTurnStreamEvent(sessionId: string, turnToken: number, ev: DirectorProgressEvent): void {
     const state = this.turnStreams.get(sessionId)
-    if (!state || !state.active) return
+    if (!state || !state.active || state.turnToken !== turnToken) return
     this.appendBoundedEvent(state.events, ev)
     for (const listener of [...state.listeners]) {
       try {
@@ -4030,9 +4257,9 @@ export class DirectorService {
   }
 
   /** 结束当前轮次流式缓冲：向订阅者发送终态事件，保留缓冲快照 30 秒后自动释放 GC。 */
-  private endTurnStream(sessionId: string, terminalEvent?: DirectorProgressEvent): void {
+  private endTurnStream(sessionId: string, turnToken: number, terminalEvent?: DirectorProgressEvent): void {
     const state = this.turnStreams.get(sessionId)
-    if (!state) return
+    if (!state || state.turnToken !== turnToken) return
     if (state.cleanupTimer) {
       clearTimeout(state.cleanupTimer)
       state.cleanupTimer = undefined
@@ -4130,6 +4357,31 @@ export class DirectorService {
     return true
   }
 
+  /** 新消息抢占：取消挂起续跑、立即中止当前旧轮次并短暂等待其闭合历史工具对。 */
+  private async preemptSession(sessionId: string, maxWaitMs = 2500): Promise<void> {
+    this.cancelTurnWake(sessionId)
+    const active = this.activeTurns.get(sessionId)
+    const ctl = this.activeControllers.get(sessionId)
+    if (ctl && !ctl.signal.aborted) {
+      this.activeControllers.delete(sessionId)
+      ctl.abort(new Error('preempted'))
+    }
+    if (active) {
+      let timer: ReturnType<typeof setTimeout> | undefined
+      try {
+        await Promise.race([
+          active.done,
+          new Promise<void>(resolve => {
+            timer = setTimeout(resolve, maxWaitMs)
+            timer.unref?.()
+          }),
+        ])
+      } finally {
+        if (timer) clearTimeout(timer)
+      }
+    }
+  }
+
   /** 为单个 SA助手会话临时指定模型（格式 `provider/model`，传 `null` 恢复跟随全局设置）。 */
   setSessionModelOverride(sessionId: string, modelRef: string | null): { ok: true; session: DirectorSession } | { ok: false; error: string } {
     const existing = this.store.getSession(sessionId)
@@ -4212,6 +4464,18 @@ export class DirectorService {
       this.logEvent('director.messages_deleted', 'info', `已从会话 ${sessionId} 删除 ${deleted} 条对话记录`, { sessionId, deleted })
     }
     return { ok: true, deleted }
+  }
+
+  listApprovalGrants(ownerKey?: string): ApprovalGrantRecord[] {
+    return this.approvalGrants.list(ownerKey ? { ownerKey } : undefined)
+  }
+
+  revokeApprovalGrant(id: string): boolean {
+    const ok = this.approvalGrants.revoke(id)
+    if (ok) {
+      this.logEvent('director.grant_revoked', 'info', `已撤销记住的授权规则 #${id}`, { grantId: id })
+    }
+    return ok
   }
 
   listPendingActions(sessionId?: string, onlyPending = false): PendingAction[] {

@@ -1,13 +1,13 @@
 /**
  * Admin console authentication.
  *
- * One administrator password, stored only as a scrypt hash in `state/admin.json` (mode 0600). Sessions live in
- * memory (a restart logs everyone out) and slide forward on every successful verification. Login attempts are
- * rate limited per source IP and globally. Passwords never appear in logs or errors.
+ * The administrator password uses scrypt. Sessions have a fixed deadline and
+ * only their token digests are persisted for restart recovery.
  */
-import { randomInt, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto'
+import { createHash, randomInt, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto'
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
+import { SESSION_MAX_AGE_SEC } from './session-policy.ts'
 
 export interface AuthOptions {
   stateDir: string
@@ -38,7 +38,9 @@ interface FailureRecord {
 const SCRYPT_PARAMS: ScryptParams = { N: 16384, r: 8, p: 1 }
 const KEY_LENGTH = 64
 const SALT_BYTES = 16
-const SESSION_TTL_MS = 12 * 60 * 60 * 1000
+const SESSION_TTL_MS = SESSION_MAX_AGE_SEC * 1000
+const MAX_SESSIONS = 128
+const SESSION_DIGEST = /^[A-Za-z0-9_-]{43}$/
 const SESSION_BYTES = 32
 const LOCK_WINDOW_MS = 15 * 60 * 1000
 const LOCK_DURATION_MS = 15 * 60 * 1000
@@ -111,9 +113,10 @@ export class AdminAuth {
   private readonly env: NodeJS.ProcessEnv
   private readonly now: () => number
   private readonly adminFile: string
+  private readonly sessionsFile: string
   private record: AdminRecord | undefined
   private generated = false
-  private readonly sessions = new Map<string, number>()
+  private sessions = new Map<string, number>()
   private readonly failures = new Map<string, FailureRecord>()
   private readonly attempts: number[] = []
 
@@ -122,6 +125,7 @@ export class AdminAuth {
     this.env = options.env ?? process.env
     this.now = options.now ?? Date.now
     this.adminFile = join(options.stateDir, 'admin.json')
+    this.sessionsFile = join(options.stateDir, 'admin-sessions.json')
   }
 
   /** Load the stored hash or create one from `SA_ADMIN_PASSWORD` / a random password. */
@@ -140,6 +144,7 @@ export class AdminAuth {
     if (text !== undefined) {
       this.record = this.parseRecord(text)
       this.generated = this.record.generated
+      this.loadSessions()
       return { generated: false }
     }
 
@@ -196,27 +201,69 @@ export class AdminAuth {
 
     this.failures.delete(ip)
     const token = randomBytes(SESSION_BYTES).toString('base64url')
-    this.sessions.set(token, now + SESSION_TTL_MS)
+    const next = new Map(this.sessions)
+    while (next.size >= MAX_SESSIONS) next.delete(next.keys().next().value!)
+    next.set(createHash('sha256').update(token).digest('base64url'), now + SESSION_TTL_MS)
+    this.saveSessions(next)
     return { ok: true, token }
   }
 
-  /** Validate a session token and slide its expiry forward by another 12 hours. */
+  /** Activity does not extend the original deadline. */
   verify(token: string | undefined): boolean {
-    if (!token) return false
+    if (!token || !SESSION_DIGEST.test(token)) return false
     const now = this.now()
     this.pruneSessions(now)
-    const expiresAt = this.sessions.get(token)
-    if (expiresAt === undefined || expiresAt <= now) {
-      if (expiresAt !== undefined) this.sessions.delete(token)
-      return false
-    }
-    this.sessions.set(token, now + SESSION_TTL_MS)
-    return true
+    const expiresAt = this.sessions.get(createHash('sha256').update(token).digest('base64url'))
+    return expiresAt !== undefined && expiresAt > now
   }
 
   logout(token: string | undefined): void {
-    if (token) this.sessions.delete(token)
+    if (!token || !SESSION_DIGEST.test(token)) return
+    const digest = createHash('sha256').update(token).digest('base64url')
+    if (!this.sessions.has(digest)) return
+    const next = new Map(this.sessions)
+    next.delete(digest)
+    this.saveSessions(next)
   }
+
+  // Rotating the admin password changes its verifier version. An older session
+  // file cannot be used again even if the process dies immediately after rotation.
+  private credentialVersion(): string {
+    const record = this.record
+    if (!record) throw new Error('管理员凭据尚未初始化')
+    return createHash('sha256').update(record.salt).update(':').update(record.hash).digest('base64url')
+  }
+
+  private loadSessions(): void {
+    try {
+      const saved: unknown = JSON.parse(readFileSync(this.sessionsFile, 'utf8'))
+      if (!saved || typeof saved !== 'object') return
+      const { version, credential, entries } = saved as Record<string, unknown>
+      if (version !== 1 || credential !== this.credentialVersion() || !Array.isArray(entries)
+        || entries.length > MAX_SESSIONS) return
+      const now = this.now()
+      const next = new Map<string, number>()
+      for (const item of entries) {
+        if (!Array.isArray(item) || item.length !== 2) return
+        const [digest, expiresAt] = item
+        if (typeof digest !== 'string' || !SESSION_DIGEST.test(digest)
+          || typeof expiresAt !== 'number' || !Number.isSafeInteger(expiresAt)
+          || expiresAt > now + SESSION_TTL_MS) return
+        if (expiresAt > now) next.set(digest, expiresAt)
+      }
+      this.sessions = next
+    } catch {
+      // Missing, unreadable or corrupt session state requires a fresh login.
+    }
+  }
+
+  private saveSessions(next: Map<string, number>): void {
+    writeFileAtomic(this.sessionsFile, JSON.stringify({
+      version: 1, credential: this.credentialVersion(), entries: Array.from(next.entries()),
+    }))
+    this.sessions = next
+  }
+
 
   changePassword(oldPassword: string, newPassword: string): ChangePasswordResult {
     if (!this.verifyPassword(oldPassword)) return { ok: false, reason: 'bad_password' }

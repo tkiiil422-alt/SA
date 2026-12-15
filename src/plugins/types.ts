@@ -6,6 +6,7 @@
  * 统一通过 `PluginRegistry` 注册 HTTP 路由、Director 工具、Worker MCP 工具、上下文注入与生命周期钩子。
  */
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import type { Duplex } from 'node:stream'
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import type { DomainEvent } from '../core/index.ts'
 import type { EventLog } from '../ledger/events.ts'
@@ -24,10 +25,20 @@ export interface PluginRouteContext {
   route: string
   events: EventLog
   sendJson: (res: ServerResponse, status: number, body: unknown, headers?: Record<string, string>) => void
-  parseJsonBody: (req: IncomingMessage) => Promise<unknown>
+  parseJsonBody: (req: IncomingMessage, maxBytes?: number) => Promise<unknown>
   invalid: (res: ServerResponse, issues: AdminIssue[]) => void
   decodeSegment: (value: string) => string | undefined
   clampInt: (value: string | null, fallback: number, min: number, max: number) => number
+}
+
+/** 插件处理 HTTP Upgrade（WebSocket）请求时获得的上下文。 */
+export interface PluginUpgradeContext {
+  req: IncomingMessage
+  socket: Duplex
+  head: Buffer
+  url: URL
+  /** 去掉 `/api` 前缀后的路径，例如 `/browser/vnc/ws`。 */
+  route: string
 }
 
 /** Director 预路由识别的会话意图类别（供按需加载与只读保护复用）。 */
@@ -51,6 +62,10 @@ export interface EphemeralTurnDirective {
 
 /** Director 调用插件工具时透传的会话与可信权限范围上下文。 */
 export interface DirectorPluginContext {
+  /** Internal only: ephemeral console-session digest for a single browser call. */
+  browserBinding?: string
+  /** 内部标记：当前为受控授权的定时浏览器巡检运行。 */
+  browserScheduled?: boolean
   sessionId: string
   channel: 'wechat' | 'web' | 'feishu' | 'qq'
   userId: string
@@ -60,14 +75,23 @@ export interface DirectorPluginContext {
   ticketId?: string | null
   focusTicketId?: string | null
   readOnly?: boolean
+  botHandle?: string
 }
 
 /** 构建 Director 系统提示词时提供给插件的动态上下文。 */
 export interface DirectorPromptInjectionContext {
+  /** Provenance only. Never include the HTTP session digest in prompt context. */
+  browserConsole?: boolean
+  /** 仅标记当前轮来自已认证的自绑 IM 私聊入站（非 HTTP 控制台，绝不含会话凭证）。 */
+  browserIm?: boolean
+  /** 仅标记当前轮来自受控授权的后台定时浏览器巡检。 */
+  browserScheduled?: boolean
+  sessionId?: string
   channel: 'wechat' | 'web' | 'feishu' | 'qq'
   userId: string
   ownerKey?: string
   trustedOwner?: boolean
+  botHandle?: string
   projectId?: string | null
   ticketId?: string | null
   userMessage?: string
@@ -130,6 +154,9 @@ export interface SubsystemPlugin {
 
   /** 扩展 `/api/*` 路由；处理了请求返回 `true`，未命中返回 `false`。 */
   handleRoute?: (ctx: PluginRouteContext) => Promise<boolean> | boolean
+
+  /** 扩展 `/api/*` WebSocket Upgrade 路由；接管连接返回 `true`，未命中返回 `false`。 */
+  handleUpgrade?: (ctx: PluginUpgradeContext) => Promise<boolean> | boolean
 
   /** 扩展 Director `platform_query` 只读动作。 */
   directorQueries?: Record<string, (args: Record<string, unknown>, ctx: DirectorPluginContext) => Promise<unknown> | unknown>

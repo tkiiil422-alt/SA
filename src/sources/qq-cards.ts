@@ -54,7 +54,7 @@ export interface QqRichMessagePayload {
 }
 
 export type QqInteractionAction =
-  | { kind: 'director_action'; actionId: string; decision: 'approve' | 'reject' }
+  | { kind: 'director_action'; actionId: string; decision: 'approve' | 'approve_always' | 'reject' }
   | { kind: 'mission_approval'; missionId: string; nodeKey: string; planVersion: number; decision: 'approve' | 'cancel' }
   | { kind: 'vault_request'; requestId: string; decision: 'approve' | 'reject' }
   | { kind: 'ticket_op'; ticketId: string; op: 'retry' | 'stop' }
@@ -78,7 +78,7 @@ function storeChoiceToken(text: string): string {
 export function encodeQqAction(action: QqInteractionAction): string {
   switch (action.kind) {
     case 'director_action':
-      return `da:${action.actionId}:${action.decision === 'approve' ? '1' : '0'}`
+      return `da:${action.actionId}:${action.decision === 'approve_always' ? '2' : action.decision === 'approve' ? '1' : '0'}`
     case 'mission_approval':
       return `ma:${action.missionId}:${action.nodeKey}:${action.planVersion}:${action.decision === 'approve' ? '1' : '0'}`
     case 'vault_request':
@@ -109,8 +109,9 @@ export function decodeQqAction(raw: string | undefined): QqInteractionAction | u
 
   if (s.startsWith('da:')) {
     const [, actionId, flag] = s.split(':')
-    if (!actionId || (flag !== '1' && flag !== '0')) return undefined
-    return { kind: 'director_action', actionId, decision: flag === '1' ? 'approve' : 'reject' }
+    if (!actionId || (flag !== '1' && flag !== '0' && flag !== '2')) return undefined
+    const decision = flag === '2' ? 'approve_always' : flag === '1' ? 'approve' : 'reject'
+    return { kind: 'director_action', actionId, decision }
   }
   if (s.startsWith('ma:')) {
     const parts = s.split(':')
@@ -451,6 +452,7 @@ export function buildQqPendingActionPayload(input: {
   summary: string
   expiresAt?: string
   replyBody?: string
+  rememberable?: boolean
 }): QqRichMessagePayload {
   const expireStr = input.expiresAt
     ? new Date(input.expiresAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
@@ -478,6 +480,9 @@ export function buildQqPendingActionPayload(input: {
     makeButton(`da_ok_${input.actionId}`, `✅ 批准执行 #${input.actionId}`, {
       kind: 'director_action', actionId: input.actionId, decision: 'approve',
     }, { style: 1, visitedLabel: `已批准 #${input.actionId}` }),
+    ...(input.rememberable ? [makeButton(`da_rem_${input.actionId}`, '📌 记住同类(7天)', {
+      kind: 'director_action', actionId: input.actionId, decision: 'approve_always',
+    }, { style: 0, visitedLabel: `已记住 #${input.actionId}` })] : []),
     makeButton(`da_no_${input.actionId}`, '❌ 拒绝取消', {
       kind: 'director_action', actionId: input.actionId, decision: 'reject',
     }, { style: 0, visitedLabel: '已取消' }),

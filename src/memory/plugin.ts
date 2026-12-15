@@ -10,7 +10,6 @@
 import { z } from 'zod'
 import type { SubsystemPlugin } from '../plugins/types.ts'
 import {
-  extractSearchTerms,
   isMemoryVisible,
   MIN_RECALL_SCORE,
   type MemoryActionTarget,
@@ -24,15 +23,15 @@ import {
   type MemoryStatus,
   type MemoryStore,
 } from './store.ts'
-import { normalizeSyncTools, type SkillRecord, type SkillScope, type SkillStore } from '../skills/store.ts'
+import { normalizeSyncTools, type SkillScope, type SkillStore } from '../skills/store.ts'
 import { issuesOf } from '../admin/http.ts'
 import { planDirectorMemoryAndSkills, type PlannedMemoryAndSkillsResult } from '../director/context-plan.ts'
 import { buildOwnerIntentProfile } from '../director/intent-learner.ts'
+import { parseAndSyncMemoryMd, renderMemoryMd } from './memory-md.ts'
 
 export const MEMORY_SECTION_MAX_CHARS = 2_400
 export const SKILL_L1_MAX_ITEMS = 12
 export const SKILL_L1_MAX_CHARS = 1_200
-export const SKILL_L2_MAX_ITEMS = 2
 export const SKILL_L2_ITEM_MAX_CHARS = 1_600
 export const SKILL_L2_MAX_CHARS = 2_800
 
@@ -165,82 +164,6 @@ export const SkillCreateSchema = z.object({
 }).strict()
 
 export const SkillUpdateSchema = SkillCreateSchema.partial().strict()
-
-function escapeRegExp(s: string): string {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-}
-
-function clampSectionLines(lines: readonly string[], maxChars: number): string {
-  if (lines.length === 0 || maxChars <= 0) return ''
-  const out: string[] = []
-  let used = 0
-  for (const line of lines) {
-    const addLen = out.length === 0 ? line.length : line.length + 1
-    if (used + addLen > maxChars) {
-      const remain = maxChars - used - (out.length === 0 ? 1 : 2)
-      if (remain >= 20 && out.length > 0) {
-        out.push(`${line.slice(0, remain)}…`)
-      }
-      break
-    }
-    out.push(line)
-    used += addLen
-  }
-  return out.join('\n').slice(0, maxChars)
-}
-
-function scoreSkillRelevance(
-  skill: SkillRecord,
-  userMessageLower: string,
-  terms: readonly string[],
-  projectId?: string,
-): { l1Score: number; l2Score: number } {
-  let l2Score = 0
-  let l1Score = 0
-
-  if (userMessageLower) {
-    const slugLower = skill.slug.toLowerCase()
-    // 兼容 `/slug` 触发语法
-    const slashRe = new RegExp(`(?:^|[\\s(\\[【])/${escapeRegExp(slugLower)}(?=$|[\\s.,!?。，！？)\\]】])`, 'i')
-    if (slashRe.test(userMessageLower)) {
-      l2Score += 12
-    }
-    for (const trig of skill.triggers) {
-      const tl = trig.trim().toLowerCase()
-      if (!tl) continue
-      if (userMessageLower.includes(tl)) {
-        l2Score += 6
-      }
-    }
-    for (const tag of skill.tags) {
-      const tl = tag.trim().toLowerCase()
-      if (tl.length < 2) continue
-      if (/^[a-z0-9_-]{2,4}$/.test(tl)) {
-        const wordRe = new RegExp(`(?:^|[^a-z0-9_-])${escapeRegExp(tl)}(?=$|[^a-z0-9_-])`, 'i')
-        if (wordRe.test(userMessageLower)) l2Score += 3
-      } else if (userMessageLower.includes(tl)) {
-        l2Score += 3
-      }
-    }
-    l1Score += l2Score * 2
-    const nameL = skill.name.toLowerCase()
-    const descL = skill.description.toLowerCase()
-    if (userMessageLower.includes(slugLower) || userMessageLower.includes(nameL)) l1Score += 5
-    for (const term of terms) {
-      if (nameL.includes(term)) l1Score += 2.4
-      if (descL.includes(term)) l1Score += 1.2
-    }
-  }
-
-  if (projectId) {
-    const projLower = projectId.toLowerCase()
-    if (skill.tags.some(t => t.toLowerCase() === projLower) || skill.triggers.some(t => t.toLowerCase() === projLower)) {
-      l1Score += 3
-    }
-  }
-  l1Score += Math.min(2, skill.useCount * 0.1)
-  return { l1Score, l2Score: l2Score > 0 ? l2Score + Math.min(0.5, skill.useCount * 0.01) : 0 }
-}
 
 const str = (v: unknown): string => (typeof v === 'string' ? v.trim() : '')
 const strArr = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).map(x => x.trim()) : [])
@@ -396,6 +319,57 @@ export function createMemoryAndSkillsPlugin(deps: MemoryPluginDeps): SubsystemPl
           autoLearnedCount: profile.autoLearnedCount,
           totalActive: profile.totalActive,
         })
+        return true
+      }
+
+      if (route === '/memories/memory-md' && method === 'GET') {
+        const all = memories.list({ limit: 500 }).items
+        const quarantined = memories.listQuarantined(200)
+        const markdown = renderMemoryMd(all, { quarantinedCount: quarantined.length })
+        sendJson(res, 200, {
+          markdown,
+          activeCount: all.length,
+          quarantinedCount: quarantined.length,
+        }, { 'cache-control': 'no-store' })
+        return true
+      }
+
+      if (route === '/memories/memory-md' && method === 'PUT') {
+        const body = (await parseJsonBody(req)) as { markdown?: unknown; dryRun?: unknown; archiveMissing?: unknown }
+        if (typeof body?.markdown !== 'string' || !body.markdown.trim()) {
+          sendJson(res, 400, { error: 'invalid', message: '请提供非空的 Memory.md 内容。' })
+          return true
+        }
+        const sync = parseAndSyncMemoryMd(body.markdown, memories, {
+          redact,
+          dryRun: body.dryRun === true,
+          archiveMissing: body.archiveMissing === true,
+        })
+        const refreshed = renderMemoryMd(memories.list({ limit: 500 }).items, {
+          quarantinedCount: memories.listQuarantined(200).length,
+        })
+        sendJson(res, 200, { ok: true, sync, markdown: refreshed })
+        return true
+      }
+
+      if (route === '/memories/quarantine' && method === 'GET') {
+        const limit = clampInt(url.searchParams.get('limit'), 100, 1, 200)
+        const items = memories.listQuarantined(limit)
+        sendJson(res, 200, { items, total: items.length }, { 'cache-control': 'no-store' })
+        return true
+      }
+
+      const verifyTaintMatch = /^\/memories\/([^/]+)\/verify-taint$/.exec(route)
+      if (verifyTaintMatch !== null && method === 'POST') {
+        const id = decodeSegment(verifyTaintMatch[1] ?? '')
+        if (!id) { sendJson(res, 400, { error: 'invalid_path', message: '记忆编号不合法。' }); return true }
+        try {
+          const item = memories.verifyTaint(id, 'web:owner')
+          if (!item) { sendJson(res, 404, { error: 'not_found', message: '找不到这条记忆。' }); return true }
+          sendJson(res, 200, { ok: true, item })
+        } catch (error) {
+          sendJson(res, 400, { error: 'invalid', message: error instanceof Error ? error.message : String(error) })
+        }
         return true
       }
 

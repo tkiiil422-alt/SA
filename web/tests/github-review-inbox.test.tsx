@@ -1,10 +1,11 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { Director } from '../src/director'
 import { SchedulerPage } from '../src/scheduler'
 import { Settings } from '../src/settings'
 
-afterEach(() => { cleanup(); vi.unstubAllGlobals(); window.location.hash = '' })
+afterEach(() => { cleanup(); vi.unstubAllGlobals(); window.location.hash = ''; sessionStorage.clear() })
 
 const json = (data: unknown, status = 200) =>
   new Response(JSON.stringify(data), { status, headers: { 'content-type': 'application/json' } })
@@ -41,7 +42,7 @@ describe('GitHub 事件收件箱', () => {
   it('读取失败不显示空记录，刷新成功后能展示空态', async () => {
     let failed = true
     vi.stubGlobal('fetch', async (url: RequestInfo | URL) =>
-      failed && String(url).endsWith('/event-inbox') ? json({ error: 'failed' }, 500) : json({ items: [] }))
+      failed && String(url).includes('/event-inbox') ? json({ error: 'failed' }, 500) : json({ items: [] }))
     render(<SchedulerPage />)
     fireEvent.click(screen.getByRole('button', { name: '事件收件箱' }))
     await screen.findByText(/收件箱读取失败/)
@@ -49,6 +50,100 @@ describe('GitHub 事件收件箱', () => {
     failed = false
     fireEvent.click(screen.getByRole('button', { name: '刷新收件箱' }))
     await screen.findByText(/暂无匹配的 GitHub 事件/)
+  })
+
+  it('统计未读，不把重复投递算作新事件；按精确仓库、类型和已读状态交叉筛选', async () => {
+    const writes: unknown[] = []
+    let seen = false
+    vi.stubGlobal('fetch', async (url: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === 'PUT') {
+        writes.push([String(url), JSON.parse(String(init.body))])
+        seen = !seen
+        return json({ ok: true })
+      }
+      return json({ items: String(url).includes('/event-inbox?limit=500') ? [
+        { ...event, readAt: seen ? event.receivedAt : null },
+        { ...event, id: 2, kind: 'pull_request', number: 35, duplicates: 0, readAt: event.receivedAt },
+        { ...event, id: 3, repo: 'sample/weekly-archive', duplicates: 0, readAt: null },
+      ] : [] })
+    })
+    render(<SchedulerPage />)
+    fireEvent.click(screen.getByRole('button', { name: '事件收件箱' }))
+    const filter = await screen.findByLabelText('按仓库筛选')
+    expect(screen.getByText('未读 2')).toBeTruthy()
+    fireEvent.change(filter, { target: { value: event.repo } })
+    expect(screen.queryByText(/weekly-archive ·/)).toBeNull()
+    expect(screen.getByText('未读 1')).toBeTruthy()
+    fireEvent.change(screen.getByLabelText('按事件类型筛选'), { target: { value: 'pull_request' } })
+    expect(screen.queryByText(/Issue #12/)).toBeNull()
+    expect(screen.getByText(/PR #35/)).toBeTruthy()
+    fireEvent.change(screen.getByLabelText('按事件类型筛选'), { target: { value: '' } })
+    fireEvent.click(screen.getByText('未读 1'))
+    expect(screen.queryByText(/PR #35/)).toBeNull()
+    expect(writes).toEqual([])
+    fireEvent.click(screen.getByRole('button', { name: '标为已读' }))
+    await screen.findByText('没有未读事件。')
+    expect(writes).toEqual([['api/schedules/event-inbox/read', {
+      id: 1, ruleId: 'new_issue', repo: 'sample/weekly', kind: 'issues', number: 12,
+      receivedAt: event.receivedAt, read: true,
+    }]])
+    fireEvent.click(screen.getByText('全部 2'))
+    fireEvent.change(screen.getByLabelText('按事件类型筛选'), { target: { value: 'issues' } })
+    fireEvent.click(screen.getByRole('button', { name: '标为未读' }))
+    await screen.findByText('未读 1')
+    expect(writes[1]).toMatchObject(['api/schedules/event-inbox/read', { read: false }])
+  })
+
+  it('在保留范围内筛选更早的事件；写入失败时不虚报成功', async () => {
+    vi.stubGlobal('fetch', async (url: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === 'PUT') return json({ error: 'failed' }, 404)
+      return json({ items: String(url).includes('/event-inbox') ? [
+        ...Array.from({ length: 50 }, (_, i) => ({ ...event, number: 62 - i, id: 51 - i })),
+        { ...event, repo: 'other/repo' },
+      ] : [] })
+    })
+    render(<SchedulerPage />)
+    fireEvent.click(screen.getByRole('button', { name: '事件收件箱' }))
+    const filter = await screen.findByLabelText('按仓库筛选')
+    expect(screen.queryByRole('link', { name: /other\/repo/ })).toBeNull()
+    fireEvent.change(filter, { target: { value: 'other/repo' } })
+    expect(screen.getByRole('link', { name: /other\/repo/ })).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '标为已读' }))
+    await screen.findByText(/更新已读状态失败/)
+    expect(screen.getByText('未读 1')).toBeTruthy()
+  })
+
+  it('只从已验签的结构化事实生成草稿；显式转交到真实助手输入框，不发送或覆盖待转交文本', async () => {
+    const writes: string[] = []
+    vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn() }))
+    vi.stubGlobal('fetch', async (url: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method && init.method !== 'GET') writes.push(String(url))
+      return json({ items: String(url).includes('/event-inbox') ? [
+        { ...event, kind: 'pull_request', body: 'PRIVATE_BODY' }, { ...event, id: 2, repo: 'sample/..' },
+      ] : [] })
+    })
+    const page = render(<SchedulerPage />)
+    fireEvent.click(screen.getByRole('button', { name: '事件收件箱' }))
+    fireEvent.click(await screen.findByRole('button', { name: '起草待办' }))
+    const field = screen.getByLabelText('待办草稿') as HTMLTextAreaElement
+    expect(field.value).toContain('https://github.com/sample/weekly/pull/12')
+    expect(field.value).not.toContain('PRIVATE_')
+    const text = field.value + '\n优先核对测试覆盖。'
+    fireEvent.change(field, { target: { value: text } })
+    expect(sessionStorage.getItem('sa-director-handoff')).toBeNull()
+    sessionStorage.setItem('sa-director-handoff', '先前的草稿')
+    fireEvent.click(screen.getByRole('button', { name: '填入助手输入框' }))
+    expect(sessionStorage.getItem('sa-director-handoff')).toBe('先前的草稿')
+    expect(screen.getByText(/已有待转交的草稿/)).toBeTruthy()
+    sessionStorage.removeItem('sa-director-handoff')
+    fireEvent.click(screen.getByRole('button', { name: '填入助手输入框' }))
+    expect(window.location.hash).toBe('#/director')
+    expect(sessionStorage.getItem('sa-director-handoff')).toBe(text)
+    page.unmount()
+    const assistant = render(<Director />)
+    await waitFor(() => expect(assistant.container.querySelector('textarea')?.value).toBe(text))
+    expect(sessionStorage.getItem('sa-director-handoff')).toBeNull()
+    expect(writes).toEqual([])
   })
 
   it('设置只收件动作会切换到独立回调，隐藏自动派单参数，显式保存才发出 PUT', async () => {

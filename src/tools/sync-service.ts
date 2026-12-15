@@ -518,15 +518,6 @@ export function editJsoncSectionEntries(
   return { ok: true, text: nextText.endsWith('\n') ? nextText : `${nextText}\n` }
 }
 
-/** 从 JSONC 对象中提取目标节的键列表（如 `mcpServers` 或 `mcp`）。 */
-export function extractJsoncSectionKeys(text: string, sectionKey: string): string[] {
-  const parsed = parseJsoncObject(text)
-  if (!parsed.ok) return []
-  const section = parsed.data[sectionKey]
-  if (typeof section !== 'object' || section === null || Array.isArray(section)) return []
-  return Object.keys(section as Record<string, unknown>)
-}
-
 function escapeTomlString(value: string): string {
   return JSON.stringify(value)
 }

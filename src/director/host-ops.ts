@@ -21,6 +21,7 @@ import {
   type ProxySettings,
 } from '../net/proxy-fetch.ts'
 import { buildSharedHostDevEnv } from '../executor/dev-env.ts'
+import { containsSentinelSurrogate, type SentinelProxyService } from '../security/sentinel-proxy.ts'
 
 export interface HostCmdResult {
   code: number
@@ -118,6 +119,7 @@ export interface HostOpsOptions {
   projectsRoot?: string
   runner?: HostCmdRunner
   getProxy?: () => ProxySettings | undefined
+  sentinel?: Pick<SentinelProxyService, 'forwardRequest'>
 }
 
 export class HostOpsService {
@@ -325,22 +327,21 @@ export class HostOpsService {
     return { ok: r.code === 0, out: r.out.trim() || (r.code === 0 ? `${action} ${clean} 已执行` : `systemctl 退出码 ${r.code}`) }
   }
 
-  /** 构建宿主机命令执行环境：注入共享工具链/缓存、PATH 与按需代理变量。 */
+  /** 构建宿主机命令执行环境：统一注入共享编译工具链/缓存、PATH 与按需代理变量。 */
   private buildCommandEnv(opts?: { useProxy?: boolean }): Record<string, string> {
     const shared = buildSharedHostDevEnv({
       homeDir: this.homeDir,
-      includeGlobalInstallPrefixes: false,
+      includeGlobalInstallPrefixes: true,
       ensureDirs: false,
     })
     const extra: Record<string, string> = { ...shared.env }
-    if (process.platform !== 'win32') {
-      const curPath = process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin'
-      const merged: string[] = []
-      for (const dir of [...shared.pathDirs, ...curPath.split(':')]) {
-        if (dir && !merged.includes(dir)) merged.push(dir)
-      }
-      extra.PATH = merged.join(':')
+    const pathKey = Object.keys(process.env).find(k => k.toUpperCase() === 'PATH') ?? 'PATH'
+    const curPath = process.env[pathKey] ?? (process.platform === 'win32' ? '' : '/usr/local/bin:/usr/bin:/bin')
+    const merged: string[] = []
+    for (const dir of [...shared.pathDirs, ...curPath.split(process.platform === 'win32' ? ';' : ':')]) {
+      if (dir && !merged.includes(dir)) merged.push(dir)
     }
+    extra[pathKey] = merged.join(process.platform === 'win32' ? ';' : ':')
     const proxy = this.opts.getProxy?.()
     if (opts?.useProxy !== false && proxy?.enabled && proxy.applyToHostExec) {
       Object.assign(extra, buildProxyEnv(proxy))
@@ -526,6 +527,53 @@ export class HostOpsService {
       return { ok: false, latencyMs: 0, error: 'method 仅支持 GET / HEAD / OPTIONS / POST' }
     }
     const timeoutMs = Math.max(1_000, Math.min(30_000, Math.trunc((input.timeoutSec ?? 10) * 1000)))
+    const hasSurrogate = containsSentinelSurrogate(parsed.toString())
+      || Object.values(input.headers ?? {}).some(containsSentinelSurrogate)
+    if (hasSurrogate) {
+      if (!this.opts.sentinel) {
+        return {
+          ok: false,
+          status: 403,
+          latencyMs: 0,
+          error: '检测到 Sentinel 代位凭据令牌（ghosyn_surr_*），但当前未启用宿主机 Sentinel 代位代理，已拦截探测请求。',
+        }
+      }
+      const startedSent = Date.now()
+      try {
+        const sentRes = await this.opts.sentinel.forwardRequest({
+          targetUrl: parsed.toString(),
+          method,
+          headers: input.headers,
+          timeoutMs,
+        })
+        if (sentRes.blocked) {
+          return {
+            ok: false,
+            status: sentRes.status,
+            latencyMs: Date.now() - startedSent,
+            error: sentRes.reason || sentRes.body,
+          }
+        }
+        const headerSnapshot: Record<string, string> = {}
+        for (const k of ['content-type', 'cache-control', 'etag', 'location', 'server', 'content-length']) {
+          if (sentRes.headers[k] !== undefined) headerSnapshot[k] = sentRes.headers[k]!
+        }
+        return {
+          ok: sentRes.status >= 200 && sentRes.status < 400,
+          status: sentRes.status,
+          ...(headerSnapshot.location ? { location: headerSnapshot.location } : {}),
+          headers: headerSnapshot,
+          latencyMs: Date.now() - startedSent,
+          ...(method !== 'HEAD' && sentRes.body ? { bodyPreview: sentRes.body.slice(0, 1000) } : {}),
+        }
+      } catch (error) {
+        return {
+          ok: false,
+          latencyMs: Date.now() - startedSent,
+          error: error instanceof Error ? error.message : String(error),
+        }
+      }
+    }
     const proxy = this.opts.getProxy?.()
     const fetcher = input.useProxy
       ? createProxyFetch(() => proxy?.url ? { ...proxy, enabled: true } : { ...DEFAULT_PROXY_SETTINGS, enabled: true })

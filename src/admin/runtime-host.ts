@@ -760,7 +760,10 @@ export function createRuntimeAdminHost(deps: RuntimeAdminDeps): AdminHost {
 
     projectRuns(query) {
       if (!deps.projects) throw new AdminError('not_found', '当前未启用项目库。', 404)
-      return readProjectRuns(deps.repo, query)
+      return readProjectRuns(deps.repo, query, {
+        ledger: deps.ledger,
+        getRunnerId: ticket => deps.getTicketPrefs?.(ticket)?.runnerId,
+      })
     },
 
     listTickets(query: TicketListQuery): TicketListResult {

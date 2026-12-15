@@ -25,9 +25,12 @@ export function sharedCliEnvironment(
 ) {
   const homeDir = base.HOME || base.USERPROFILE || homedir()
   const baseEnv: NodeJS.ProcessEnv = {}
-  for (const key of ['SA_DEV_SHARED', 'SA_DEV_MIRRORS', 'SA_CACHE_ROOT', 'SA_TOOLS_ROOT']) {
+  for (const key of [
+    'SA_DEV_SHARED', 'SA_DEV_MIRRORS', 'SA_CACHE_ROOT', 'SA_TOOLS_ROOT',
+    'GOPATH', 'GOBIN', 'RUSTUP_HOME', 'BUN_INSTALL', 'DENO_INSTALL_ROOT', 'GRADLE_USER_HOME',
+  ]) {
     const value = launcher[key] ?? base[key]
-    if (value) baseEnv[key] = key.endsWith('_ROOT') ? resolve(value) : value
+    if (value) baseEnv[key] = key === 'SA_CACHE_ROOT' || key === 'SA_TOOLS_ROOT' ? resolve(value) : value
   }
   const shared = buildSharedHostDevEnv({ homeDir, baseEnv, ensureDirs })
   const pathKey = Object.keys(base).find(k => k.toUpperCase() === 'PATH') ?? 'PATH'
@@ -144,15 +147,30 @@ export function piHostGrants(grants: { names: string[]; env: Record<string, stri
   return { names, env }
 }
 
-/** The checker gets the same bins, caches and output paths, but no gateway token, MCP config or vault grants. */
+const HOST_SAFE_ENV_KEYS = [
+  'SystemRoot', 'WINDIR', 'PATHEXT', 'ComSpec', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TZ', 'TERM', 'COLORTERM',
+  'USER', 'LOGNAME', 'SHELL', 'ProgramFiles', 'ProgramFiles(x86)', 'ProgramData', 'SystemDrive',
+  'PROCESSOR_ARCHITECTURE', 'NUMBER_OF_PROCESSORS',
+  'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'REQUESTS_CA_BUNDLE', 'CURL_CA_BUNDLE',
+  'CC', 'CXX', 'AR', 'LD', 'AS', 'NM', 'RANLIB', 'STRIP', 'CFLAGS', 'CXXFLAGS', 'CPPFLAGS', 'LDFLAGS',
+  'PKG_CONFIG_PATH', 'PKG_CONFIG_LIBDIR', 'C_INCLUDE_PATH', 'CPLUS_INCLUDE_PATH', 'LIBRARY_PATH',
+  'CMAKE_PREFIX_PATH', 'CMAKE_TOOLCHAIN_FILE', 'CMAKE_GENERATOR', 'MAKEFLAGS', 'CCACHE_DIR',
+  'VCPKG_ROOT', 'VCPKG_DEFAULT_BINARY_CACHE', 'CONAN_HOME',
+  'JAVA_HOME', 'JDK_HOME', 'JRE_HOME', 'MAVEN_HOME', 'M2_HOME', 'GRADLE_HOME', 'ANDROID_HOME', 'ANDROID_SDK_ROOT', 'ANDROID_NDK_HOME',
+  'DOTNET_ROOT', 'NUGET_PACKAGES', 'CUDA_HOME', 'CUDA_PATH', 'GOROOT', 'CGO_ENABLED', 'RUSTFLAGS', 'RUSTUP_TOOLCHAIN',
+  'VIRTUAL_ENV', 'CONDA_PREFIX', 'PYENV_ROOT', 'NVM_DIR', 'FNM_DIR', 'VOLTA_HOME', 'ASDF_DIR', 'MISE_DATA_DIR', 'HOMEBREW_PREFIX',
+  'INCLUDE', 'LIB', 'LIBPATH', 'VSINSTALLDIR', 'VCINSTALLDIR', 'VCToolsInstallDir', 'WindowsSdkDir', 'WindowsSDKVersion', 'MSYSTEM', 'MINGW_PREFIX',
+] as const
+
+/** The checker gets the same bins, caches, compiler SDK vars and output paths, without gateway tokens or vault grants. */
 export function piHostBaseEnv(
   scope: PiHostScope, launcher?: Record<string, string>, base: NodeJS.ProcessEnv = process.env,
 ): Record<string, string> {
   const shared = sharedCliEnvironment(launcher, base)
   const env: Record<string, string> = { ...shared.env }
-  for (const key of ['SystemRoot', 'WINDIR', 'PATHEXT', 'ComSpec', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TZ', 'TERM']) {
+  for (const key of HOST_SAFE_ENV_KEYS) {
     const value = base[key] ?? base[key.toUpperCase()]
-    if (value) env[key] = value
+    if (value && env[key] === undefined) env[key] = value
   }
   // Keep user-level auth files (including ~/.cargo/credentials.toml) out of the child's default lookup paths.
   if (shared.enabled) env.CARGO_HOME = join(shared.cacheDir, 'cargo')
@@ -217,10 +235,14 @@ export function buildPiHostLaunch(opts: {
 }): PiLaunch {
   const { scope } = opts
   const env = piHostBaseEnv(scope, opts.launcherEnv)
+  const sharedPrompt = env.SA_SHARED_TOOLS_DIR
+    ? `共享开发环境与编译工具已自动接入 PATH（TOOLS=${env.SA_SHARED_TOOLS_DIR}，CACHE=${env.SA_SHARED_CACHE_DIR}，支持 gcc/g++/clang/cmake/rust/go/python/uv/node/pnpm 与所有 AI 工具共用）。`
+    : ''
   const prompt = [
-    '宿主机模式（不是容器）：以本轮真实路径为准；不要使用旧的 /workspace、/opt/sa、/cache 路径。',
-    `当前目录：${scope.cwd}（${scope.mode === 'direct' ? '直接修改项目原件，请谨慎' : scope.mode}）。`,
-    `交付物必须写入：${scope.outputDir}。附件位于：${scope.workspace} 下的 inbox/ 与 uploads/。`,
+    '宿主机原生模式（无容器隔离）：请直接使用本轮真实宿主机路径，不要使用旧的 /workspace、/opt/sa、/cache 路径。',
+    `当前工作目录：${scope.cwd}（${scope.mode === 'direct' ? '直接修改项目原件，请谨慎' : scope.mode}）。`,
+    `交付物、报告与静态页面必须写入：${scope.outputDir}。附件位于：${scope.workspace} 下的 inbox/ 与 uploads/。`,
+    ...(sharedPrompt ? [sharedPrompt] : []),
     '只按当前任务授权操作；共享工具与缓存不存放项目文件、密钥、账号或日志。不要读取平台配置或其他工单。',
   ].join('\n')
   // Pass one append option. Keep the goal, roles and plugin

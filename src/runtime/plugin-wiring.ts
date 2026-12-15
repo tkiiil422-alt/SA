@@ -27,8 +27,23 @@ import { PiRunnerDescriptor, RegisteredScriptRunner, RunnerRegistry } from '../e
 import { ClaudeCodeRunner, OpenCodeRunner } from '../executor/adapters.ts'
 import { CodexRunner } from '../executor/codex-runner.ts'
 import { AgyRunner } from '../executor/agy-runner.ts'
-import { createBrowserPlugin } from '../browser/plugin.ts'
+import { createBrowserPlugin, getBrowserPluginInstance } from '../browser/plugin.ts'
 import { createEngineeringFactoryPlugin } from '../verify/factory-plugin.ts'
+import { createArtifactsPlugin } from '../artifacts/plugin.ts'
+import { createConnectorsPlugin } from '../connectors/plugin.ts'
+import { createKnowledgePlugin } from '../knowledge/plugin.ts'
+import { createBotTeamPlugin } from '../team/plugin.ts'
+import { createSecuritySentinelPlugin } from '../security/plugin.ts'
+import { createMultimodalPlugin } from '../audio/multimodal-plugin.ts'
+import { createDesktopPlugin } from '../desktop/plugin.ts'
+import { createWebPushPlugin } from '../push/plugin.ts'
+import { createGlobalImPlugin } from '../sources/global-im-plugin.ts'
+import type { Vault } from '../admin/vault.ts'
+import type { LocalSttService } from '../audio/local-stt.ts'
+import type { PolicyRuleStore } from '../security/policy-compiler.ts'
+import type { SentinelProxyService } from '../security/sentinel-proxy.ts'
+import type { WebPushService } from '../push/service.ts'
+import { scheduledBrowserBinding } from '../browser/console.ts'
 import { MissionStore } from '../missions/store.ts'
 import { MissionService, type TicketHandoffInfo } from '../missions/service.ts'
 import { createMissionsPlugin } from '../missions/plugin.ts'
@@ -61,6 +76,7 @@ export interface WireCorePluginsOptions {
   getGoalDefaults?: () => { maxRounds: number; maxUsd: number; maxHours: number }
   resolveGoalInput?: (raw: Record<string, unknown>) => GoalSpec | undefined
   getGatewayUrl?: () => string
+  getBrowserUpstreamProxy?: () => string | undefined
   notifyTicket?: (ticketId: string, text: string) => void
   createTicketPr?: (ticketId: string, input: { repo: string; head: string; base?: string; title: string; body: string }) => Promise<{ ok: true; url: string; number: number } | { ok: false; message: string }>
   reconcileTicketByExecutionId?: (executionId: string) => TicketHandoffInfo | undefined
@@ -76,6 +92,9 @@ export interface WireCorePluginsOptions {
   } | undefined
   afterCommit: (fn: () => void) => void
   notifyAlert?: (input: { title: string; text: string }) => Promise<void>
+  sendWechatVoice?: (input: { userId: string; text: string; audioBase64?: string; mimeType?: string }) => Promise<{ deliveredAs?: 'voice' | 'text'; mediaId?: string } | void>
+  vault?: Vault
+  stt?: LocalSttService
 }
 
 export interface CorePluginsBundle {
@@ -93,6 +112,9 @@ export interface CorePluginsBundle {
   readonly benchmarks: BenchmarkStore
   readonly customPlugins: CustomPluginManager
   readonly presets: AgentPresetStore
+  readonly policyRules?: PolicyRuleStore
+  readonly sentinel?: SentinelProxyService
+  readonly webPush?: WebPushService
 }
 
 export function wireCorePlugins(opts: WireCorePluginsOptions): CorePluginsBundle {
@@ -266,6 +288,9 @@ export function wireCorePlugins(opts: WireCorePluginsOptions): CorePluginsBundle
   })
   const benchmarks = new BenchmarkStore(opts.db)
 
+  const webPushPair = createWebPushPlugin({ db: opts.db, stateDir: opts.stateDir })
+  let browserPluginRef: ReturnType<typeof createBrowserPlugin> | undefined
+
   const scheduler = new SchedulerService({
     store: schedulerStore,
     events: opts.events,
@@ -276,49 +301,114 @@ export function wireCorePlugins(opts: WireCorePluginsOptions): CorePluginsBundle
       if (!host) throw new Error('控制台宿主尚未就绪')
       return host.createTicket(input.text, input.model, undefined, input.projectId, input.collab, input.goal, input.projectMode)
     },
+    runBrowserRoutine: async input => {
+      const director = opts.getDirector()
+      const browserInst = getBrowserPluginInstance(browserPluginRef)
+      const isoUserId = scheduledBrowserBinding(input.scheduleId)
+      const isoTitle = `定时浏览器巡检：${input.scheduleName.slice(0, 44)}`
+      const isoSession = director?.store.getOrCreateSession('web', isoUserId, isoTitle)
+
+      // 优先执行确定性示教录制重放（若配置了 recordingId 或 steps）
+      if (browserInst && isoSession && (input.recordingId || (Array.isArray(input.steps) && input.steps.length > 0))) {
+        const rec = input.recordingId ? browserInst.recorder.get(input.recordingId) : undefined
+        const targetFlow = rec ?? {
+          startUrl: input.url,
+          profileId: input.profileId || 'default',
+          steps: (input.steps ?? []) as import('../browser/recorder.ts').RecordedBrowserStep[],
+        }
+        const replayed = await browserInst.replayRecording(isoSession.id, targetFlow, {
+          binding: isoUserId,
+          variables: input.variables,
+          scheduled: true,
+        }) as Record<string, unknown>
+        const needsOwner = replayed?.state === 'human'
+        const text = typeof replayed?.text === 'string' ? replayed.text : ''
+        const title = typeof replayed?.title === 'string' ? replayed.title : input.scheduleName
+        const summary = needsOwner
+          ? `定时浏览器巡检「${input.scheduleName}」遇到登录/验证码保护，已暂停等待你在控制台接管。`
+          : `已完成浏览器巡检「${title}」：${text.replace(/\s+/g, ' ').slice(0, 220) || '页面已访问确认'}`
+        return { summary, needsOwner, sessionId: isoSession.id }
+      }
+
+      // 否则通过受控定时浏览器会话唤醒 Director 执行自主浏览器巡检与汇总
+      if (!director || !isoSession) {
+        throw new Error('当前运行时未启用 GY 智能体，无法执行定时浏览器巡检')
+      }
+      director.store.archiveMessages(isoSession.id)
+      const res = await director.chat({
+        text: `[定时浏览器巡检：${input.scheduleName}]\n目标网址：${input.url || '按指令访问'}\n${input.profileId ? `指定档案：${input.profileId}\n` : ''}${input.prompt || '请使用个人浏览器巡检并汇总关键信息。'}`,
+        channel: 'web',
+        userId: isoUserId,
+        sessionId: isoSession.id,
+        deliverToWechat: false,
+        allowScheduledBrowser: true,
+        autoTrigger: { eventKind: 'schedule', targetId: input.scheduleId },
+      })
+      const needsOwner = /接管|交还助手|验证码|需要你验证/.test(res.reply)
+      return {
+        summary: res.reply.replace(/\s+/g, ' ').slice(0, 260) || '定时浏览器巡检已完成',
+        needsOwner,
+        sessionId: res.sessionId,
+      }
+    },
     runDirectorPrompt: async input => {
       const director = opts.getDirector()
       if (!director) throw new Error('SA助手尚未就绪')
-      // 默认在隔离的定时巡检专用会话中执行，避免高频静默巡检反复灌入主人 QQ/微信/飞书主对话导致上下文爆炸
-      if (input.shareMainSession !== true && input.scheduleId) {
+      // 默认在隔离的定时巡检专用会话中执行，避免高频静默巡检反复灌入主人主对话导致上下文爆炸；
+      // 若允许后台使用受控浏览器，也强制走隔离 `schedule:<id>` 会话（符合 scheduledBrowserSession 绑定校验），再按需同步到主会话。
+      if ((input.shareMainSession !== true || input.allowBrowser === true) && input.scheduleId) {
         const isoUserId = `schedule:${input.scheduleId}`
         const isoTitle = `定时巡检：${(input.scheduleName || input.scheduleId).slice(0, 48)}`
         const isoSession = director.store.getOrCreateSession('web', isoUserId, isoTitle)
         // 每次启动前先归档旧巡检轮次，确保巡检上下文永久轻量可控（不滚动膨胀）
         director.store.archiveMessages(isoSession.id)
+        const promptBody = input.botHandle ? `@${input.botHandle} ${input.prompt}` : input.prompt
         const res = await director.chat({
-          text: input.prompt,
+          text: promptBody,
           channel: 'web',
           userId: isoUserId,
           sessionId: isoSession.id,
           deliverToWechat: false,
+          ...(input.allowBrowser === true ? { allowScheduledBrowser: true } : {}),
+          ...(input.botHandle ? { botHandle: input.botHandle } : {}),
           autoTrigger: { eventKind: 'schedule', targetId: input.scheduleId },
         })
         const actionable = !res.modelFailed && !isSilentScheduleReply(res.reply)
-        if (actionable && input.deliverToWechat && input.channel !== 'web') {
+        if (actionable && (input.shareMainSession === true || (input.deliverToWechat && input.channel !== 'web'))) {
           const targetSession = director.store.getOrCreateSession(input.channel, input.userId)
           director.recordEventInSession(
             targetSession.id,
-            `[定时巡检告警：${input.scheduleName || input.scheduleId}]\n${res.reply.slice(0, 1_500)}`,
+            `[定时巡检${input.allowBrowser ? '（浏览器）' : ''}：${input.scheduleName || input.scheduleId}]\n${res.reply.slice(0, 1_500)}`,
             { eventKind: 'schedule.alert', alertKey: `schedule:${input.scheduleId}` },
           )
-          await director.deliverChannelMessage(input.channel, input.userId, res.reply, {
-            queueUndeliveredOnFailure: true,
-            session: targetSession,
-          })
+          if (input.deliverToWechat && input.channel !== 'web') {
+            await director.deliverChannelMessage(input.channel, input.userId, res.reply, {
+              queueUndeliveredOnFailure: true,
+              session: targetSession,
+            })
+          }
         }
         return { reply: res.reply, sessionId: res.sessionId }
       }
       const res = await director.chat({
-        text: input.prompt,
+        text: input.botHandle ? `@${input.botHandle} ${input.prompt}` : input.prompt,
         channel: input.channel,
         userId: input.userId,
         deliverToWechat: input.deliverToWechat,
+        ...(input.botHandle ? { botHandle: input.botHandle } : {}),
         autoTrigger: { eventKind: 'schedule', targetId: input.scheduleId || 'schedule' },
       })
       return { reply: res.reply, sessionId: res.sessionId }
     },
-    ...(opts.notifyAlert ? { notifyAlert: opts.notifyAlert } : {}),
+    notifyAlert: async alertInput => {
+      await opts.notifyAlert?.(alertInput)
+      await webPushPair.service.broadcast({
+        title: alertInput.title,
+        body: alertInput.text,
+        url: '/#/schedules',
+        tag: 'ghosyn-schedule',
+      }).catch(() => {})
+    },
     onError: error => console.error(`superagentd: scheduler tick failed: ${error instanceof Error ? error.message : String(error)}`),
   })
 
@@ -344,13 +434,19 @@ export function wireCorePlugins(opts: WireCorePluginsOptions): CorePluginsBundle
     afterCommit: opts.afterCommit,
   }))
 
-  opts.plugins.register(createBrowserPlugin({
+  browserPluginRef = createBrowserPlugin({
     stateDir: opts.stateDir,
+    workspaceRoot: opts.workspaceRoot,
+    db: opts.db,
+    skills,
+    scheduler,
     origins: process.env.SA_BROWSER_ORIGINS ?? '',
+    ...(opts.getBrowserUpstreamProxy ? { upstreamProxy: opts.getBrowserUpstreamProxy } : {}),
     paused: opts.isPaused,
     redact: opts.redact,
     session: id => opts.getDirector()?.store.getSession(id),
-  }))
+  })
+  opts.plugins.register(browserPluginRef)
 
   opts.plugins.register(createEngineeringFactoryPlugin({
     runners,
@@ -410,12 +506,90 @@ export function wireCorePlugins(opts: WireCorePluginsOptions): CorePluginsBundle
     opts.plugins.register(suite)
   }
 
+  // ---- Boost 全栈超车能力插件群（沙箱交付物 / SaaS OAuth 连接器 / 个人知识库 RAG / 幕僚长团队 / 策略与代位凭据 / 双向语音多模态 / 桌面 GUI / PWA 推送 / 海外 IM） ----
+  const artifactsPair = createArtifactsPlugin({ db: opts.db, stateDir: opts.stateDir, redact: opts.redact })
+  opts.plugins.register(artifactsPair.plugin)
+
+  const knowledgePair = createKnowledgePlugin({ db: opts.db, redact: opts.redact })
+  opts.plugins.register(knowledgePair.plugin)
+
+  const botTeamPair = createBotTeamPlugin({
+    db: opts.db,
+    memories,
+    scheduler,
+    runBotTurn: async input => {
+      const director = opts.getDirector()
+      if (!director) throw new Error('GY 智能体尚未就绪')
+      const res = await director.chat({
+        text: `@${input.bot.handle} ${input.task}`,
+        channel: 'web',
+        userId: `bot-relay:${input.bot.handle}`,
+        sessionId: input.sessionId,
+        deliverToWechat: false,
+        botHandle: input.bot.handle,
+      })
+      return { reply: res.reply }
+    },
+  })
+  opts.plugins.register(botTeamPair.plugin)
+
+  let policyRulesRef: PolicyRuleStore | undefined
+  let sentinelRef: SentinelProxyService | undefined
+  if (opts.vault) {
+    const connectorsPair = createConnectorsPlugin({ db: opts.db, vault: opts.vault })
+    opts.plugins.register(connectorsPair.plugin)
+
+    const securityPair = createSecuritySentinelPlugin({ db: opts.db, vault: opts.vault, events: opts.events })
+    policyRulesRef = securityPair.policies
+    sentinelRef = securityPair.sentinel
+    opts.plugins.register(securityPair.plugin)
+
+    const globalImPair = createGlobalImPlugin({
+      db: opts.db,
+      vault: opts.vault,
+      events: opts.events,
+      onInbound: async msg => {
+        const director = opts.getDirector()
+        if (!director) return undefined
+        const res = await director.chat({
+          text: msg.text,
+          channel: 'web',
+          userId: `${msg.provider}:${msg.chatId}`,
+          deliverToWechat: false,
+        })
+        return res.reply
+      },
+    })
+    opts.plugins.register(globalImPair.plugin)
+  }
+
+  if (opts.stt) {
+    const multimodalPair = createMultimodalPlugin({
+      db: opts.db,
+      stt: opts.stt,
+      artifacts: artifactsPair.store,
+      dispatchTicket: async input => {
+        const host = opts.getAdminHost()
+        if (!host) throw new Error('控制台宿主尚未就绪')
+        return host.createTicket(input.text)
+      },
+      ...(opts.sendWechatVoice ? { sendWechatVoice: opts.sendWechatVoice } : {}),
+    })
+    opts.plugins.register(multimodalPair.plugin)
+  }
+
+  const desktopPair = createDesktopPlugin({ isPaused: opts.isPaused, events: opts.events })
+  opts.plugins.register(desktopPair.plugin)
+
+  opts.plugins.register(webPushPair.plugin)
+
   const presets = new AgentPresetStore(opts.db)
   const customPlugins = new CustomPluginManager({
     stateDir: opts.stateDir,
     registry: opts.plugins,
     redact: opts.redact,
     defaultCwd: opts.workspaceRoot,
+    ...(sentinelRef ? { sentinel: sentinelRef } : {}),
   })
   const customScan = customPlugins.loadAll()
   if (customScan.errors.length > 0 && !process.env.VITEST) {
@@ -437,5 +611,8 @@ export function wireCorePlugins(opts: WireCorePluginsOptions): CorePluginsBundle
     benchmarks,
     customPlugins,
     presets,
+    ...(policyRulesRef ? { policyRules: policyRulesRef } : {}),
+    ...(sentinelRef ? { sentinel: sentinelRef } : {}),
+    webPush: webPushPair.service,
   }
 }

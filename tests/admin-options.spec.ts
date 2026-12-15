@@ -212,7 +212,7 @@ describe('defaultOptions', () => {
         summarizeReports: true,
         confirmHighRisk: true,
         systemAutonomy: 'confirm_all',
-        debounceMs: 1500,
+        debounceMs: 0,
         maxToolSteps: 8,
         maxRetries: 5,
         stepTimeoutSec: 1800,

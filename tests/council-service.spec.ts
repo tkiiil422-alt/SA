@@ -14,7 +14,6 @@ import { defaultOptions, findModel, OptionsStore } from '../src/admin/options.ts
 import { CouncilService } from '../src/council/service.ts'
 import type { CouncilDetailView } from '../src/council/service.ts'
 import { costOf } from '../src/gateway/pricing.ts'
-import { EventLog } from '../src/ledger/events.ts'
 import { Ledger } from '../src/ledger/ledger.ts'
 
 const MODEL = { provider: 'default', model: 'deepseek-v4.1-flash' }

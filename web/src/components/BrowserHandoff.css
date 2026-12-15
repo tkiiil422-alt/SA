@@ -29,7 +29,18 @@
 .studio-dir .dir-browser :is(button, input) { min-height: 34px; }
 .studio-dir .dir-browser :is(button, input):focus-visible { outline: 2px solid var(--dir-focus); outline-offset: 1px; }
 @container director (max-width: 530px) {
+  .studio-dir .dir-browser {
+    gap: 8px;
+    padding-block: 8px;
+    max-height: min(38%, 16rem);
+  }
   .studio-dir .dir-browser :is(button, input) { min-height: 44px; }
   .dir-browser input { font-size: 16px; }
   .dir-browser:is([data-state="human"], [data-state="active"]) .dir-browser__lead { flex-basis: 100%; }
+  .studio-dir .dir-browser[data-state="human"] .br-remote__trigger {
+    flex: 1 1 8rem;
+    border-color: var(--accent, var(--line));
+    background: var(--surface);
+    font-weight: 600;
+  }
 }

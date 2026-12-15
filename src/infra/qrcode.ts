@@ -397,29 +397,3 @@ export function qrCodeSvg(text: string, opts: { margin?: number; size?: number; 
 export function qrCodeDataUrl(text: string, opts: { margin?: number; size?: number; level?: QrEcLevel } = {}): string {
   return `data:image/svg+xml;base64,${Buffer.from(qrCodeSvg(text, opts), 'utf8').toString('base64')}`
 }
-
-/** Render `text` as compact UTF-8 half-block QR art (`▀`, `▄`, `█`, ` `) for CLI / Markdown code blocks. */
-export function qrCodeTerminal(text: string, opts: { margin?: number; level?: QrEcLevel } = {}): string {
-  const matrix = qrCodeMatrix(text, opts.level ?? 'L')
-  const margin = opts.margin ?? 2
-  const total = matrix.length + margin * 2
-  const isDark = (r: number, c: number): boolean => {
-    const mr = r - margin
-    const mc = c - margin
-    if (mr < 0 || mc < 0 || mr >= matrix.length || mc >= matrix.length) return false
-    return Boolean(matrix[mr]?.[mc])
-  }
-  // White quiet-zone background with dark modules -> invert so dark terminal or light background both keep contrast:
-  // Use dark=█? In Markdown light-mode code blocks, █ is black (dark module) and space is white (light module)!
-  const lines: string[] = []
-  for (let r = 0; r < total; r += 2) {
-    let line = ''
-    for (let c = 0; c < total; c += 1) {
-      const top = isDark(r, c)
-      const bot = r + 1 < total ? isDark(r + 1, c) : false
-      line += top && bot ? '█' : top ? '▀' : bot ? '▄' : ' '
-    }
-    lines.push(line)
-  }
-  return lines.join('\n')
-}

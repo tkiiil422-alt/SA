@@ -138,8 +138,19 @@
 .wb-records__filter input { box-sizing: border-box; width: 100%; min-width: 0; min-height: 40px; font-size: 16px; }
 .wb-records__filter .meta { font-size: 13px; line-height: 1.5; }
 .wb-records__filter + ol .wb-records__files { margin-top: 8px; }
+.wb-records__meta { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.wb-records__tag {
+  font-size: 12px;
+  line-height: 1.4;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: var(--line);
+  color: var(--ink2);
+}
 .wb-records__actions { display: flex; flex-wrap: wrap; gap: 5px; margin-inline-start: auto; }
 .wb-records__bottom button.ghost { color: var(--accent-hi); padding-inline: 4px; font-size: 13px; }
+.wb-records__bottom button.accept-btn { padding: 2px 8px; border-radius: 6px; background: var(--accent-bg); }
+.wb-records__bottom button.accept-btn.is-pass { color: var(--ok); background: color-mix(in srgb, var(--ok) 12%, transparent); }
 .wb-records__files {
   display: flex;
   flex-direction: column;

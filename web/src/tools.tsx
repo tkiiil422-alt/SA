@@ -104,12 +104,6 @@ function toSyncToolId(raw: string): SyncToolId | undefined {
   return undefined
 }
 
-function sameToolSet(a: readonly SyncToolId[] = [], b: readonly SyncToolId[] = []): boolean {
-  if (a.length !== b.length) return false
-  const sb = new Set(b)
-  return a.every(x => sb.has(x))
-}
-
 function describeStrategyLabel(strategy?: ToolProxyPreferredStrategy): { text: string; tone: 'run' | 'warn' | 'done' | '' } {
   if (strategy === 'local_mitm_proxy') return { text: '本地代理转发（local_mitm_proxy）', tone: 'run' }
   if (strategy === 'native_config_override') return { text: '原生配置覆写（native_config_override）', tone: 'warn' }

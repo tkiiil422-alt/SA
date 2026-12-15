@@ -120,7 +120,7 @@ export function childEnv(base: NodeJS.ProcessEnv, role: CollabRole, config: Coll
 export function systemPrompt(role: CollabRole, cwd?: string): string {
   const toolHint = role.access === 'ask'
     ? ''
-    : `工作区位于当前容器的 ${cwd || '/workspace'}。务必只通过本会话声明的工具（${TOOLS[role.access].join('、')}）访问文件或运行命令，切勿使用模型自带的外部沙箱目录（如 /working_dir）。`
+    : `工作区位于 ${cwd || '当前任务目录'}。务必只通过本会话声明的工具（${TOOLS[role.access].join('、')}）访问文件或运行命令，切勿使用模型自带的外部沙箱目录（如 /working_dir）。`
   return [
     `你是 superagent 任务里的子代理，角色是「${role.name}」。主 AI 把下面这项工作交给你；你看不到它和用户的对话，只能依据任务说明和工作区里的文件。`,
     ACCESS_RULE[role.access],

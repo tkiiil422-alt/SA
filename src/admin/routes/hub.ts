@@ -101,10 +101,14 @@ export async function handleHubRoutes(deps: AdminRouteDeps, { req, res, method, 
     const fullPrompt = preset
       ? `【角色预设：${preset.name}】\n${preset.rolePrompt}\n\n【具体任务目标】\n${parsed.data.prompt}`
       : parsed.data.prompt
-    const hasRunnerOpts = runnerId !== 'pi' || Boolean(parsed.data.thinkingLevel) || Boolean(parsed.data.permissionMode)
+    const selectedModel = parsed.data.model?.trim() || preset?.defaultModel
+    const hasRunnerOpts = runnerId !== 'pi'
+      || Boolean(selectedModel)
+      || Boolean(parsed.data.thinkingLevel)
+      || Boolean(parsed.data.permissionMode)
     const created = await host.createTicket(
       fullPrompt,
-      parsed.data.model ?? preset?.defaultModel,
+      selectedModel,
       undefined,
       parsed.data.projectId,
       undefined,
@@ -113,6 +117,7 @@ export async function handleHubRoutes(deps: AdminRouteDeps, { req, res, method, 
       hasRunnerOpts
         ? {
             runnerId,
+            ...(selectedModel ? { model: selectedModel } : {}),
             ...(parsed.data.thinkingLevel ? { thinkingLevel: parsed.data.thinkingLevel } : {}),
             ...(parsed.data.permissionMode ? { permissionMode: parsed.data.permissionMode } : {}),
           }

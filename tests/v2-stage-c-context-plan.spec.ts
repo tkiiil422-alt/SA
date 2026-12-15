@@ -307,7 +307,7 @@ describe('V2 Stage C: 按需加载、分区 Token 预算、跨来源统一去重
     }
 
     // 先做一次 preview 规划（recordUse: false）：所有记忆和技能的 useCount 必须保持 0
-    const previewPlan = planDirectorContext({
+    planDirectorContext({
       userMessage: '请按 /ops-skill-08 处理网关路由代理转发优化',
       channel: 'web',
       userId: 'owner',

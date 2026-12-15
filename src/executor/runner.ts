@@ -480,16 +480,16 @@ export class RegisteredScriptRunner implements RunnerAdapter {
   }
 }
 
-/** 默认内置 Pi 执行器元数据描述符（实际执行沿用既有 `PiExecutor` 生命周期）。 */
+/** 默认内置 Pi 执行器元数据描述符（宿主机原生运行，与全部 AI 工具共享开发和编译环境）。 */
 export class PiRunnerDescriptor implements RunnerAdapter {
   readonly id = 'pi'
-  readonly name = 'Pi 默认容器执行器'
+  readonly name = 'Pi'
   readonly kind = 'agent' as const
   available(): boolean { return true }
-  detail(): string { return '默认多轮 RPC 容器执行器（支持完整 MCP、目标门禁与子代理协作）' }
+  detail(): string { return '默认多轮宿主机 RPC 执行器（与其他 AI 工具共享开发和编译环境、MCP 与目标门禁）' }
   capabilities() {
     return {
-      description: '默认多轮隔离容器执行器（支持网关模型切换、思考深度调节、权限选择与自定义项目挂载）',
+      description: '宿主机原生多轮执行器（共享全部编译工具链与缓存，支持网关模型切换、思考深度调节与自定义目录）',
       supportsThinking: true,
       thinkingLevels: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as ThinkingLevel[],
       supportsCustomDir: true,

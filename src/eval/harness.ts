@@ -108,17 +108,3 @@ export async function runEvalSuite(
     cases: results,
   }
 }
-
-/** 将多份评测报告渲染为简洁的 Markdown 对比表。 */
-export function formatEvalComparison(reports: readonly EvalSuiteReport[]): string {
-  const lines = [
-    '| 方案 / 模型 | 通过率 | 平均分 | 平均耗时 | 总花费 |',
-    '| --- | --- | --- | --- | --- |',
-  ]
-  for (const r of reports) {
-    lines.push(
-      `| ${r.label} | ${r.passed}/${r.total} (${Math.round(r.passRate * 100)}%) | ${(r.avgScore * 100).toFixed(1)} | ${r.avgMs} ms | $${r.totalUsd.toFixed(4)} |`,
-    )
-  }
-  return lines.join('\n')
-}

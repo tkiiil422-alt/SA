@@ -10,7 +10,7 @@
 export type FeishuCardTemplate = 'blue' | 'wathet' | 'turquoise' | 'green' | 'yellow' | 'orange' | 'red' | 'carmine' | 'violet' | 'purple' | 'indigo' | 'grey'
 
 export type FeishuCardActionValue =
-  | { kind: 'director_action'; actionId: string; decision: 'approve' | 'reject' }
+  | { kind: 'director_action'; actionId: string; decision: 'approve' | 'approve_always' | 'reject' }
   | { kind: 'mission_approval'; missionId: string; nodeKey: string; planVersion: number; decision: 'approve' | 'cancel'; title?: string }
   | { kind: 'vault_request'; requestId: string; ticketId: string; secretName: string; decision: 'approve' | 'reject' }
   | { kind: 'ticket_op'; ticketId: string; op: 'retry' | 'stop'; title?: string }
@@ -123,6 +123,7 @@ export function buildPendingActionCard(input: {
   summary: string
   expiresAt?: string
   replyBody?: string
+  rememberable?: boolean
 }): Record<string, unknown> {
   const expireStr = input.expiresAt
     ? new Date(input.expiresAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
@@ -147,6 +148,11 @@ export function buildPendingActionCard(input: {
       type: 'primary',
       value: { kind: 'director_action', actionId: input.actionId, decision: 'approve' },
     },
+    ...(input.rememberable ? [{
+      label: '记住同类(7天)',
+      type: 'default' as const,
+      value: { kind: 'director_action' as const, actionId: input.actionId, decision: 'approve_always' as const },
+    }] : []),
     {
       label: '拒绝取消',
       type: 'danger',
@@ -155,7 +161,7 @@ export function buildPendingActionCard(input: {
   ]))
   elements.push({
     tag: 'markdown',
-    content: `<font color="grey">也可直接回复文字「/确认 ${input.actionId}」或「/取消 ${input.actionId}」</font>`,
+    content: `<font color="grey">也可直接回复文字「/确认 ${input.actionId}」${input.rememberable ? `、「/记住 ${input.actionId}」` : ''}或「/取消 ${input.actionId}」</font>`,
   })
   return cardShell(`待确认高危指令 #${input.actionId}`, 'orange', elements, '需要主人授权后方可执行')
 }
@@ -513,7 +519,7 @@ function parseActionValue(v: Record<string, unknown>): FeishuCardActionValue | u
   const kind = typeof v.kind === 'string' ? v.kind : ''
   if (kind === 'director_action') {
     const actionId = typeof v.actionId === 'string' ? v.actionId.trim() : ''
-    const decision = v.decision === 'approve' || v.decision === 'reject' ? v.decision : undefined
+    const decision = v.decision === 'approve' || v.decision === 'approve_always' || v.decision === 'reject' ? v.decision : undefined
     if (!actionId || !decision) return undefined
     return { kind: 'director_action', actionId, decision }
   }

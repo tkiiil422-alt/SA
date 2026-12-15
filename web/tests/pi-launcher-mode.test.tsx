@@ -67,7 +67,7 @@ describe('Pi launcher mode in the version and environment pages', () => {
     render(<DevEnv />)
     await screen.findByText('宿主机 · 共用开发环境')
     expect(screen.getByText('跨任务共享缓存与全局工具链')).toBeTruthy()
-    expect(screen.getByText('宿主机 SSH 与常用工具链')).toBeTruthy()
+    expect(screen.getByText('宿主机 SSH 与全局编译工具链')).toBeTruthy()
     expect(screen.getByRole('link', { name: /管理备用 Pi 镜像/ }).getAttribute('href')).toBe('#/pi')
     expect(screen.queryByText('重建开发环境镜像')).toBeNull()
     expect(calls.some(c => c.path.includes('includePiContainer=1'))).toBe(false)

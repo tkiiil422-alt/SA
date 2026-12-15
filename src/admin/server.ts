@@ -7,12 +7,15 @@
  */
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
+import type { Duplex } from 'node:stream'
 
 export interface AdminServerOptions {
   /** Returns true when it handled the request (including its own 404 for unknown `/api/*` routes). */
   api: (req: IncomingMessage, res: ServerResponse) => Promise<boolean>
   /** Returns true when it handled the request (a file or its own 404). */
   staticHandler: (req: IncomingMessage, res: ServerResponse) => boolean
+  /** Optional WebSocket / HTTP upgrade handler; returns true when it took ownership of the socket. */
+  upgrade?: (req: IncomingMessage, socket: Duplex, head: Buffer) => boolean | Promise<boolean>
   /** Defaults to `127.0.0.1`; only the reverse proxy may listen publicly. */
   host?: string
   /** Defaults to 8787; tests pass 0 for an ephemeral port. */
@@ -50,13 +53,13 @@ function sendNotFound(res: ServerResponse, req?: IncomingMessage): void {
     'cache-control': 'no-store',
     'x-content-type-options': 'nosniff',
     ...(process.env.SA_ALLOW_IFRAME === '1' ? {} : { 'x-frame-options': 'DENY' }),
-    'content-security-policy': "default-src 'self'; style-src 'self' 'unsafe-inline'",
+    'content-security-policy': "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; connect-src 'self' ws: wss:",
   })
   res.end(payload)
 }
 
 export function createAdminServer(options: AdminServerOptions): AdminServer {
-  const { api, staticHandler, host = '127.0.0.1', port = 8787, callbacks } = options
+  const { api, staticHandler, upgrade, host = '127.0.0.1', port = 8787, callbacks } = options
   let listening = false
 
   const dispatch = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
@@ -79,9 +82,31 @@ export function createAdminServer(options: AdminServerOptions): AdminServer {
         'cache-control': 'no-store',
         'x-content-type-options': 'nosniff',
         ...(process.env.SA_ALLOW_IFRAME === '1' ? {} : { 'x-frame-options': 'DENY' }),
-        'content-security-policy': "default-src 'self'; style-src 'self' 'unsafe-inline'",
+        'content-security-policy': "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; connect-src 'self' ws: wss:",
       })
       res.end(payload)
+    })
+  })
+  const rejectUpgrade = (socket: Duplex, statusLine: string): void => {
+    try {
+      if (socket.writable) {
+        socket.end(`HTTP/1.1 ${statusLine}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`)
+      } else {
+        socket.destroy()
+      }
+    } catch {
+      socket.destroy()
+    }
+  }
+  server.on('upgrade', (req, socket, head) => {
+    if (!upgrade) {
+      rejectUpgrade(socket, '404 Not Found')
+      return
+    }
+    void Promise.resolve(upgrade(req, socket, head)).then(handled => {
+      if (!handled && !socket.destroyed) rejectUpgrade(socket, '404 Not Found')
+    }).catch(() => {
+      if (!socket.destroyed) rejectUpgrade(socket, '500 Internal Server Error')
     })
   })
   // 取消 Node 默认 5 分钟请求总超时，避免长推理 SSE 对话被服务端提前掐断

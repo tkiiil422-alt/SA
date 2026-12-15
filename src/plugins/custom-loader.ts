@@ -13,6 +13,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync
 import { join, resolve } from 'node:path'
 import { z } from 'zod'
 import { buildSafeCliEnv } from '../executor/adapters.ts'
+import { containsSentinelSurrogate, type SentinelProxyService } from '../security/sentinel-proxy.ts'
 import type { PluginRegistry } from './registry.ts'
 import type { PluginCategory, SubsystemPlugin } from './types.ts'
 
@@ -251,6 +252,8 @@ export interface CustomPluginManagerDeps {
   redact?: (text: string) => string
   fetchFn?: typeof fetch
   defaultCwd?: string
+  /** 宿主机 Sentinel 代位凭据代理：检测到 `ghosyn_surr_*` 代位令牌时自动接管出站转发、域名校验与响应脱敏。 */
+  sentinel?: Pick<SentinelProxyService, 'forwardRequest' | 'proxyUrl'>
 }
 
 export class CustomPluginManager {
@@ -312,8 +315,59 @@ export class CustomPluginManager {
       if (bodyText && !Object.keys(headers).some(k => k.toLowerCase() === 'content-type')) {
         headers['content-type'] = 'application/json'
       }
-      const fetchImpl = this.deps.fetchFn ?? fetch
+      const hasSurrogate = containsSentinelSurrogate(parsedUrl.toString())
+        || Object.values(headers).some(containsSentinelSurrogate)
+        || (bodyText ? containsSentinelSurrogate(bodyText) : false)
       const started = Date.now()
+      if (hasSurrogate) {
+        if (!this.deps.sentinel) {
+          return {
+            ok: false,
+            status: 403,
+            blocked: true,
+            viaSentinel: true,
+            durationMs: Date.now() - started,
+            error: '检测到 Sentinel 代位凭据令牌（ghosyn_surr_*），但当前未启用宿主机 Sentinel 代位代理，已安全拦截本次出站请求。',
+          }
+        }
+        try {
+          const sentRes = await this.deps.sentinel.forwardRequest({
+            targetUrl: parsedUrl.toString(),
+            method: action.http.method,
+            headers,
+            ...(bodyText !== undefined ? { body: bodyText } : {}),
+            timeoutMs: action.http.timeoutMs,
+          })
+          if (sentRes.blocked) {
+            return {
+              ok: false,
+              status: sentRes.status,
+              blocked: true,
+              viaSentinel: true,
+              durationMs: Date.now() - started,
+              error: this.redact(sentRes.reason || sentRes.body),
+            }
+          }
+          const safeText = this.redact(sentRes.body).slice(0, MAX_OUTPUT_CHARS)
+          let parsedJson: unknown
+          try { parsedJson = JSON.parse(safeText) } catch { /* text response */ }
+          return {
+            ok: sentRes.ok,
+            status: sentRes.status,
+            viaSentinel: true,
+            durationMs: Date.now() - started,
+            ...(parsedJson !== undefined ? { data: parsedJson } : { text: safeText }),
+          }
+        } catch (err) {
+          return {
+            ok: false,
+            viaSentinel: true,
+            durationMs: Date.now() - started,
+            error: this.redact(err instanceof Error ? err.message : String(err)),
+          }
+        }
+      }
+      const fetchImpl = this.deps.fetchFn ?? fetch
       try {
         const res = await fetchImpl(parsedUrl.toString(), {
           method: action.http.method,

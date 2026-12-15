@@ -636,52 +636,6 @@ export function detectIntentSignals(
 }
 
 /**
- * 构建严格有界的主人核心偏好/高频规则紧凑摘要（<= `maxChars` 字符，默认 500 字符）。
- */
-export function buildCompactIntentSummary(
-  memories: readonly MemoryRecord[],
-  opts: { maxChars?: number; excludeIds?: ReadonlySet<string> } = {},
-): string {
-  const maxChars = Math.max(120, Math.min(800, opts.maxChars ?? 500))
-  const excludeIds = opts.excludeIds
-  const active = memories.filter(m =>
-    !m.supersededBy
-    && (m.status === undefined || m.status === 'active')
-    && (!excludeIds || !excludeIds.has(m.id))
-    && (m.kind === 'preference' || m.kind === 'pitfall' || m.kind === 'decision'),
-  )
-  if (active.length === 0) return ''
-
-  const sorted = [...active].sort((a, b) =>
-    Number(b.pinned) - Number(a.pinned)
-    || Number(Boolean(b.supersedesId)) - Number(Boolean(a.supersedesId))
-    || (b.useCount * 0.5 + b.confidence * 2) - (a.useCount * 0.5 + a.confidence * 2)
-    || b.updatedAt.localeCompare(a.updatedAt),
-  ).slice(0, 5)
-
-  const kindLabel: Record<string, string> = { preference: '偏好', pitfall: '避坑', decision: '口径' }
-  const lines: string[] = ['### 主人意图摘要（Top-5 精炼）']
-  let used = lines[0]!.length
-
-  for (const m of sorted) {
-    const cleanTitle = m.title.replace(/\s+/g, ' ').slice(0, 32)
-    const cleanBody = m.content.replace(/\s+/g, ' ').slice(0, 72)
-    const line = `- [${kindLabel[m.kind] ?? m.kind}] ${cleanTitle}：${cleanBody}`
-    if (used + 1 + line.length > maxChars) {
-      const remain = maxChars - used - 2
-      if (remain >= 24) {
-        lines.push(`${line.slice(0, remain)}…`)
-      }
-      break
-    }
-    lines.push(line)
-    used += 1 + line.length
-  }
-
-  return lines.length > 1 ? lines.join('\n').slice(0, maxChars) : ''
-}
-
-/**
  * 从活跃记忆中提炼「主人意图画像与偏好档案」，用于管理查询和前端可视化展示。
  */
 export function buildOwnerIntentProfile(memories: readonly MemoryRecord[]): OwnerProfileSummary {

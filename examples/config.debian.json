@@ -5,7 +5,7 @@
   "operatorId": "ghost",
   "deepseekApiKeyEnv": "DEEPSEEK_API_KEY",
   "launcher": {
-    "command": "/home/ghost/superagent/deploy/pi-container.sh",
+    "command": "pi",
     "args": [
       "--provider", "deepseek",
       "--model", "deepseek-v4.1-flash",
@@ -13,10 +13,7 @@
       "--no-approve"
     ],
     "env": {
-      "SA_PI_IMAGE": "localhost/superagent-pi:1.5.0",
-      "SA_WORKSPACE_ROOT": "/home/ghost/superagent-workspaces",
-      "SA_PI_CPUS": "2",
-      "SA_PI_MEMORY": "6g"
+      "SA_WORKSPACE_ROOT": "/home/ghost/superagent-workspaces"
     }
   },
   "policy": {

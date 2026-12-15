@@ -40,9 +40,19 @@ export function installMobileViewportLock(): () => void {
 
   const root = document.documentElement
   const isMobileWidth = () => window.innerWidth <= 959
+  const isStandaloneApp = () => {
+    try {
+      const navStandalone = Boolean((window.navigator as { standalone?: boolean } | undefined)?.standalone)
+      const mediaStandalone = typeof window.matchMedia === 'function' && window.matchMedia('(display-mode: standalone)').matches
+      return navStandalone || mediaStandalone
+    } catch {
+      return false
+    }
+  }
   let lastVh = ''
   let lastVtop = ''
   let lastVvKb = false
+  let lastStandalone = false
   let lastWidth = window.innerWidth
   let maxLayoutHeight = Math.max(window.innerHeight || 0, window.visualViewport?.height || 0)
   let focusTimers: number[] = []
@@ -68,6 +78,12 @@ export function installMobileViewportLock(): () => void {
   const syncViewport = () => {
     const vv = window.visualViewport
     const mobile = isMobileWidth()
+    const standalone = isStandaloneApp()
+    if (standalone !== lastStandalone) {
+      lastStandalone = standalone
+      if (standalone) root.setAttribute('data-standalone', '1')
+      else root.removeAttribute('data-standalone')
+    }
     if (Math.abs(window.innerWidth - lastWidth) > 40) {
       lastWidth = window.innerWidth
       maxLayoutHeight = Math.max(window.innerHeight || 0, vv?.height || 0)
@@ -205,6 +221,7 @@ export function installMobileViewportLock(): () => void {
     document.removeEventListener('gesturechange', blockGesture)
     document.removeEventListener('gestureend', blockGesture)
     document.removeEventListener('touchmove', blockPinchTouchMove)
+    root.removeAttribute('data-standalone')
     if (activeCleanup === cleanup) activeCleanup = null
   }
 

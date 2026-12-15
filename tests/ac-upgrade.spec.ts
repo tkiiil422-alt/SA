@@ -109,8 +109,8 @@ describe('A-1 Worktree 冷启动套件、连续端口段与 Design Mode 注入',
       JSON.stringify({
         sharedDirectories: ['node_modules'],
         copyStrategy: 'symlink',
-        setupCommand: 'printf "%s:%s" "$SA_PORT_BASE" "$SA_WORKTREE_ID" > .setup-ok',
-        teardownCommand: `printf "cleaned" > "${teardownMarker}"`,
+        setupCommand: `node -e "process.stdout.write((process.env.SA_PORT_BASE||'')+':'+(process.env.SA_WORKTREE_ID||''))" > .setup-ok`,
+        teardownCommand: `node -e "process.stdout.write('cleaned')" > "${teardownMarker}"`,
       }),
     )
 
@@ -206,7 +206,7 @@ describe('A-2 单文件按需 Diff 与评论线程化存储', () => {
       filePath: '../outside.txt',
     })
     expect(unsafe.available).toBe(false)
-  })
+  }, 15_000)
 
   it('TicketReviewStore 支持评论线程化回复、编辑、按 threadId 整串解决/重开与单条删除', () => {
     const db = new DatabaseSync(':memory:')

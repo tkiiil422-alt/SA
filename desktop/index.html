@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Ghosyn 桌面托盘工作舱</title>
+  <style>
+    :root { color-scheme: dark; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif; }
+    body { margin: 0; background: #0f131a; color: #edf1f7; min-height: 100vh; display: flex; flex-direction: column; }
+    header { display: flex; align-items: center; justify-content: space-between; padding: 14px 20px; border-bottom: 1px solid rgba(255,255,255,.08); background: #161b24; }
+    h1 { margin: 0; font-size: 16px; }
+    .sub { font-size: 12px; color: #8c98ac; margin-top: 2px; }
+    main { max-width: 720px; width: 100%; margin: 24px auto; padding: 0 20px; display: grid; gap: 16px; }
+    .card { background: #171d27; border: 1px solid rgba(255,255,255,.09); border-radius: 12px; padding: 16px; display: grid; gap: 12px; }
+    .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    input[type="url"] { flex: 1; min-width: 240px; height: 36px; padding: 0 12px; border-radius: 8px; border: 1px solid rgba(255,255,255,.15); background: #0d1118; color: #edf1f7; }
+    button { height: 36px; padding: 0 14px; border-radius: 8px; border: 1px solid rgba(255,255,255,.14); background: #222a38; color: #edf1f7; font-weight: 600; cursor: pointer; }
+    button.primary { background: #3b82f6; border-color: #3b82f6; color: #fff; }
+    button.danger { background: rgba(239,68,68,.18); border-color: rgba(239,68,68,.4); color: #fca5a5; }
+    ul { margin: 0; padding: 0; list-style: none; display: grid; gap: 8px; }
+    li { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 8px; background: #10151e; font-size: 13px; }
+    code { font-family: ui-monospace, Consolas, monospace; font-size: 12px; color: #93c5fd; }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>Ghosyn 桌面伴侣壳</h1>
+      <div class="sub">全局呼出快捷键：<code>Alt + Shift + Space</code> · 系统托盘常驻</div>
+    </div>
+    <button type="button" id="btn-open-console" class="primary">进入控制台</button>
+  </header>
+
+  <main>
+    <section class="card">
+      <strong>守护进程连接地址</strong>
+      <div class="row">
+        <input id="daemon-url" type="url" value="http://127.0.0.1:3000" placeholder="http://127.0.0.1:3000">
+        <button type="button" id="btn-save-url" class="primary">保存并测试</button>
+      </div>
+      <div id="conn-status" class="sub">正在检查本机 Ghosyn 服务…</div>
+    </section>
+
+    <section class="card">
+      <div class="row" style="justify-content:space-between">
+        <div>
+          <strong>已授权本地工作目录</strong>
+          <div class="sub">仅授权目录允许 Ghosyn 桌面工作台与代码工单访问</div>
+        </div>
+        <button type="button" id="btn-add-dir">+ 选择并授权目录</button>
+      </div>
+      <ul id="dir-list"></ul>
+    </section>
+  </main>
+
+  <script src="launcher.js"></script>
+</body>
+</html>

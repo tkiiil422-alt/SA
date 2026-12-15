@@ -708,6 +708,7 @@
 .studio-dir :where(.dir-feed__inner,.dir-dock__inner) { min-width: 0; }
 .studio-dir .dir-feed__inner,
 .studio-dir .dir-dock__inner { max-width: var(--dir-column); }
+.studio-dir .dir-dock__inner { gap: 6px; }
 .studio-dir .dir-feed__inner { gap: 22px; }
 .studio-dir :is(.dir-bar,.dir-dock,.dir-feed) { padding-inline: clamp(14px, 3.6cqi, 32px); }
 .studio-dir .dir-bar { gap: 14px; padding-block: 8px; }
@@ -918,8 +919,9 @@
   .studio-dir .dir-dock { padding: 4px 10px 9px; }
   .studio-dir .dir-box { border-radius: 16px; }
   .studio-dir .dir-box textarea { padding: 10px 12px 4px; max-height: min(26dvh, 9rem); }
-  .studio-dir .dir-box__bar { padding: 1px 7px 6px; gap: 4px; }
-  .studio-dir .dir-box__chips { gap: 1px; }
+  .studio-dir .dir-box__bar { padding: 2px 7px 6px; gap: 4px; }
+  .studio-dir .dir-box__chips { gap: 4px; }
+  .studio-dir .dir-box__chips .dir-chip { min-height: 36px; height: 36px; padding: 0 9px; font-size: 12.5px; white-space: nowrap; }
   .studio-dir .dir-prose .md :is(th,td) { padding: 7px 8px; white-space: nowrap; }
   .studio-dir .dir-userbubble { padding: 9px 13px; max-width: 90%; }
   .studio-dir .dir-tl-row { gap: 6px; }

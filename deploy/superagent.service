@@ -1,5 +1,5 @@
 [Unit]
-Description=superagent daemon (Pi workers in rootless Podman)
+Description=superagent daemon (native host Pi workers & multi-CLI orchestrator)
 Documentation=file://%h/superagent/deploy/README.md
 After=network-online.target
 Wants=network-online.target

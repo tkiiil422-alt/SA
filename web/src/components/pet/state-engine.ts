@@ -6,7 +6,7 @@
  * 4. 页面路由上下文解析器 `resolvePageContext()`，自动提取当前聚焦工单与动态快捷提问。
  */
 import type { LiveBoardSnapshot } from '../../../../src/shared/api-types.ts'
-import { classifyTool, engineMeta, normalizeEngineId, type ToolCategory } from '../../engine-meta'
+import { classifyTool, normalizeEngineId, type ToolCategory } from '../../engine-meta'
 import type {
   BoardDiffResult,
   GhosynPetAction,

@@ -2,6 +2,7 @@
  * SA助手（Director）对话、审批、实时流重连与自动续接路由（`/director/*`）。
  */
 import { z } from 'zod'
+import { consoleBinding } from '../../browser/console.ts'
 import { AdminError } from '../host.ts'
 import { SECURITY_HEADERS, decodeSegment, invalid, issuesOf, parseJsonBody, sendJson } from '../http.ts'
 import type { DirectorService } from '../../director/service.ts'
@@ -40,6 +41,7 @@ const DirectorChatSchema = z.object({
   channel: z.enum(['web', 'wechat', 'feishu', 'qq']).default('web'),
   userId: z.string().trim().min(1).max(200).default('console'),
   sessionId: z.string().trim().min(1).max(200).optional(),
+  botHandle: z.string().trim().min(1).max(40).optional(),
   deliverToWechat: z.boolean().default(true),
   thinkingLevel: ThinkingLevelSchema.optional(),
   context: DirectorChatContextSchema.optional(),
@@ -49,6 +51,15 @@ const DirectorChatSchema = z.object({
     ctx.addIssue({ code: 'custom', path: ['text'], message: '请输入对话内容或附加文件/图片' })
   }
 })
+
+function trustedBrowserConsole(req: import('node:http').IncomingMessage, svc: DirectorService, input: z.infer<typeof DirectorChatSchema>) {
+  const binding = consoleBinding(req)
+  if (!binding || !['web', 'wechat', 'qq', 'feishu'].includes(input.channel)) return
+  if (!input.sessionId) return binding
+  const stored = svc.store.getSession(input.sessionId)
+  if (!stored) return undefined
+  return stored.channel === input.channel && stored.userId === input.userId ? binding : undefined
+}
 
 const DirectorSessionModelSchema = z.object({
   model: z.string().trim().max(200).nullable(),
@@ -68,7 +79,9 @@ const DirectorPatchSessionSchema = z.object({
 const MAX_DIRECTOR_CHAT_BODY = 12 * 1024 * 1024
 
 const DirectorActionDecideSchema = z.object({
-  decision: z.enum(['approve', 'reject']),
+  decision: z.enum(['approve', 'approve_always', 'reject']),
+  ttlHours: z.number().int().min(1).max(24 * 90).optional(),
+  scopeMode: z.enum(['auto', 'exact', 'prefix', 'project', 'domain']).optional(),
 }).strict()
 
 const DirectorCreateSessionSchema = z.object({
@@ -393,7 +406,7 @@ export async function handleDirectorRoutes(deps: AdminRouteDeps, { req, res, url
     if (!ctxCheck.ok) { invalid(res, [{ path: ctxCheck.path, message: ctxCheck.message }]); return true }
     const payload = {
       ...parsed.data,
-      browserConsole: !req.headers.authorization && parsed.data.channel === 'web',
+      browserBinding: trustedBrowserConsole(req, svc, parsed.data),
       ...(ctxCheck.context ? { context: ctxCheck.context } : {}),
       text: parsed.data.text || '请分析我附带的文件/图片。',
     }
@@ -409,7 +422,7 @@ export async function handleDirectorRoutes(deps: AdminRouteDeps, { req, res, url
     if (!ctxCheck.ok) { invalid(res, [{ path: ctxCheck.path, message: ctxCheck.message }]); return true }
     const payload = {
       ...parsed.data,
-      browserConsole: !req.headers.authorization && parsed.data.channel === 'web',
+      browserBinding: trustedBrowserConsole(req, svc, parsed.data),
       ...(ctxCheck.context ? { context: ctxCheck.context } : {}),
       text: parsed.data.text || '请分析我附带的文件/图片。',
     }
@@ -489,9 +502,27 @@ export async function handleDirectorRoutes(deps: AdminRouteDeps, { req, res, url
     if (!aid) { sendJson(res, 400, { error: 'invalid', message: '缺少操作短码。' }); return true }
     const parsed = DirectorActionDecideSchema.safeParse(await parseJsonBody(req))
     if (!parsed.success) { invalid(res, issuesOf(parsed.error)); return true }
-    const decided = await requireDirector(deps).decidePendingAction(aid, parsed.data.decision, { source: 'web', notifyChannel: true })
-    const httpStatus = decided.ok || (parsed.data.decision === 'approve' && decided.action?.status === 'approved') ? 200 : 400
+    const decided = await requireDirector(deps).decidePendingAction(aid, parsed.data.decision, {
+      source: 'web',
+      notifyChannel: true,
+      ...(parsed.data.ttlHours !== undefined ? { ttlHours: parsed.data.ttlHours } : {}),
+      ...(parsed.data.scopeMode !== undefined ? { scopeMode: parsed.data.scopeMode } : {}),
+    })
+    const httpStatus = decided.ok || ((parsed.data.decision === 'approve' || parsed.data.decision === 'approve_always') && decided.action?.status === 'approved') ? 200 : 400
     sendJson(res, httpStatus, decided)
+    return true
+  }
+  if (route === '/director/approval-grants' && method === 'GET') {
+    const ownerKey = url.searchParams.get('ownerKey') || undefined
+    sendJson(res, 200, { items: requireDirector(deps).listApprovalGrants(ownerKey) })
+    return true
+  }
+  const dirGrantMatch = /^\/director\/approval-grants\/([^/]+)$/.exec(route)
+  if (dirGrantMatch !== null && method === 'DELETE') {
+    const gid = decodeSegment(dirGrantMatch[1] ?? '')
+    if (!gid) { sendJson(res, 400, { error: 'invalid', message: '缺少授权规则编号。' }); return true }
+    const ok = requireDirector(deps).revokeApprovalGrant(gid)
+    sendJson(res, ok ? 200 : 404, ok ? { ok: true, id: gid } : { error: 'not_found', message: '未找到有效的授权规则。' })
     return true
   }
   if (route === '/director/followups' && method === 'GET') {

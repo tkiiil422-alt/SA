@@ -1,6 +1,6 @@
 # Chrome Web Store Listing — Ghosyn Companion
 
-> Last Updated: 2026-12-11
+> Last Updated: 2026-12-14
 
 ## Store Listing
 
@@ -58,6 +58,7 @@ Chinese (Simplified)
 | `contextMenus` | permissions | Adds right-click actions to send selected text or the current webpage to Ghosyn for analysis or task creation. |
 | `notifications` | permissions | Alerts the user when urgent approvals or model circuit-breaker errors occur on their Ghosyn server, and confirms right-click actions when page overlays are unavailable. |
 | `tabs` | permissions | Reads the active tab's title and URL when the user chooses to attach current webpage context or clicks to open the full Ghosyn console. |
+| `tabGroups` | permissions | Places user-shared tabs into a highlighted "Ghosyn 协同" tab group so the user can visually distinguish tabs actively shared with their Ghosyn assistant. |
 | `scripting` | permissions | Extracts the user's selected text or main article excerpt on demand when they explicitly request page-context analysis from the side panel. |
 | `http://localhost/*`, `http://127.0.0.1/*`, `https://*/*` | host_permissions | Allows connecting to the user's self-hosted Ghosyn server (local or custom HTTPS domain) and attaching context from webpages the user actively browses. |
 
@@ -105,3 +106,4 @@ Self-hosted deployment privacy policy (host at your organization's public HTTPS 
 | Version | Date | Changes | Status |
 |---------|------|---------|--------|
 | 1.0.0 | 2026-12-11 | Initial Manifest V3 release with Side Panel copilot, in-place approvals, fleet dispatch, Omnibox, context menus, and Shadow DOM floating pet | Draft |
+| 1.1.0 | 2026-12-14 | Added shared Chrome tab groups highlight ("Ghosyn 协同"), per-site one-click allowlist toggle, page collaboration frame indicator, and Ghosyn tab bridge sync | Draft |

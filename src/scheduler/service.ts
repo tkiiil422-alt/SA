@@ -40,7 +40,23 @@ export interface SchedulerServiceDeps {
     userId: string
     deliverToWechat: boolean
     shareMainSession?: boolean
+    allowBrowser?: boolean
+    profileId?: string
+    botHandle?: string
   }) => Promise<{ reply: string; sessionId: string }>
+  runBrowserRoutine?: (input: {
+    scheduleId: string
+    scheduleName: string
+    url: string
+    profileId?: string
+    recordingId?: string
+    steps?: unknown[]
+    variables?: Record<string, string>
+    prompt?: string
+    channel: 'web' | 'wechat' | 'feishu' | 'qq'
+    userId: string
+    deliverToWechat: boolean
+  }) => Promise<{ summary: string; contentHash?: string; needsOwner?: boolean; sessionId?: string }>
   notifyAlert?: (input: { title: string; text: string }) => Promise<void>
   fetchImpl?: typeof fetch
   now?: () => Date
@@ -171,6 +187,12 @@ export class SchedulerService {
     } else if (kind === 'http_watch') {
       const urlText = str(cfg.url)
       if (!/^https?:\/\/\S+$/i.test(urlText)) throw new Error('HTTP 巡检动作（http_watch）必须填写合法的 http/https 地址')
+    } else if (kind === 'browser_routine') {
+      const urlText = str(cfg.url)
+      const hasRec = Boolean(str(cfg.recordingId) || (Array.isArray(cfg.steps) && cfg.steps.length > 0))
+      if (!hasRec && !/^https?:\/\/\S+$/i.test(urlText)) {
+        throw new Error('定时浏览器巡检（browser_routine）必须填写合法的 http/https 网址，或绑定已录制的示教流程')
+      }
     }
   }
 
@@ -286,6 +308,9 @@ export class SchedulerService {
           userId,
           deliverToWechat,
           ...(cfg.shareMainSession === true ? { shareMainSession: true } : {}),
+          ...(cfg.allowBrowser === true ? { allowBrowser: true } : {}),
+          ...(str(cfg.profileId) ? { profileId: str(cfg.profileId) } : {}),
+          ...(str(cfg.botHandle) ? { botHandle: str(cfg.botHandle) } : {}),
         })
         const summary = res.reply.replace(/\s+/g, ' ').slice(0, 260) || 'SA助手已完成本次巡检'
         try {
@@ -306,6 +331,101 @@ export class SchedulerService {
             acceptanceStatus: 'not_required',
             ...(contract ? { contractVersion: contract.version, contractSnapshotJson: contractMeta?.snapshotJson ?? null } : {}),
             summary,
+          },
+          startedAt.getTime(),
+          this.doNow(),
+        )
+      }
+
+      if (schedule.actionKind === 'browser_routine') {
+        const cfg = schedule.actionConfig
+        const channel = cfg.channel === 'wechat' || cfg.channel === 'feishu' || cfg.channel === 'qq' || cfg.channel === 'web'
+          ? cfg.channel
+          : 'web'
+        const userId = str(cfg.userId) || 'console'
+        const deliverToWechat = cfg.deliverToWechat !== false
+        const url = str(cfg.url)
+        const promptText = str(cfg.prompt) || `请使用个人浏览器巡检 ${url || '指定站点'} 并提取关键页面状态与变更摘要。`
+        const notifyOnlyOnChange = cfg.notifyOnlyOnChange === true
+
+        let summary = ''
+        let contentHash = ''
+        let needsOwner = false
+
+        if (this.deps.runBrowserRoutine) {
+          const out = await this.deps.runBrowserRoutine({
+            scheduleId: schedule.id,
+            scheduleName: schedule.name,
+            url,
+            ...(str(cfg.profileId) ? { profileId: str(cfg.profileId) } : {}),
+            ...(str(cfg.recordingId) ? { recordingId: str(cfg.recordingId) } : {}),
+            ...(Array.isArray(cfg.steps) ? { steps: cfg.steps } : {}),
+            ...(typeof cfg.variables === 'object' && cfg.variables !== null && !Array.isArray(cfg.variables)
+              ? { variables: Object.fromEntries(Object.entries(cfg.variables as Record<string, unknown>).map(([k, v]) => [k, String(v ?? '')])) }
+              : {}),
+            prompt: promptText,
+            channel,
+            userId,
+            deliverToWechat,
+          })
+          summary = out.summary
+          contentHash = out.contentHash || createHash('sha256').update(summary).digest('hex')
+          needsOwner = Boolean(out.needsOwner)
+        } else if (this.deps.runDirectorPrompt) {
+          const res = await this.deps.runDirectorPrompt({
+            scheduleId: schedule.id,
+            scheduleName: schedule.name,
+            prompt: `[定时浏览器巡检：${schedule.name}]\n目标网址：${url || '按步骤执行'}\n${promptText}`,
+            channel,
+            userId,
+            deliverToWechat,
+            allowBrowser: true,
+            ...(str(cfg.profileId) ? { profileId: str(cfg.profileId) } : {}),
+          })
+          summary = res.reply.replace(/\s+/g, ' ').slice(0, 260) || '定时浏览器巡检已完成'
+          contentHash = createHash('sha256').update(res.reply).digest('hex')
+          needsOwner = /接管|验证码|登录/.test(res.reply)
+        } else {
+          throw new Error('当前运行时未启用定时浏览器巡检处理器')
+        }
+
+        const prevWatch = this.deps.store.getWatchState(schedule.id)
+        const changed = Boolean(prevWatch?.lastHash && contentHash && prevWatch.lastHash !== contentHash)
+        this.deps.store.saveWatchState({
+          scheduleId: schedule.id,
+          lastStatusCode: needsOwner ? 401 : 200,
+          lastHash: contentHash || null,
+          lastEtag: null,
+          lastBodySnippet: summary.slice(0, 500),
+          updatedAt: this.doNow().toISOString(),
+        })
+        if ((needsOwner || changed || !notifyOnlyOnChange) && this.deps.notifyAlert) {
+          await this.deps.notifyAlert({
+            title: needsOwner
+              ? `定时浏览器巡检需人工接管：${schedule.name}`
+              : changed
+                ? `定时浏览器巡检发现变化：${schedule.name}`
+                : `定时浏览器巡检报告：${schedule.name}`,
+            text: summary,
+          }).catch(() => {})
+        }
+        try {
+          this.deps.events.add({
+            kind: needsOwner ? 'scheduler.browser_handoff' : changed ? 'scheduler.browser_changed' : 'scheduler.ran',
+            level: needsOwner || changed ? 'warn' : 'info',
+            text: `定时浏览器巡检「${schedule.name}」${needsOwner ? '需人工接管' : changed ? '检测到页面变化' : '完成'}`,
+            data: { scheduleId: schedule.id, runId: run.id, url, changed, needsOwner },
+          })
+        } catch { /* ignore */ }
+        return this.deps.store.finishRun(
+          run.id,
+          schedule.id,
+          {
+            status: needsOwner || changed ? 'changed' : 'ok',
+            dispatchStatus: 'dispatched',
+            executionStatus: 'succeeded',
+            acceptanceStatus: 'not_required',
+            summary: summary.slice(0, 260),
           },
           startedAt.getTime(),
           this.doNow(),

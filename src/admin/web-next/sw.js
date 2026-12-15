@@ -1,7 +1,7 @@
 /**
  * Ghosyn 极简静态壳 Service Worker（静默缓存，严格绕过 /api/、/p/ 与 SSE 流）。
  */
-const SHELL_CACHE = 'ghosyn-shell-v8'
+const SHELL_CACHE = 'ghosyn-shell-v13'
 
 self.addEventListener('install', (event) => {
   event.waitUntil(self.skipWaiting())
@@ -55,5 +55,52 @@ self.addEventListener('fetch', (event) => {
         return cached || networkFetch
       }),
     ),
+  )
+})
+
+// PWA Web Push 原生后台通知监听
+self.addEventListener('push', (event) => {
+  let data = { title: 'Ghosyn 智能体通知', body: '有新的任务进展或待审批事项', url: '/#/director', tag: 'ghosyn-push' }
+  try {
+    if (event.data) {
+      const parsed = event.data.json()
+      data = { ...data, ...parsed }
+    }
+  } catch {
+    try {
+      const txt = event.data ? event.data.text() : ''
+      if (txt) data.body = txt
+    } catch { /* ignore */ }
+  }
+  event.waitUntil(
+    self.registration.showNotification(data.title || 'Ghosyn 通知', {
+      body: data.body || '',
+      icon: './icons/icon-192.png',
+      badge: './icons/icon-192.png',
+      tag: data.tag || 'ghosyn-push',
+      data: { url: data.url || '/#/director' },
+      renotify: true,
+    }),
+  )
+})
+
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close()
+  const targetUrl = (event.notification && event.notification.data && event.notification.data.url) || '/#/director'
+  event.waitUntil(
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clients) => {
+      for (const client of clients) {
+        if ('focus' in client) {
+          client.focus()
+          if ('navigate' in client) {
+            client.navigate(targetUrl).catch(() => {})
+          }
+          return
+        }
+      }
+      if (self.clients.openWindow) {
+        return self.clients.openWindow(targetUrl)
+      }
+    }),
   )
 })

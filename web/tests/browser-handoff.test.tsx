@@ -50,6 +50,26 @@ describe('个人浏览器控制', () => {
     expect(screen.queryByLabelText('网站地址')).toBeNull()
   })
 
+  it('保留唯一受支持的登录选择器，拒绝附加参数及片段', async () => {
+    const fetch = vi.fn(async (_url: string, init?: RequestInit) =>
+      Response.json(init?.method === 'POST' ? { ...active, state: 'human', reason: 'verification' } : { state: 'idle' }))
+    vi.stubGlobal('fetch', fetch)
+    render(panel())
+    fireEvent.click(await screen.findByText('打开网站'))
+    const input = screen.getByLabelText('网站地址')
+    const url = site + '/client.php?p=login'
+    for (const value of [url + '&token=example', url + '#', url + '?', url + '#extra']) {
+      fireEvent.change(input, { target: { value } })
+      fireEvent.click(screen.getByText('打开'))
+      expect(screen.getByRole('alert')).toBeTruthy()
+    }
+    expect(fetch).toHaveBeenCalledTimes(1)
+    fireEvent.change(input, { target: { value: url } })
+    fireEvent.click(screen.getByText('打开'))
+    await screen.findByText('需要你验证')
+    expect(JSON.parse(String(fetch.mock.calls[1]![1]!.body))).toEqual({ sessionId: 'session-a', url, action: 'open' })
+  })
+
   it('切换对话时取消请求，过期控制响应不能覆盖其他对话', async () => {
     let finish!: (res: Response) => void
     const fetch = vi.fn(async (url: string, init?: RequestInit) => {
@@ -129,5 +149,25 @@ describe('个人浏览器控制', () => {
     expect(screen.getByText('浏览器已关闭')).toBeTruthy()
     await act(async () => { await vi.advanceTimersByTimeAsync(15000) })
     expect(fetch).toHaveBeenCalledTimes(4)
+  })
+
+  it('后端开启 allowHttp 时允许在输入框中打开公网 HTTP 网址并正常展示域名', async () => {
+    const httpSite = 'http://legacy.example'
+    const fetch = vi.fn(async (_url: string, init?: RequestInit) =>
+      Response.json(init?.method === 'POST'
+        ? { state: 'active', origin: httpSite, runId: 'h1', allowHttp: true }
+        : { state: 'idle', allowHttp: true }))
+    vi.stubGlobal('fetch', fetch)
+    render(panel())
+    fireEvent.click(await screen.findByText('打开网站'))
+    const input = screen.getByLabelText('网站地址')
+    fireEvent.change(input, { target: { value: httpSite + '/docs' } })
+    fireEvent.click(screen.getByText('打开'))
+    await screen.findByText('legacy.example')
+    expect(JSON.parse(String(fetch.mock.calls[1]![1]!.body))).toEqual({
+      sessionId: 'session-a',
+      url: httpSite + '/docs',
+      action: 'open',
+    })
   })
 })

@@ -26,14 +26,12 @@ import {
   type OverviewFacts,
   type PolicyInput,
   type PolicyView,
-  type SettingsSection,
   type SystemExtras,
   type SystemInfo,
   type TicketDetailView,
   type TicketListQuery,
   type TicketListResult,
   type TicketPreviewView,
-  type TicketStatusFilter,
   type DiscoverInput,
   type DiscoverResult,
   type UpstreamTestResult,
@@ -741,12 +739,29 @@ describe('admin API authentication', () => {
       expect(login.setCookie).toContain('HttpOnly')
       expect(login.setCookie).toContain('SameSite=Strict')
       expect(login.setCookie).toContain('Path=/')
-      expect(login.setCookie).toContain('Max-Age=43200')
+      expect(login.setCookie).toContain('Max-Age=31536000')
       expect(login.setCookie).not.toContain('Secure')
     } finally {
       await harness.close()
     }
   })
+
+  it('uses a Secure one-year cookie behind the loopback HTTPS proxy', async () => {
+    const harness = await setup({ autoLogin: false })
+    try {
+      const login = await harness.api('/login', {
+        method: 'POST', cookie: null, body: { password: PASSWORD },
+        headers: { 'x-forwarded-proto': 'https' },
+      })
+      expect(login.status).toBe(200)
+      const cookie = login.headers.get('set-cookie')
+      expect(cookie).toContain('HttpOnly; SameSite=Strict; Secure;')
+      expect(cookie).toContain('Max-Age=31536000')
+    } finally {
+      await harness.close()
+    }
+  })
+
 
   it('reports /me, logs out, and refuses an expired session', async () => {
     const harness = await setup()
@@ -762,7 +777,7 @@ describe('admin API authentication', () => {
 
       const again = await harness.login(PASSWORD)
       expect(again.status).toBe(200)
-      harness.clock.now += 12 * 60 * 60 * 1000 + 1000
+      harness.clock.now += 365 * 24 * 60 * 60 * 1000 + 1000
       const expired = await harness.api('/me', { cookie: again.cookie })
       expect(expired.status).toBe(401)
     } finally {

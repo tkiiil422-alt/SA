@@ -9,7 +9,7 @@ import { createContext, useContext, useEffect, useMemo, useRef, useState, type R
 import { put } from '../api'
 import { usePoll } from '../hooks'
 import { GhosynMark, Icon } from '../icons'
-import { pushOverlayBackState } from '../platform'
+import { markOverlayNavigationPending, pushOverlayBackState } from '../platform'
 import {
   NAV_BY_KEY,
   NAV_GROUPS_ORDER,
@@ -246,6 +246,9 @@ export function AppShell({ hash, routeKey, isTicketDetail, onLogout, children }:
   const liveWord = live.live ? '实时' : b ? '轮询' : live.err ? '断开' : '连接中'
 
   const triggerNewChat = () => {
+    if (!isDirector) {
+      markOverlayNavigationPending()
+    }
     setDrawerOpen(false)
     setToolsOpen(false)
     if (isDirector) {

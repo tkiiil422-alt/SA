@@ -4,7 +4,7 @@ import { z } from 'zod'
 import type { PluginRouteContext } from '../plugins/types.ts'
 import type { PersonalBrowser } from './session.ts'
 import { ConversationFiles, maxFile, validName } from './conversation-files.ts'
-import { siteURL } from './network.ts'
+import { isSiteAllowed, siteURL } from './network.ts'
 
 type Link = { href: string; label: string; download?: boolean }
 type Candidate = {
@@ -92,7 +92,7 @@ export class BrowserDownloads {
     const seen = new Set<string>()
     for (const link of links.slice(0, 24)) {
       const target = siteURL(link.href, sites, true)
-      if (!target || target.origin !== source.origin || seen.has(target.href) || !link.label.trim()) continue
+      if (!target || target.search || target.hash || target.origin !== source.origin || seen.has(target.href) || !link.label.trim()) continue
       let path: string
       try { path = decodeURIComponent(target.pathname) } catch { continue }
       const name = path.split('/').pop()!
@@ -131,7 +131,7 @@ export class BrowserDownloads {
     this.pending = { runId, ref, controller }
     const check = () => {
       if (!live() || !item.authorization?.current() || controller.signal.aborted
-        || page.url() !== item.source || !sites.has(item.origin)) throw new Error()
+        || page.url() !== item.source || !isSiteAllowed(item.origin, sites)) throw new Error()
     }
     let channel: CDPSession | undefined
     let world: number | undefined

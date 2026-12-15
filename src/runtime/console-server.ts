@@ -11,6 +11,8 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createAdminServer, type AdminServer } from '../admin/server.ts'
+import type { AdminAuth } from '../admin/auth.ts'
+import { API_PREFIX, cookieValue, header } from '../admin/http.ts'
 import { createStaticHandler } from '../admin/static.ts'
 import { createPreviewProxy, type PreviewRegistration, type PreviewStore } from '../admin/preview.ts'
 import type { AdminApi } from '../admin/api.ts'
@@ -23,6 +25,8 @@ import type { PluginRegistry } from '../plugins/registry.ts'
 
 export interface CreateConsoleServerOptions {
   api: AdminApi
+  auth?: AdminAuth
+  plugins?: PluginRegistry
   previews: PreviewStore
   optionsStore: OptionsStore
   workspaceRoot: string
@@ -37,7 +41,7 @@ export interface CreateConsoleServerOptions {
 
 /** 创建并装配控制台 HTTP 服务器（API + React 静态资源 + Preview + 通道回调）。 */
 export function createConsoleServer(opts: CreateConsoleServerOptions): AdminServer {
-  const { api, previews, optionsStore, workspaceRoot, resolvePreviewStaticRoot, feishu, wechat, qq, webhooks, port, host = '127.0.0.1' } = opts
+  const { api, auth, plugins, previews, optionsStore, workspaceRoot, resolvePreviewStaticRoot, feishu, wechat, qq, webhooks, port, host = '127.0.0.1' } = opts
   const consoleRoot = join(dirname(fileURLToPath(import.meta.url)), '..', 'admin', 'web-next')
   const previewProxy = createPreviewProxy({
     store: previews,
@@ -156,6 +160,36 @@ export function createConsoleServer(opts: CreateConsoleServerOptions): AdminServ
         return await webhooks.handleHttp(req, res)
       }
       return false
+    },
+    upgrade: async (req, socket, head) => {
+      const mount = /^\/(next|sa)(\/api(?:\/|$|\?))/.exec(req.url ?? '')
+      const rawUrl = mount ? (req.url ?? '').slice(mount[1]!.length + 1) : (req.url ?? '/')
+      let url: URL
+      try {
+        url = new URL(rawUrl, 'http://admin.invalid')
+      } catch {
+        return false
+      }
+      if (!url.pathname.startsWith(API_PREFIX)) return false
+      const route = url.pathname.slice(API_PREFIX.length) || '/'
+      const devAutoAuth = process.env.SA_DEV_AUTO_AUTH === '1' && !process.env.SA_ADMIN_PASSWORD
+      if (auth && !devAutoAuth) {
+        const token = cookieValue(header(req, 'cookie'), 'sa_session')
+        if (token === undefined || !auth.verify(token)) {
+          try {
+            if (socket.writable) {
+              socket.end('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n')
+            } else {
+              socket.destroy()
+            }
+          } catch {
+            socket.destroy()
+          }
+          return true
+        }
+      }
+      if (!plugins) return false
+      return await plugins.handleUpgrade({ req, socket, head, url, route })
     },
     host,
     port,

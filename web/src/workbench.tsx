@@ -19,6 +19,7 @@ import { FavoriteStar, matchesFleetQuery, WorkbenchFleetGroups } from './compone
 import { useWorkbenchHistory } from './useWorkbenchHistory'
 import { ProjectRecordsSheet, workbenchDeliverables, type RecordTarget } from './components/ProjectRecordsSheet'
 import { TicketDiffReviewPanel } from './ticket-review'
+import { receiptGap } from './components/TicketReceiptNext'
 import { Empty, Markdown, Sheet, bytes, confirmAction, copyText, hasOpenSheet, promptAction, toast, useAction, useMediaQuery } from './ui'
 import { clock, secondsSince, useLive, useTick } from './useLive'
 import { useSteps, type LiveToolOutput, type Step } from './useSteps'
@@ -76,9 +77,9 @@ const QUICK_TEMPLATES: QuickTemplate[] = [
   },
   {
     id: 'office',
-    badge: '办公 / 沙箱',
-    title: '隔离容器执行与汇总',
-    desc: '利用 Pi 隔离容器、浏览器与共享工具链跑通任务',
+    badge: '办公 / 文档',
+    title: '文档整理与分析汇总',
+    desc: '利用 Pi 与全部共享开发编译工具链、浏览器完成多步任务',
     defaultRunner: 'pi',
     prompt: '请整理指定资料或工作区文档，输出结构清晰的中文分析与行动清单报告（含核心结论、对比数据与待确认项）。',
   },
@@ -263,8 +264,8 @@ function appendAttachmentsToText(baseText: string, attachments: WorkbenchAttachm
       ? '请直接使用 Read/视觉工具读取该图片文件进行分析'
       : '文件已真实保存至工作区，请直接读取处理'
     const pathDesc = att.staged
-      ? `工作区路径：${att.workspaceRelPath}（容器内：${att.containerPath}）`
-      : `工作区路径：${att.workspaceRelPath}｜宿主机路径：${att.hostPath}｜容器内：${att.containerPath}`
+      ? `工作区相对路径：${att.workspaceRelPath}${att.hostPath ? `｜宿主机路径：${att.hostPath}` : ''}`
+      : `工作区相对路径：${att.workspaceRelPath}｜宿主机路径：${att.hostPath}`
     if (att.textPreview && !att.isImage) {
       const ext = att.savedName.includes('.') ? att.savedName.split('.').pop() || '' : ''
       blocks.push(`[${label}：${att.savedName}（${bytes(att.size)}）｜${pathDesc} — ${hint}]\n\`\`\`${ext}\n${att.textPreview}\n\`\`\``)
@@ -1124,7 +1125,7 @@ function ModelSelector({
             aria-label="自定义模型 ID"
             value={value}
             onChange={e => onChange(e.target.value)}
-            placeholder="例如 sonnet / opus / gpt-5.4"
+            placeholder={runnerId === 'opencode' ? '例如 opencode/deepseek-v4.1-flash-free' : '例如 sonnet / opus / gpt-5.4'}
           />
           <button
             type="button"
@@ -2253,6 +2254,54 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
   }, [allItems])
 
   const receipt = detail?.receipt
+  const gap = useMemo(() => activeId && !ticketPoll.err && !isActiveRunning && !activeItem?.needsPerson
+    ? receiptGap(activeId, detail) : undefined, [activeId, ticketPoll.err, isActiveRunning, activeItem?.needsPerson, detail])
+  const isVerifiedReceipt = Boolean(
+    !ticketPoll.err && detail?.id === activeId && detail.status === 'ended' && receipt?.ticketId === activeId
+    && receipt?.status === 'verified' && receipt.needsDecision === false && receipt.pendingItems?.length === 0
+    && receipt.criteria?.every((c: { required: boolean; status: string }) => !c.required || c.status === 'passed'),
+  )
+  const canAcceptActive = Boolean(
+    activeId && !ticketPoll.err && detail?.id === activeId && detail.status === 'ended'
+    && (detail.outcome === 'completed' || detail.outcome === 'merged')
+    && !activeItem?.needsPerson && !detail.attention && !isVerifiedReceipt,
+  )
+  const acceptActiveTicket = (mode: 'manual' | 'ai') => {
+    if (!activeId || busy) return
+    void run(async () => {
+      const r = await post<{ ok: boolean; met?: boolean; message?: string }>(
+        `api/tickets/${encodeURIComponent(activeId)}/accept`,
+        { mode },
+      )
+      ticketPoll.reload()
+      fleetPoll.reload()
+      const passed = r?.met ?? (mode === 'manual')
+      toast(r?.message || (passed ? '验收成功' : 'AI 自动验收未通过'), !passed)
+    })
+  }
+  const sessionStatus = <>
+    {gap && activeId
+      ? <a className="wb-chip" data-tone="need" href={`#/tickets/${encodeURIComponent(activeId)}`}
+           aria-label={'查看交付回执：' + gap.label} title="查看交付回执与下一步">
+          {isMobile ? gap.label : '执行结束 · ' + gap.label}<Icon name="chev" size={12} />
+        </a>
+      : <span className="wb-chip" data-tone={isActiveRunning ? 'run' : activeItem?.needsPerson ? 'need' : isVerifiedReceipt ? 'done' : undefined}>
+          {isActiveRunning
+            ? `运行中 ${clock(activeItem?.startedAt || activeItem?.updatedAt, skew)}`
+            : activeItem?.needsPerson ? (isMobile ? '待拍板' : '等你拍板')
+            : activeItem?.outcome === 'completed'
+              ? (isVerifiedReceipt ? '验收通过' : '执行结束')
+              : activeItem?.stageLabel || '已结束'}
+        </span>}
+    {canAcceptActive && <>
+      <button type="button" className="wb-chip" disabled={busy} onClick={() => acceptActiveTicket('ai')} title="由 AI 根据需求、改动与检查证据自动核验">
+        AI 验收
+      </button>
+      <button type="button" className="wb-chip" data-tone="done" disabled={busy} onClick={() => acceptActiveTicket('manual')} title="无需输入备注，一键确认验收通过">
+        验收成功
+      </button>
+    </>}
+  </>
   const deliverables = workbenchDeliverables(
     activeId && detail?.id === activeId && (!receipt?.ticketId || receipt.ticketId === activeId)
       ? receipt?.deliverables ?? detail?.deliverables : [],
@@ -2704,13 +2753,7 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
               {isActiveRunning && <i className="wb-pulse" />}
               {curRunner.short}
             </span>
-            <span className="wb-chip" data-tone={isActiveRunning ? 'run' : activeItem?.needsPerson ? 'need' : undefined}>
-              {isActiveRunning
-                ? `运行中 ${clock(activeItem?.startedAt || activeItem?.updatedAt, skew)}`
-                : activeItem?.needsPerson
-                  ? '待拍板'
-                  : (activeItem?.outcome === 'completed' ? '已完成' : activeItem?.stageLabel || '已结束')}
-            </span>
+            {sessionStatus}
             {activeItem?.diffStats && activeItem.diffStats.files > 0 && (
               <button type="button" className="wb-chip is-diff mono" onClick={() => openInspectorTab('diff')}>
                 +{activeItem.diffStats.added} -{activeItem.diffStats.removed}
@@ -2785,16 +2828,11 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
             </div>
           </div>
           <div className="wb-hud__chips">
-            <span className="wb-chip" data-tone={isActiveRunning ? 'run' : activeItem?.needsPerson ? 'need' : undefined}>
-              {isActiveRunning
-                ? `运行中 ${clock(activeItem?.startedAt || activeItem?.updatedAt, skew)}`
-                : activeItem?.needsPerson
-                  ? '等你拍板'
-                  : (activeItem?.outcome === 'completed' ? '已完成' : activeItem?.stageLabel || '已结束')}
-            </span>
+            {sessionStatus}
             {(activeItem?.projectName || detail?.project?.name) && (
               <button type="button" className="wb-chip" onClick={() => openInspectorTab('files')} title="在检查器「文件」板块浏览目录">
-                <Icon name="projects" size={14} /> {activeItem?.projectName || detail?.project?.name}{activeItem?.projectMode ? ` · ${activeItem.projectMode}` : ''}
+                <Icon name="projects" size={14} /> {activeItem?.projectName || detail?.project?.name}
+                {activeItem?.projectMode ? ` · ${activeItem.projectMode === 'copy' ? '隔离副本' : activeItem.projectMode === 'worktree' ? '分支工作树' : activeItem.projectMode === 'direct' ? '直接修改原件' : activeItem.projectMode}` : ''}
               </button>
             )}
             {curCwd && (
@@ -2859,7 +2897,7 @@ export function WorkbenchPage({ ticketId }: { ticketId?: string }) {
             )}
             {liveUsage && (
               <span className="wb-chip mono">
-                in {liveUsage.inputTokens ?? 0} / hit {liveUsage.cachedTokens ?? 0} / out {liveUsage.outputTokens ?? 0}
+                输入 {liveUsage.inputTokens ?? 0} / 缓存命中 {liveUsage.cachedTokens ?? 0} / 输出 {liveUsage.outputTokens ?? 0}
               </span>
             )}
             {curSessionId && (
@@ -4099,7 +4137,7 @@ function CompareModal({
           <span>各引擎模型配置（可选，默认使用各自推荐/默认模型）</span>
           {hasMixedPi && (
             <small className="meta" style={{ marginBottom: 4 }}>
-              Pi 容器仅使用已配置网关模型（provider/model），外置 CLI 可选各自原生模型，互不冲突。
+              Pi 使用已配置网关模型（provider/model），外置 CLI 可选各自原生模型，所有引擎共享同一宿主机开发与编译环境。
             </small>
           )}
           <div className="wb-cmpmodels">

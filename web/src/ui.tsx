@@ -1,4 +1,5 @@
 import { Component, Fragment, memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { createPortal } from 'react-dom'
 import { useViewportLock } from './hooks/useViewportLock'
 
 /** 共享 UI 基础原语：通知吐司、无障碍确认/输入弹窗、动作防抖、Sheet 抽屉、安全 Markdown、主题与响应式钩子。 */
@@ -171,7 +172,7 @@ export function Sheet({ title, onClose, wide = false, children }: { title: strin
       emitOverlayChange()
     }
   }, [])
-  return (
+  const sheetEl = (
     <div className="sheet" onClick={e => { if (e.target === e.currentTarget) onClose() }}>
       <div className={wide ? 'sheet__body is-wide' : 'sheet__body'} role="dialog" aria-modal="true" aria-label={title}>
         <span className="sheet__grab" aria-hidden="true" />
@@ -183,6 +184,7 @@ export function Sheet({ title, onClose, wide = false, children }: { title: strin
       </div>
     </div>
   )
+  return typeof document !== 'undefined' && document.body ? createPortal(sheetEl, document.body) : sheetEl
 }
 
 export function Skeleton({ rows = 3 }: { rows?: number }) {

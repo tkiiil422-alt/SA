@@ -38,7 +38,7 @@ const gzipCache = new Map<string, Buffer>()
 function securityHeaders(): Record<string, string> {
   const headers: Record<string, string> = {
     'x-content-type-options': 'nosniff',
-    'content-security-policy': "default-src 'self'; style-src 'self' 'unsafe-inline'",
+    'content-security-policy': "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; connect-src 'self' ws: wss:",
   }
   if (process.env.SA_ALLOW_IFRAME !== '1') headers['x-frame-options'] = 'DENY'
   return headers

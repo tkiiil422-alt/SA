@@ -6,6 +6,7 @@ import { del, get, post, put } from './api'
 import { usePoll } from './hooks'
 import './styles/scheduler-agenda.css'
 import { GithubReviewInbox } from './components/GithubReviewInbox'
+import { TeamStudio } from './components/TeamStudio'
 import { Empty, Sheet, confirmAction, toast, useAction } from './ui'
 import type {
   ScheduleActionKind,
@@ -19,6 +20,7 @@ const ACTION_LABEL: Record<ScheduleActionKind, string> = {
   director_prompt: '助手巡检',
   dispatch_ticket: '自动派发工单',
   http_watch: 'HTTP 轻量监控',
+  browser_routine: '定时浏览器巡检',
 }
 
 const STATUS_LABEL: Record<ScheduleRecord['lastStatus'], string> = {
@@ -92,6 +94,7 @@ function agenda(items: ScheduleRecord[], query: string) {
 
 export function SchedulerPage() {
   const [inboxOpen, setInboxOpen] = useState(false)
+  const [teamSheetOpen, setTeamSheetOpen] = useState(false)
   const list = usePoll<ScheduleListResponse>('api/schedules', 10000)
   const [view, setView] = useState<AgendaView>('all')
   const [query, setQuery] = useState('')
@@ -130,6 +133,7 @@ export function SchedulerPage() {
         <p className="phead__sub">Cron 定时派单、助手主动巡检、零空耗 Token HTTP 变更监控</p>
       </div>
       <div className="actions">
+        <button type="button" onClick={() => setTeamSheetOpen(true)}>✨ 自然语言 / 幕僚长模板</button>
         <button type="button" onClick={() => setInboxOpen(true)}>事件收件箱</button>
         <button className="primary" onClick={() => setEditing({
           name: '',
@@ -218,6 +222,11 @@ export function SchedulerPage() {
       </>)}
 
     {inboxOpen && <GithubReviewInbox onClose={() => setInboxOpen(false)} />}
+    {teamSheetOpen && (
+      <Sheet title="幕僚长主动 Routine 模板与自然语言创建" onClose={() => setTeamSheetOpen(false)} wide>
+        <TeamStudio onScheduleCreated={() => { list.reload() }} />
+      </Sheet>
+    )}
     {editing && <ScheduleEditor initial={editing} onClose={() => setEditing(null)} onSaved={() => { setEditing(null); list.reload() }} />}
     {contractOf && <ScheduleContractSheet schedule={contractOf} onClose={() => setContractOf(null)} />}
     {runsOf && <Sheet title={`运行历史 · ${runsOf.schedule.name}`} onClose={() => setRunsOf(null)}>
@@ -263,6 +272,10 @@ function ScheduleEditor({ initial, onClose, onSaved }: { initial: Partial<Schedu
   const [expectStatus, setExpectStatus] = useState(String(cfg.expectStatus ?? 200))
   const [mustContain, setMustContain] = useState(String(cfg.mustContain || ''))
   const [onChangePrompt, setOnChangePrompt] = useState(String(cfg.onChangePrompt || ''))
+  const [allowBrowser, setAllowBrowser] = useState(Boolean(cfg.allowBrowser))
+  const [browserProfileId, setBrowserProfileId] = useState(String(cfg.profileId || 'default'))
+  const [recordingId, setRecordingId] = useState(String(cfg.recordingId || ''))
+  const [notifyOnlyOnChange, setNotifyOnlyOnChange] = useState(Boolean(cfg.notifyOnlyOnChange))
   const [respectPause, setRespectPause] = useState(initial.respectPause !== false)
   const [preview, setPreview] = useState<{ times?: string[]; err?: string }>({})
   const { busy, run } = useAction()
@@ -282,10 +295,21 @@ function ScheduleEditor({ initial, onClose, onSaved }: { initial: Partial<Schedu
     let actionConfig: Record<string, unknown> = {}
     if (actionKind === 'director_prompt') {
       if (!prompt.trim()) { toast('请填写巡检指令', true); return }
-      actionConfig = { prompt: prompt.trim(), channel, deliverToWechat: true }
+      actionConfig = { prompt: prompt.trim(), channel, deliverToWechat: true, ...(allowBrowser ? { allowBrowser: true } : {}) }
     } else if (actionKind === 'dispatch_ticket') {
       if (!prompt.trim()) { toast('请填写派单任务说明', true); return }
       actionConfig = { prompt: prompt.trim(), ...(projectId.trim() ? { projectId: projectId.trim() } : {}) }
+    } else if (actionKind === 'browser_routine') {
+      if (!url.trim() && !recordingId.trim()) { toast('请填写目标网页 URL 或示教录制 ID', true); return }
+      actionConfig = {
+        ...(url.trim() ? { url: url.trim() } : {}),
+        ...(prompt.trim() ? { prompt: prompt.trim() } : {}),
+        ...(recordingId.trim() ? { recordingId: recordingId.trim() } : {}),
+        profileId: browserProfileId.trim() || 'default',
+        notifyOnlyOnChange,
+        channel,
+        deliverToWechat: true,
+      }
     } else {
       if (!url.trim()) { toast('请填写要监控的 URL', true); return }
       actionConfig = {
@@ -331,6 +355,7 @@ function ScheduleEditor({ initial, onClose, onSaved }: { initial: Partial<Schedu
       <label className="field"><span>执行动作</span>
         <select value={actionKind} onChange={e => setActionKind(e.target.value as ScheduleActionKind)}>
           <option value="director_prompt">助手巡检</option>
+          <option value="browser_routine">定时浏览器巡检（无人值守）</option>
           <option value="dispatch_ticket">自动派发工单</option>
           <option value="http_watch">HTTP 零 Token 监控</option>
         </select>
@@ -356,6 +381,23 @@ function ScheduleEditor({ initial, onClose, onSaved }: { initial: Partial<Schedu
           <option value="wechat">微信会话（推送）</option>
           <option value="feishu">飞书会话（推送）</option>
         </select>
+      </label>
+      <label className="check" style={{ marginBottom: 8 }}>
+        <input type="checkbox" checked={allowBrowser} onChange={e => setAllowBrowser(e.target.checked)} />
+        <span>允许此定时巡检受控调用个人浏览器（访问白名单站点）</span>
+      </label>
+    </>}
+
+    {actionKind === 'browser_routine' && <>
+      <label className="field"><span>巡检目标网页 URL</span><input value={url} onChange={e => setUrl(e.target.value)} placeholder="https://console.example.com/dashboard" /></label>
+      <div className="grid2">
+        <label className="field"><span>浏览器独立档案 ID（Profile）</span><input className="mono" value={browserProfileId} onChange={e => setBrowserProfileId(e.target.value)} placeholder="default" /></label>
+        <label className="field"><span>绑定示教录制流程 ID（可选）</span><input className="mono" value={recordingId} onChange={e => setRecordingId(e.target.value)} placeholder="rec_...（留空则直接打开 URL 巡检）" /></label>
+      </div>
+      <label className="field"><span>页面巡检汇总指令（可选）</span><textarea rows={3} value={prompt} onChange={e => setPrompt(e.target.value)} placeholder="打开页面后提取关键指标，若有异常或新增待办请整理摘要推送给我。" /></label>
+      <label className="check" style={{ marginBottom: 8 }}>
+        <input type="checkbox" checked={notifyOnlyOnChange} onChange={e => setNotifyOnlyOnChange(e.target.checked)} />
+        <span>仅在页面内容指纹发生变更或需人工接管时推送告警（无变化静默）</span>
       </label>
     </>}
 

@@ -66,6 +66,12 @@ const EvidenceInputSchema = z.object({
   detail: z.string().max(2000).optional(),
 }).strict()
 
+const AcceptTicketSchema = z.object({
+  mode: z.enum(['manual', 'ai']),
+  note: z.string().trim().max(2000).optional(),
+  criteria: z.string().trim().max(4000).optional(),
+}).strict()
+
 const ThinkingLevelSchema = z.enum(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
 const PermissionModeSchema = z.enum(['plan', 'manual', 'acceptEdits', 'auto', 'bypassPermissions', 'dontAsk'])
 
@@ -757,6 +763,61 @@ export async function handleTicketsAndAuditRoutes(deps: AdminRouteDeps, { req, r
 
   if (route.endsWith('/skill-draft') && await handleTicketSkillDraft(deps, { req, res, url, method, route })) return true
 
+  const acceptMatch = /^\/tickets\/([^/]+)\/accept$/.exec(route)
+  if (acceptMatch !== null && method === 'POST') {
+    if (goals === undefined) throw new AdminError('not_found', '目标验收服务未启用。', 404)
+    const id = decodeSegment(acceptMatch[1] ?? '')
+    if (id === undefined) { sendJson(res, 400, { error: 'invalid_path', message: '任务票编号不合法。' }); return true }
+    const ticket = host.ticket(id)
+    if (ticket === undefined) { sendJson(res, 404, { error: 'not_found', message: '找不到这张任务票。' }); return true }
+    const rawBody = await parseJsonBody(req)
+    const parsed = AcceptTicketSchema.safeParse(rawBody === undefined ? {} : rawBody)
+    if (!parsed.success) { invalid(res, issuesOf(parsed.error)); return true }
+
+    const contract = contracts?.get('ticket', id)
+    let met = false
+    let goalView: unknown = null
+    let summary = ''
+    if (parsed.data.mode === 'manual') {
+      if (!goals.acceptManually) throw new AdminError('not_found', '当前不支持一键人工验收。', 501)
+      const resManual = await goals.acceptManually(id, {
+        ...(parsed.data.note ? { note: parsed.data.note } : {}),
+        ...(contract?.criteria ? { contractCriteria: contract.criteria } : {}),
+      })
+      if (!resManual.ok) { sendJson(res, 400, { error: 'accept_failed', message: resManual.message }); return true }
+      met = true
+      goalView = resManual.goal
+      summary = resManual.summary
+    } else {
+      if (!goals.verifyByAi) throw new AdminError('not_found', '当前不支持 AI 自动验收。', 501)
+      const lastReport = ticket.reports?.at(-1)?.summary
+      const resAi = await goals.verifyByAi(id, {
+        ...(parsed.data.criteria ? { criteria: parsed.data.criteria } : {}),
+        ...(contract?.criteria ? { contractCriteria: contract.criteria } : {}),
+        ...(ticket.prompt?.text || ticket.title ? { promptText: ticket.prompt?.text || ticket.title } : {}),
+        ...(lastReport ? { reportSummary: lastReport } : {}),
+      })
+      if (!resAi.ok) { sendJson(res, 502, { error: 'ai_verify_failed', message: resAi.message }); return true }
+      met = resAi.met
+      goalView = resAi.goal
+      summary = resAi.summary
+    }
+
+    let deliverables: { path: string; size?: number; kind?: string }[] = []
+    try { deliverables = host.deliverables(id).map(d => ({ path: d.path, size: d.size, kind: d.kind })) } catch { /* mock host */ }
+    const receipt = goals.buildReceipt(id, {
+      deliverables,
+      contractVersion: contract?.version ?? null,
+      ...(contract?.criteria ? { contractCriteria: contract.criteria } : {}),
+      needsPerson: Boolean(ticket.attention?.question),
+      ...(ticket.attention?.question ? { question: ticket.attention.question } : {}),
+      ended: ticket.status === 'ended',
+      ...(ticket.outcome ? { outcome: ticket.outcome } : {}),
+    })
+    sendJson(res, 200, { ok: true, mode: parsed.data.mode, met, message: summary, goal: goalView, receipt })
+    return true
+  }
+
   const receiptMatch = /^\/tickets\/([^/]+)\/receipt$/.exec(route)
   if (receiptMatch !== null && method === 'GET') {
     const id = decodeSegment(receiptMatch[1] ?? '')
@@ -1180,6 +1241,14 @@ export async function handleTicketsAndAuditRoutes(deps: AdminRouteDeps, { req, r
     const item = events.issues.setResolved(id, parsed.data.resolved, parsed.data.expectedCount)
     if (!item) sendJson(res, 409, { error: 'changed', message: '问题已变化，请刷新后再次确认。' })
     else sendJson(res, 200, { item })
+    return true
+  }
+
+  // Read-only approval history, never an actionable queue.
+  if (route === '/events/approvals' && method === 'GET') {
+    const limit = clampInt(url.searchParams.get('limit'), 100, 1, 100)
+    const before = optionalCursor(url.searchParams.get('before'))
+    sendJson(res, 200, events.approvals({ limit, before }), { 'cache-control': 'no-store' })
     return true
   }
 

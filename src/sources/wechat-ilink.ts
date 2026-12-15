@@ -13,6 +13,7 @@
 import { randomBytes, randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import type { Vault } from '../admin/vault.ts'
+import { decryptWechatAesEcb } from '../audio/local-stt.ts'
 import { qrCodeDataUrl } from '../infra/qrcode.ts'
 
 export const WECHAT_ILINK_SECRET = 'WECHAT_ILINK_TOKEN'
@@ -317,11 +318,25 @@ function ensureSlash(url: string): string {
   return url.endsWith('/') ? url : `${url}/`
 }
 
+interface IlinkVoiceMedia {
+  encrypt_query_param?: string
+  aes_key?: string
+  encrypt_type?: number
+  full_url?: string
+}
+
 interface IlinkMessageItem {
   type?: number
   msg_id?: string
   text_item?: { text?: string }
-  voice_item?: { text?: string }
+  voice_item?: {
+    text?: string
+    media?: IlinkVoiceMedia
+    encode_type?: number
+    bits_per_sample?: number
+    sample_rate?: number
+    playtime?: number
+  }
   ref_msg?: {
     title?: string
     svr_id?: string
@@ -381,18 +396,22 @@ function extractItemBody(items?: IlinkMessageItem[]): string {
   return ''
 }
 
-function extractInboundText(msg: IlinkMessage): string {
-  const body = extractItemBody(msg.item_list)
-  if (!body) return ''
+function formatWithQuote(msg: IlinkMessage, body: string): string {
+  const clean = body.trim()
+  if (!clean) return ''
   const refItem = msg.item_list?.find(i => i.ref_msg)
-  if (!refItem?.ref_msg) return body
+  if (!refItem?.ref_msg) return clean
   const quoteParts: string[] = []
   if (refItem.ref_msg.title?.trim()) quoteParts.push(refItem.ref_msg.title.trim())
   if (refItem.ref_msg.message_item) {
     const q = extractItemBody([refItem.ref_msg.message_item])
     if (q) quoteParts.push(q)
   }
-  return quoteParts.length > 0 ? `> 引用：${quoteParts.join(' | ')}\n${body}` : body
+  return quoteParts.length > 0 ? `> 引用：${quoteParts.join(' | ')}\n${clean}` : clean
+}
+
+function extractInboundText(msg: IlinkMessage): string {
+  return formatWithQuote(msg, extractItemBody(msg.item_list))
 }
 
 function chunkText(text: string, maxChars = 3800): string[] {
@@ -420,6 +439,10 @@ export interface WechatIlinkOptions {
   relay?: () => { url: string; token?: string } | undefined
   /** 是否启用 sendtyping 输入状态提示；默认 false（对齐 ai-ak47-main，减少高频接口调用）。 */
   enableTyping?: boolean
+  /** 离线语音识别器（当微信未下发 voice_item.text 且携带加密 voice media 时调用）。 */
+  transcribeVoice?: (audio: Buffer, opts?: { format?: string }) => Promise<{ ok: true; text: string } | { ok: false; error: string }>
+  /** CDN 媒体下载基址（默认腾讯官方 novac2c）。 */
+  cdnBaseUrl?: string
   onInbound: (msg: { from: string; chatId: string; messageId: string; text: string }) => void
   onConnected?: (info: { accountId: string; userId: string; baseUrl: string }) => void
   onError?: (text: string) => void
@@ -1003,7 +1026,7 @@ export class WechatIlinkBridge {
           if (msg.context_token) {
             this.store.setContextToken(from, msg.context_token)
           }
-          const text = extractInboundText(msg)
+          const text = await this.resolveInboundText(msg, from)
           if (!text) continue
           const msgId = (msg.message_id ?? '').trim()
             || msg.item_list?.find(i => i.msg_id)?.msg_id?.trim()
@@ -1030,6 +1053,50 @@ export class WechatIlinkBridge {
         await this.sleepAbortable(consecutiveFailures >= MAX_CONSECUTIVE_FAILURES ? BACKOFF_DELAY_MS : RETRY_DELAY_MS, signal)
         if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) consecutiveFailures = 0
       }
+    }
+  }
+
+  private async resolveInboundText(msg: IlinkMessage, from: string): Promise<string> {
+    const directText = extractInboundText(msg)
+    if (directText) return directText
+
+    const voiceItem = msg.item_list?.find(i => i.type === 3 && i.voice_item?.media)?.voice_item
+    const media = voiceItem?.media
+    if (!media || (!media.full_url && !media.encrypt_query_param)) return ''
+
+    if (!this.opts.transcribeVoice) {
+      this.opts.onError?.('收到微信语音消息，但当前未启用本地离线语音识别器')
+      void this.sendText(from, '收到你的语音消息，但本地离线语音识别服务尚未启用。').catch(() => {})
+      return ''
+    }
+
+    try {
+      const cdnBase = (this.opts.cdnBaseUrl || 'https://novac2c.cdn.weixin.qq.com/c2c').replace(/\/+$/, '')
+      const url = media.full_url?.trim()
+        || `${cdnBase}/download?encrypted_query_param=${encodeURIComponent(media.encrypt_query_param ?? '')}`
+      const resp = await this.doFetch(url)
+      if (!resp.ok) {
+        throw new Error(`下载微信语音失败（HTTP ${resp.status}）`)
+      }
+      let audioBuf: Buffer = Buffer.from(await resp.arrayBuffer())
+      if (media.aes_key?.trim()) {
+        audioBuf = decryptWechatAesEcb(audioBuf, media.aes_key)
+      }
+      const tr = await this.opts.transcribeVoice(audioBuf, { format: 'silk' })
+      if (!tr.ok) {
+        throw new Error(tr.error)
+      }
+      const recognized = tr.text.trim()
+      if (!recognized) {
+        void this.sendText(from, '收到你的语音消息，但未能识别出有效文字内容。').catch(() => {})
+        return ''
+      }
+      return formatWithQuote(msg, `[语音转文字] ${recognized}`)
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err)
+      this.opts.onError?.(`微信语音转文字失败：${reason}`)
+      void this.sendText(from, `收到你的语音消息，但本地语音识别失败：${reason}`).catch(() => {})
+      return ''
     }
   }
 

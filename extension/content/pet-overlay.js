@@ -20,6 +20,8 @@
   let badgeEl = null
   let toastEl = null
   let selBarEl = null
+  let collabBarEl = null
+  let collabFrameEl = null
   let toastTimer = null
   let enabled = true
   let pos = { x: Math.max(12, window.innerWidth - 68), y: Math.max(12, window.innerHeight - 84) }
@@ -162,6 +164,23 @@
         font-size: 11.5px; font-weight: 600; color: #fff; background: #4c8dff;
       }
       .selbtn:hover { background: #6ba2ff; }
+      .collab-frame {
+        position: fixed; inset: 0; pointer-events: none; display: none;
+        box-shadow: inset 0 0 0 3px rgba(6, 182, 212, 0.85), inset 0 0 18px rgba(6, 182, 212, 0.28);
+      }
+      .collab-frame.is-active { display: block; }
+      .collab-pill {
+        position: fixed; top: 10px; right: 16px; pointer-events: auto; display: none; align-items: center; gap: 8px;
+        padding: 5px 11px; border-radius: 999px; font-size: 11.5px; font-weight: 650;
+        color: #ecfeff; background: rgba(8, 51, 68, 0.92); border: 1px solid rgba(34, 211, 238, 0.72);
+        box-shadow: 0 6px 20px rgba(0, 0, 0, 0.32); backdrop-filter: blur(8px);
+      }
+      .collab-pill.is-active { display: inline-flex; }
+      .collab-dot { width: 7px; height: 7px; border-radius: 50%; background: #22d3ee; box-shadow: 0 0 8px #22d3ee; }
+      .collab-exit {
+        border: 0; border-radius: 999px; padding: 2px 8px; font-size: 11px; font-weight: 600;
+        color: #083344; background: #67e8f9; cursor: pointer;
+      }
     `
 
     petWrap = document.createElement('div')
@@ -233,7 +252,27 @@
     })
     selBarEl.appendChild(askSelBtn)
 
-    shadow.append(style, petWrap, toastEl, selBarEl)
+    collabFrameEl = document.createElement('div')
+    collabFrameEl.className = 'collab-frame'
+
+    collabBarEl = document.createElement('div')
+    collabBarEl.className = 'collab-pill'
+    const dot = document.createElement('span')
+    dot.className = 'collab-dot'
+    const label = document.createElement('span')
+    label.textContent = 'Ghosyn 共享标签协同中'
+    const exitBtn = document.createElement('button')
+    exitBtn.type = 'button'
+    exitBtn.className = 'collab-exit'
+    exitBtn.textContent = '退出共享'
+    exitBtn.addEventListener('click', async () => {
+      try {
+        await chrome.runtime.sendMessage({ type: 'TOGGLE_SHARE_TAB' })
+      } catch { /* ignore */ }
+    })
+    collabBarEl.append(dot, label, exitBtn)
+
+    shadow.append(style, collabFrameEl, collabBarEl, petWrap, toastEl, selBarEl)
     document.documentElement.appendChild(hostEl)
 
     // 硬件合成拖拽 + 单击打开侧边栏
@@ -343,6 +382,16 @@
       enabled = Boolean(msg.enabled)
       ensureShadow()
       applyVisibility()
+      sendResponse({ ok: true })
+    } else if (msg?.type === 'GHOSYN_COLLAB_HIGHLIGHT') {
+      if (!isGhosynWebConsole()) {
+        ensureShadow()
+        const active = Boolean(msg.shared)
+        requestAnimationFrame(() => {
+          collabFrameEl?.classList.toggle('is-active', active)
+          collabBarEl?.classList.toggle('is-active', active)
+        })
+      }
       sendResponse({ ok: true })
     }
     return false

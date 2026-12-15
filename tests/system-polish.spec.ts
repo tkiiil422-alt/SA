@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { apiKeyAllowsRoute } from '../src/admin/api-keys.ts'
+import { apiKeyAllowsRoute, ApiKeyStore } from '../src/admin/api-keys.ts'
 import { createAdminServer, type AdminServer } from '../src/admin/server.ts'
 import { createStaticHandler } from '../src/admin/static.ts'
 import { handleWorkbenchRoutes } from '../src/admin/routes/workbench.ts'
@@ -103,6 +103,125 @@ describe('apiKeyAllowsRoute v3 scopes & least-privilege enforcement', () => {
     // admin 作用域：允许全部管理动作
     expect(apiKeyAllowsRoute(['admin'], '/hub/presets', 'POST')).toBe(true)
     expect(apiKeyAllowsRoute(['admin'], '/plugins/custom', 'POST')).toBe(true)
+  })
+
+  it('grants least-privilege director/read access to browser extension, sites, artifacts, team, knowledge & multimodal routes', async () => {
+    // director 作用域：允许 Chrome 扩展协同与 Boost 智能体子系统路由
+    expect(apiKeyAllowsRoute(['director'], '/browser/extension/tabs', 'GET')).toBe(true)
+    expect(apiKeyAllowsRoute(['director'], '/browser/extension/tabs', 'POST')).toBe(true)
+    expect(apiKeyAllowsRoute(['director'], '/browser/extension/commands', 'GET')).toBe(true)
+    expect(apiKeyAllowsRoute(['director'], '/browser/extension/commands', 'POST')).toBe(true)
+    expect(apiKeyAllowsRoute(['director'], '/browser/sites', 'GET')).toBe(true)
+    expect(apiKeyAllowsRoute(['director'], '/browser/sites', 'POST')).toBe(true)
+    expect(apiKeyAllowsRoute(['director'], '/browser/sites', 'DELETE')).toBe(true)
+    expect(apiKeyAllowsRoute(['director'], '/artifacts', 'GET')).toBe(true)
+    expect(apiKeyAllowsRoute(['director'], '/artifacts/run', 'POST')).toBe(true)
+    expect(apiKeyAllowsRoute(['director'], '/artifacts/art_1/download', 'GET')).toBe(true)
+    expect(apiKeyAllowsRoute(['director'], '/artifacts/art_1', 'DELETE')).toBe(true)
+    expect(apiKeyAllowsRoute(['director'], '/team/bots', 'GET')).toBe(true)
+    expect(apiKeyAllowsRoute(['director'], '/team/relay', 'POST')).toBe(true)
+    expect(apiKeyAllowsRoute(['director'], '/knowledge/docs', 'POST')).toBe(true)
+    expect(apiKeyAllowsRoute(['director'], '/knowledge/search', 'GET')).toBe(true)
+    expect(apiKeyAllowsRoute(['director'], '/multimodal/tts', 'POST')).toBe(true)
+    expect(apiKeyAllowsRoute(['director'], '/multimodal/meetings', 'GET')).toBe(true)
+
+    // 最小权限红线：director 不得触碰浏览器登录库/远程画面/VNC/控制、密钥库、API Key、路径穿越或未知扩展子路由
+    expect(apiKeyAllowsRoute(['director'], '/browser/extension/tabs', 'DELETE')).toBe(false)
+    expect(apiKeyAllowsRoute(['director'], '/browser/extension/unknown', 'POST')).toBe(false)
+    expect(apiKeyAllowsRoute(['director'], '/browser/extension/../login', 'POST')).toBe(false)
+    expect(apiKeyAllowsRoute(['director'], '/artifacts/%2e%2e/secrets', 'GET')).toBe(false)
+    expect(apiKeyAllowsRoute(['admin'], '/secrets/../api-keys', 'GET')).toBe(false)
+    expect(apiKeyAllowsRoute(['director'], '/browser/login', 'POST')).toBe(false)
+    expect(apiKeyAllowsRoute(['director'], '/browser/remote', 'POST')).toBe(false)
+    expect(apiKeyAllowsRoute(['director'], '/browser/vnc', 'POST')).toBe(false)
+    expect(apiKeyAllowsRoute(['director'], '/browser/control', 'POST')).toBe(false)
+    expect(apiKeyAllowsRoute(['director'], '/browser/record', 'POST')).toBe(false)
+    expect(apiKeyAllowsRoute(['director'], '/browser/sites-evil', 'POST')).toBe(false)
+    expect(apiKeyAllowsRoute(['director'], '/secrets', 'GET')).toBe(false)
+    expect(apiKeyAllowsRoute(['director'], '/api-keys', 'GET')).toBe(false)
+    expect(apiKeyAllowsRoute(['director'], '/security/policies', 'POST')).toBe(false)
+
+    // read 作用域：仅允许只读 GET（且禁止读 extension/commands 指令队列与所有写操作）
+    expect(apiKeyAllowsRoute(['read'], '/browser/extension/tabs', 'GET')).toBe(true)
+    expect(apiKeyAllowsRoute(['read'], '/browser/extension/tabs', 'POST')).toBe(false)
+    expect(apiKeyAllowsRoute(['read'], '/browser/extension/commands', 'GET')).toBe(false)
+    expect(apiKeyAllowsRoute(['read'], '/browser/sites', 'GET')).toBe(true)
+    expect(apiKeyAllowsRoute(['read'], '/browser/sites', 'POST')).toBe(false)
+    expect(apiKeyAllowsRoute(['read'], '/artifacts', 'GET')).toBe(true)
+    expect(apiKeyAllowsRoute(['read'], '/artifacts/run', 'POST')).toBe(false)
+    expect(apiKeyAllowsRoute(['read'], '/team/bots', 'GET')).toBe(true)
+    expect(apiKeyAllowsRoute(['read'], '/team/bots', 'POST')).toBe(false)
+    expect(apiKeyAllowsRoute(['read'], '/knowledge/search', 'GET')).toBe(true)
+    expect(apiKeyAllowsRoute(['read'], '/knowledge/docs', 'POST')).toBe(false)
+    expect(apiKeyAllowsRoute(['read'], '/multimodal/meetings', 'GET')).toBe(true)
+    expect(apiKeyAllowsRoute(['read'], '/multimodal/tts', 'POST')).toBe(false)
+
+    // 无关作用域（tickets / projects）严格拒绝访问上述路由
+    expect(apiKeyAllowsRoute(['tickets'], '/browser/extension/tabs', 'GET')).toBe(false)
+    expect(apiKeyAllowsRoute(['tickets'], '/browser/sites', 'POST')).toBe(false)
+    expect(apiKeyAllowsRoute(['projects'], '/team/bots', 'GET')).toBe(false)
+    expect(apiKeyAllowsRoute(['projects'], '/knowledge/search', 'GET')).toBe(false)
+
+    // HTTP 集成验证：使用真实 director 作用域 API Key 请求 createAdminApi 路由不再被 403 拦截
+    const dir = tempDir()
+    const db = new DatabaseSync(':memory:')
+    const apiKeys = new ApiKeyStore(dir)
+    const { key } = apiKeys.create({ name: 'Chrome 伴侣扩展', scopes: ['director'] })
+    const auth = new AdminAuth({ stateDir: dir, env: {} })
+    auth.init()
+    const plugins = new (await import('../src/plugins/registry.ts')).PluginRegistry()
+    const { createBrowserPlugin } = await import('../src/browser/plugin.ts')
+    plugins.register(createBrowserPlugin({
+      stateDir: dir,
+      db,
+      origins: 'https://docs.example.invalid',
+      paused: () => false,
+      redact: s => s,
+      session: () => ({ channel: 'web', userId: 'console' }),
+    }))
+    const api = createAdminApi({
+      host: {
+        overview: () => ({} as OverviewFacts),
+        listTickets: () => ({ items: [], total: 0 }),
+        listSecrets: () => [],
+        secretRequests: () => [],
+      } as unknown as AdminHost,
+      auth,
+      options: new OptionsStore(join(dir, 'options.json'), defaultOptions({})),
+      ledger: new Ledger(db),
+      events: new EventLog(db),
+      plugins,
+      apiKeys,
+    })
+    const server = createAdminServer({ api, staticHandler: () => false, port: 0 })
+    servers.push(server)
+    const { port } = await server.listen()
+    const base = `http://127.0.0.1:${port}`
+    const authHeaders = { Authorization: `Bearer ${key}`, 'content-type': 'application/json' }
+
+    const syncRes = await fetch(`${base}/api/browser/extension/tabs`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        tabs: [{ tabId: 7, title: 'Docs', url: 'https://docs.example.invalid/a', origin: 'https://docs.example.invalid', active: true, trusted: true }],
+      }),
+    })
+    expect(syncRes.status).toBe(200)
+
+    const siteRes = await fetch(`${base}/api/browser/sites`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ origin: 'https://api.example.invalid', source: 'chrome_extension' }),
+    })
+    expect(siteRes.status).toBe(200)
+
+    const cmdRes = await fetch(`${base}/api/browser/extension/commands`, { headers: { Authorization: `Bearer ${key}` } })
+    expect(cmdRes.status).toBe(200)
+
+    const forbiddenSecrets = await fetch(`${base}/api/secrets`, { headers: { Authorization: `Bearer ${key}` } })
+    expect(forbiddenSecrets.status).toBe(403)
+    const forbiddenLogin = await fetch(`${base}/api/browser/login`, { method: 'POST', headers: authHeaders, body: '{}' })
+    expect(forbiddenLogin.status).toBe(403)
   })
 })
 

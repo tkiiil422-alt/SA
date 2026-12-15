@@ -99,11 +99,12 @@ describe('buildToolEnv & AiToolVersionService', () => {
     }
 
     const parts = env.PATH!.split(delimiter)
-    expect(parts.slice(0, 3)).toEqual([
-      join(home, '.local', 'bin'),
-      join(home, '.npm-global', 'bin'),
-      '/usr/local/bin',
-    ])
+    expect(parts[0]).toBe(join(home, '.local', 'bin'))
+    expect(parts).toContain(join(home, 'superagent-tools', 'bin'))
+    expect(parts).toContain(join(home, 'superagent-tools', 'npm', 'bin'))
+    expect(parts).toContain(join(home, '.npm-global', 'bin'))
+    expect(parts.indexOf('/usr/local/bin')).toBeGreaterThanOrEqual(0)
+    expect(parts.indexOf('/usr/local/bin')).toBeLessThan(parts.length - 1)
     expect(parts.filter(p => p === '/usr/local/bin')).toHaveLength(1)
   })
 

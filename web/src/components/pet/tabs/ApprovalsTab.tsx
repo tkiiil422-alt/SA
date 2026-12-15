@@ -7,11 +7,18 @@
  * 4. 自进化技能候选版本 / 高风险插件提案审定
  * 5. 待人工回复的阻塞工单 & 失败工单一键重试
  */
-import { useState } from 'react'
-import { post } from '../../../api'
+import { useCallback, useEffect, useState } from 'react'
+import { del, get, post } from '../../../api'
 import { toast } from '../../../ui'
 import type { LiveBoardSnapshot } from '../../../../../src/shared/api-types.ts'
 import { recordPetBrainEvent } from '../storage'
+
+interface GrantRule {
+  id: string
+  patternSummary: string
+  expiresAt: string
+  usedCount: number
+}
 
 export interface ApprovalsTabProps {
   board?: LiveBoardSnapshot
@@ -35,6 +42,14 @@ export function ApprovalsTab({ board, onCloseDeck }: ApprovalsTabProps) {
   const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({})
   const [secretExpand, setSecretExpand] = useState<Record<string, boolean>>({})
   const [secretValues, setSecretValues] = useState<Record<string, string>>({})
+  const [grants, setGrants] = useState<GrantRule[]>([])
+
+  const refreshGrants = useCallback(async () => {
+    try {
+      const res = await get<{ items?: GrantRule[] }>('api/director/approval-grants')
+      setGrants(res?.items ?? [])
+    } catch { /* ignore */ }
+  }, [])
 
   const approvals = board?.approvals
   const directorActions = approvals?.directorActions ?? []
@@ -43,6 +58,10 @@ export function ApprovalsTab({ board, onCloseDeck }: ApprovalsTabProps) {
   const evolutionItems = approvals?.evolutionItems ?? []
   const needsTickets = (board?.open ?? []).filter(t => t.needsPerson)
   const failedTickets = (board?.ended ?? []).filter(t => t.outcome === 'failed').slice(0, 3)
+
+  useEffect(() => {
+    void refreshGrants()
+  }, [refreshGrants, directorActions.length])
 
   const runItem = async (key: string, fn: () => Promise<void>, okMsg: string, doneTag: string) => {
     if (busyKeys[key]) return
@@ -66,6 +85,7 @@ export function ApprovalsTab({ board, onCloseDeck }: ApprovalsTabProps) {
     || evolutionItems.length > 0
     || needsTickets.length > 0
     || failedTickets.length > 0
+    || grants.length > 0
 
   if (!hasAny) {
     return (
@@ -89,6 +109,11 @@ export function ApprovalsTab({ board, onCloseDeck }: ApprovalsTabProps) {
         const busy = Boolean(busyKeys[key])
         const done = doneKeys[key]
         const rem = formatRemaining(act.expiresAt)
+        const canRemember = act.rememberable === true
+        const scopeHint = act.rememberScopeSummary
+        const supportsPrefixScope = act.toolName === 'host_exec' || act.toolName === 'ssh_exec'
+        const supportsProjectScope = act.toolName === 'dispatch_ticket'
+        const supportsDomainScope = act.toolName === 'host_http_probe' || act.toolName === 'connector_call'
         return (
           <div key={key} className="ghosyn-deck__card is-warn">
             <div className="ghosyn-deck__cardhead">
@@ -96,6 +121,9 @@ export function ApprovalsTab({ board, onCloseDeck }: ApprovalsTabProps) {
               <span className="ghosyn-deck__meta mono">{act.toolName}{rem ? ` · ${rem}` : ''}</span>
             </div>
             <p className="ghosyn-deck__cardtext">{act.summary}</p>
+            {canRemember && scopeHint && (
+              <p className="ghosyn-deck__meta" style={{ margin: '0 0 6px' }}>可记住范围：{scopeHint}</p>
+            )}
             {done ? (
               <span className="ghosyn-deck__done">{done}</span>
             ) : (
@@ -113,6 +141,89 @@ export function ApprovalsTab({ board, onCloseDeck }: ApprovalsTabProps) {
                 >
                   {busy ? '处理中…' : '批准执行'}
                 </button>
+                {canRemember && (
+                  <>
+                    <button
+                      type="button"
+                      className="ghosyn-deck__btn"
+                      disabled={busy}
+                      onClick={() => void runItem(
+                        key,
+                        async () => {
+                          await post(`api/director/actions/${encodeURIComponent(act.id)}/decide`, { decision: 'approve_always' })
+                          await refreshGrants()
+                        },
+                        '已批准并记住同类授权规则（7天有效）',
+                        '已记住',
+                      )}
+                    >
+                      记住同类(7天)
+                    </button>
+                    {supportsPrefixScope && (
+                      <button
+                        type="button"
+                        className="ghosyn-deck__btn"
+                        disabled={busy}
+                        onClick={() => void runItem(
+                          key,
+                          async () => {
+                            await post(`api/director/actions/${encodeURIComponent(act.id)}/decide`, {
+                              decision: 'approve_always',
+                              scopeMode: 'prefix',
+                            })
+                            await refreshGrants()
+                          },
+                          '已批准并按命令前缀记住放行规则（7天有效）',
+                          '已按前缀记住',
+                        )}
+                      >
+                        按命令前缀记住
+                      </button>
+                    )}
+                    {supportsProjectScope && (
+                      <button
+                        type="button"
+                        className="ghosyn-deck__btn"
+                        disabled={busy}
+                        onClick={() => void runItem(
+                          key,
+                          async () => {
+                            await post(`api/director/actions/${encodeURIComponent(act.id)}/decide`, {
+                              decision: 'approve_always',
+                              scopeMode: 'project',
+                            })
+                            await refreshGrants()
+                          },
+                          '已批准并按项目记住放行规则（7天有效）',
+                          '已按项目记住',
+                        )}
+                      >
+                        按项目记住
+                      </button>
+                    )}
+                    {supportsDomainScope && (
+                      <button
+                        type="button"
+                        className="ghosyn-deck__btn"
+                        disabled={busy}
+                        onClick={() => void runItem(
+                          key,
+                          async () => {
+                            await post(`api/director/actions/${encodeURIComponent(act.id)}/decide`, {
+                              decision: 'approve_always',
+                              scopeMode: 'domain',
+                            })
+                            await refreshGrants()
+                          },
+                          '已批准并按域名记住放行规则（7天有效）',
+                          '已按域名记住',
+                        )}
+                      >
+                        按域名记住
+                      </button>
+                    )}
+                  </>
+                )}
                 <button
                   type="button"
                   className="ghosyn-deck__btn is-danger"
@@ -477,6 +588,39 @@ export function ApprovalsTab({ board, onCloseDeck }: ApprovalsTabProps) {
                 </a>
               </div>
             )}
+          </div>
+        )
+      })}
+
+      {/* 7. 已记住的同类自动授权规则 */}
+      {grants.map(g => {
+        const key = `grant:${g.id}`
+        const busy = Boolean(busyKeys[key])
+        return (
+          <div key={key} className="ghosyn-deck__card">
+            <div className="ghosyn-deck__cardhead">
+              <span className="ghosyn-deck__tag">记忆授权</span>
+              <span className="ghosyn-deck__meta">已放行 {g.usedCount} 次</span>
+            </div>
+            <p className="ghosyn-deck__cardtext">{g.patternSummary}</p>
+            <div className="ghosyn-deck__acts">
+              <button
+                type="button"
+                className="ghosyn-deck__btn is-danger"
+                disabled={busy}
+                onClick={() => void runItem(
+                  key,
+                  async () => {
+                    await del(`api/director/approval-grants/${encodeURIComponent(g.id)}`)
+                    setGrants(prev => prev.filter(x => x.id !== g.id))
+                  },
+                  '已撤销记住的授权规则',
+                  '已撤销',
+                )}
+              >
+                {busy ? '撤销中…' : '撤销'}
+              </button>
+            </div>
           </div>
         )
       })}

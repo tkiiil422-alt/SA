@@ -374,7 +374,7 @@ export const DirectorSchema = z.object({
   /** 系统级自主权限模式：confirm_all 全部高危需确认；confirm_destructive 仅破坏性动作需确认；full 系统级全能力直接自主执行。 */
   systemAutonomy: z.enum(['confirm_all', 'confirm_destructive', 'full']).default('confirm_all'),
   /** Coalesce burst WeChat messages from the same user within this window (ms). */
-  debounceMs: z.number().int('必须是整数').min(0, '不能小于 0').max(10_000, '最多 10000 毫秒').default(1500),
+  debounceMs: z.number().int('必须是整数').min(0, '不能小于 0').max(10_000, '最多 10000 毫秒').default(0),
   /** Max tool-calling rounds per user turn. */
   maxToolSteps: z.number().int('必须是整数').min(1, '至少 1 步').max(50, '最多 50 步').default(8),
   /** Max automatic retries on transient model/network failures (0 = disable retry). */
@@ -1432,7 +1432,7 @@ export function defaultOptions(env: NodeJS.ProcessEnv): Options {
       summarizeReports: true,
       confirmHighRisk: true,
       systemAutonomy: 'confirm_all',
-      debounceMs: 1500,
+      debounceMs: 0,
       maxToolSteps: 8,
       maxRetries: 5,
       stepTimeoutSec: 1800,

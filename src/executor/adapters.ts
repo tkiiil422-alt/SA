@@ -8,7 +8,8 @@
  * - 主动 `--help` 参数探测 + 未知参数渐进式降级重试，全面兼容新旧 CLI 版本与超长提示词 stdin 通道。
  */
 import { spawn, spawnSync } from 'node:child_process'
-import { mkdirSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { delimiter, join } from 'node:path'
 import type { RunnerModelOption, RunnerPermissionMode, ThinkingLevel, ToolProviderMode } from '../shared/api-types.ts'
 import {
@@ -59,8 +60,19 @@ const SAFE_ENV_KEYS_UPPER = new Set([
   'TMPDIR', 'TEMP', 'TMP', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME',
   'CODEX_HOME', 'CLAUDE_CONFIG_DIR', 'OPENCODE_CONFIG_DIR', 'AGY_HOME',
   'SYSTEMROOT', 'COMSPEC', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'PATHEXT', 'WINDIR',
+  'PROGRAMFILES', 'PROGRAMFILES(X86)', 'PROGRAMDATA', 'SYSTEMDRIVE', 'PROCESSOR_ARCHITECTURE', 'NUMBER_OF_PROCESSORS',
   'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY',
   'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'REQUESTS_CA_BUNDLE', 'CURL_CA_BUNDLE',
+  // 所有 AI 工具共享的 C/C++、Rust、Go、JVM、Android、.NET、CUDA 与版本管理器编译环境变量
+  'CC', 'CXX', 'AR', 'LD', 'AS', 'NM', 'RANLIB', 'STRIP', 'CFLAGS', 'CXXFLAGS', 'CPPFLAGS', 'LDFLAGS',
+  'PKG_CONFIG_PATH', 'PKG_CONFIG_LIBDIR', 'C_INCLUDE_PATH', 'CPLUS_INCLUDE_PATH', 'LIBRARY_PATH',
+  'CMAKE_PREFIX_PATH', 'CMAKE_TOOLCHAIN_FILE', 'CMAKE_GENERATOR', 'MAKEFLAGS', 'CCACHE_DIR',
+  'VCPKG_ROOT', 'VCPKG_DEFAULT_BINARY_CACHE', 'CONAN_HOME',
+  'JAVA_HOME', 'JDK_HOME', 'JRE_HOME', 'MAVEN_HOME', 'M2_HOME', 'GRADLE_HOME', 'GRADLE_USER_HOME',
+  'ANDROID_HOME', 'ANDROID_SDK_ROOT', 'ANDROID_NDK_HOME', 'DOTNET_ROOT', 'NUGET_PACKAGES',
+  'CUDA_HOME', 'CUDA_PATH', 'GOROOT', 'GOPATH', 'GOBIN', 'CGO_ENABLED', 'RUSTFLAGS', 'RUSTUP_HOME', 'CARGO_HOME', 'RUSTUP_TOOLCHAIN',
+  'VIRTUAL_ENV', 'CONDA_PREFIX', 'PYENV_ROOT', 'NVM_DIR', 'FNM_DIR', 'VOLTA_HOME', 'ASDF_DIR', 'MISE_DATA_DIR', 'HOMEBREW_PREFIX',
+  'INCLUDE', 'LIB', 'LIBPATH', 'VSINSTALLDIR', 'VCINSTALLDIR', 'VCTOOLSINSTALLDIR', 'WINDOWSSDKDIR', 'WINDOWSSDKVERSION', 'MSYSTEM', 'MINGW_PREFIX',
 ])
 
 /** 平台网关 / 覆写模型服务的环境变量名集合（在 `official` 官方账号登录模式下必须显式剥离）。 */
@@ -87,7 +99,7 @@ export function stripGatewayEnv(env?: Record<string, string>): Record<string, st
   return out
 }
 
-/** 构造外部 CLI / MCP 子进程的最小安全环境变量（严格白名单，绝不裸透传宿主敏感凭据）。 */
+/** 构造外部 CLI / MCP 子进程的最小安全环境变量（严格白名单，绝不裸透传宿主敏感凭据；Windows/Linux 统一合并共享编译工具 PATH）。 */
 export function buildSafeCliEnv(
   extraEnv?: Record<string, string>,
   baseEnv: NodeJS.ProcessEnv = process.env,
@@ -103,30 +115,32 @@ export function buildSafeCliEnv(
       out[key] = val
     }
   }
-  if (process.platform !== 'win32' && out.HOME) {
+  const effectiveHome = out.HOME ?? out.USERPROFILE
+  const pathKey = Object.keys(out).find(k => k.toUpperCase() === 'PATH') ?? 'PATH'
+  if (effectiveHome) {
     const shared = buildSharedHostDevEnv({
-      homeDir: out.HOME,
+      homeDir: effectiveHome,
       baseEnv,
       includeMirrors: false,
       includeGlobalInstallPrefixes: false,
       ensureDirs: false,
     })
-    const curPath = out.PATH ?? '/usr/local/bin:/usr/bin:/bin'
+    for (const [key, val] of Object.entries(shared.env)) {
+      if (out[key] === undefined) out[key] = val
+    }
+    const curParts = (out[pathKey] ?? (process.platform === 'win32' ? '' : '/usr/local/bin:/usr/bin:/bin'))
+      .split(delimiter)
+      .filter(Boolean)
     const merged: string[] = []
-    for (const dir of [...shared.pathDirs, ...curPath.split(':')]) {
-      if (dir && !merged.includes(dir)) merged.push(dir)
+    const seen = new Set<string>()
+    for (const dir of [...shared.pathDirs, ...curParts]) {
+      if (!dir) continue
+      const norm = process.platform === 'win32' ? dir.toLowerCase() : dir
+      if (seen.has(norm)) continue
+      seen.add(norm)
+      merged.push(dir)
     }
-    out.PATH = merged.join(':')
-  } else if (process.platform === 'win32') {
-    const home = out.USERPROFILE ?? out.HOME
-    if (home) {
-      const pathKey = Object.keys(out).find(k => k.toUpperCase() === 'PATH') ?? 'PATH'
-      const curParts = (out[pathKey] ?? '').split(delimiter).filter(Boolean)
-      const localBin = join(home, '.local', 'bin')
-      if (!curParts.some(p => p.toLowerCase() === localBin.toLowerCase())) {
-        out[pathKey] = [localBin, ...curParts].join(delimiter)
-      }
-    }
+    out[pathKey] = merged.join(delimiter)
   }
   if (extraEnv) {
     for (const [key, val] of Object.entries(extraEnv)) {
@@ -135,6 +149,10 @@ export function buildSafeCliEnv(
         typeof val === 'string' &&
         !/^(?:SA_(?:ADMIN|MCP|CLI|COOKIE|SESSION|AUTH)|LD_PRELOAD|LD_LIBRARY_PATH|NODE_OPTIONS)/i.test(key)
       ) {
+        // Windows 防止 extraEnv 中的 PATH 与 baseEnv 中的 Path 产生大小写双键冲突
+        if (key.toUpperCase() === 'PATH' && key !== pathKey) {
+          delete out[pathKey]
+        }
         out[key] = val
       }
     }
@@ -791,17 +809,298 @@ export function buildOpenCodePermissionEnv(permissionMode?: RunnerPermissionMode
   return undefined
 }
 
+/** 安全剥离 JSONC 行注释（`//`）、块注释（`/* ... * /`）以及对象/数组尾逗号，跳过字符串字面量以免损坏 URL。 */
+export function stripJsoncComments(raw: string): string {
+  let noComments = ''
+  let inString = false
+  let escaped = false
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i]!
+    const next = raw[i + 1]
+    if (inString) {
+      noComments += ch
+      if (escaped) escaped = false
+      else if (ch === '\\') escaped = true
+      else if (ch === '"') inString = false
+      continue
+    }
+    if (ch === '"') {
+      inString = true
+      noComments += ch
+      continue
+    }
+    if (ch === '/' && next === '/') {
+      i += 2
+      while (i < raw.length && raw[i] !== '\n') i += 1
+      if (i < raw.length) noComments += raw[i]
+      continue
+    }
+    if (ch === '/' && next === '*') {
+      i += 2
+      while (i < raw.length && !(raw[i] === '*' && raw[i + 1] === '/')) i += 1
+      i += 1
+      continue
+    }
+    noComments += ch
+  }
+
+  let out = ''
+  inString = false
+  escaped = false
+  for (let i = 0; i < noComments.length; i += 1) {
+    const ch = noComments[i]!
+    if (inString) {
+      out += ch
+      if (escaped) escaped = false
+      else if (ch === '\\') escaped = true
+      else if (ch === '"') inString = false
+      continue
+    }
+    if (ch === '"') {
+      inString = true
+      out += ch
+      continue
+    }
+    if (ch === ',') {
+      let j = i + 1
+      while (j < noComments.length && /\s/.test(noComments[j]!)) j += 1
+      if (noComments[j] === '}' || noComments[j] === ']') continue
+    }
+    out += ch
+  }
+  return out
+}
+
+export interface DiscoverOpenCodeModelsOptions {
+  command?: string
+  homeDir?: string
+  configDir?: string
+  dataDir?: string
+  runCliProbe?: boolean
+  ttlMs?: number
+  probeRunner?: (cmd: string) => string | undefined
+}
+
+interface OpenCodeModelsCacheEntry {
+  sig: string
+  at: number
+  models: RunnerModelOption[]
+}
+
+const openCodeModelsCache = new Map<string, OpenCodeModelsCacheEntry>()
+const OPENCODE_MODEL_ID_RE = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._:/-]+$/
+const isFreeOpenCodeModel = (id: string): boolean => /(?:^|[-_/:])free$/i.test(id)
+
+export function clearOpenCodeModelsCache(): void {
+  openCodeModelsCache.clear()
+}
+
+function fileStatSignature(filePath: string): string {
+  try {
+    const st = statSync(filePath)
+    return `${st.mtimeMs}:${st.size}`
+  } catch {
+    return 'none'
+  }
+}
+
+function defaultOpenCodeProbe(cmd: string): string | undefined {
+  try {
+    const res = spawnSync(cmd, ['models'], {
+      encoding: 'utf8',
+      timeout: 5000,
+      windowsHide: true,
+      env: buildSafeCliEnv(),
+    })
+    if (res.status === 0 && typeof res.stdout === 'string' && res.stdout.trim()) {
+      return res.stdout
+    }
+  } catch {
+    // ignore missing or timing-out CLI binary
+  }
+  return undefined
+}
+
+/**
+ * 动态发现本机 OpenCode 可用模型（合并 `~/.config/opencode/opencode.jsonc` / `opencode.json` 与 `opencode models` 输出）：
+ * 默认模型置顶 -> small_model -> 本机所有免费模型（*-free） -> 配置文件自定义 provider 模型 -> 其他已认证 CLI 模型。
+ */
+export function discoverOpenCodeModels(opts: DiscoverOpenCodeModelsOptions = {}): RunnerModelOption[] {
+  const cmd = opts.command ?? 'opencode'
+  const home = opts.homeDir ?? process.env.HOME ?? process.env.USERPROFILE ?? homedir()
+  const configDir = opts.configDir
+    ?? process.env.OPENCODE_CONFIG_DIR
+    ?? join(process.env.XDG_CONFIG_HOME || join(home, '.config'), 'opencode')
+  const dataDir = opts.dataDir
+    ?? join(process.env.XDG_DATA_HOME || join(home, '.local', 'share'), 'opencode')
+
+  const jsoncPath = join(configDir, 'opencode.jsonc')
+  const jsonPath = join(configDir, 'opencode.json')
+  const authPath = join(dataDir, 'auth.json')
+  const sig = `${fileStatSignature(jsoncPath)}|${fileStatSignature(jsonPath)}|${fileStatSignature(authPath)}`
+  const ttlMs = opts.ttlMs ?? 60_000
+  const cacheKey = `${cmd}::${configDir}::${dataDir}`
+  const now = Date.now()
+  if (!opts.probeRunner) {
+    const hit = openCodeModelsCache.get(cacheKey)
+    if (hit && hit.sig === sig && now - hit.at < ttlMs) {
+      return hit.models
+    }
+  }
+
+  let defaultModelId = ''
+  let smallModelId = ''
+  const customModels = new Map<string, { id: string; providerId: string; name?: string; supportsThinking: boolean }>()
+
+  for (const cfgFile of [jsoncPath, jsonPath]) {
+    if (!existsSync(cfgFile)) continue
+    try {
+      const raw = readFileSync(cfgFile, 'utf8')
+      const parsed = JSON.parse(stripJsoncComments(raw)) as Record<string, unknown>
+      if (!defaultModelId && typeof parsed.model === 'string' && OPENCODE_MODEL_ID_RE.test(parsed.model.trim())) {
+        defaultModelId = parsed.model.trim()
+      }
+      if (!smallModelId && typeof parsed.small_model === 'string' && OPENCODE_MODEL_ID_RE.test(parsed.small_model.trim())) {
+        smallModelId = parsed.small_model.trim()
+      }
+      if (parsed.provider && typeof parsed.provider === 'object' && !Array.isArray(parsed.provider)) {
+        for (const [providerId, rawProv] of Object.entries(parsed.provider as Record<string, unknown>)) {
+          if (!rawProv || typeof rawProv !== 'object' || Array.isArray(rawProv)) continue
+          const modelsObj = (rawProv as Record<string, unknown>).models
+          if (!modelsObj || typeof modelsObj !== 'object' || Array.isArray(modelsObj)) continue
+          for (const [modelKey, rawModel] of Object.entries(modelsObj as Record<string, unknown>)) {
+            const fullId = modelKey.includes('/') ? modelKey.trim() : `${providerId.trim()}/${modelKey.trim()}`
+            if (!OPENCODE_MODEL_ID_RE.test(fullId)) continue
+            const modelCfg = rawModel && typeof rawModel === 'object' && !Array.isArray(rawModel)
+              ? rawModel as Record<string, unknown>
+              : {}
+            const name = typeof modelCfg.name === 'string' && modelCfg.name.trim() ? modelCfg.name.trim() : undefined
+            const supportsThinking = modelCfg.reasoning === false
+              ? Boolean(modelCfg.variants && typeof modelCfg.variants === 'object' && Object.keys(modelCfg.variants as object).length > 0)
+              : true
+            if (!customModels.has(fullId)) {
+              customModels.set(fullId, { id: fullId, providerId: providerId.trim(), ...(name ? { name } : {}), supportsThinking })
+            }
+          }
+        }
+      }
+    } catch {
+      // ignore invalid config JSON
+    }
+  }
+
+  const cliModels: string[] = []
+  const shouldProbe = opts.probeRunner !== undefined
+    || (opts.runCliProbe !== false && process.env.SA_SKIP_OPENCODE_MODEL_PROBE !== '1')
+  if (shouldProbe) {
+    const stdout = opts.probeRunner ? opts.probeRunner(cmd) : defaultOpenCodeProbe(cmd)
+    if (stdout) {
+      for (const line of stdout.split(/\r?\n/)) {
+        const candidate = line.trim()
+        if (OPENCODE_MODEL_ID_RE.test(candidate) && !cliModels.includes(candidate)) {
+          cliModels.push(candidate)
+        }
+      }
+    }
+  }
+
+  const seen = new Set<string>()
+  const out: RunnerModelOption[] = []
+  const shortNameOf = (id: string): string => {
+    const slash = id.indexOf('/')
+    return slash >= 0 ? id.slice(slash + 1) : id
+  }
+  const providerOf = (id: string): string => {
+    const slash = id.indexOf('/')
+    return slash > 0 ? id.slice(0, slash) : 'opencode'
+  }
+  const pushOption = (opt: RunnerModelOption) => {
+    if (!opt.id || seen.has(opt.id)) return
+    seen.add(opt.id)
+    out.push(opt)
+  }
+
+  if (defaultModelId) {
+    const free = isFreeOpenCodeModel(defaultModelId)
+    const customMeta = customModels.get(defaultModelId)
+    pushOption({
+      id: defaultModelId,
+      label: `${shortNameOf(defaultModelId)}（OpenCode 默认${free ? ' · 免费' : ''}）`,
+      description: free ? 'opencode.jsonc 默认模型（OpenCode 本机免费额度）' : 'opencode.jsonc 配置的默认模型',
+      supportsThinking: customMeta?.supportsThinking ?? true,
+    })
+  }
+
+  if (smallModelId && !seen.has(smallModelId)) {
+    const free = isFreeOpenCodeModel(smallModelId)
+    const customMeta = customModels.get(smallModelId)
+    pushOption({
+      id: smallModelId,
+      label: `${shortNameOf(smallModelId)}（OpenCode 轻量${free ? ' · 免费' : ''}）`,
+      description: free ? 'opencode.jsonc small_model（免费轻量模型）' : 'opencode.jsonc small_model',
+      supportsThinking: customMeta?.supportsThinking ?? true,
+    })
+  }
+
+  const allKnownIds = [...new Set([...cliModels, ...customModels.keys()])]
+  const freeModels = allKnownIds
+    .filter(id => !seen.has(id) && isFreeOpenCodeModel(id))
+    .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+  for (const id of freeModels) {
+    const prov = providerOf(id)
+    const customMeta = customModels.get(id)
+    pushOption({
+      id,
+      label: `${shortNameOf(id)}（${prov === 'opencode' ? 'OpenCode 免费' : `${prov} · 免费`}）`,
+      description: 'OpenCode 本机可用免费模型',
+      supportsThinking: customMeta?.supportsThinking ?? true,
+    })
+  }
+
+  for (const meta of customModels.values()) {
+    if (seen.has(meta.id)) continue
+    pushOption({
+      id: meta.id,
+      label: `${meta.name || shortNameOf(meta.id)}（opencode.jsonc · ${meta.providerId}）`,
+      description: `来自本机 OpenCode 配置 (${meta.providerId})`,
+      supportsThinking: meta.supportsThinking,
+    })
+  }
+
+  for (const id of cliModels) {
+    if (seen.has(id)) continue
+    const prov = providerOf(id)
+    pushOption({
+      id,
+      label: `${shortNameOf(id)}（${prov}）`,
+      description: `OpenCode 本机可用模型 (${prov})`,
+      supportsThinking: true,
+    })
+  }
+
+  if (!opts.probeRunner) {
+    openCodeModelsCache.set(cacheKey, { sig, at: now, models: out })
+  }
+  return out
+}
+
 /** OpenCode CLI 执行器适配器（`opencode run --format json --thinking` 实时 JSONL 事件解析与全权限兼容）。 */
+export interface OpenCodeRunnerOptions extends CliRunnerOptions {
+  discoverModels?: () => RunnerModelOption[]
+}
+
 export class OpenCodeRunner implements RunnerAdapter {
   readonly id = 'opencode'
   readonly name = 'OpenCode CLI'
   readonly kind = 'agent' as const
   private readonly cmd: string
   private readonly extraArgs: string[]
+  private readonly customDiscoverModels?: () => RunnerModelOption[]
 
-  constructor(opts: CliRunnerOptions = {}) {
+  constructor(opts: OpenCodeRunnerOptions = {}) {
     this.cmd = opts.command ?? 'opencode'
     this.extraArgs = opts.extraArgs ?? []
+    this.customDiscoverModels = opts.discoverModels
   }
 
   available(): boolean {
@@ -813,6 +1112,11 @@ export class OpenCodeRunner implements RunnerAdapter {
   }
 
   capabilities() {
+    const recommendedModels = this.customDiscoverModels
+      ? this.customDiscoverModels()
+      : (this.extraArgs.length === 0
+          ? discoverOpenCodeModels({ command: this.cmd, runCliProbe: this.available() })
+          : [])
     return {
       description: 'OpenCode 多模型宿主机 CLI 执行器（支持网关与本机已配置模型、思考调节与全权限选择）',
       supportsThinking: true,
@@ -821,7 +1125,7 @@ export class OpenCodeRunner implements RunnerAdapter {
       supportedPermissionModes: ['plan', 'manual', 'acceptEdits', 'auto', 'dontAsk', 'bypassPermissions'] as RunnerPermissionMode[],
       defaultPermissionMode: 'acceptEdits' as RunnerPermissionMode,
       compat: AI_TOOL_COMPAT_PROFILES.opencode,
-      recommendedModels: [] as RunnerModelOption[],
+      recommendedModels,
     }
   }
 

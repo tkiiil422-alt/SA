@@ -21,9 +21,7 @@ export interface SshConnection {
   knownHosts: string
 }
 
-export const SSH_NAME = /^[a-z][a-z0-9-]{0,31}$/
 export const HOST_RE = /^[A-Za-z0-9.-]{1,253}$|^\[?[0-9a-fA-F:]{2,39}\]?$/
-export const USER_RE = /^[A-Za-z_][A-Za-z0-9_.-]{0,31}$/
 
 /** The vault name of a connection's private key. */
 export const keySecretName = (name: string): string => `SSH_KEY_${name.toUpperCase().replace(/-/g, '_')}`

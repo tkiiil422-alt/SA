@@ -17,7 +17,7 @@ const ENGINE_META: Record<string, { label: string; short: string; color: string;
   codex: { label: 'Codex', short: 'Codex', color: '#34C782', bg: 'rgba(52, 199, 130, 0.14)' },
   opencode: { label: 'OpenCode', short: 'OpenCode', color: '#A78BFA', bg: 'rgba(167, 139, 250, 0.14)' },
   agy: { label: 'Antigravity (AGY)', short: 'AGY', color: '#38BDF8', bg: 'rgba(56, 189, 248, 0.14)' },
-  pi: { label: 'Pi 容器', short: 'Pi', color: '#6B9EFF', bg: 'rgba(107, 158, 255, 0.14)' },
+  pi: { label: 'Pi（宿主机）', short: 'Pi', color: '#6B9EFF', bg: 'rgba(107, 158, 255, 0.14)' },
   script: { label: '0 Token 脚本', short: '脚本', color: '#9B968D', bg: 'rgba(155, 150, 141, 0.14)' },
 }
 
@@ -26,7 +26,7 @@ const ENGINE_OPTIONS: Array<{ value: RunnerEngineId; label: string }> = [
   { value: 'codex', label: 'Codex (codex)' },
   { value: 'opencode', label: 'OpenCode (opencode)' },
   { value: 'agy', label: 'Antigravity (agy)' },
-  { value: 'pi', label: 'Pi 容器 (pi)' },
+  { value: 'pi', label: 'Pi（宿主机） (pi)' },
   { value: 'script', label: '0 Token 脚本 (script)' },
 ]
 

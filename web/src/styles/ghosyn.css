@@ -1140,10 +1140,18 @@
   border-left: 0;
   border-right: 0;
   border-bottom: 0;
-  padding: 6px 14px calc(12px + env(safe-area-inset-bottom));
+  padding: 6px 14px max(16px, calc(12px + env(safe-area-inset-bottom, 0px)));
   box-shadow: inset 0 1px 0 var(--spec, rgba(255, 255, 255, .08)), 0 -16px 48px rgba(0, 0, 0, .5);
   transition: height .3s var(--ease), max-height .3s var(--ease);
   animation: ghosynSheetUp .26s var(--ease);
+}
+@media (display-mode: standalone) {
+  .ghosyn-deck.is-mobile-sheet {
+    padding-bottom: max(26px, calc(env(safe-area-inset-bottom, 0px) + 12px));
+  }
+}
+html[data-standalone="1"] .ghosyn-deck.is-mobile-sheet {
+  padding-bottom: max(26px, calc(env(safe-area-inset-bottom, 0px) + 12px));
 }
 
 .ghosyn-deck.is-mobile-sheet.is-detent-half {

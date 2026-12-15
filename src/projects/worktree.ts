@@ -7,7 +7,7 @@
  * - `worktree` 模式对 Git 仓库秒级拉出独立分支 `sa/<ticketId>`，多工单并发修改互不踩踏，
  *   支持未追踪新文件完整行级审查、审查签核指纹校验，满意后一键合并回主分支或推送创建 PR（冲突自动 abort 不破坏主分支）。
  */
-import { execFile } from 'node:child_process'
+import { exec, execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync } from 'node:fs'
 import { dirname, join, resolve, sep } from 'node:path'
@@ -80,29 +80,28 @@ export async function isUsableGitRepo(dir: string): Promise<boolean> {
 }
 
 function runShell(cmd: string, cwd: string, extraEnv?: Record<string, string>): Promise<ExecResult> {
-  const isWin = process.platform === 'win32'
-  const bin = isWin ? (process.env.ComSpec || 'cmd.exe') : 'sh'
-  const args = isWin ? ['/d', '/s', '/c', cmd] : ['-lc', cmd]
+  const execEnv = { ...process.env, ...(extraEnv ?? {}) }
+  const execOpts = {
+    cwd,
+    env: execEnv,
+    windowsHide: true,
+    timeout: BOOTSTRAP_CMD_TIMEOUT_MS,
+    maxBuffer: 4 * 1024 * 1024,
+  }
   return new Promise(resolve => {
-    execFile(
-      bin,
-      args,
-      {
-        cwd,
-        env: { ...process.env, ...(extraEnv ?? {}) },
-        windowsHide: true,
-        timeout: BOOTSTRAP_CMD_TIMEOUT_MS,
-        maxBuffer: 4 * 1024 * 1024,
-      },
-      (error, stdout, stderr) => {
-        if (!error) {
-          resolve({ code: 0, stdout: String(stdout ?? ''), stderr: String(stderr ?? '') })
-          return
-        }
-        const errCode = typeof (error as { code?: unknown }).code === 'number' ? Number((error as { code: number }).code) : 1
-        resolve({ code: errCode, stdout: String(stdout ?? ''), stderr: String(stderr ?? error.message) })
-      },
-    )
+    const cb = (error: unknown, stdout: string, stderr: string) => {
+      if (!error) {
+        resolve({ code: 0, stdout: String(stdout ?? ''), stderr: String(stderr ?? '') })
+        return
+      }
+      const errCode = typeof (error as { code?: unknown }).code === 'number' ? Number((error as { code: number }).code) : 1
+      resolve({ code: errCode, stdout: String(stdout ?? ''), stderr: String(stderr ?? (error instanceof Error ? error.message : String(error))) })
+    }
+    if (process.platform === 'win32') {
+      exec(cmd, execOpts, cb)
+    } else {
+      execFile('sh', ['-lc', cmd], execOpts, cb)
+    }
   })
 }
 

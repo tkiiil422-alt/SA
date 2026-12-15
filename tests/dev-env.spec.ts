@@ -13,6 +13,7 @@ import {
   pickRecommendedDev,
   selfTestScript,
 } from '../src/executor/dev-env.ts'
+import { buildSafeCliEnv } from '../src/executor/adapters.ts'
 import { agentsFileText, buildHostRunnerEnvPrompt } from '../src/projects/agents-md.ts'
 import { PI_REPO, type Runner } from '../src/executor/pi-versions.ts'
 
@@ -424,5 +425,36 @@ describe('DevEnvService', () => {
     expect(hostPrompt).toContain('SA_SHARED_SDK_DIR')
     expect(hostPrompt).toContain('flutter')
     expect(hostPrompt).toContain('ml-py312')
+  })
+
+  it('passes compiler and SDK variables across CLI runners while preserving host toolchains', () => {
+    const root = mkdtempSync(join(tmpdir(), 'sa-compiler-env-'))
+    tempDirs.push(root)
+    const fakeEnv: NodeJS.ProcessEnv = {
+      HOME: root,
+      PATH: join(root, 'sysbin'),
+      CC: '/usr/bin/gcc',
+      CXX: '/usr/bin/g++',
+      RUSTUP_HOME: join(root, '.rustup'),
+      CARGO_HOME: join(root, '.cargo'),
+      GOPATH: join(root, 'go'),
+      JAVA_HOME: join(root, 'jdk-21'),
+      PKG_CONFIG_PATH: '/usr/lib/pkgconfig',
+      CMAKE_PREFIX_PATH: '/opt/cmake',
+      SA_TOOLS_ROOT: join(root, 'tools'),
+      SA_CACHE_ROOT: join(root, 'cache'),
+    }
+    const env = buildSafeCliEnv(undefined, fakeEnv)
+    expect(env.CC).toBe('/usr/bin/gcc')
+    expect(env.CXX).toBe('/usr/bin/g++')
+    expect(env.RUSTUP_HOME).toBe(join(root, '.rustup'))
+    expect(env.CARGO_HOME).toBe(join(root, '.cargo'))
+    expect(env.GOPATH).toBe(join(root, 'go'))
+    expect(env.JAVA_HOME).toBe(join(root, 'jdk-21'))
+    expect(env.PKG_CONFIG_PATH).toBe('/usr/lib/pkgconfig')
+    expect(env.CMAKE_PREFIX_PATH).toBe('/opt/cmake')
+    expect(env.PNPM_STORE_DIR).toBe(join(root, 'cache', 'pnpm-store'))
+    expect(env.CCACHE_DIR).toBe(join(root, 'cache', 'ccache'))
+    expect(env.PATH).toContain(join(root, 'tools', 'bin'))
   })
 })

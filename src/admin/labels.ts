@@ -4,7 +4,7 @@
  * The console never shows internal words such as `stage=person` or `kind=accept`. Everything it shows about a ticket's
  * state, a decision or a reason passes through here, so the wording stays consistent across overview, list and detail.
  */
-import type { AcceptMode, DecisionKind, TicketOutcome } from '../core/model.ts'
+import type { DecisionKind, TicketOutcome } from '../core/model.ts'
 import type { Reason } from '../core/reasons.ts'
 import type { TicketStage } from '../core/stage.ts'
 
@@ -175,15 +175,4 @@ export function reasonLabels(reasons: readonly Reason[]): { texts: string[]; unk
     if (label.data !== undefined) unknown.push(label.data)
   }
   return { texts, unknown }
-}
-
-const ACCEPT_MODES: Record<string, string> = {
-  auto: '自动接单',
-  observe: '只记录，不接单',
-  off: '不接新任务',
-}
-
-/** Human label for the accept mode. */
-export function acceptModeLabel(mode: AcceptMode | string): string {
-  return ACCEPT_MODES[String(mode)] ?? '未知的接单方式'
 }

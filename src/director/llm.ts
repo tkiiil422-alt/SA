@@ -41,10 +41,12 @@ export interface DirectorAttachment {
   size?: number
 }
 
+export type ToolImage = { mimeType: string; dataUrl: string }
+
 export type AgentMessage =
   | { role: 'user'; content: string; attachments?: DirectorAttachment[] }
   | { role: 'assistant'; content: string; toolCalls?: ToolCall[] }
-  | { role: 'tool'; toolCallId: string; name: string; content: string; isError?: boolean }
+  | { role: 'tool'; toolCallId: string; name: string; content: string; isError?: boolean; images?: ToolImage[] }
 
 export interface ToolModelRequest {
   model: string
@@ -212,9 +214,23 @@ function formatTextAttachments(attachments: readonly DirectorAttachment[] | unde
   return chunks.join('\n\n')
 }
 
+function retainRecentToolImages(messages: readonly AgentMessage[], maxImages = 2): WeakSet<AgentMessage> {
+  const retained = new WeakSet<AgentMessage>()
+  let count = 0
+  for (let i = messages.length - 1; i >= 0 && count < maxImages; i -= 1) {
+    const m = messages[i]!
+    if (m.role === 'tool' && m.images && m.images.length > 0) {
+      retained.add(m)
+      count += m.images.length
+    }
+  }
+  return retained
+}
+
 function flattenToolHistory(messages: readonly AgentMessage[], maxToolChars = 12_000): AgentMessage[] {
   const out: AgentMessage[] = []
   const cap = Math.max(500, Math.floor(maxToolChars))
+  const keepImages = retainRecentToolImages(messages)
   for (const msg of messages) {
     if (msg.role === 'user') {
       out.push(msg.attachments && msg.attachments.length > 0
@@ -234,7 +250,10 @@ function flattenToolHistory(messages: readonly AgentMessage[], maxToolChars = 12
     } else {
       const prefix = `[工具返回 ${msg.name}${msg.isError ? '（失败）' : '（成功）'}]`
       const body = msg.content.length > cap ? `${msg.content.slice(0, cap - 3)}…` : msg.content
-      out.push({ role: 'user', content: `${prefix}\n${body}` })
+      const atts: DirectorAttachment[] | undefined = keepImages.has(msg) && msg.images?.length
+        ? msg.images.map((img, idx) => ({ name: `browser-shot-${idx + 1}.jpg`, mimeType: img.mimeType, dataUrl: img.dataUrl }))
+        : undefined
+      out.push(atts ? { role: 'user', content: `${prefix}\n${body}`, attachments: atts } : { role: 'user', content: `${prefix}\n${body}` })
     }
   }
   return out
@@ -244,7 +263,19 @@ export { flattenToolHistory }
 
 function toOpenAiMessages(system: string, messages: readonly AgentMessage[]): unknown[] {
   const out: unknown[] = [{ role: 'system', content: system }]
+  const keepImages = retainRecentToolImages(messages)
+  let pendingToolImages: Array<{ mimeType: string; base64: string; url: string }> = []
+  const flushToolImages = () => {
+    if (pendingToolImages.length === 0) return
+    const parts: unknown[] = [{ type: 'text', text: '[系统补充：上方浏览器工具返回的可视化页面截图，请结合 DOM 元素坐标综合理解界面]' }]
+    for (const img of pendingToolImages) {
+      parts.push({ type: 'image_url', image_url: { url: img.url } })
+    }
+    out.push({ role: 'user', content: parts })
+    pendingToolImages = []
+  }
   for (const msg of messages) {
+    if (msg.role !== 'tool') flushToolImages()
     if (msg.role === 'user') {
       const attText = formatTextAttachments(msg.attachments)
       const combinedText = attText ? `${msg.content}${msg.content ? '\n\n' : ''}${attText}` : msg.content
@@ -279,22 +310,37 @@ function toOpenAiMessages(system: string, messages: readonly AgentMessage[]): un
         tool_call_id: msg.toolCallId,
         content: msg.content,
       })
+      if (keepImages.has(msg) && msg.images) {
+        for (const raw of msg.images) {
+          const parsed = parseImageDataUrl(raw.dataUrl, raw.mimeType)
+          if (parsed) pendingToolImages.push(parsed)
+        }
+      }
     }
   }
+  flushToolImages()
   return out
 }
+
+type AnthropicToolResultContent =
+  | string
+  | Array<
+      | { type: 'text'; text: string }
+      | { type: 'image'; source: { type: 'base64'; media_type: string; data: string } }
+    >
 
 type AnthropicBlock =
   | { type: 'text'; text: string; cache_control?: { type: 'ephemeral'; ttl?: '1h' } }
   | { type: 'image'; source: { type: 'base64'; media_type: string; data: string } }
   | { type: 'tool_use'; id: string; name: string; input: Record<string, unknown> }
-  | { type: 'tool_result'; tool_use_id: string; content: string; is_error?: boolean; cache_control?: { type: 'ephemeral'; ttl?: '1h' } }
+  | { type: 'tool_result'; tool_use_id: string; content: AnthropicToolResultContent; is_error?: boolean; cache_control?: { type: 'ephemeral'; ttl?: '1h' } }
 
 function toAnthropicMessages(
   messages: readonly AgentMessage[],
   mark: { type: 'ephemeral'; ttl?: '1h' },
 ): { role: 'user' | 'assistant'; content: AnthropicBlock[] }[] {
   const out: { role: 'user' | 'assistant'; content: AnthropicBlock[] }[] = []
+  const keepImages = retainRecentToolImages(messages)
 
   const pushBlocks = (role: 'user' | 'assistant', blocks: AnthropicBlock[]): void => {
     if (blocks.length === 0) return
@@ -329,10 +375,29 @@ function toAnthropicMessages(
       if (blocks.length === 0) blocks.push({ type: 'text', text: ' ' })
       pushBlocks('assistant', blocks)
     } else {
+      let resultContent: AnthropicToolResultContent = msg.content
+      if (keepImages.has(msg) && msg.images?.length) {
+        const parsedImgs = msg.images
+          .map(img => parseImageDataUrl(img.dataUrl, img.mimeType))
+          .filter((item): item is NonNullable<typeof item> => item !== undefined)
+        if (parsedImgs.length > 0) {
+          resultContent = [
+            { type: 'text', text: msg.content || ' ' },
+            ...parsedImgs.map(img => ({
+              type: 'image' as const,
+              source: {
+                type: 'base64' as const,
+                media_type: ANTHROPIC_IMAGE_MIMES.has(img.mimeType) ? img.mimeType : 'image/jpeg',
+                data: img.base64,
+              },
+            })),
+          ]
+        }
+      }
       pushBlocks('user', [{
         type: 'tool_result',
         tool_use_id: msg.toolCallId,
-        content: msg.content,
+        content: resultContent,
         ...(msg.isError ? { is_error: true } : {}),
       }])
     }
@@ -354,7 +419,19 @@ function toAnthropicMessages(
 
 function toOpenAiResponsesInput(messages: readonly AgentMessage[]): unknown[] {
   const out: unknown[] = []
+  const keepImages = retainRecentToolImages(messages)
+  let pendingToolImages: Array<{ mimeType: string; base64: string; url: string }> = []
+  const flushToolImages = () => {
+    if (pendingToolImages.length === 0) return
+    const parts: unknown[] = [{ type: 'input_text', text: '[系统补充：上方浏览器工具返回的可视化页面截图]' }]
+    for (const img of pendingToolImages) {
+      parts.push({ type: 'input_image', image_url: img.url })
+    }
+    out.push({ role: 'user', content: parts })
+    pendingToolImages = []
+  }
   for (const msg of messages) {
+    if (msg.role !== 'tool') flushToolImages()
     if (msg.role === 'user') {
       const attText = formatTextAttachments(msg.attachments)
       const combinedText = attText ? `${msg.content}${msg.content ? '\n\n' : ''}${attText}` : msg.content
@@ -388,8 +465,15 @@ function toOpenAiResponsesInput(messages: readonly AgentMessage[]): unknown[] {
         call_id: msg.toolCallId,
         output: msg.content,
       })
+      if (keepImages.has(msg) && msg.images) {
+        for (const raw of msg.images) {
+          const parsed = parseImageDataUrl(raw.dataUrl, raw.mimeType)
+          if (parsed) pendingToolImages.push(parsed)
+        }
+      }
     }
   }
+  flushToolImages()
   return out
 }
 
@@ -847,6 +931,7 @@ function serializeToolModelRequest(
   utf8Bytes: number
   estimatedInputTokens: number
   thinkingParamAttached: boolean
+  hasToolImages: boolean
 } {
   const base = target.baseUrl.replace(/\/+$/, '')
   const headers: Record<string, string> = { 'content-type': 'application/json' }
@@ -957,6 +1042,19 @@ function serializeToolModelRequest(
     utf8Bytes,
     estimatedInputTokens,
     thinkingParamAttached,
+    hasToolImages: effectiveMessages.some(m => m.role === 'tool' && Boolean(m.images?.length)),
+  }
+}
+
+function looksLikeVisionUnsupported(status: number, bodyText: string): boolean {
+  if (status !== 400 && status !== 422) return false
+  return /image|vision|multimodal|unsupported.*(?:content|type|media)|does not support.*image|不支持.*图片|图片.*不支持/i.test(bodyText)
+}
+
+function stripToolImages(request: ToolModelRequest): ToolModelRequest {
+  return {
+    ...request,
+    messages: request.messages.map(m => (m.role === 'tool' && m.images ? { ...m, images: undefined } : m)),
   }
 }
 
@@ -984,8 +1082,8 @@ export async function callToolModel(
   const started = Date.now()
   const redact = (text: string): string => (target.apiKey ? text.split(target.apiKey).join('***') : text)
   const serialized = serializeToolModelRequest(target, request, opts)
-  const { url, headers, body } = serialized
-  let { payload, thinkingParamAttached } = serialized
+  let { url, headers, body } = serialized
+  let { payload, thinkingParamAttached, hasToolImages } = serialized
   let currentBytes = serialized.utf8Bytes
   const currentEstimatedInputTokens = serialized.estimatedInputTokens
 
@@ -1002,6 +1100,7 @@ export async function callToolModel(
 
   let attempt = 0
   let strippedThinkingRetried = false
+  let strippedVisionRetried = false
   while (attempt <= maxRetries) {
     if (opts.signal?.aborted) {
       return { ok: false, text: '', toolCalls: [], latencyMs: Date.now() - started, error: '模型调用已中止' }
@@ -1167,6 +1266,30 @@ export async function callToolModel(
           delete body.thinking
           payload = JSON.stringify(body)
           currentBytes = Buffer.byteLength(payload, 'utf8')
+          continue
+        }
+        // 若当前模型不支持多模态工具截图，自动剥离截图保留纯 DOM 文本重试一次
+        if (hasToolImages && !strippedVisionRetried && looksLikeVisionUnsupported(response.status, safeRaw)) {
+          opts.onAttemptUsage?.({
+            attempt,
+            status: response.status,
+            ok: false,
+            ...(errUsage ? { usage: errUsage } : {}),
+            latencyMs,
+            estimatedInputTokens: currentEstimatedInputTokens,
+            utf8Bytes: currentBytes,
+          })
+          hasToolImages = false
+          strippedVisionRetried = true
+          const stripped = serializeToolModelRequest(target, stripToolImages(request), {
+            ...opts,
+            ...(!thinkingParamAttached ? { reasoningEffort: 'off' } : {}),
+          })
+          url = stripped.url
+          headers = stripped.headers
+          body = stripped.body
+          payload = stripped.payload
+          currentBytes = stripped.utf8Bytes
           continue
         }
         const canRetry = !opts.signal?.aborted

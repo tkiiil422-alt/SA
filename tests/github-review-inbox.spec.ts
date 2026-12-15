@@ -142,9 +142,62 @@ describe('signed GitHub review-only events', () => {
       for (let n = 1; n <= 501; n++) push(n)
       expect(push(2)).toBe('duplicate')
       expect(journal.list().map(row => row.number)).toEqual(Array.from({ length: 50 }, (_, index) => 501 - index))
+      expect(journal.list(500).length).toBe(500)
+      expect(journal.list(1).map(row => row.number)).toEqual([501])
       expect(local.prepare('SELECT count(*) AS n, min(number) AS oldest FROM github_review_inbox').get())
         .toMatchObject({ n: 500, oldest: 2 })
       expect(push(1)).toBe('accepted')
+    } finally { local.close() }
+  })
+
+  it('persists read state on the exact verified receipt only, never replaying its side effects', async () => {
+    const target = { ...issue, issue: { number: 92 } }
+    expect(await (await deliver(target, label(92))).json()).toMatchObject({ status: 'accepted' })
+    const endpoint = url + '/api/schedules/event-inbox'
+    const headers = { authorization: 'Bearer inbox-test-token' }
+    const read = async (limit: number) =>
+      (await (await fetch(endpoint + '?limit=' + limit, { headers })).json() as { items: Array<Record<string, unknown>> }).items
+    const entry = (await read(1))[0]!
+    expect(entry).toMatchObject({ repo, number: 92, readAt: null })
+    const { id, ruleId, kind, number, receivedAt } = entry
+    const body = { id, ruleId, repo, kind, number, receivedAt, read: true }
+    const mark = (patch: Record<string, unknown> = {}, auth = true) => fetch(endpoint + '/read', {
+      method: 'PUT', headers: { 'content-type': 'application/json', 'x-sa-request': '1', ...(auth ? headers : {}) },
+      body: JSON.stringify({ ...body, ...patch }),
+    })
+    expect((await mark({}, false)).status).toBe(401)
+    expect((await fetch(endpoint + '/read', { headers })).status).toBe(405)
+    for (const patch of [{ id: -1 }, { number: 0 }, { read: 'no' }, { body: 'PRIVATE_DATA' }]) {
+      expect((await mark(patch)).status).toBe(400)
+    }
+    for (const patch of [{ repo: 'sample/other' }, { id: 999 }, { ruleId: 'another' },
+      { kind: 'pull_request' }, { number: 91 }, { receivedAt: '2026-02-03T00:00:00.000Z' }]) {
+      expect((await mark(patch)).status).toBe(404)
+    }
+    expect((await read(1))[0]?.readAt).toBeNull()
+    expect((await mark()).status).toBe(200)
+    const seen = (await read(1))[0]?.readAt
+    expect(typeof seen).toBe('string')
+    expect((await mark()).status).toBe(200)
+    expect(await (await deliver(target, label(93))).json()).toMatchObject({ status: 'duplicate' })
+    expect(new EventLog(db).reviewInbox.list()[0]).toMatchObject({ id, readAt: seen, duplicates: 1 })
+    expect((await mark({ read: false })).status).toBe(200)
+    expect((await read(1))[0]?.readAt).toBeNull()
+    expect(observed).not.toHaveBeenCalled()
+    expect(touched).not.toHaveBeenCalled()
+    expect(fetchFn).not.toHaveBeenCalled()
+  })
+
+  it('upgrades pre-read-state inboxes in place without losing receipts or deduplication', () => {
+    const local = new DatabaseSync(':memory:')
+    try {
+      const target = { ruleId: 'legacy', repo, kind: 'issues' as const, number: 91 }
+      const before = new EventLog(local).reviewInbox
+      before.receive(target, label(91))
+      local.exec('ALTER TABLE github_review_inbox DROP COLUMN read_at')
+      const after = new EventLog(local).reviewInbox
+      expect(after.receive(target, label(91))).toBe('duplicate')
+      expect(after.list()).toMatchObject([{ ...target, readAt: null, duplicates: 1 }])
     } finally { local.close() }
   })
 })

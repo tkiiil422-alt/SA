@@ -1,7 +1,7 @@
 /**
  * 工单交付回执、统一任务约定修订与代码 Diff 审查 2.0 面板（行内联评论线程 + 分栏切换 + SSE 即时刷新 + PR/CI 回灌）。
  */
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { API, post } from './api'
 import { DiffViewer } from './components/diff/DiffViewer'
 import { TicketSkillDraft } from './components/TicketSkillDraft'
@@ -34,7 +34,9 @@ const EV_KIND: Record<string, string> = {
   git: 'Git 核对',
   browser: '浏览器自检',
   data: '数据核对',
-  judge: '裁判核验',
+  judge: '智能验收',
+  manual: '人工验收',
+  ai: 'AI 验收',
 }
 
 interface PrFeedbackResult {
@@ -51,23 +53,46 @@ export function DeliveryReceiptCard({
   ticketId,
   receipt,
   completed,
+  nextStep,
+  canAccept,
+  onAccepted,
 }: {
   ticketId: string
   receipt: DeliveryReceipt
   completed?: boolean
+  nextStep?: ReactNode
+  canAccept?: boolean
+  onAccepted?: () => void
 }) {
   const badge = RECEIPT_LABEL[receipt.status] ?? RECEIPT_LABEL.pending
   const base = `api/tickets/${encodeURIComponent(ticketId)}`
+  const { busy: acceptBusy, run: runAccept } = useAction()
+  const triggerAccept = (mode: 'manual' | 'ai') => {
+    void runAccept(async () => {
+      const res = await post<{ ok: boolean; met?: boolean; message?: string }>(`${base}/accept`, { mode })
+      const passed = res?.met ?? (mode === 'manual')
+      toast(res?.message || (passed ? '验收成功' : 'AI 自动验收未通过'), !passed)
+      onAccepted?.()
+    })
+  }
   return <section className="card" style={{ marginBottom: 12 }}>
     <div className="headrow" style={{ marginBottom: 8 }}>
       <h2 style={{ margin: 0 }}>
         交付回执
         {receipt.contractVersion ? <small style={{ marginLeft: 8 }}>约定 v{receipt.contractVersion}</small> : null}
       </h2>
-      <span className="pill" data-tone={badge.tone}>{badge.text}</span>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+        {canAccept && !nextStep && receipt.status !== 'verified' && <>
+          <button type="button" className="ghost small" disabled={acceptBusy} onClick={() => triggerAccept('ai')}>AI 自动验收</button>
+          <button type="button" className="primary small" disabled={acceptBusy} onClick={() => triggerAccept('manual')}>验收成功</button>
+        </>}
+        <span className="pill" data-tone={badge.tone}>{badge.text}</span>
+      </div>
     </div>
 
+    {nextStep}
     {completed && receipt.ticketId === ticketId && receipt.status === 'verified' && !receipt.needsDecision && !receipt.pendingItems.length &&
+      receipt.criteria.every(c => !c.required || c.status === 'passed') &&
       <TicketSkillDraft key={ticketId} ticketId={ticketId} />}
 
     {receipt.needsDecision && <div className="ask" style={{ marginBottom: 10 }}>
@@ -113,11 +138,11 @@ export function DeliveryReceiptCard({
     </div>}
 
     {receipt.evidences.length > 0 && <details style={{ marginBottom: 8 }}>
-      <summary className="meta">全部结构化验证证据（{receipt.evidences.length} 条）</summary>
+      <summary className="meta">全部验证记录（{receipt.evidences.length} 条，含历史记录，不代表本轮通过）</summary>
       <div style={{ marginTop: 6 }}>
         {receipt.evidences.map(ev => <p key={ev.id} className="meta" style={{ margin: '4px 0' }}>
           <b>[{EV_KIND[ev.kind] || ev.kind}]</b> {ev.passed ? '✅' : '❌'} {ev.summary}
-          {' '}（run={ev.runId} · ver={ev.artifactVersion} · {ago(ev.at)}）
+          {' '}（执行 {ev.runId} · 版本 {ev.artifactVersion} · {ago(ev.at)}）
         </p>)}
       </div>
     </details>}

@@ -10,7 +10,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useLive } from '../useLive'
 import { playGentleChime } from '../sound'
 import { hasOpenSheet, toast } from '../ui'
-import { pushOverlayBackState } from '../platform'
+import { markOverlayNavigationPending, pushOverlayBackState } from '../platform'
 import {
   PET_DRAG_THRESHOLD_PX,
   PET_PERCH_SNAP_PX,
@@ -517,14 +517,19 @@ export const GhosynPet = memo(function GhosynPet({
       detail: { open: active, detent: sheetDetent },
     }))
     if (!active) return
-    const releaseBack = pushOverlayBackState('pet-deck-sheet', () => setPopOpen(false))
     return () => {
-      releaseBack()
       window.dispatchEvent(new CustomEvent('ghosyn-pet-sheet-change', {
         detail: { open: false, detent: sheetDetent },
       }))
     }
   }, [popOpen, isHidden, isMobileViewport, sheetDetent])
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const active = popOpen && !isHidden && isMobileViewport
+    if (!active) return
+    return pushOverlayBackState('pet-deck-sheet', () => setPopOpen(false))
+  }, [popOpen, isHidden, isMobileViewport])
 
   useEffect(() => {
     if (isHidden) {
@@ -1268,6 +1273,7 @@ export const GhosynPet = memo(function GhosynPet({
     if (item.targetTab) {
       openDeck(item.targetTab)
     } else if (item.targetHref) {
+      markOverlayNavigationPending()
       window.location.hash = item.targetHref
     }
   }, [clearBubble, openDeck])

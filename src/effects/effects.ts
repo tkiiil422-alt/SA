@@ -385,7 +385,6 @@ export class Effects {
 
     // Seq and generation identify the version that ran: a row replaced or
     // re-queued while running must not be deleted or overwritten by this attempt.
-    const own = 'kind = ? AND item_key = ? AND seq = ? AND generation = ?'
     const ownRow = [kind, row.item_key, row.seq, row.generation] as const
 
     if (!failed) {

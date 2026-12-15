@@ -1,0 +1,12 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Ghosyn 桌面托盘伴侣默认权限集（对话框、通知与全局快捷键）",
+  "windows": ["main"],
+  "permissions": [
+    "core:default",
+    "dialog:default",
+    "notification:default",
+    "global-shortcut:default"
+  ]
+}

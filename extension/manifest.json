@@ -2,8 +2,8 @@
   "manifest_version": 3,
   "name": "Ghosyn — 随身 AI 工程宠物与多引擎工作台伴侣",
   "short_name": "Ghosyn",
-  "version": "1.0.0",
-  "description": "将 Ghosyn 智能宠物与 SA 助手随身带到任意网页：侧边栏直连工作台、划词喂食分析、原地一键审批、地址栏快捷派单与全网页悬浮精灵。",
+  "version": "1.1.0",
+  "description": "将 Ghosyn 智能宠物与 GY 智能体随身带到任意网页：侧边栏直连工作台、共享标签页组高亮协同、按站点一键放行、划词分析、原地审批与全网页悬浮精灵。",
   "icons": {
     "16": "icons/icon-16.png",
     "48": "icons/icon-48.png",
@@ -31,6 +31,7 @@
     "contextMenus",
     "notifications",
     "tabs",
+    "tabGroups",
     "scripting"
   ],
   "host_permissions": [

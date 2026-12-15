@@ -12,6 +12,7 @@ import { spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { delimiter, join } from 'node:path'
+import { buildSharedHostDevEnv } from './dev-env.ts'
 import type {
   AiToolId,
   AiToolJobView,
@@ -132,7 +133,7 @@ export function isAiToolId(value: unknown): value is AiToolId {
   return typeof value === 'string' && TOOL_BY_ID.has(value as AiToolId)
 }
 
-/** 构造隔离且兼容 `systemd --user` 的宿主机工具执行环境，绝不泄露控制面与上游密钥。 */
+/** 构造隔离且兼容 `systemd --user` 与共享工具链的宿主机工具执行环境，绝不泄露控制面与上游密钥。 */
 export function buildToolEnv(homeDir = homedir(), baseEnv: NodeJS.ProcessEnv = process.env): Record<string, string> {
   const out: Record<string, string> = {}
   for (const [k, v] of Object.entries(baseEnv)) {
@@ -142,14 +143,17 @@ export function buildToolEnv(homeDir = homedir(), baseEnv: NodeJS.ProcessEnv = p
   }
   out.HOME = homeDir
   out.NO_COLOR = '1'
-  const extraDirs = [
-    join(homeDir, '.local', 'bin'),
-    join(homeDir, '.npm-global', 'bin'),
-    '/usr/local/bin',
-  ]
-  const curParts = (out.PATH ?? '/usr/local/bin:/usr/bin:/bin').split(delimiter).filter(Boolean)
+  const shared = buildSharedHostDevEnv({
+    homeDir,
+    baseEnv,
+    includeGlobalInstallPrefixes: false,
+    ensureDirs: false,
+  })
+  const curParts = (out.PATH ?? (process.platform === 'win32' ? '' : '/usr/local/bin:/usr/bin:/bin'))
+    .split(delimiter)
+    .filter(Boolean)
   const merged: string[] = []
-  for (const d of [...extraDirs, ...curParts]) {
+  for (const d of [...shared.pathDirs, join(homeDir, '.npm-global', 'bin'), '/usr/local/bin', ...curParts]) {
     if (d && !merged.includes(d)) merged.push(d)
   }
   out.PATH = merged.join(delimiter)

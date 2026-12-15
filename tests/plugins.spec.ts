@@ -1,5 +1,5 @@
 /** 子系统插件注册中心（PluginRegistry）核心能力与安全隔离测试。 */
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it } from 'vitest'
 import { PluginRegistry } from '../src/plugins/registry.ts'
 import type { SubsystemPlugin } from '../src/plugins/types.ts'
 

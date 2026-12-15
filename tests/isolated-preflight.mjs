@@ -15,6 +15,7 @@ const backendTests = [
   'goal-e2e', 'goal-evidence-version', 'ticket-skill-draft',
   'director-runner-intent', 'director-dispatch-approval', 'mcp-connection-status',
   'github-review-inbox', 'project-run-records', 'projects-deliverables',
+  'director-login-handoff', 'admin-auth', 'admin-api', 'approval-events', 'events',
 ].map(name => 'tests/' + name + '.spec.ts')
 for (const dir of [root, web]) {
   for (const mode of ['', '.test', '.production']) {
@@ -44,6 +45,7 @@ function revision() {
   }
   const head = git(['rev-parse', 'HEAD']).trim()
   const scope = ['src', 'tests', 'web/src', 'web/tests', 'package.json', 'pnpm-lock.yaml',
+    'deploy/browser-doctor.mjs', 'web/scripts/stage-web.mjs',
     'web/package.json', 'web/pnpm-lock.yaml', 'web/vite.config.ts', 'tsconfig.json', 'web/tsconfig.json', 'vitest.config.ts']
   const names = new Set((git(['diff', '--name-only', '--no-renames', '-z', 'HEAD', '--', ...scope])
     + git(['ls-files', '--others', '--exclude-standard', '-z', '--', ...scope])).split('\0'))
@@ -59,6 +61,7 @@ function run(name, cwd, args) {
   const summary = log.split(/\r?\n/).filter(line =>
     /^\s*(?:Tests|Test Files|Duration)\s+[\d.]/.test(line)
       || /^\s*FAIL\s+tests\/[\w./-]+/.test(line)
+      || /^# (tests|pass|fail|skipped) \d+$/.test(line)
       || /^STAGE [a-z0-9_ .=:/-]+$/i.test(line))
   console.log(name + ' exit=' + (proc.status ?? 'error'))
   for (const line of summary) console.log(line.trim().split(' > ')[0])
@@ -88,11 +91,13 @@ try {
   const before = revision()
   console.log('source start: ' + before)
   const files = ['node_modules/vitest/vitest.mjs', 'run', '--reporter=dot', '--maxWorkers=2']
+  run('offline', root, ['--test', 'tests/browser-doctor.test.mjs', 'tests/stage-web-bundle.test.mjs'])
   run('runtime', root, [...files, ...backendTests])
   // Windows Chromium fails to start if USERPROFILE is rewritten. Keep that OS
   // path for browser startup only. Browser storage still uses a fresh temporary profile.
   if (process.platform === 'win32') env.USERPROFILE = process.env.USERPROFILE
   const browserTests = ['tests/personal-browser.spec.ts', 'tests/browser-downloads.spec.ts', 'tests/browser-remote.spec.ts']
+  browserTests.push('tests/browser-login.spec.ts')
   if (existsSync(join(root, 'tests/browser-forms.spec.ts'))) browserTests.push('tests/browser-forms.spec.ts')
   run('browser', root, [...files, '--no-file-parallelism', ...browserTests])
   env.USERPROFILE = env.HOME

@@ -215,6 +215,7 @@ export function estimateOfficialCliCostUsd(
   const out = Math.max(0, usage.outputTokens ?? 0)
   if (hit === 0 && miss === 0 && out === 0) return 0
   const m = (model ?? '').toLowerCase()
+  if (/(?:^|[-_/:])free$/i.test(m)) return 0
   const rates = /opus|fable/.test(m)
     ? { input: 5, cacheRead: 0.5, output: 25 }
     : /haiku|flash|mini|nano/.test(m)

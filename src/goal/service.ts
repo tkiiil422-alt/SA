@@ -61,7 +61,7 @@ export interface Verdict { met: boolean; evidence: string[]; missing: string[]; 
 
 /** Internal verifier provenance. Never deserialize this binding from an HTTP/tool request. */
 export interface EvidenceBinding {
-  source: 'verifier' | 'browser' | 'runner' | 'manual' | 'goal-command' | 'judge'
+  source: 'verifier' | 'browser' | 'runner' | 'manual' | 'goal-command' | 'judge' | 'manual-accept' | 'ai-accept'
   attemptId: string
   artifactDigest?: string
   observedVersion?: string
@@ -73,14 +73,15 @@ type BoundEvidence = VerificationEvidence & Partial<Omit<EvidenceBinding, 'reche
   needsRecheck?: boolean
 }
 const digestPattern = /^sha256:[0-9a-f]{64}$/i
+const acceptDigestPattern = /^(?:sha256:[0-9a-f]{64}|git:[0-9a-f]{7,40})$/i
 /** A file the goal names, read by the host straight from the workspace for the judge; `text` may be only its head. */
 export interface GoalFile { path: string; size: number; text: string; truncated: boolean; binary?: boolean }
 
-/** One goal check (the worker delivered) or push (a turn ended without a delivery). */
+/** One goal check (the worker delivered), nudge, or explicit manual/AI acceptance. */
 export interface GoalCheck {
   at: string
   round: number
-  kind: 'check' | 'nudge'
+  kind: 'check' | 'nudge' | 'manual' | 'ai'
   met: boolean
   summary: string
   commands: CommandResult[]
@@ -357,7 +358,7 @@ export class GoalService {
     if (!attemptId) return []
     const candidates: BoundEvidence[] = this.listEvidences(ticketId).filter((e: BoundEvidence) =>
       e.ticketId === ticketId && e.attemptId === attemptId && !!e.runId.trim()
-      && (e.source === 'verifier' || e.source === 'browser'))
+      && (e.source === 'verifier' || e.source === 'browser' || e.source === 'manual-accept' || e.source === 'ai-accept'))
     if (!candidates.length) return []
     if (version === undefined) {
       try {
@@ -367,14 +368,244 @@ export class GoalService {
       } catch { return [] }
     }
     return candidates.filter(e => {
-      if (e.kind === 'judge' || (e.kind === 'browser') !== (e.source === 'browser')) return false
-      if (!e.artifactDigest || !digestPattern.test(e.artifactDigest)) return false
-      if (version && digestPattern.test(version) && version !== e.artifactDigest) return false
+      if ((e.kind === 'judge' && e.source !== 'manual-accept' && e.source !== 'ai-accept') || (e.kind === 'browser') !== (e.source === 'browser')) return false
+      const isAccept = e.source === 'manual-accept' || e.source === 'ai-accept'
+      const pat = isAccept ? acceptDigestPattern : digestPattern
+      if (!e.artifactDigest || !pat.test(e.artifactDigest)) return false
+      if (version && pat.test(version) && version !== e.artifactDigest) return false
       if (e.needsRecheck) {
         try { return this.rechecks.get(e.id)?.() === e.artifactDigest } catch { return false }
       }
-      return e.source === 'browser' || version === e.artifactDigest
+      return e.source === 'browser' || isAccept || version === e.artifactDigest
     })
+  }
+
+  private async resolveCurrentDigest(ticketId: string): Promise<string> {
+    try {
+      const current = this.deps.artifactVersion ? await this.deps.artifactVersion(ticketId) : ''
+      if (current && acceptDigestPattern.test(current)) return current
+    } catch { /* fallback to deterministic ticket digest below */ }
+    const attemptId = this.evidenceAttempt(ticketId) || 'default'
+    const hex = createHash('sha256').update(JSON.stringify(['ticket-digest', ticketId, attemptId])).digest('hex')
+    return `sha256:${hex}`
+  }
+
+  private ensureStoredGoal(ticketId: string, fallbackText: string, contractCriteria?: readonly ContractCriterion[]): Stored | undefined {
+    const existing = this.load(ticketId)
+    if (existing) return existing
+    const ticket = this.deps.ticket(ticketId)
+    if (!ticket) return undefined
+    const spec: GoalSpec = {
+      text: fallbackText.trim() || '核对任务交付成果是否满足要求',
+      commands: [],
+      mode: 'ai',
+      maxRounds: 1,
+      maxUsd: 1,
+      maxHours: 1,
+      ...(contractCriteria && contractCriteria.length > 0 ? { criteria: contractCriteria.map(c => ({ ...c })) } : {}),
+      requireEvidence: false,
+    }
+    const stored: Stored = {
+      triggerId: ticket.triggerId,
+      spec,
+      state: this.fresh(spec, this.spendOf(ticketId)),
+      ticket,
+    }
+    this.write(stored)
+    return stored
+  }
+
+  /** 一键人工确认验收成功（备注完全可选；无需提前设置 Goal）。 */
+  async acceptManually(
+    ticketId: string,
+    opts?: { note?: string; by?: string; contractCriteria?: readonly ContractCriterion[] },
+  ): Promise<{ ok: true; goal: GoalView; evidence: VerificationEvidence; summary: string } | { ok: false; message: string }> {
+    const stored = this.ensureStoredGoal(ticketId, '人工确认验收', opts?.contractCriteria)
+    if (!stored) return { ok: false, message: '找不到这张任务票。' }
+    const cleanNote = (opts?.note ?? '').trim()
+    const attemptId = this.evidenceAttempt(ticketId)
+    const artifactDigest = await this.resolveCurrentDigest(ticketId)
+    const at = this.now().toISOString()
+    const runId = `man_${randomBytes(4).toString('hex')}`
+    const summary = cleanNote ? `人工验收通过：${clip(cleanNote, 200)}` : '人工已确认验收通过'
+    const criteriaIds = new Set<string>([
+      ...(stored.spec.criteria?.map(c => c.id) ?? []),
+      ...(opts?.contractCriteria?.map(c => c.id) ?? []),
+    ])
+
+    const added: BoundEvidence[] = [{
+      id: `ev_${randomBytes(4).toString('hex')}`,
+      kind: 'judge',
+      source: 'manual-accept',
+      ticketId,
+      attemptId,
+      artifactDigest,
+      runId,
+      artifactVersion: artifactDigest,
+      passed: true,
+      summary,
+      ...(cleanNote ? { detail: cleanNote } : {}),
+      at,
+    }]
+    for (const cid of criteriaIds) {
+      added.push({
+        id: `ev_${randomBytes(4).toString('hex')}`,
+        kind: 'judge',
+        source: 'manual-accept',
+        ticketId,
+        criterionId: cid,
+        attemptId,
+        artifactDigest,
+        runId,
+        artifactVersion: artifactDigest,
+        passed: true,
+        summary,
+        ...(cleanNote ? { detail: cleanNote } : {}),
+        at,
+      })
+    }
+
+    stored.state.status = 'met'
+    delete stored.state.asked
+    stored.state.evidences = [...(stored.state.evidences ?? []), ...added].slice(-60)
+    const check: GoalCheck = {
+      at,
+      round: stored.state.rounds,
+      kind: 'manual',
+      met: true,
+      summary,
+      commands: [],
+      evidences: added,
+    }
+    this.push(stored.state, check)
+    this.write(stored)
+    this.deps.step?.(ticketId, summary, cleanNote, 'done')
+    this.deps.event?.(ticketId, 'info', summary)
+    return { ok: true, goal: this.view(ticketId)!, evidence: added[0]!, summary }
+  }
+
+  /** 对当前任务产物执行一次 AI 自动验收（基于原始需求、文件上下文、最近汇报与已有检查证据）。 */
+  async verifyByAi(
+    ticketId: string,
+    opts?: {
+      criteria?: string
+      contractCriteria?: readonly ContractCriterion[]
+      promptText?: string
+      reportSummary?: string
+    },
+  ): Promise<{ ok: true; met: boolean; goal: GoalView; check: GoalCheck; summary: string } | { ok: false; message: string }> {
+    const customCriteria = (opts?.criteria ?? '').trim()
+    const stored = this.ensureStoredGoal(
+      ticketId,
+      customCriteria || opts?.promptText?.trim() || '核对任务交付成果是否满足要求',
+      opts?.contractCriteria,
+    )
+    if (!stored) return { ok: false, message: '找不到这张任务票。' }
+    const attemptId = this.evidenceAttempt(ticketId)
+    const artifactDigest = await this.resolveCurrentDigest(ticketId)
+
+    const judgeText = customCriteria
+      ? `${stored.spec.text}\n\n补充验收标准：${customCriteria}`
+      : stored.spec.text
+    const judgeSpec: GoalSpec = { ...stored.spec, text: judgeText, requireEvidence: false }
+    const names = goalFileNames(judgeSpec.text)
+    const [context, files] = await Promise.all([
+      this.deps.context ? this.deps.context(ticketId).catch(() => '') : Promise.resolve(''),
+      names.length > 0 && this.deps.files ? this.deps.files(ticketId, names).catch(() => undefined) : Promise.resolve(undefined),
+    ])
+    const existingEv = this.currentEvidence(ticketId, artifactDigest)
+    const evContext = existingEv.length > 0
+      ? `\n\n## 已有检查证据\n${existingEv.slice(-8).map(e => `- [${e.kind}|${e.passed ? '通过' : '失败'}] ${e.summary}`).join('\n')}`
+      : ''
+    const lastCmds = stored.state.checks.at(-1)?.commands ?? []
+    const input: JudgeInput = {
+      ticketId,
+      goal: judgeSpec,
+      summary: (opts?.reportSummary ?? '').trim() || '请核对当前任务产物与文件是否已满足全部目标要求',
+      commands: lastCmds,
+      context: `${context}${evContext}`,
+      ...(files ? { files } : {}),
+    }
+
+    let judged = await this.judge(input)
+    if (!judged.ok) judged = await this.judge(input)
+    if (!judged.ok) {
+      return { ok: false, message: `AI 自动验收模型调用失败：${judged.error}` }
+    }
+    try {
+      const latestVer = this.deps.artifactVersion ? await this.deps.artifactVersion(ticketId) : ''
+      if (latestVer && acceptDigestPattern.test(latestVer) && latestVer !== artifactDigest) {
+        return { ok: false, message: 'AI 验收期间工作区产物已发生变化，请重新发起验收。' }
+      }
+    } catch { /* ignore */ }
+
+    const { verdict } = judged
+    const at = this.now().toISOString()
+    const runId = `ai_${randomBytes(4).toString('hex')}`
+    const summaryPrefix = verdict.met ? 'AI 自动验收通过：' : 'AI 自动验收未通过：'
+    const summaryBody = verdict.summary || (verdict.met ? '已核对通过全部目标要求' : verdict.missing.join('；') || '仍有缺项待完善')
+    const summary = clip(`${summaryPrefix}${summaryBody}`, 300)
+    const detailLines = [
+      ...verdict.evidence.map(e => `证据：${e}`),
+      ...verdict.missing.map(m => `缺失：${m}`),
+    ].join('\n')
+
+    const added: BoundEvidence[] = [{
+      id: `ev_${randomBytes(4).toString('hex')}`,
+      kind: 'judge',
+      source: 'ai-accept',
+      ticketId,
+      attemptId,
+      artifactDigest,
+      runId,
+      artifactVersion: artifactDigest,
+      passed: verdict.met,
+      summary,
+      ...(detailLines ? { detail: clip(detailLines, 2000) } : {}),
+      at,
+    }]
+    if (verdict.met) {
+      const criteriaIds = new Set<string>([
+        ...(stored.spec.criteria?.map(c => c.id) ?? []),
+        ...(opts?.contractCriteria?.map(c => c.id) ?? []),
+      ])
+      for (const cid of criteriaIds) {
+        added.push({
+          id: `ev_${randomBytes(4).toString('hex')}`,
+          kind: 'judge',
+          source: 'ai-accept',
+          ticketId,
+          criterionId: cid,
+          attemptId,
+          artifactDigest,
+          runId,
+          artifactVersion: artifactDigest,
+          passed: true,
+          summary,
+          at,
+        })
+      }
+      stored.state.status = 'met'
+      delete stored.state.asked
+    }
+
+    stored.state.evidences = [...(stored.state.evidences ?? []), ...added].slice(-60)
+    const check: GoalCheck = {
+      at,
+      round: stored.state.rounds,
+      kind: 'ai',
+      met: verdict.met,
+      summary,
+      commands: lastCmds,
+      verdict,
+      ...(files?.length ? { files: files.map(f => f.path) } : {}),
+      evidences: added,
+    }
+    this.push(stored.state, check)
+    this.write(stored)
+    this.deps.step?.(ticketId, summary, detailLines, verdict.met ? 'done' : 'error')
+    this.deps.event?.(ticketId, verdict.met ? 'info' : 'warn', summary)
+    return { ok: true, met: verdict.met, goal: this.view(ticketId)!, check, summary }
   }
 
   /** 为工单登记一条结构化验证证据（如 `browser_verify` 浏览器断言、数据核对、文件校验、Git 检查）。 */
@@ -464,7 +695,11 @@ export class GoalService {
       }
     }
     const failedEv = current.filter(e => !e.passed && !current.some(later =>
-      later.kind === e.kind && later.criterionId === e.criterionId && later.passed && later.at >= e.at))
+      later.passed && later.at >= e.at && (
+        (later.kind === e.kind && later.criterionId === e.criterionId)
+        || ((later.source === 'manual-accept' || later.source === 'ai-accept')
+          && (!e.criterionId || later.criterionId === e.criterionId || !later.criterionId))
+      )))
     if (failedEv.length > 0 && pendingItems.length === 0) {
       for (const fe of failedEv.slice(-3)) pendingItems.push(`未通过证据（${fe.kind}）：${fe.summary}`)
     }
@@ -735,7 +970,7 @@ export class GoalService {
               diagnosis,
               remainingUsd,
               previousAttempts: state.checks.slice(-4).map(c => `第${c.round}轮: ${c.summary}`),
-              evidences: this.listEvidences(ticketId).slice(-10),
+              evidences: [...this.readStandaloneEvidences(ticketId), ...(state.evidences ?? [])].slice(-10),
               latestSummary: report.summary,
             })
             if (escalated && escalated.to !== escalated.from) {

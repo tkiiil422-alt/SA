@@ -110,12 +110,28 @@ export function getFetchCredentials(): RequestCredentials {
 
 interface OverlayStackEntry {
   id: string
+  token: number
+  pushedHref: string
+  skipBack: boolean
   onBack: () => void
 }
 
 const overlayStack: OverlayStackEntry[] = []
 let popListenerInstalled = false
 let ignoringProgrammaticPop = 0
+let nextOverlayToken = 1
+let suppressBackUntil = 0
+
+/**
+ * 标记即将发生基于浮层操作的路由切换（如点选抽屉/命令面板/浮宠跳转链接）。
+ * 在防抖窗口内屏蔽同步或延迟的 `history.back()`，防止刚切换到的目标页被弹回首页。
+ */
+export function markOverlayNavigationPending(): void {
+  suppressBackUntil = Math.max(suppressBackUntil, Date.now() + 400)
+  for (const entry of overlayStack) {
+    entry.skipBack = true
+  }
+}
 
 function ensurePopListener(): void {
   if (popListenerInstalled || typeof window === 'undefined') return
@@ -132,21 +148,44 @@ function ensurePopListener(): void {
       } catch { /* ignore */ }
     }
   })
+  if (typeof document !== 'undefined') {
+    document.addEventListener('click', ev => {
+      if (overlayStack.length === 0) return
+      const targetEl = ev.target instanceof Element
+        ? ev.target
+        : (ev.target as Node | null)?.parentElement
+      const anchor = targetEl?.closest?.('a[href]')
+      if (!anchor) return
+      const href = anchor.getAttribute('href') || ''
+      if (href.startsWith('#') && href !== location.hash) {
+        markOverlayNavigationPending()
+      }
+    }, true)
+  }
+  window.addEventListener('hashchange', () => {
+    for (const entry of overlayStack) {
+      if (entry.pushedHref !== location.href) {
+        entry.skipBack = true
+      }
+    }
+  })
 }
 
 /**
  * 在移动端打开浮层/抽屉/随身舱/文件源码查看时压入返回栈。
- * 返回清理函数：浮层主动关闭时自动同步弹出栈并回收 history 条目。
+ * 返回清理函数：仅在未发生路由跳转且仍在同一占位历史记录上时延迟回收 history 条目。
  */
 export function pushOverlayBackState(id: string, onBack: () => void): () => void {
   if (typeof window === 'undefined' || typeof history === 'undefined') return () => {}
   ensurePopListener()
-  const entry: OverlayStackEntry = { id, onBack }
+  const token = nextOverlayToken++
+  const pushedHref = location.href
+  const entry: OverlayStackEntry = { id, token, pushedHref, skipBack: false, onBack }
   overlayStack.push(entry)
   let pushed = false
   try {
     const prev = (history.state && typeof history.state === 'object') ? history.state : {}
-    history.pushState({ ...prev, __ghosynOverlay: id }, '', location.href)
+    history.pushState({ ...prev, __ghosynOverlay: id, __ghosynOverlayToken: token }, '', pushedHref)
     pushed = true
   } catch {
     pushed = false
@@ -158,14 +197,24 @@ export function pushOverlayBackState(id: string, onBack: () => void): () => void
     const idx = overlayStack.lastIndexOf(entry)
     if (idx >= 0) {
       overlayStack.splice(idx, 1)
-      if (pushed && history.state && (history.state as { __ghosynOverlay?: string }).__ghosynOverlay === id) {
+      if (!pushed || entry.skipBack || Date.now() < suppressBackUntil || location.href !== entry.pushedHref) {
+        return
+      }
+      window.setTimeout(() => {
+        if (entry.skipBack || Date.now() < suppressBackUntil || location.href !== entry.pushedHref) {
+          return
+        }
+        const curState = history.state as { __ghosynOverlayToken?: number } | null
+        if (!curState || curState.__ghosynOverlayToken !== entry.token) {
+          return
+        }
         ignoringProgrammaticPop += 1
         try {
           history.back()
         } catch {
           ignoringProgrammaticPop = Math.max(0, ignoringProgrammaticPop - 1)
         }
-      }
+      }, 50)
     }
   }
 }

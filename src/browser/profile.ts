@@ -2,29 +2,40 @@ import { existsSync, lstatSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import type { BrowserContext, BrowserType, Page } from 'playwright-core'
 import { openRelay, siteURL } from './network.ts'
+import { DEFAULT_VNC_HEIGHT, DEFAULT_VNC_WIDTH, hasVncTools, startVncDisplay, type VncDisplay } from './vnc-display.ts'
 
 export type Launch = BrowserType['launchPersistentContext']
 export type BrowserWindow = {
   page: Page
   context: BrowserContext
   close: () => Promise<void>
+  vncSock?: string
+  vncSize?: { width: number; height: number }
 }
 
 function executable() {
   if (process.env.SA_BROWSER_EXECUTABLE) return process.env.SA_BROWSER_EXECUTABLE
-  return (process.platform === 'win32'
+  const found = (process.platform === 'win32'
     ? [join(process.env.ProgramFiles ?? 'C:\\Program Files', 'Google/Chrome/Application/chrome.exe'),
        join(process.env['ProgramFiles(x86)'] ?? 'C:\\Program Files (x86)', 'Microsoft/Edge/Application/msedge.exe')]
-    : ['/usr/bin/google-chrome', '/usr/bin/chromium', '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome']
+    : ['/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/microsoft-edge',
+       '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome']
   ).find(p => existsSync(p))
+  if (found) return found
+  const pwExec = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH
+  return pwExec && existsSync(pwExec) ? pwExec : undefined
 }
 
 export async function openWindow(
-  stateDir: string, sites: Set<string>, human: () => boolean, launch?: Launch, headless = false,
-  blockTraffic: () => boolean = () => false,
+  stateDir: string, sites: Set<string> | (() => Set<string>), human: () => boolean, launch?: Launch, headless = false,
+  blockTraffic: () => boolean = () => false, upstreamProxy?: string, useVnc = false,
+  openVncDisplay?: () => Promise<VncDisplay>,
+  profileDirName = 'browser-personal-v1',
 ): Promise<BrowserWindow> {
+  const currentSites = () => (typeof sites === 'function' ? sites() : sites)
   // Only the application-owned profile. No personal Chrome directory or CDP endpoint.
-  const profile = join(stateDir, 'browser-personal-v1')
+  const safeDir = /^[a-zA-Z0-9._-]{1,64}$/.test(profileDirName) ? profileDirName : 'browser-personal-v1'
+  const profile = join(stateDir, safeDir)
   mkdirSync(profile, { recursive: true, mode: 0o700 })
   const stat = lstatSync(profile)
   if (!stat.isDirectory() || stat.isSymbolicLink() || (process.platform !== 'win32' && (stat.mode & 0o077))) {
@@ -34,37 +45,97 @@ export async function openWindow(
     const { chromium } = await import('playwright-core')
     return chromium.launchPersistentContext(folder, options)
   })
-  const relay = await openRelay(sites)
+  const relay = await openRelay(sites, upstreamProxy ? { upstreamProxy } : undefined)
+  let vnc: VncDisplay | undefined
   let context: BrowserContext | undefined
+  const closeVnc = async () => {
+    if (!vnc) return
+    const target = vnc
+    vnc = undefined
+    await target.close().catch(() => {})
+  }
   try {
+    if (useVnc && (openVncDisplay || (!launch && hasVncTools()))) {
+      vnc = await (openVncDisplay ? openVncDisplay() : startVncDisplay({ width: DEFAULT_VNC_WIDTH, height: DEFAULT_VNC_HEIGHT }))
+    }
+    const effectiveHeadless = vnc ? false : headless
+    const launchArgs = [
+      ...(vnc
+        ? [
+            '--kiosk',
+            '--window-position=0,0',
+            `--window-size=${vnc.width},${vnc.height}`,
+            '--no-first-run',
+            '--no-default-browser-check',
+            '--disable-dev-shm-usage',
+            '--disable-gpu',
+          ]
+        : []),
+      '--disable-quic', '--disable-background-networking', '--disable-sync',
+      '--disable-extensions', '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
+    ]
     context = await start(profile, {
-      executablePath: executable(), headless, timeout: 12_000,
-      chromiumSandbox: true, acceptDownloads: false, serviceWorkers: 'block',
-      ignoreHTTPSErrors: false, viewport: null,
+      executablePath: executable(),
+      headless: effectiveHeadless,
+      timeout: 12_000,
+      chromiumSandbox: true,
+      acceptDownloads: false,
+      serviceWorkers: 'block',
+      ignoreHTTPSErrors: false,
+      viewport: vnc ? { width: vnc.width, height: vnc.height } : { width: 1280, height: 800 },
+      ...(vnc ? { env: { ...process.env, DISPLAY: vnc.display } } : {}),
       proxy: { server: relay.server, bypass: '<-loopback>' },
-      args: ['--disable-quic', '--disable-background-networking', '--disable-sync',
-        '--disable-extensions', '--force-webrtc-ip-handling-policy=disable_non_proxied_udp'],
+      args: launchArgs,
     })
-    context.once('close', relay.close)
-    const page = context.pages()[0] ?? await context.newPage()
-    for (const other of context.pages()) if (other !== page) await other.close()
-    context.on('page', tab => { if (tab !== page) void tab.close().catch(() => {}) })
-    // Context routing disables HTTP caching. Cookies and site storage still persist.
-    // While the owner controls the window, forms can submit only to configured sites.
-    await context.route('**/*', async route => {
+    const ctx = context
+    ctx.once('close', () => {
+      relay.close()
+      void closeVnc()
+    })
+    const page = ctx.pages()[0] ?? await ctx.newPage()
+    for (const other of ctx.pages()) if (other !== page) await other.close()
+    const windowObj: BrowserWindow = {
+      context: ctx,
+      page,
+      close: async () => {
+        relay.close()
+        await ctx.close().catch(() => {})
+        await closeVnc()
+      },
+      ...(vnc ? { vncSock: vnc.vncSock, vncSize: { width: vnc.width, height: vnc.height } } : {}),
+    }
+    const trackTab = (tab: Page) => {
+      if (tab.isClosed()) return
+      windowObj.page = tab
+      tab.once('close', () => {
+        if (windowObj.page !== tab) return
+        const alive = ctx.pages().filter(p => !p.isClosed())
+        if (alive.length > 0) windowObj.page = alive.at(-1)!
+      })
+    }
+    trackTab(page)
+    ctx.on('page', tab => {
+      if (ctx.pages().length > 8) {
+        void tab.close().catch(() => {})
+        return
+      }
+      trackTab(tab)
+    })
+    // Context routing disables HTTP caching while cookies and site storage persist across turns.
+    // All requests are validated against allowed public origins and SSRF relay checks.
+    await ctx.route('**/*', async route => {
       const req = route.request()
-      if (blockTraffic() || !siteURL(req.url(), sites) || (!human() && !['GET', 'HEAD'].includes(req.method()))) {
+      if (blockTraffic() || !siteURL(req.url(), currentSites())) {
         return route.abort('blockedbyclient').catch(() => {})
       }
       return route.fallback().catch(() => {})
     })
-    await context.routeWebSocket('**/*', async socket => { await socket.close().catch(() => {}) })
-    page.setDefaultTimeout(5_000)
-    const ctx = context
-    return { context, page, close: async () => { relay.close(); await ctx.close().catch(() => {}) } }
+    page.setDefaultTimeout(8_000)
+    return windowObj
   } catch (error) {
     relay.close()
     await context?.close().catch(() => {})
+    await closeVnc()
     throw error
   }
 }
@@ -80,8 +151,10 @@ export const protectedScreen = String.raw`(() => {
     'input[name*=verification i]', 'input[name*=passcode i]', '[id*=captcha i]', '[class*=captcha i]',
     'iframe[src*=challenge i]', 'iframe[src*=captcha i]', 'iframe[title*=verification i]'
   ].join(',')
+  const bodyText = (document.body?.innerText || '').slice(0, 16000)
   return !document.body || [...document.querySelectorAll(sensitive)].some(shown) ||
-    /(?:验证码|身份验证|两步验证|扫码登录|人机验证|安全验证|请先登录|短信校验|图形验证|验证您是人类|一次性密码|captcha|verify (?:you are|that you)|verification code|one.time (?:password|code)|two.factor authentication|enter your password|sign in to continue)/i.test(document.body.innerText.slice(0, 16000))
+    /(?:验证码|身份验证|两步验证|扫码登录|人机验证|安全验证|短信校验|图形验证|验证您是人类|一次性密码|captcha|verify (?:you are|that you)|verification code|one.time (?:password|code)|two.factor authentication|enter your password|sign in to continue)/i.test(bodyText) ||
+    (bodyText.length < 1500 && /请先登录/.test(bodyText))
 })()`
 
 const visibleText = String.raw`(() => {

@@ -11,6 +11,7 @@ const state = {
   snapshot: null,
   activeTab: 'copilot',
   pageCtx: { title: '', url: '', selection: '', excerpt: '' },
+  collab: { activeTab: null, trusted: false, shared: false, trustedSites: [], sharedTabs: [] },
   messages: [],
   sending: false,
 }
@@ -30,6 +31,10 @@ const el = {
   btnGrabPage: document.getElementById('btn-grab-page'),
   btnRefresh: document.getElementById('btn-refresh'),
   btnOpenWeb: document.getElementById('btn-open-web'),
+  collabOrigin: document.getElementById('sp-collab-origin'),
+  collabCount: document.getElementById('sp-collab-count'),
+  btnToggleSiteTrust: document.getElementById('btn-toggle-site-trust'),
+  btnToggleShareTab: document.getElementById('btn-toggle-share-tab'),
   approvalsList: document.getElementById('approvals-list'),
   fleetList: document.getElementById('fleet-list'),
   dispatchForm: document.getElementById('quick-dispatch-form'),
@@ -551,6 +556,27 @@ function bindEvents() {
   el.btnRefresh.addEventListener('click', () => {
     void loadStateFromBg(true)
     void refreshActiveTabContext()
+    void refreshCollabState()
+  })
+
+  el.btnToggleSiteTrust?.addEventListener('click', async () => {
+    try {
+      const res = await sendBg({ type: 'TOGGLE_SITE_TRUST' })
+      await refreshCollabState()
+      showBanner(res.trusted ? `已按站点放行 ${res.origin}` : `已撤销站点放行 ${res.origin}`, false)
+    } catch (err) {
+      showBanner(`站点放行失败：${err instanceof Error ? err.message : String(err)}`, true)
+    }
+  })
+
+  el.btnToggleShareTab?.addEventListener('click', async () => {
+    try {
+      const res = await sendBg({ type: 'TOGGLE_SHARE_TAB' })
+      await refreshCollabState()
+      showBanner(res.shared ? '当前标签页已加入「Ghosyn 协同」高亮共享组' : '已移出共享标签组', false)
+    } catch (err) {
+      showBanner(`共享标签操作失败：${err instanceof Error ? err.message : String(err)}`, true)
+    }
   })
 
   el.btnOpenWeb.addEventListener('click', () => {
@@ -676,9 +702,36 @@ function bindEvents() {
   })
 }
 
+function renderCollabBar() {
+  if (!el.collabOrigin || !el.collabCount || !el.btnToggleSiteTrust || !el.btnToggleShareTab) return
+  const origin = state.collab.activeTab?.origin || ''
+  el.collabOrigin.textContent = origin ? origin.replace(/^https?:\/\//, '') : '非网页标签'
+  el.collabCount.textContent = `${state.collab.sharedTabs.length} 个共享标签`
+  el.btnToggleSiteTrust.disabled = !origin
+  el.btnToggleSiteTrust.textContent = state.collab.trusted ? '✓ 已放行此站' : '一键放行此站'
+  el.btnToggleSiteTrust.classList.toggle('is-trusted', Boolean(state.collab.trusted))
+  el.btnToggleShareTab.disabled = !origin
+  el.btnToggleShareTab.textContent = state.collab.shared ? '● 共享组高亮中' : '加入共享标签组'
+  el.btnToggleShareTab.classList.toggle('is-shared', Boolean(state.collab.shared))
+}
+
+async function refreshCollabState() {
+  try {
+    const res = await sendBg({ type: 'GET_COLLAB_STATE' })
+    state.collab = {
+      activeTab: res.activeTab || null,
+      trusted: Boolean(res.trusted),
+      shared: Boolean(res.shared),
+      trustedSites: Array.isArray(res.trustedSites) ? res.trustedSites : [],
+      sharedTabs: Array.isArray(res.sharedTabs) ? res.sharedTabs : [],
+    }
+    renderCollabBar()
+  } catch { /* ignore */ }
+}
+
 async function boot() {
   bindEvents()
-  await Promise.all([loadStateFromBg(true), refreshActiveTabContext()])
+  await Promise.all([loadStateFromBg(true), refreshActiveTabContext(), refreshCollabState()])
 }
 
 void boot()

@@ -88,6 +88,7 @@ export interface CreateAdminApiOptions {
   aiTools?: AiToolVersionService
   devEnv?: DevEnvService
   goals?: Pick<GoalService, 'view' | 'set' | 'cancel' | 'brief' | 'buildReceipt' | 'recordEvidence' | 'listEvidences'>
+    & Partial<Pick<GoalService, 'acceptManually' | 'verifyByAi'>>
   contracts?: ContractStore
   createTicketPr?: (ticketId: string, input: { repo: string; head: string; base?: string; title: string; body: string }) => Promise<{ ok: true; url: string; number: number } | { ok: false; message: string }>
   githubToken?: () => string | undefined
@@ -277,7 +278,7 @@ export function createAdminApi(options: CreateAdminApiOptions): AdminApi {
 
     // 1. SA 助手活跃轮次与待确认高危操作
     let directorSummary: { busyCount: number; busySessions: Array<{ sessionId: string; title: string; channel: string; startedAt: string }>; pendingFollowups: number } | undefined
-    let directorActions: Array<{ id: string; sessionId: string; toolName: string; summary: string; expiresAt: string }> = []
+    let directorActions: Array<{ id: string; sessionId: string; toolName: string; summary: string; expiresAt: string; rememberable?: boolean; rememberScopeSummary?: string }> = []
     if (options.director) {
       try {
         directorSummary = options.director.activeTurnSummary()
@@ -287,6 +288,8 @@ export function createAdminApi(options: CreateAdminApiOptions): AdminApi {
           toolName: a.toolName,
           summary: a.summary.slice(0, 200),
           expiresAt: a.expiresAt,
+          ...(a.meta?.rememberable ? { rememberable: true } : {}),
+          ...(a.meta?.rememberScopeSummary ? { rememberScopeSummary: a.meta.rememberScopeSummary } : {}),
         }))
       } catch { /* ignore */ }
     }
@@ -541,9 +544,15 @@ export function createAdminApi(options: CreateAdminApiOptions): AdminApi {
     const route = url.pathname.slice(API_PREFIX.length) || '/'
     const isHealth = route === '/health' && method === 'GET'
     const isLogin = route === '/login' && method === 'POST'
+    // 外部回调/Webhook 路由自行验证 OAuth CSRF state 或 HMAC-SHA256/Secret 签名
+    const isSelfVerifiedWebhook =
+      (route === '/connectors/oauth/callback' && method === 'GET')
+      || (route === '/im/telegram/webhook' && method === 'POST')
+      || (route === '/im/slack/events' && method === 'POST')
+      || (route === '/im/whatsapp/webhook' && (method === 'GET' || method === 'POST'))
     const state = authenticate(req)
 
-    if (!isHealth && !isLogin) {
+    if (!isHealth && !isLogin && !isSelfVerifiedWebhook) {
       if (!state.authenticated) { sendJson(res, 401, { error: 'unauthorized', message: '请先登录后台。' }); return }
       if (state.via === 'apikey' && state.apiKeyScopes && !apiKeyAllowsRoute(state.apiKeyScopes, route, method)) {
         sendJson(res, 403, { error: 'forbidden', message: '当前 API Key 的权限范围不允许访问该接口。' })
@@ -553,7 +562,7 @@ export function createAdminApi(options: CreateAdminApiOptions): AdminApi {
         sendJson(res, 403, { error: 'csrf', message: '请求缺少防止跨站伪造的标记，请刷新页面后重试。' })
         return
       }
-    } else if (isWrite(method) && !csrfOk(req, state)) {
+    } else if (!isSelfVerifiedWebhook && isWrite(method) && !csrfOk(req, state)) {
       sendJson(res, 403, { error: 'csrf', message: '请求缺少防止跨站伪造的标记，请刷新页面后重试。' })
       return
     }

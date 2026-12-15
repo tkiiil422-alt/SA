@@ -14,8 +14,16 @@ import { createRuntime, type Runtime } from '../src/runtime.ts'
 import { TicketLaunchPrefsStore } from '../src/executor/launch-prefs.ts'
 import { RunnerRegistry, type RunnerAdapter } from '../src/executor/runner.ts'
 import { ActivityLog } from '../src/executor/activity.ts'
-import { MultiRunnerExecutor, stripTicketInstructionWrapper } from '../src/executor/runner-executor.ts'
-import { buildClaudeCliArgs, buildOpenCodeCliArgs, ClaudeCodeRunner, OpenCodeRunner } from '../src/executor/adapters.ts'
+import { MultiRunnerExecutor, estimateOfficialCliCostUsd, stripTicketInstructionWrapper } from '../src/executor/runner-executor.ts'
+import {
+  buildClaudeCliArgs,
+  buildOpenCodeCliArgs,
+  clearOpenCodeModelsCache,
+  ClaudeCodeRunner,
+  discoverOpenCodeModels,
+  OpenCodeRunner,
+  stripJsoncComments,
+} from '../src/executor/adapters.ts'
 import { buildCodexCliArgs, CodexRunner, mapCodexReasoningEffort } from '../src/executor/codex-runner.ts'
 import { launchArgs, resolvePiThinkingLevel } from '../src/executor/pi-models.ts'
 import { listSafeSubdirs, validateCustomDir } from '../src/shared/path-guard.ts'
@@ -632,5 +640,79 @@ describe('R1 + R3 工作台参数全链路与安全边界', () => {
     ).toBe('补充文档说明')
 
     expect(stripTicketInstructionWrapper('直接查看工作区日志')).toBe('直接查看工作区日志')
+  })
+
+  it('stripJsoncComments / discoverOpenCodeModels 正确解析 JSONC 注释与免费模型排序，且 mtime 变更即时失效及免费模型计费为 0', () => {
+    clearOpenCodeModelsCache()
+    const cfgDir = makeTempDir('sa-oc-cfg-')
+    const dataDir = makeTempDir('sa-oc-data-')
+    const rawJsonc = `{
+      // 行注释不应影响 JSON 解析
+      "$schema": "https://opencode.ai/config.json",
+      /* 块注释也不应破坏 URL 与尾逗号 */
+      "model": "opencode/deepseek-v4.1-flash-free",
+      "small_model": "opencode/flint-v1.1-free",
+      "provider": {
+        "g1": {
+          "options": { "baseURL": "https://ge2.blueorbit42.top:2083/v1", },
+          "models": {
+            "gemini-4-neon-task": { "name": "Gemini 4 Neon Task", "reasoning": true, },
+          },
+        },
+      },
+    }`
+    const parsed = JSON.parse(stripJsoncComments(rawJsonc))
+    expect(parsed.model).toBe('opencode/deepseek-v4.1-flash-free')
+    expect(parsed.provider.g1.options.baseURL).toBe('https://ge2.blueorbit42.top:2083/v1')
+
+    const jsoncFile = join(cfgDir, 'opencode.jsonc')
+    writeFileSync(jsoncFile, rawJsonc, 'utf8')
+
+    const discovered = discoverOpenCodeModels({
+      configDir: cfgDir,
+      dataDir,
+      probeRunner: () => [
+        'google/gemini-3.6-flash',
+        'opencode/gpt-5.4',
+        'opencode/hy4-flash-free',
+        'opencode/deepseek-v4.1-flash-free',
+        'opencode/flint-v1.1-free',
+        'g1/gemini-4-neon-task',
+      ].join('\n'),
+    })
+    // 1. 默认模型置顶，随后 small_model，再是其余 -free 免费模型（去重且带中文免费标签）
+    expect(discovered[0]?.id).toBe('opencode/deepseek-v4.1-flash-free')
+    expect(discovered[0]?.label).toContain('OpenCode 默认 · 免费')
+    expect(discovered[1]?.id).toBe('opencode/flint-v1.1-free')
+    expect(discovered[2]?.id).toBe('opencode/hy4-flash-free')
+    expect(discovered[2]?.label).toContain('OpenCode 免费')
+    expect(discovered.filter(m => m.id === 'opencode/deepseek-v4.1-flash-free')).toHaveLength(1)
+    expect(discovered.some(m => m.id === 'g1/gemini-4-neon-task')).toBe(true)
+    expect(discovered.some(m => m.id === 'google/gemini-3.6-flash')).toBe(true)
+
+    // 2. 通过 OpenCodeRunner.capabilities() 注入发现器正常透出 recommendedModels
+    const runner = new OpenCodeRunner({
+      command: 'opencode',
+      discoverModels: () => discovered,
+    })
+    expect(runner.capabilities().recommendedModels[0]?.id).toBe('opencode/deepseek-v4.1-flash-free')
+
+    // 3. 文件内容/mtime 变更后缓存立即失效刷新
+    vi.stubEnv('SA_SKIP_OPENCODE_MODEL_PROBE', '1')
+    try {
+      clearOpenCodeModelsCache()
+      const c1 = discoverOpenCodeModels({ configDir: cfgDir, dataDir, ttlMs: 60_000 })
+      expect(c1[0]?.id).toBe('opencode/deepseek-v4.1-flash-free')
+
+      writeFileSync(jsoncFile, JSON.stringify({ model: 'opencode/mimo-v2.6-flash-free' }, null, 2), 'utf8')
+      const c2 = discoverOpenCodeModels({ configDir: cfgDir, dataDir, ttlMs: 60_000 })
+      expect(c2[0]?.id).toBe('opencode/mimo-v2.6-flash-free')
+    } finally {
+      vi.unstubAllEnvs()
+      clearOpenCodeModelsCache()
+    }
+
+    // 4. 免费模型 CLI 用量费用估算为 0
+    expect(estimateOfficialCliCostUsd('opencode/deepseek-v4.1-flash-free', { inputTokens: 100_000, outputTokens: 5_000 })).toBe(0)
   })
 })

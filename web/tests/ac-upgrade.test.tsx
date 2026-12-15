@@ -94,6 +94,20 @@ describe('A+C 前端接线综合验证', () => {
     Object.defineProperty(window, 'visualViewport', { configurable: true, value: prevVv })
   })
 
+  it('installMobileViewportLock 识别 iPhone 网页应用（standalone）模式并挂载与卸载 data-standalone', () => {
+    const prevStandalone = (window.navigator as { standalone?: boolean }).standalone
+    Object.defineProperty(window.navigator, 'standalone', { configurable: true, value: true })
+    const dispose = installMobileViewportLock()
+    expect(document.documentElement.getAttribute('data-standalone')).toBe('1')
+    dispose()
+    expect(document.documentElement.getAttribute('data-standalone')).toBeNull()
+    if (prevStandalone === undefined) {
+      Reflect.deleteProperty(window.navigator, 'standalone')
+    } else {
+      Object.defineProperty(window.navigator, 'standalone', { configurable: true, value: prevStandalone })
+    }
+  })
+
   it('TicketDiffReviewPanel 接入 DiffViewer：支持分栏切换、单文件完整加载、行内评论线程与 PR/CI 反馈回灌', async () => {
     const calls: Array<{ method: string; url: string; body?: any }> = []
     globalThis.fetch = vi.fn(async (input: any, init?: RequestInit) => {

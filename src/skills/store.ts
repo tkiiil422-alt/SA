@@ -301,9 +301,9 @@ export class SkillStore {
 
   /** 创建或按 slug 覆盖保存一条技能。 */
   save(input: SkillCreateInput, now = new Date()): SkillRecord {
-    const name = input.name.trim().slice(0, 120)
-    const description = input.description.trim().slice(0, 400)
-    const content = input.content.trim().slice(0, 20_000)
+    const name = (input.name ?? '').trim().slice(0, 120)
+    const description = (input.description ?? '').trim().slice(0, 400)
+    const content = (input.content ?? '').trim().slice(0, 20_000)
     if (!name) throw new Error('技能名称不能为空')
     if (!content) throw new Error('技能内容不能为空')
     const slug = normalizeSlug(input.slug?.trim() || name)

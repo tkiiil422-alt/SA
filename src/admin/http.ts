@@ -9,10 +9,11 @@ import { z } from 'zod'
 import { AdminError, type AdminIssue, type TicketSummaryView } from './host.ts'
 import type { TicketFileContentResponse, TicketFileScope, TicketFileTreeEntry, TicketFileTreeResponse } from '../shared/api-types.ts'
 import { ticketStatusLabel } from './labels.ts'
+import { SESSION_MAX_AGE_SEC } from './session-policy.ts'
 
 export const API_PREFIX = '/api'
 export const MAX_BODY = 1_000_000
-export const SESSION_MAX_AGE_SEC = 12 * 60 * 60
+export { SESSION_MAX_AGE_SEC }
 export const MAX_TEXT_FILE = 200 * 1024
 export const MAX_LISTED_FILES = 1000
 export const MAX_TREE_ITEMS = 500
@@ -35,7 +36,7 @@ export const SECURITY_HEADERS: Record<string, string> = {
   'cache-control': 'no-store',
   'x-content-type-options': 'nosniff',
   'x-frame-options': 'DENY',
-  'content-security-policy': "default-src 'self'; style-src 'self' 'unsafe-inline'",
+  'content-security-policy': "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; connect-src 'self' ws: wss:",
 }
 
 export function securityHeaders(): Record<string, string> {
@@ -43,7 +44,7 @@ export function securityHeaders(): Record<string, string> {
   return {
     'cache-control': 'no-store',
     'x-content-type-options': 'nosniff',
-    'content-security-policy': "default-src 'self'; style-src 'self' 'unsafe-inline'",
+    'content-security-policy': "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; connect-src 'self' ws: wss:",
   }
 }
 
@@ -180,9 +181,13 @@ export function serveTarArchive(res: ServerResponse, dir: string, name: string):
 }
 
 function cookiePolicy(req?: IncomingMessage): string {
-  if (process.env.SA_ALLOW_IFRAME !== '1') return 'SameSite=Strict'
-  const proto = req ? header(req, 'x-forwarded-proto').toLowerCase() : ''
-  return proto.includes('https') ? 'SameSite=None; Secure; Partitioned' : 'SameSite=Lax'
+  const socket = req?.socket
+  const ip = socket?.remoteAddress?.toLowerCase()
+  const proxy = ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1'
+  const proto = req && proxy ? header(req, 'x-forwarded-proto').split(',').at(-1)?.trim().toLowerCase() : ''
+  const tls = (socket && 'encrypted' in socket && socket.encrypted === true) || proto === 'https'
+  if (process.env.SA_ALLOW_IFRAME !== '1') return tls ? 'SameSite=Strict; Secure' : 'SameSite=Strict'
+  return tls ? 'SameSite=None; Secure; Partitioned' : 'SameSite=Lax'
 }
 
 export function sessionCookie(token: string, req?: IncomingMessage): string {

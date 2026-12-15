@@ -280,7 +280,7 @@ export const AI_TOOL_COMPAT_PROFILES: Record<string, RunnerCompatInfo> = {
       manual: '--no-approve（默认工作区隔离）',
       acceptEdits: '--no-approve（默认工作区读写与命令）',
       auto: '--approve（信任项目配置与完整工具）',
-      bypassPermissions: '--approve（容器内完全执行所有权限）',
+      bypassPermissions: '--approve（宿主机全权限模式，共享全局工具链）',
       dontAsk: '--approve',
     },
     supportsResume: true,

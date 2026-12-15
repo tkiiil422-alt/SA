@@ -5,12 +5,11 @@
  * - 全量懒加载路由表 + 悬停/空闲预取 + View Transitions 平滑切换
  */
 import { createRoot } from 'react-dom/client'
-import { Suspense, startTransition, useEffect, useState } from 'react'
+import { Suspense, startTransition, useEffect, useRef, useState } from 'react'
 import { get, post } from './api'
 import { AppShell } from './components/AppShell'
 import { GhosynLogo, GhosynMark, Icon } from './icons'
 import {
-  AiToolsPage,
   Director,
   More,
   PAGES,
@@ -48,15 +47,23 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined' && document
 
 function useHash() {
   const [h, set] = useState(location.hash || '#/director')
+  const currentRef = useRef(h)
+  currentRef.current = h
   useEffect(() => {
-    const onHash = () => {
+    const sync = () => {
       const next = location.hash || '#/director'
+      if (next === currentRef.current) return
+      currentRef.current = next
       runWithViewTransition(() => {
         startTransition(() => set(next))
       })
     }
-    addEventListener('hashchange', onHash)
-    return () => removeEventListener('hashchange', onHash)
+    addEventListener('hashchange', sync)
+    addEventListener('popstate', sync)
+    return () => {
+      removeEventListener('hashchange', sync)
+      removeEventListener('popstate', sync)
+    }
   }, [])
   return h
 }
@@ -141,15 +148,21 @@ function App() {
     if (aliasMatch) {
       const targetTab = aliasMatch[1]
       location.replace(`#/hub?tab=${targetTab}`)
+      return
+    }
+    if (/^#\/pi(?:\/|\?|$)/.test(h)) {
+      location.replace('#/tools')
     }
   }, [h])
 
   const ticketMatch = /^#\/tickets\/([^/?]+)/.exec(h)
   const wbMatch = /^#\/workbench\/([^/?]+)/.exec(h)
   const rawKey = /^#\/([a-z0-9-]+)/.exec(h)?.[1] || 'director'
-  const normalizedKey = (rawKey === 'skills' || rawKey === 'mcp' || rawKey === 'channels') ? 'hub' : rawKey
+  const normalizedKey = (rawKey === 'skills' || rawKey === 'mcp' || rawKey === 'channels')
+    ? 'hub'
+    : rawKey === 'pi' ? 'tools' : rawKey
   // 未知路由统一归一化为 director，保证 AppShell 布局模式与主舞台内容始终同步
-  const key = ticketMatch ? 'tickets' : (normalizedKey === 'more' || normalizedKey === 'pi' || PAGES[normalizedKey]) ? normalizedKey : 'director'
+  const key = ticketMatch ? 'tickets' : (normalizedKey === 'more' || PAGES[normalizedKey]) ? normalizedKey : 'director'
 
   useEffect(() => {
     if (auth !== 'in') return
@@ -191,9 +204,7 @@ function App() {
           ? <TicketDetail key={ticketMatch[1]} id={safeDecode(ticketMatch[1]!)} />
           : key === 'workbench'
             ? <WorkbenchPage ticketId={wbTicketId} />
-            : key === 'pi'
-              ? <AiToolsPage initialTab="pi-container" />
-              : key === 'more'
+            : key === 'more'
                 ? <More onLogout={logout} />
                 : Page
                   ? <Page />

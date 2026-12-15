@@ -14,6 +14,7 @@ import type {
   DirectorPromptInjectionContext,
   PluginDescriptor,
   PluginRouteContext,
+  PluginUpgradeContext,
   SubsystemPlugin,
   WorkerPluginContext,
   WorkerPromptInjectionContext,
@@ -205,6 +206,17 @@ export class PluginRegistry {
     return false
   }
 
+  /** 遍历已启用插件处理 `/api/*` WebSocket 升级请求；命中即止。 */
+  async handleUpgrade(ctx: PluginUpgradeContext): Promise<boolean> {
+    for (const plugin of this.plugins) {
+      if (!plugin.handleUpgrade || !this.isEnabled(plugin)) continue
+      if (plugin.routesPrefix && !ctx.route.startsWith(plugin.routesPrefix)) continue
+      const handled = await plugin.handleUpgrade(ctx)
+      if (handled) return true
+    }
+    return false
+  }
+
   /** 查找并执行 Director 只读查询扩展动作；未命中返回 `{ matched: false }`。 */
   async dispatchDirectorQuery(
     action: string,
@@ -276,8 +288,10 @@ export class PluginRegistry {
       if (!plugin.directorPromptSection || !this.isEnabled(plugin)) return
       // Director has already resolved memory against its session and scope. Never run it twice.
       if (plannedMemory && plugin.id === TIER1_MEMORY_PLUGIN) return
-      // 独立问候轮次仅放行 memory-skills 提取极简跨任务语言/称呼习惯，跳过无关业务与编排插件
-      if (ctx.intentKind === 'greeting' && plugin.id !== TIER1_MEMORY_PLUGIN) return
+      // 独立问候轮次仅放行 memory-skills（及显式激活常驻 Bot 时的 chief-team 人设），跳过无关业务与编排插件
+      const keepBotPersonaOnGreeting = plugin.id === 'chief-team'
+        && (Boolean(ctx.botHandle) || Boolean(ctx.userMessage && ctx.userMessage.includes('@')))
+      if (ctx.intentKind === 'greeting' && plugin.id !== TIER1_MEMORY_PLUGIN && !keepBotPersonaOnGreeting) return
       try {
         const text = plugin.directorPromptSection(ctx)?.trim()
         if (text) rawEntries.push({ index, id: plugin.id, text })

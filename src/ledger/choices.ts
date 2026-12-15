@@ -34,7 +34,7 @@ export class ModelChoices {
   private readonly upsert: StatementSync
   private readonly select: StatementSync
 
-  constructor(private readonly db: DatabaseSync, now?: () => Date) {
+  constructor(db: DatabaseSync, now?: () => Date) {
     this.now = now ?? (() => new Date())
     db.exec(SCHEMA)
     this.upsert = db.prepare(`

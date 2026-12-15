@@ -14,6 +14,10 @@ import './director.css'
 import { usePluginState } from './components/AppShell'
 import { WechatConversation } from './components/WechatConversation'
 import { BrowserHandoff } from './components/BrowserHandoff'
+import { CodeSandboxSheet, SessionArtifactsPanel } from './components/ArtifactCard'
+import { MeetingMinutesSheet } from './components/MeetingMinutesSheet'
+import { RunnerModelSelect } from './components/RunnerModelSelect'
+import './styles/boost-features.css'
 import { usePoll, ago, money } from './hooks'
 import { useLive } from './useLive'
 import { GhosynMark, Icon } from './icons'
@@ -190,8 +194,23 @@ interface PendingAct {
   summary: string
   status: 'pending' | 'approved' | 'rejected' | 'expired'
   resultText?: string
+  meta?: {
+    rememberable?: boolean
+    rememberScopeSummary?: string
+  }
   expiresAt: string
   createdAt: string
+}
+
+interface ApprovalGrantItem {
+  id: string
+  scopeKey: string
+  toolName: string
+  patternSummary: string
+  ownerKey: string
+  expiresAt: string
+  createdAt: string
+  usedCount: number
 }
 
 interface SessionItem {
@@ -244,11 +263,22 @@ interface TrackStep {
   pendingActionId?: string
 }
 
+interface TeamBotOption {
+  id?: string
+  handle: string
+  name: string
+  avatar: string
+  roleTitle?: string
+  autonomyLevel?: 'read_only' | 'confirm_write' | 'autonomous'
+  enabled?: boolean
+}
+
 interface LiveTurnState {
   mode: 'send' | 'reconnect'
   sessionId: string
   userText: string
   userContext?: DirectorChatContext
+  bot?: TeamBotOption
   createdAt: string
   startedAtMs: number
   streamText: string
@@ -287,6 +317,7 @@ function summarizeContextTags(ctx?: DirectorChatContext | Record<string, unknown
     tags.push(`目录：${shortDir}`)
   }
   if (c.runnerId) tags.push(`引擎：${c.runnerId}`)
+  if (c.model) tags.push(`模型：${c.model}`)
   if (c.permissionMode) tags.push(`权限：${PERMISSION_LABEL_MAP[c.permissionMode] || c.permissionMode}`)
   if (c.thinkingLevel) tags.push(`思考：${THINKING_LABEL_MAP[c.thinkingLevel] || c.thinkingLevel}`)
   if (c.strategy === 'plan_first') tags.push('先出 DAG 方案')
@@ -354,6 +385,52 @@ const QUICK_CHIPS: { label: string; cmd?: string; fill?: string }[] = [
   { label: '/帮助', cmd: '/帮助' },
   { label: 'DAG 拆解', fill: STARTER_CARDS[0]!.prompt },
 ]
+
+const BUILTIN_TEAM_BOTS: ReadonlyArray<TeamBotOption> = [
+  { handle: 'chief', name: '幕僚长', avatar: '🎖️', roleTitle: '全局统筹与主动汇报', autonomyLevel: 'confirm_write', enabled: true },
+  { handle: 'researcher', name: '深度研究员', avatar: '🔭', roleTitle: '网页调研与知识库交叉检索', autonomyLevel: 'read_only', enabled: true },
+  { handle: 'engineer', name: '工程专家', avatar: '🛠️', roleTitle: '架构设计与多引擎研发派单', autonomyLevel: 'confirm_write', enabled: true },
+  { handle: 'ops', name: '运维哨兵', avatar: '🛡️', roleTitle: '系统巡检与安全治理', autonomyLevel: 'confirm_write', enabled: true },
+  { handle: 'secretary', name: '私人秘书', avatar: '📋', roleTitle: '日程邮件分拣与会议纪要', autonomyLevel: 'confirm_write', enabled: true },
+]
+
+function findMentionedBot(text: string, bots: readonly TeamBotOption[]): TeamBotOption | undefined {
+  if (!text || bots.length === 0) return undefined
+  const re = /@([a-zA-Z0-9_\u4e00-\u9fa5-]{2,32})/g
+  let m: RegExpExecArray | null
+  while ((m = re.exec(text)) !== null) {
+    // 忽略邮箱地址中的 `@`（如 alice@ops.example.com），避免误判为常驻角色提及
+    if (m.index > 0 && /[A-Za-z0-9._%+-]/.test(text[m.index - 1]!)) continue
+    const token = (m[1] ?? '').trim()
+    const lower = token.toLowerCase()
+    const hit = bots.find(b => b.handle.toLowerCase() === lower || b.name === token)
+      ?? bots.find(b => token.startsWith(b.name) || lower.startsWith(b.handle.toLowerCase()))
+    if (hit) return hit
+  }
+  return undefined
+}
+
+function readMessageBotMeta(m: DirMessage, bots: readonly TeamBotOption[]): TeamBotOption | undefined {
+  const raw = m.meta?.bot
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    const obj = raw as Record<string, unknown>
+    const handle = typeof obj.handle === 'string' ? obj.handle.trim() : ''
+    const name = typeof obj.name === 'string' ? obj.name.trim() : ''
+    if (handle || name) {
+      const matched = handle ? bots.find(b => b.handle === handle) : undefined
+      return {
+        handle: handle || matched?.handle || 'bot',
+        name: name || matched?.name || handle,
+        avatar: typeof obj.avatar === 'string' && obj.avatar ? obj.avatar : (matched?.avatar || '🤖'),
+        roleTitle: typeof obj.roleTitle === 'string' ? obj.roleTitle : matched?.roleTitle,
+      }
+    }
+  }
+  if (m.role === 'user') {
+    return findMentionedBot(m.content || '', bots)
+  }
+  return undefined
+}
 
 interface SessionDetailState {
   session: SessionItem
@@ -781,6 +858,7 @@ const ThinkingActionTrack = memo(function ThinkingActionTrack({
 
 interface MessageItemProps {
   m: DirMessage
+  botBadge?: TeamBotOption
   toolResultMap: Map<string, DirMessage>
   manageMsgs: boolean
   picked: boolean
@@ -792,6 +870,7 @@ interface MessageItemProps {
 
 const MessageItem = memo(function MessageItem({
   m,
+  botBadge,
   toolResultMap,
   manageMsgs,
   picked,
@@ -820,8 +899,13 @@ const MessageItem = memo(function MessageItem({
     inner = (
       <div className={m.archived ? 'dir-turn is-user is-arch' : 'dir-turn is-user'}>
         <div className="dir-userbubble">
-          {parsed.metaTags.length > 0 && (
+          {(botBadge || parsed.metaTags.length > 0) && (
             <div className="dir-msg-ctx">
+              {botBadge && (
+                <span className="dir-msg-ctxchip is-bot" title={botBadge.roleTitle || `${botBadge.name} (@${botBadge.handle})`}>
+                  {botBadge.avatar} {botBadge.name} (@{botBadge.handle})
+                </span>
+              )}
               {parsed.metaTags.map(tag => (
                 <span key={tag} className={tag.includes('完全权限') ? 'dir-msg-ctxchip is-bypass' : 'dir-msg-ctxchip'}>{tag}</span>
               ))}
@@ -860,6 +944,13 @@ const MessageItem = memo(function MessageItem({
     const durationMs = typeof m.meta?.durationMs === 'number' ? m.meta.durationMs : undefined
     inner = (
       <div className={m.archived ? 'dir-turn is-ai is-arch' : 'dir-turn is-ai'}>
+        {botBadge && (
+          <div className="dir-rolebadge" title={botBadge.roleTitle || `${botBadge.name} (@${botBadge.handle})`}>
+            <span aria-hidden="true">{botBadge.avatar}</span>
+            <b>{botBadge.name}</b>
+            <span className="dir-rolebadge__handle mono">@{botBadge.handle}</span>
+          </div>
+        )}
         {(thoughtText.trim().length > 0 || calls.length > 0) && (
           <ThinkingActionTrack
             isLive={false}
@@ -919,6 +1010,7 @@ const MessageItem = memo(function MessageItem({
   && prev.m.content === next.m.content
   && (prev.m.toolCalls?.length ?? 0) === (next.m.toolCalls?.length ?? 0)
   && prev.m.meta === next.m.meta
+  && prev.botBadge?.handle === next.botBadge?.handle
   && prev.toolResultMap === next.toolResultMap)
 
 /** 检测当前输入或停留目录是否为不可直接挂载的系统根目录或受保护目录，返回中文提示。 */
@@ -1149,15 +1241,21 @@ interface DirectorComposerProps {
   thinkingLevel: ThinkingLevel
   sessionPermissionMode?: RunnerPermissionMode | ''
   modelOverride?: string
+  gatewayModels?: ConsoleModelOption[]
   readyProjects: { id: string; name: string }[]
   runners: RunnerDescriptor[]
+  teamBots: readonly TeamBotOption[]
+  selectedBotHandle: string
+  onSelectBotHandle: (handle: string) => void
   draftSeed: { id: number; text: string } | null
   focusNonce: number
   contextGetterRef?: MutableRefObject<DirectorComposerContextHandle | null>
   onChangeSessionPermission?: (next: RunnerPermissionMode | null) => Promise<boolean>
-  onSend: (text: string, attachments?: DirectorAttachmentDraft[], context?: DirectorChatContext) => Promise<boolean>
+  onSend: (text: string, attachments?: DirectorAttachmentDraft[], context?: DirectorChatContext, botHandle?: string) => Promise<boolean>
   onStop: () => void
   onOpenTemplates: () => void
+  onOpenSandbox?: () => void
+  onOpenMeeting?: () => void
   onNewChat: () => void
 }
 
@@ -1168,8 +1266,12 @@ const DirectorComposer = memo(function DirectorComposer({
   thinkingLevel,
   sessionPermissionMode,
   modelOverride,
+  gatewayModels = [],
   readyProjects,
   runners,
+  teamBots,
+  selectedBotHandle,
+  onSelectBotHandle,
   draftSeed,
   focusNonce,
   contextGetterRef,
@@ -1177,6 +1279,8 @@ const DirectorComposer = memo(function DirectorComposer({
   onSend,
   onStop,
   onOpenTemplates,
+  onOpenSandbox,
+  onOpenMeeting,
   onNewChat,
 }: DirectorComposerProps) {
   const [input, setInput] = useState('')
@@ -1190,6 +1294,7 @@ const DirectorComposer = memo(function DirectorComposer({
   const [bindMode, setBindMode] = useState<ProjectWorkspaceMode>(initialCtx.projectMode || 'worktree')
   const [customDir, setCustomDir] = useState(initialCtx.customDir || '')
   const [runnerId, setRunnerId] = useState(initialCtx.runnerId || '')
+  const [dispatchModel, setDispatchModel] = useState(initialCtx.model || '')
   const [draftPermissionMode, setDraftPermissionMode] = useState<RunnerPermissionMode | ''>(() => (
     typeof initialCtx.permissionMode === 'string' && VALID_PERMISSION_SET.has(initialCtx.permissionMode)
       ? initialCtx.permissionMode as RunnerPermissionMode
@@ -1203,6 +1308,8 @@ const DirectorComposer = memo(function DirectorComposer({
 
   const [slashIndex, setSlashIndex] = useState(0)
   const [slashDismissed, setSlashDismissed] = useState(false)
+  const [mentionIndex, setMentionIndex] = useState(0)
+  const [mentionDismissed, setMentionDismissed] = useState(false)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
   const prevSessionPermRef = useRef<{ sid: string; perm: RunnerPermissionMode | '' }>({
@@ -1263,11 +1370,12 @@ const DirectorComposer = memo(function DirectorComposer({
       ...(bindProjectId ? { projectId: bindProjectId, projectMode: bindMode } : {}),
       ...(customDir.trim() ? { customDir: customDir.trim() } : {}),
       ...(runnerId ? { runnerId } : {}),
+      ...(dispatchModel && runnerId !== 'script' ? { model: dispatchModel } : {}),
       ...(draftPermissionMode && runnerId !== 'script' ? { permissionMode: draftPermissionMode } : {}),
       ...(strategy !== 'auto' ? { strategy } : {}),
       requireVerify,
     })
-  }, [bindProjectId, bindMode, customDir, runnerId, draftPermissionMode, strategy, requireVerify])
+  }, [bindProjectId, bindMode, customDir, runnerId, dispatchModel, draftPermissionMode, strategy, requireVerify])
 
   const addFiles = useCallback(async (files: FileList | File[]) => {
     const list = Array.from(files)
@@ -1329,6 +1437,47 @@ const DirectorComposer = memo(function DirectorComposer({
     setSlashIndex(0)
   }, [slashMatches.length, input])
 
+  // `@` 快捷提及匹配（在行首或空格后键入 `@` 时弹出常驻 Bot 列表，支持 handle/名称/职责模糊筛选）
+  const mentionQuery = useMemo(() => {
+    if (mentionDismissed || slashMatches.length > 0) return null
+    const m = /(?:^|\s)@([a-zA-Z0-9_\u4e00-\u9fa5-]*)$/.exec(input)
+    return m ? { raw: m[0], query: (m[1] ?? '').toLowerCase() } : null
+  }, [input, mentionDismissed, slashMatches.length])
+
+  const mentionMatches = useMemo(() => {
+    if (!mentionQuery) return []
+    const q = mentionQuery.query
+    if (!q) return [...teamBots]
+    return teamBots.filter(b =>
+      b.handle.toLowerCase().includes(q)
+      || b.name.toLowerCase().includes(q)
+      || (b.roleTitle ?? '').toLowerCase().includes(q),
+    )
+  }, [mentionQuery, teamBots])
+
+  useEffect(() => {
+    setMentionIndex(0)
+  }, [mentionMatches.length, mentionQuery?.query])
+
+  const selectedBot = useMemo(
+    () => (selectedBotHandle ? teamBots.find(b => b.handle === selectedBotHandle) : undefined),
+    [selectedBotHandle, teamBots],
+  )
+
+  const insertBotMention = useCallback((bot: TeamBotOption, replaceTrailingToken = false) => {
+    setMentionDismissed(false)
+    setInput(prev => {
+      if (replaceTrailingToken) {
+        const replaced = prev.replace(/(^|\s)@[a-zA-Z0-9_\u4e00-\u9fa5-]*$/, `$1@${bot.handle} `)
+        if (replaced !== prev) return replaced
+      }
+      if (prev.includes(`@${bot.handle}`)) return prev
+      const trimmed = prev.trimStart()
+      return trimmed ? `@${bot.handle} ${trimmed}` : `@${bot.handle} `
+    })
+    setTimeout(() => textareaRef.current?.focus(), 20)
+  }, [])
+
   const buildStructuredContext = useCallback((): DirectorChatContext | undefined => {
     const ctx: DirectorChatContext = {}
     if (bindProjectId) {
@@ -1340,7 +1489,8 @@ const DirectorComposer = memo(function DirectorComposer({
       ctx.customDir = customDir.trim()
     }
     if (runnerId) ctx.runnerId = runnerId
-    if (modelOverride) ctx.model = modelOverride
+    if (runnerId !== 'script' && dispatchModel) ctx.model = dispatchModel
+    else if (modelOverride) ctx.model = modelOverride
     ctx.thinkingLevel = thinkingLevel
     if (displayPermission) {
       ctx.permissionMode = displayPermission
@@ -1352,7 +1502,7 @@ const DirectorComposer = memo(function DirectorComposer({
       ctx.requireVerify = requireVerify
     }
     return Object.keys(ctx).length > 0 ? ctx : undefined
-  }, [bindProjectId, bindMode, customDir, runnerId, modelOverride, thinkingLevel, displayPermission, pendingClearSid, activeSid, incompatibleSessionPerm, strategy, requireVerify, readyProjects])
+  }, [bindProjectId, bindMode, customDir, runnerId, dispatchModel, modelOverride, thinkingLevel, displayPermission, pendingClearSid, activeSid, incompatibleSessionPerm, strategy, requireVerify, readyProjects])
 
   const markContextSent = useCallback(() => {
     setPendingClearSid(prev => (prev === activeSid ? null : prev))
@@ -1370,6 +1520,13 @@ const DirectorComposer = memo(function DirectorComposer({
 
   const activeChips = useMemo(() => {
     const chips: { key: string; label: string; tone?: 'bypass'; onClear?: () => void }[] = []
+    if (selectedBot) {
+      chips.push({
+        key: 'bot',
+        label: `常驻角色：${selectedBot.avatar} ${selectedBot.name} (@${selectedBot.handle})`,
+        onClear: () => onSelectBotHandle(''),
+      })
+    }
     if (bindProjectId) {
       const pName = readyProjects.find(p => p.id === bindProjectId)?.name || bindProjectId
       chips.push({ key: 'project', label: `项目：${pName} · ${bindMode}`, onClear: () => setBindProjectId('') })
@@ -1380,6 +1537,9 @@ const DirectorComposer = memo(function DirectorComposer({
     if (runnerId) {
       const rName = runners.find(r => r.id === runnerId)?.name || runnerId
       chips.push({ key: 'runner', label: `引擎：${rName}`, onClear: () => setRunnerId('') })
+    }
+    if (dispatchModel && runnerId !== 'script') {
+      chips.push({ key: 'dispatchModel', label: `模型：${dispatchModel}`, onClear: () => setDispatchModel('') })
     }
     if (displayPermission) {
       chips.push({
@@ -1398,20 +1558,22 @@ const DirectorComposer = memo(function DirectorComposer({
       chips.push({ key: 'think', label: `思考：${THINKING_LABEL_MAP[thinkingLevel] || thinkingLevel}` })
     }
     return chips
-  }, [bindProjectId, bindMode, customDir, runnerId, displayPermission, updatePermissionMode, strategy, thinkingLevel, readyProjects, runners])
+  }, [selectedBot, onSelectBotHandle, bindProjectId, bindMode, customDir, runnerId, dispatchModel, displayPermission, updatePermissionMode, strategy, thinkingLevel, readyProjects, runners])
 
   const submit = async (overrideCmd?: string) => {
     const raw = (overrideCmd ?? input).trim()
     const currentAtts = overrideCmd ? [] : attachments
-    if ((!raw && currentAtts.length === 0) || sending) return
+    if (!raw && currentAtts.length === 0) return
     const isSlash = raw.startsWith('/')
     const ctx = isSlash ? undefined : buildStructuredContext()
+    const effectiveBotHandle = isSlash ? undefined : (selectedBotHandle || undefined)
     if (!overrideCmd) {
       setInput('')
       setAttachments([])
       setSlashDismissed(false)
+      setMentionDismissed(false)
     }
-    const ok = await onSend(raw, currentAtts.length > 0 ? currentAtts : undefined, ctx)
+    const ok = await onSend(raw, currentAtts.length > 0 ? currentAtts : undefined, ctx, effectiveBotHandle)
     if (ok && !isSlash) {
       markContextSent()
     }
@@ -1510,10 +1672,16 @@ const DirectorComposer = memo(function DirectorComposer({
                     setRunnerId(nextRunner)
                     if (nextRunner === 'script') {
                       setDraftPermissionMode('')
-                    } else if (nextRunner && rawEffectivePermission) {
-                      const nextDesc = runners.find(r => r.id === nextRunner)
-                      if (nextDesc?.supportedPermissionModes?.length && !nextDesc.supportedPermissionModes.includes(rawEffectivePermission)) {
-                        updatePermissionMode('')
+                      setDispatchModel('')
+                    } else {
+                      if (nextRunner === 'pi' && dispatchModel && !gatewayModels.some(m => m.ref === dispatchModel)) {
+                        setDispatchModel('')
+                      }
+                      if (nextRunner && rawEffectivePermission) {
+                        const nextDesc = runners.find(r => r.id === nextRunner)
+                        if (nextDesc?.supportedPermissionModes?.length && !nextDesc.supportedPermissionModes.includes(rawEffectivePermission)) {
+                          updatePermissionMode('')
+                        }
                       }
                     }
                   }}
@@ -1526,6 +1694,19 @@ const DirectorComposer = memo(function DirectorComposer({
                   ))}
                 </select>
               </label>
+              <div className="dir-ctxfield">
+                <span>偏好执行模型（派单用）</span>
+                <RunnerModelSelect
+                  runnerId={runnerId}
+                  runners={runners}
+                  gatewayModels={gatewayModels}
+                  value={runnerId === 'script' ? '' : dispatchModel}
+                  onChange={setDispatchModel}
+                  disabled={runnerId === 'script'}
+                  ariaLabel="偏好执行模型"
+                  defaultLabel={runnerId === 'script' ? '脚本执行器不使用模型' : '默认（跟随全局或引擎设定）'}
+                />
+              </div>
               <label className="dir-ctxfield">
                 <span>偏好执行权限（最高完全权限）</span>
                 <select
@@ -1559,7 +1740,77 @@ const DirectorComposer = memo(function DirectorComposer({
           </div>
         )}
 
+        <div className="dir-botbar" role="group" aria-label="常驻 Bot 团队切换与 @ 提及">
+          <button
+            type="button"
+            className={!selectedBotHandle ? 'dir-botpill is-active' : 'dir-botpill'}
+            aria-pressed={!selectedBotHandle}
+            title="使用默认 GY 智能体全局助手"
+            onClick={() => onSelectBotHandle('')}
+          >
+            <span aria-hidden="true">✦</span>
+            <span>默认 GY</span>
+          </button>
+          {teamBots.map(bot => {
+            const active = selectedBotHandle === bot.handle
+            return (
+              <div key={bot.handle} className={active ? 'dir-botpill-group is-active' : 'dir-botpill-group'}>
+                <button
+                  type="button"
+                  className={active ? 'dir-botpill is-active' : 'dir-botpill'}
+                  aria-label={`${bot.name} (@${bot.handle})`}
+                  aria-pressed={active}
+                  title={`${bot.name} (@${bot.handle})${bot.roleTitle ? ` · ${bot.roleTitle}` : ''}（点击切换为当前常驻角色）`}
+                  onClick={() => {
+                    onSelectBotHandle(active ? '' : bot.handle)
+                    setTimeout(() => textareaRef.current?.focus(), 20)
+                  }}
+                >
+                  <span aria-hidden="true">{bot.avatar}</span>
+                  <span>{bot.name}</span>
+                  <span className="dir-botpill__handle sr-only">@{bot.handle}</span>
+                  {bot.autonomyLevel === 'read_only' && <span className="dir-botpill__tag">只读</span>}
+                </button>
+                <button
+                  type="button"
+                  className="dir-botpill__at"
+                  aria-label={`在输入框提及 @${bot.handle}`}
+                  title={`在输入框插入 @${bot.handle} 快捷提及或接力`}
+                  onClick={() => insertBotMention(bot, false)}
+                >
+                  @
+                </button>
+              </div>
+            )
+          })}
+          <a className="dir-botmanage" href="#/hub?tab=automation" title="前往幕僚长与常驻 Bot 团队工作室">管理团队 →</a>
+        </div>
+
         <div className="dir-composer-wrap">
+          {mentionMatches.length > 0 && (
+            <div className="dir-slashmenu" role="listbox" aria-label="快捷提及常驻角色">
+              <div className="dir-slashmenu__head">
+                <span>快捷提及常驻角色（@botHandle）</span>
+                <span>↑↓ 选择 · Enter / Tab 插入</span>
+              </div>
+              {mentionMatches.map((bot, idx) => (
+                <button
+                  key={bot.handle}
+                  type="button"
+                  role="option"
+                  aria-selected={idx === mentionIndex}
+                  className={idx === mentionIndex ? 'dir-slashitem is-active' : 'dir-slashitem'}
+                  onMouseEnter={() => setMentionIndex(idx)}
+                  onMouseDown={e => { e.preventDefault(); insertBotMention(bot, true) }}
+                >
+                  <span className="dir-slashcmd">{bot.avatar} @{bot.handle}</span>
+                  <span className="dir-slashdesc">{bot.name}{bot.roleTitle ? ` · ${bot.roleTitle}` : ''}</span>
+                  {bot.autonomyLevel === 'read_only' && <span className="dir-slashalias">只读</span>}
+                </button>
+              ))}
+            </div>
+          )}
+
           {slashMatches.length > 0 && (
             <div className="dir-slashmenu" role="listbox" aria-label="斜杠命令补全">
               <div className="dir-slashmenu__head">
@@ -1627,7 +1878,7 @@ const DirectorComposer = memo(function DirectorComposer({
               aria-label="给 GY 智能体的消息"
               rows={1}
               value={input}
-              onChange={e => { setSlashDismissed(false); setInput(e.target.value) }}
+              onChange={e => { setSlashDismissed(false); setMentionDismissed(false); setInput(e.target.value) }}
               onPaste={e => {
                 const items = Array.from(e.clipboardData?.items ?? [])
                 const files = items.filter(it => it.kind === 'file').map(it => it.getAsFile()).filter((f): f is File => f !== null)
@@ -1637,6 +1888,31 @@ const DirectorComposer = memo(function DirectorComposer({
                 }
               }}
               onKeyDown={e => {
+                if (mentionMatches.length > 0) {
+                  if (e.key === 'ArrowDown') {
+                    e.preventDefault()
+                    setMentionIndex(i => (i + 1) % mentionMatches.length)
+                    return
+                  }
+                  if (e.key === 'ArrowUp') {
+                    e.preventDefault()
+                    setMentionIndex(i => (i - 1 + mentionMatches.length) % mentionMatches.length)
+                    return
+                  }
+                  if (e.key === 'Escape') {
+                    e.preventDefault()
+                    setMentionDismissed(true)
+                    return
+                  }
+                  if ((e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) && !e.nativeEvent.isComposing) {
+                    const chosen = mentionMatches[mentionIndex]
+                    if (chosen) {
+                      e.preventDefault()
+                      insertBotMention(chosen, true)
+                      return
+                    }
+                  }
+                }
                 if (slashMatches.length > 0) {
                   if (e.key === 'ArrowDown') {
                     e.preventDefault()
@@ -1670,11 +1946,13 @@ const DirectorComposer = memo(function DirectorComposer({
                 }
               }}
               placeholder={
-                activeChannel === 'feishu'
-                  ? '发消息给 GY 智能体（输入 / 查看快捷命令，支持粘贴截图/拖入日志，同步推送飞书）…'
-                  : activeChannel === 'qq'
-                    ? '发消息给 GY 智能体（输入 / 查看快捷命令，支持粘贴截图/拖入日志，同步推送 QQ）…'
-                    : '向 GY 智能体 下达目标，/ 看命令'
+                selectedBot
+                  ? `向 ${selectedBot.avatar} ${selectedBot.name} (@${selectedBot.handle}) 下达目标，@ 提及/接力其他角色，/ 看命令`
+                  : activeChannel === 'feishu'
+                    ? '发消息给 GY 智能体（输入 @ 点名常驻角色，/ 查看快捷命令，支持粘贴截图/拖入日志，同步推送飞书）…'
+                    : activeChannel === 'qq'
+                      ? '发消息给 GY 智能体（输入 @ 点名常驻角色，/ 查看快捷命令，支持粘贴截图/拖入日志，同步推送 QQ）…'
+                      : '向 GY 智能体 下达目标，@ 点名团队角色，/ 看命令'
               }
             />
             <div className="dir-box__bar">
@@ -1682,17 +1960,35 @@ const DirectorComposer = memo(function DirectorComposer({
                 <button
                   type="button"
                   className="dir-chip"
-                  disabled={sending}
                   title="上传截图、日志或代码文件（也可直接 Ctrl+V 粘贴或拖拽到输入框）"
                   onClick={() => fileInputRef.current?.click()}
                 >
                   <Icon name="paperclip" size={13} />
                   <span>附件{attachments.length > 0 ? ` (${attachments.length})` : ''}</span>
                 </button>
+                {onOpenSandbox && (
+                  <button
+                    type="button"
+                    className="dir-chip"
+                    title="运行轻量 Python/JS 沙箱并生成图表/Excel/HTML 交付物"
+                    onClick={onOpenSandbox}
+                  >
+                    <span>🧪 代码沙箱</span>
+                  </button>
+                )}
+                {onOpenMeeting && (
+                  <button
+                    type="button"
+                    className="dir-chip"
+                    title="上传会议录音或纪要文本，自动拆解待办并一键转工单"
+                    onClick={onOpenMeeting}
+                  >
+                    <span>📋 会议纪要</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   className="dir-chip"
-                  disabled={sending}
                   onClick={onOpenTemplates}
                 >
                   <span>模板库</span>
@@ -1710,22 +2006,27 @@ const DirectorComposer = memo(function DirectorComposer({
                     key={ch.label}
                     type="button"
                     className="dir-chip"
-                    disabled={sending}
                     onClick={() => ch.cmd ? void submit(ch.cmd) : (setInput(ch.fill || ''), setTimeout(() => textareaRef.current?.focus(), 20))}
                   >
                     {ch.label}
                   </button>
                 ))}
               </div>
-              {sending ? (
-                <button type="button" className="dir-send is-stop" onClick={onStop} aria-label="停止推理">
+              {sending && (
+                <button type="button" className="dir-send is-stop" onClick={onStop} title="仅停止当前生成" aria-label="停止推理">
                   <Icon name="x" size={16} />
                 </button>
-              ) : (
-                <button type="button" className="dir-send" disabled={!input.trim() && attachments.length === 0} onClick={() => void submit()} aria-label="发送消息">
-                  <Icon name="arrowUp" size={17} stroke={2.1} />
-                </button>
               )}
+              <button
+                type="button"
+                className="dir-send"
+                disabled={!input.trim() && attachments.length === 0}
+                onClick={() => void submit()}
+                title={sending ? '立即打断并发送新消息' : '发送消息'}
+                aria-label="发送消息"
+              >
+                <Icon name="arrowUp" size={17} stroke={2.1} />
+              </button>
             </div>
           </div>
         </div>
@@ -1746,14 +2047,19 @@ export function Director() {
   const { disabled: disabledPlugins, ready: pluginsReady } = usePluginState()
   const missionsEnabled = pluginsReady && !disabledPlugins.has('missions')
   const sessionsPoll = usePoll<{ status: any; items: SessionItem[]; pendingActions: PendingAct[]; defaultSessionId?: string | null }>('api/director/sessions', 6000)
+  const grantsPoll = usePoll<{ items: ApprovalGrantItem[] }>('api/director/approval-grants', 15000)
+  const [grantsOpen, setGrantsOpen] = useState(false)
   const [defaultSessionOverride, setDefaultSessionOverride] = useState<string | null | undefined>(undefined)
   const missionsPoll = usePoll<MissionListResponse>(missionsEnabled ? 'api/missions?limit=12' : null, 6000)
   const projectsPoll = usePoll<{ items: { id: string; name: string; status: string }[] }>('api/projects', 30000)
   const modelsPoll = usePoll<{ default?: string; items?: ConsoleModelOption[] }>('api/models', 60000)
   const runnersPoll = usePoll<{ items?: RunnerDescriptor[] }>('api/runners', 60000)
+  const teamEnabled = !pluginsReady || !disabledPlugins.has('chief-team')
+  const teamBotsPoll = usePoll<{ items?: TeamBotOption[] }>(teamEnabled ? 'api/team/bots' : null, 45000)
   const { board } = useLive()
 
   const [selectedId, setSelectedId] = useState<string>('')
+  const [selectedBotHandle, setSelectedBotHandle] = useState<string>('')
   const selectedIdRef = useRef<string>('')
   selectedIdRef.current = selectedId
   const [detailLimit, setDetailLimit] = useState(60)
@@ -1787,6 +2093,9 @@ export function Director() {
   const [msgSearchOpen, setMsgSearchOpen] = useState(false)
   const [msgSearch, setMsgSearch] = useState('')
   const [templatesOpen, setTemplatesOpen] = useState(false)
+  const [sandboxOpen, setSandboxOpen] = useState(false)
+  const [meetingOpen, setMeetingOpen] = useState(false)
+  const [artifactNonce, setArtifactNonce] = useState(0)
   const [customTemplates, setCustomTemplates] = useState<PromptTemplate[]>(loadCustomTemplates)
   const [newTplTitle, setNewTplTitle] = useState('')
   const [newTplPrompt, setNewTplPrompt] = useState('')
@@ -1836,6 +2145,7 @@ export function Director() {
   const { busy, run } = useAction()
   const feedRef = useRef<HTMLDivElement>(null)
   const abortRef = useRef<AbortController | null>(null)
+  const sendSeqRef = useRef(0)
   const reconnectAbortRef = useRef<AbortController | null>(null)
   const reconnectSessionRef = useRef<string>('')
   const detailAbortRef = useRef<AbortController | null>(null)
@@ -1896,12 +2206,20 @@ export function Director() {
   const qqSessions = useMemo(() => items.filter(s => s.channel === 'qq'), [items])
   const st = sessionsPoll.d?.status
   const globalPending = sessionsPoll.d?.pendingActions ?? []
+  const approvalGrants = grantsPoll.d?.items ?? []
   const missions = missionsEnabled ? (missionsPoll.d?.items ?? []) : []
   const readyProjects = useMemo(
     () => (projectsPoll.d?.items ?? []).filter(p => p.status === 'ready').map(p => ({ id: p.id, name: p.name })),
     [projectsPoll.d],
   )
   const runners = runnersPoll.d?.items ?? []
+  const teamBots = useMemo((): TeamBotOption[] => {
+    const raw = teamBotsPoll.d?.items
+    if (Array.isArray(raw) && raw.length > 0) {
+      return raw.filter(b => b && typeof b.handle === 'string' && b.enabled !== false)
+    }
+    return [...BUILTIN_TEAM_BOTS]
+  }, [teamBotsPoll.d])
 
   const openTickets = board?.open ?? []
   const needCount = openTickets.filter(t => t.needsPerson).length
@@ -2445,10 +2763,22 @@ export function Director() {
     text: string,
     attachments?: DirectorAttachmentDraft[],
     context?: DirectorChatContext,
+    botHandle?: string,
   ): Promise<boolean> => {
     const clean = text.trim()
     const cleanAtts = (attachments ?? []).slice(0, 6)
-    if ((!clean && cleanAtts.length === 0) || sendingRef.current) return false
+    if (!clean && cleanAtts.length === 0) return false
+
+    // 显式 `@botHandle` 提及优先于常驻栏粘性选中角色，与后端 DirectorService 路由优先级保持一致
+    const mentionedBot = findMentionedBot(clean, teamBots)
+    const resolvedBot = mentionedBot ?? (botHandle ? teamBots.find(b => b.handle === botHandle) : undefined)
+    const effectiveBotHandle = mentionedBot?.handle ?? botHandle
+
+    const mySeq = ++sendSeqRef.current
+    if (abortRef.current) {
+      abortRef.current.abort()
+      abortRef.current = null
+    }
 
     // 若当前存在活跃流重连，先断开让位于本轮发送流
     reconnectAbortRef.current?.abort()
@@ -2476,6 +2806,7 @@ export function Director() {
       sessionId: sid,
       userText: optimisticLabel,
       userContext: context,
+      ...(resolvedBot ? { bot: resolvedBot } : {}),
       createdAt: new Date().toISOString(),
       startedAtMs: Date.now(),
       streamText: '',
@@ -2497,6 +2828,7 @@ export function Director() {
       deliverToWechat: imChannel ? syncChannel : false,
       thinkingLevel: context?.thinkingLevel ?? sessionThinkingLevel,
       ...(sid ? { sessionId: sid } : {}),
+      ...(effectiveBotHandle ? { botHandle: effectiveBotHandle } : {}),
       ...(context ? { context } : {}),
       ...(cleanAtts.length > 0 ? {
         attachments: cleanAtts.map(a => ({
@@ -2513,9 +2845,10 @@ export function Director() {
     abortRef.current = ctl
 
     const scheduleFlush = () => {
-      if (streamRafRef.current !== null) return
+      if (sendSeqRef.current !== mySeq || streamRafRef.current !== null) return
       streamRafRef.current = requestAnimationFrame(() => {
         streamRafRef.current = null
+        if (sendSeqRef.current !== mySeq) return
         const nextText = streamTextRef.current
         const nextThought = thoughtTextRef.current
         setLiveTurn(prev => (prev && prev.mode === 'send'
@@ -2525,6 +2858,7 @@ export function Director() {
     }
 
     const processChunk = (chunk: string): any => {
+      if (sendSeqRef.current !== mySeq) return undefined
       const dataLine = chunk.split(/\r?\n/).find(l => l.startsWith('data:'))
       if (!dataLine) return undefined
       let ev: DirectorProgressEvent
@@ -2632,6 +2966,7 @@ export function Director() {
         finalResult = await post('api/director/chat', payload)
       }
 
+      if (sendSeqRef.current !== mySeq) return true
       if (usedSse && !finalResult && !ctl.signal.aborted) {
         if (sid && (!selectedIdRef.current || selectedIdRef.current === sid)) {
           await loadDetail(sid, detailLimitRef.current, true, fullToolsRef.current)
@@ -2672,7 +3007,7 @@ export function Director() {
       }
       return true
     } catch (e: any) {
-      if (e?.name === 'AbortError') return true
+      if (e?.name === 'AbortError' || sendSeqRef.current !== mySeq) return true
       if (e?.code === 'SSE_IDLE_TIMEOUT') {
         ctl.abort()
         if (sid && (!selectedIdRef.current || selectedIdRef.current === sid)) {
@@ -2689,16 +3024,18 @@ export function Director() {
       return false
     } finally {
       if (abortRef.current === ctl) abortRef.current = null
-      if (streamRafRef.current !== null) {
-        cancelAnimationFrame(streamRafRef.current)
-        streamRafRef.current = null
+      if (sendSeqRef.current === mySeq) {
+        if (streamRafRef.current !== null) {
+          cancelAnimationFrame(streamRafRef.current)
+          streamRafRef.current = null
+        }
+        sendingRef.current = false
+        activeSendSessionRef.current = ''
+        setSending(false)
+        setLiveTurn(null)
       }
-      sendingRef.current = false
-      activeSendSessionRef.current = ''
-      setSending(false)
-      setLiveTurn(null)
     }
-  }, [activeSession?.channel, activeSession?.userId, activeSession?.id, selectedId, syncChannel, sessionThinkingLevel, loadDetail, sessionsPoll.reload, missionsPoll.reload])
+  }, [activeSession?.channel, activeSession?.userId, activeSession?.id, selectedId, syncChannel, sessionThinkingLevel, teamBots, loadDetail, sessionsPoll.reload, missionsPoll.reload])
 
   const pickSession = (id: string) => {
     if (id !== selectedIdRef.current) {
@@ -2862,15 +3199,30 @@ export function Director() {
     })
   }
 
-  const decideAction = (id: string, decision: 'approve' | 'reject') => run(async () => {
-    const r = await post(`api/director/actions/${encodeURIComponent(id)}/decide`, { decision })
+  const decideAction = (
+    id: string,
+    decision: 'approve' | 'approve_always' | 'reject',
+    scopeMode?: 'auto' | 'project' | 'prefix' | 'domain',
+  ) => run(async () => {
+    const r = await post(`api/director/actions/${encodeURIComponent(id)}/decide`, {
+      decision,
+      ...(scopeMode ? { scopeMode } : {}),
+    })
     const summaryLine = typeof r?.message === 'string' && r.message.trim()
       ? r.message.trim().split(/\r?\n/)[0]!.slice(0, 120)
-      : (decision === 'approve' ? '已批准执行' : '已拒绝')
+      : (decision === 'approve_always' ? '已批准并记住同类规则' : decision === 'approve' ? '已批准执行' : '已拒绝')
     toast(summaryLine, !r?.ok)
   }, undefined, () => {
     sessionsPoll.reload()
+    grantsPoll.reload()
     if (selectedId) void loadDetail(selectedId, detailLimitRef.current, true, fullToolsRef.current)
+  })
+
+  const revokeGrant = (id: string) => run(async () => {
+    await del(`api/director/approval-grants/${encodeURIComponent(id)}`)
+    toast('已撤销该记住的自动放行规则')
+  }, undefined, () => {
+    grantsPoll.reload()
   })
 
   const cancelFollowup = (id: string) => run(async () => {
@@ -3187,7 +3539,8 @@ export function Director() {
         </div>
       </header>
 
-      {activeSession?.channel === 'web' && activeSession.id === selectedId && (
+      {activeSession && !/^(?:group:|room:|anonymous$|@all$)|@chatroom$/i.test(activeSession.userId)
+        && activeSession.id === selectedId && (
         <BrowserHandoff key={selectedId} sessionId={selectedId} lastMessage={lastMsgId}
           running={sendingCurrent || !!matchedDetail?.busy} />
       )}
@@ -3334,7 +3687,7 @@ export function Director() {
       )}
 
       {/* 高危二次确认横幅 */}
-      {globalPending.length > 0 && (
+      {(globalPending.length > 0 || approvalGrants.length > 0) && (
         <div className="dir-pendingwrap" role="region" aria-label="待确认高危操作">
           {globalPending.map(act => (
             <div key={act.id} className="dir-actcard">
@@ -3345,13 +3698,55 @@ export function Director() {
                   <span className="meta">发起于 {ago(act.createdAt)}</span>
                 </div>
                 <p>{act.summary}</p>
+                {act.meta?.rememberable && act.meta.rememberScopeSummary && (
+                  <p className="meta">可记住范围：{act.meta.rememberScopeSummary}</p>
+                )}
               </div>
               <div className="dir-actbtns">
-                <button type="button" className="primary small" disabled={busy} onClick={() => decideAction(act.id, 'approve')}>批准执行</button>
+                <button type="button" className="primary small" disabled={busy} onClick={() => decideAction(act.id, 'approve')}>批准本次</button>
+                {act.meta?.rememberable && (
+                  <>
+                    <button type="button" className="ghost small" disabled={busy} onClick={() => decideAction(act.id, 'approve_always')}>记住同类(7天)</button>
+                    {(act.toolName === 'host_exec' || act.toolName === 'ssh_exec') && (
+                      <button type="button" className="ghost small" disabled={busy} onClick={() => decideAction(act.id, 'approve_always', 'prefix')}>按命令前缀记住</button>
+                    )}
+                    {act.toolName === 'dispatch_ticket' && (
+                      <button type="button" className="ghost small" disabled={busy} onClick={() => decideAction(act.id, 'approve_always', 'project')}>按项目记住</button>
+                    )}
+                    {(act.toolName === 'host_http_probe' || act.toolName === 'connector_call') && (
+                      <button type="button" className="ghost small" disabled={busy} onClick={() => decideAction(act.id, 'approve_always', 'domain')}>按域名记住</button>
+                    )}
+                  </>
+                )}
                 <button type="button" className="danger small" disabled={busy} onClick={() => decideAction(act.id, 'reject')}>拒绝</button>
               </div>
             </div>
           ))}
+          {approvalGrants.length > 0 && (
+            <div className="dir-actcard">
+              <div className="dir-actmain">
+                <div className="dir-acthead">
+                  <b>已记住的同类授权 ({approvalGrants.length})</b>
+                  <button type="button" className="ghost small" onClick={() => setGrantsOpen(v => !v)}>
+                    {grantsOpen ? '收起规则' : '查看/撤销'}
+                  </button>
+                  <a className="ghost small" href="#/secrets">策略与 Sentinel →</a>
+                </div>
+                {grantsOpen && (
+                  <div style={{ display: 'grid', gap: 6, marginTop: 8 }}>
+                    {approvalGrants.map(g => (
+                      <div key={g.id} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                        <span className="meta">
+                          {g.patternSummary} · 已放行 {g.usedCount} 次 · 有效期至 {new Date(g.expiresAt).toLocaleDateString('zh-CN')}
+                        </span>
+                        <button type="button" className="danger small" disabled={busy} onClick={() => revokeGrant(g.id)}>撤销</button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -3456,19 +3851,33 @@ export function Director() {
               </div>
             )}
 
-            {filteredMessages.map(m => (
-              <MessageItem
-                key={m.id}
-                m={m}
-                toolResultMap={toolResultMap}
-                manageMsgs={manageMsgs}
-                picked={pickedMsgSet.has(m.id)}
-                fullToolsLoaded={fullTools}
-                onLoadFullTools={handleLoadFullTools}
-                onTogglePick={toggleMsgPick}
-                onCopy={copyText}
-              />
-            ))}
+            {filteredMessages.map((m, idx) => {
+              const directBot = readMessageBotMeta(m, teamBots)
+              const prevMsg = idx > 0 ? filteredMessages[idx - 1] : undefined
+              const botBadge = directBot ?? (
+                m.role === 'assistant' && prevMsg?.role === 'user'
+                  ? readMessageBotMeta(prevMsg, teamBots)
+                  : undefined
+              )
+              return (
+                <MessageItem
+                  key={m.id}
+                  m={m}
+                  botBadge={botBadge}
+                  toolResultMap={toolResultMap}
+                  manageMsgs={manageMsgs}
+                  picked={pickedMsgSet.has(m.id)}
+                  fullToolsLoaded={fullTools}
+                  onLoadFullTools={handleLoadFullTools}
+                  onTogglePick={toggleMsgPick}
+                  onCopy={copyText}
+                />
+              )
+            })}
+
+            {selectedId && (visibleMessages.length > 0 || artifactNonce > 0) && (
+              <SessionArtifactsPanel sessionId={selectedId} refreshNonce={artifactNonce + visibleMessages.length} />
+            )}
 
             {!sendingCurrent && !showLiveTurn && !manageMsgs && (() => {
               const lastVisible = visibleMessages[visibleMessages.length - 1]
@@ -3485,7 +3894,7 @@ export function Director() {
                       disabled={sending || busy}
                       onClick={() => {
                         const ctx = composerCtxRef.current?.build()
-                        void sendMessage(c.text, undefined, ctx).then(ok => {
+                        void sendMessage(c.text, undefined, ctx, selectedBotHandle || undefined).then(ok => {
                           if (ok) composerCtxRef.current?.markSent()
                         })
                       }}
@@ -3502,8 +3911,13 @@ export function Director() {
                 {liveTurn.mode === 'send' && !liveUserAlreadyPersisted && (
                   <div className="dir-turn is-user">
                     <div className="dir-userbubble">
-                      {summarizeContextTags(liveTurn.userContext).length > 0 && (
+                      {(liveTurn.bot || summarizeContextTags(liveTurn.userContext).length > 0) && (
                         <div className="dir-msg-ctx">
+                          {liveTurn.bot && (
+                            <span className="dir-msg-ctxchip is-bot">
+                              {liveTurn.bot.avatar} {liveTurn.bot.name} (@{liveTurn.bot.handle})
+                            </span>
+                          )}
                           {summarizeContextTags(liveTurn.userContext).map(tag => (
                             <span key={tag} className={tag.includes('完全权限') ? 'dir-msg-ctxchip is-bypass' : 'dir-msg-ctxchip'}>{tag}</span>
                           ))}
@@ -3516,6 +3930,13 @@ export function Director() {
                 )}
 
                 <div className="dir-turn is-ai">
+                  {liveTurn.bot && (
+                    <div className="dir-rolebadge">
+                      <span aria-hidden="true">{liveTurn.bot.avatar}</span>
+                      <b>{liveTurn.bot.name}</b>
+                      <span className="dir-rolebadge__handle mono">@{liveTurn.bot.handle}</span>
+                    </div>
+                  )}
                   <ThinkingActionTrack
                     isLive={liveTurn.doneReply === undefined}
                     thoughtText={liveTurn.thoughtText}
@@ -3551,8 +3972,12 @@ export function Director() {
         thinkingLevel={sessionThinkingLevel}
         sessionPermissionMode={sessionPermissionMode}
         modelOverride={sessionModelOverride}
+        gatewayModels={modelsPoll.d?.items ?? []}
         readyProjects={readyProjects}
         runners={runners}
+        teamBots={teamBots}
+        selectedBotHandle={selectedBotHandle}
+        onSelectBotHandle={setSelectedBotHandle}
         draftSeed={draftSeed}
         focusNonce={focusNonce}
         contextGetterRef={composerCtxRef}
@@ -3560,9 +3985,23 @@ export function Director() {
         onSend={sendMessage}
         onStop={stopSending}
         onOpenTemplates={() => setTemplatesOpen(true)}
+        onOpenSandbox={() => setSandboxOpen(true)}
+        onOpenMeeting={() => setMeetingOpen(true)}
         onNewChat={openNewChatModal}
       />
     </section>
+
+    {sandboxOpen && (
+      <CodeSandboxSheet
+        sessionId={selectedId || activeSession?.id}
+        onClose={() => setSandboxOpen(false)}
+        onCreated={() => setArtifactNonce(n => n + 1)}
+      />
+    )}
+
+    {meetingOpen && (
+      <MeetingMinutesSheet onClose={() => setMeetingOpen(false)} />
+    )}
 
     {/* 提示词与任务模板库 Sheet */}
     {templatesOpen && (

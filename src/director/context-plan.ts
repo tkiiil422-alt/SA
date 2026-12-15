@@ -32,9 +32,7 @@ import type { AgentMessage, ToolDefinition } from './llm.ts'
 import type { DirectorFollowup, DirectorSession, DirectorStore, PendingAction } from './store.ts'
 import { buildDirectorSystemPrompt } from './prompt.ts'
 
-export const HABIT_TARGET_TOKENS = 200
 export const HABIT_MAX_TOKENS = 400
-export const OPTIONAL_MEMORY_TARGET_TOKENS = 300
 export const OPTIONAL_MEMORY_MAX_TOKENS = 600
 export const OPTIONAL_MEMORY_MAX_ITEMS = 4
 export const SKILL_WEAK_INDEX_MAX_ITEMS = 3

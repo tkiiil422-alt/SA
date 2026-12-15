@@ -60,11 +60,15 @@ export const SHARED_CACHE_BUCKETS = [
   { id: 'pnpm-store', label: 'pnpm 存储', desc: 'pnpm 内容寻址全局包仓库' },
   { id: 'yarn', label: 'Yarn 缓存', desc: 'Yarn 离线包缓存' },
   { id: 'bun', label: 'Bun 缓存', desc: 'Bun 安装包缓存' },
+  { id: 'deno', label: 'Deno 缓存', desc: 'Deno 依赖与编译缓存' },
   { id: 'pip', label: 'pip 缓存', desc: 'Python wheel 与源码包缓存' },
   { id: 'uv', label: 'uv 缓存', desc: 'uv 极速 Python 依赖缓存' },
   { id: 'go-mod', label: 'Go 模块缓存', desc: 'GOMODCACHE 下载模块缓存' },
   { id: 'go-build', label: 'Go 编译缓存', desc: 'GOCACHE 增量编译缓存' },
   { id: 'cargo', label: 'Cargo 缓存', desc: 'Rust crates 与索引缓存' },
+  { id: 'ccache', label: 'C/C++ 编译器缓存', desc: 'ccache 跨任务编译对象缓存' },
+  { id: 'gradle', label: 'Gradle 缓存', desc: 'Gradle 依赖与构建缓存' },
+  { id: 'maven', label: 'Maven 缓存', desc: 'Maven 本地仓库缓存' },
   { id: 'huggingface', label: 'HF 模型缓存', desc: 'HuggingFace 模型与数据集缓存' },
   { id: 'playwright', label: 'Playwright 缓存', desc: '浏览器二进制缓存' },
 ] as const
@@ -119,7 +123,7 @@ export interface SharedEnvView {
 export interface HostToolStatusView {
   name: string
   label: string
-  category: 'ssh' | 'vcs' | 'search' | 'runtime' | 'container'
+  category: 'ssh' | 'vcs' | 'search' | 'runtime' | 'compiler' | 'container'
   available: boolean
   path?: string
 }
@@ -418,17 +422,31 @@ const SHARED_CACHE_ENV_KEYS: ReadonlyArray<[string, string]> = [
   ['UV_CACHE_DIR', 'uv'],
   ['npm_config_cache', 'npm'],
   ['npm_config_store_dir', 'pnpm-store'],
+  ['PNPM_STORE_DIR', 'pnpm-store'],
   ['YARN_CACHE_FOLDER', 'yarn'],
   ['BUN_INSTALL_CACHE_DIR', 'bun'],
+  ['DENO_DIR', 'deno'],
   ['GOMODCACHE', 'go-mod'],
   ['GOCACHE', 'go-build'],
+  ['CCACHE_DIR', 'ccache'],
   ['HF_HOME', 'huggingface'],
   ['PLAYWRIGHT_BROWSERS_PATH', 'playwright'],
 ]
 
+/** 判断宿主机目录或可执行目录是否已存在非空安装（避免共享目录覆盖已有工具链）。 */
+function pickHostOrShared(candidates: readonly string[], fallback: string, exists: (p: string) => boolean): string {
+  for (const cand of candidates) {
+    if (!cand) continue
+    try {
+      if (exists(cand)) return cand
+    } catch { /* ignore */ }
+  }
+  return fallback
+}
+
 /**
- * 构造宿主机直跑 AI 引擎（Claude Code / Codex / OpenCode）与 Pi 容器共用的开发环境：
- * 统一复用 `~/superagent-cache` 11 类缓存、`~/superagent-tools` 全局工具、宿主机已有工具链与国内镜像源。
+ * 构造所有 AI 工具（Pi / Claude Code / Codex / OpenCode / AGY）与验收/终端共用的宿主机开发与编译环境：
+ * 统一复用 `~/superagent-cache` 缓存、`~/superagent-tools` 全局工具/SDK、宿主机已有编译工具链与国内镜像源。
  */
 export function buildSharedHostDevEnv(opts?: SharedHostDevEnvOptions): SharedHostDevEnvResult {
   const baseEnv = opts?.baseEnv ?? process.env
@@ -444,6 +462,7 @@ export function buildSharedHostDevEnv(opts?: SharedHostDevEnvOptions): SharedHos
     rawPathDirs.push(
       join(toolsDir, 'bin'),
       join(toolsDir, 'npm', 'bin'),
+      ...(process.platform === 'win32' ? [join(toolsDir, 'npm')] : []),
       join(toolsDir, 'pnpm'),
       join(toolsDir, 'go', 'bin'),
       join(toolsDir, 'pyuser', 'bin'),
@@ -488,11 +507,11 @@ export function buildSharedHostDevEnv(opts?: SharedHostDevEnvOptions): SharedHos
     for (const [key, bucket] of SHARED_CACHE_ENV_KEYS) {
       env[key] = join(cacheDir, bucket)
     }
-    let hasHostCargo = false
-    try {
-      hasHostCargo = exists(join(homeDir, '.cargo', 'bin'))
-    } catch { /* ignore */ }
-    env.CARGO_HOME = hasHostCargo ? join(homeDir, '.cargo') : join(cacheDir, 'cargo')
+    const customCargo = baseEnv.CARGO_HOME?.trim()
+    env.CARGO_HOME = customCargo || (pickHostOrShared([join(homeDir, '.cargo', 'bin')], join(cacheDir, 'cargo'), exists)
+      === join(homeDir, '.cargo', 'bin')
+      ? join(homeDir, '.cargo')
+      : join(cacheDir, 'cargo'))
     env.SA_SHARED_CACHE_DIR = cacheDir
     env.SA_SHARED_TOOLS_DIR = toolsDir
     env.SA_SHARED_BIN_DIR = join(toolsDir, 'bin')
@@ -514,19 +533,25 @@ export function buildSharedHostDevEnv(opts?: SharedHostDevEnvOptions): SharedHos
       env.UV_TOOL_BIN_DIR = join(toolsDir, 'bin')
       env.npm_config_prefix = join(toolsDir, 'npm')
       env.PNPM_HOME = join(toolsDir, 'pnpm')
-      env.GOPATH = join(toolsDir, 'go')
-      env.GOBIN = join(toolsDir, 'go', 'bin')
+      env.GOPATH = baseEnv.GOPATH?.trim() || (pickHostOrShared([join(homeDir, 'go', 'bin')], join(toolsDir, 'go'), exists)
+        === join(homeDir, 'go', 'bin')
+        ? join(homeDir, 'go')
+        : join(toolsDir, 'go'))
+      env.GOBIN = baseEnv.GOBIN?.trim() || join(env.GOPATH, 'bin')
       env.PYTHONUSERBASE = join(toolsDir, 'pyuser')
       env.PIPX_HOME = join(toolsDir, 'pipx')
       env.PIPX_BIN_DIR = join(toolsDir, 'bin')
       env.CARGO_INSTALL_ROOT = join(toolsDir, 'cargo')
-      env.RUSTUP_HOME = join(toolsDir, 'rustup')
-      env.BUN_INSTALL = join(toolsDir, 'bun')
-      env.DENO_INSTALL_ROOT = join(toolsDir, 'deno')
-      env.DENO_DIR = join(cacheDir, 'deno')
+      env.RUSTUP_HOME = baseEnv.RUSTUP_HOME?.trim()
+        || (exists(join(homeDir, '.rustup', 'toolchains')) ? join(homeDir, '.rustup') : join(toolsDir, 'rustup'))
+      env.BUN_INSTALL = baseEnv.BUN_INSTALL?.trim()
+        || (exists(join(homeDir, '.bun', 'bin')) ? join(homeDir, '.bun') : join(toolsDir, 'bun'))
+      env.DENO_INSTALL_ROOT = baseEnv.DENO_INSTALL_ROOT?.trim()
+        || (exists(join(homeDir, '.deno', 'bin')) ? join(homeDir, '.deno') : join(toolsDir, 'deno'))
       env.YARN_GLOBAL_FOLDER = join(toolsDir, 'yarn')
       env.COREPACK_HOME = join(toolsDir, 'corepack')
-      env.GRADLE_USER_HOME = join(cacheDir, 'gradle')
+      env.GRADLE_USER_HOME = baseEnv.GRADLE_USER_HOME?.trim()
+        || (exists(join(homeDir, '.gradle', 'wrapper')) ? join(homeDir, '.gradle') : join(cacheDir, 'gradle'))
       env.GEM_HOME = join(toolsDir, 'gem')
       env.GEM_PATH = join(toolsDir, 'gem')
       env.COMPOSER_HOME = join(toolsDir, 'composer')
@@ -542,6 +567,7 @@ export function buildSharedHostDevEnv(opts?: SharedHostDevEnvOptions): SharedHos
     env.UV_DEFAULT_INDEX = 'https://mirrors.aliyun.com/pypi/simple/'
     env.npm_config_registry = 'https://registry.npmmirror.com'
     env.GOPROXY = 'https://goproxy.cn,direct'
+    env.HF_ENDPOINT = 'https://hf-mirror.com'
   }
 
   if (opts?.ensureDirs === true && enabled) {
@@ -609,6 +635,21 @@ export function cleanSharedCache(cacheDir: string, bucket: string): { cleaned: s
 }
 
 const HOST_TOOL_SPECS: Array<{ name: string; label: string; category: HostToolStatusView['category'] }> = [
+  { name: 'gcc', label: 'GCC C 编译器', category: 'compiler' },
+  { name: 'g++', label: 'G++ C++ 编译器', category: 'compiler' },
+  { name: 'clang', label: 'Clang/LLVM 编译器', category: 'compiler' },
+  { name: 'make', label: 'GNU Make', category: 'compiler' },
+  { name: 'cmake', label: 'CMake 构建工具', category: 'compiler' },
+  { name: 'ninja', label: 'Ninja 构建工具', category: 'compiler' },
+  { name: 'pkg-config', label: 'pkg-config 库定位', category: 'compiler' },
+  { name: 'rustc', label: 'Rust 编译器', category: 'compiler' },
+  { name: 'cargo', label: 'Cargo (Rust)', category: 'compiler' },
+  { name: 'go', label: 'Go 工具链', category: 'compiler' },
+  { name: 'java', label: 'Java 运行时', category: 'compiler' },
+  { name: 'javac', label: 'JDK 编译器', category: 'compiler' },
+  { name: 'mvn', label: 'Maven 构建工具', category: 'compiler' },
+  { name: 'gradle', label: 'Gradle 构建工具', category: 'compiler' },
+  { name: 'dotnet', label: '.NET SDK', category: 'compiler' },
   { name: 'ssh', label: 'OpenSSH 客户端', category: 'ssh' },
   { name: 'ssh-keygen', label: 'SSH 密钥工具', category: 'ssh' },
   { name: 'ssh-keyscan', label: '主机指纹扫描', category: 'ssh' },
@@ -619,12 +660,14 @@ const HOST_TOOL_SPECS: Array<{ name: string; label: string; category: HostToolSt
   { name: 'rg', label: 'Ripgrep 搜索', category: 'search' },
   { name: 'fd', label: 'Fd 文件查找', category: 'search' },
   { name: 'jq', label: 'JQ JSON 处理', category: 'search' },
-  { name: 'curl', label: 'cURL', category: 'runtime' },
-  { name: 'wget', label: 'Wget', category: 'runtime' },
   { name: 'python3', label: 'Python 3', category: 'runtime' },
   { name: 'uv', label: 'uv (Python 包管理)', category: 'runtime' },
   { name: 'node', label: 'Node.js', category: 'runtime' },
   { name: 'pnpm', label: 'pnpm', category: 'runtime' },
+  { name: 'bun', label: 'Bun', category: 'runtime' },
+  { name: 'deno', label: 'Deno', category: 'runtime' },
+  { name: 'curl', label: 'cURL', category: 'runtime' },
+  { name: 'wget', label: 'Wget', category: 'runtime' },
   { name: 'sqlite3', label: 'SQLite3', category: 'runtime' },
   { name: 'tmux', label: 'tmux', category: 'runtime' },
   { name: 'chromium', label: 'Chromium 测试浏览器', category: 'runtime' },
@@ -680,6 +723,16 @@ export function inspectHostToolchain(homeDir = homedir(), toolsDir = join(homeDi
     join(homeDir, '.local', 'bin'),
     join(toolsDir, 'bin'),
     join(toolsDir, 'npm', 'bin'),
+    ...(process.platform === 'win32' ? [join(toolsDir, 'npm')] : []),
+    join(toolsDir, 'pnpm'),
+    join(toolsDir, 'go', 'bin'),
+    join(toolsDir, 'pyuser', 'bin'),
+    join(toolsDir, 'cargo', 'bin'),
+    join(toolsDir, 'bun', 'bin'),
+    join(toolsDir, 'deno', 'bin'),
+    join(homeDir, '.cargo', 'bin'),
+    join(homeDir, 'go', 'bin'),
+    ...(process.platform !== 'win32' ? ['/usr/local/go/bin'] : []),
     '/usr/local/bin',
   ]
   const tools = HOST_TOOL_SPECS.map(spec => {

@@ -191,7 +191,7 @@ describe('V2 T09 全入口权限收窄、后台唤醒、直通派单与步间增
       title: '验收标准',
       content: 'T17 登录软键盘不遮挡提交按钮 [PRIV_T17_DECISION]',
     })
-    const t18Secret = memories.save({
+    memories.save({
       scope: 'ticket',
       projectId: 'p_mall',
       ticketId: 'T18',

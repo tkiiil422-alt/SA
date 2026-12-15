@@ -1,14 +1,11 @@
 /**
- * Where a goal's acceptance commands run. In the container deployment: inside the worker's own container
- * (`podman exec sa-<ticket>`), with the worker's rights and its `/workspace`, so a test the worker could run is the test
- * the host runs. Elsewhere (the fake Pi in tests, a local launcher): through the shell in the ticket's workspace.
+ * 目标验收命令在本地工单工作区执行。
  */
 import { spawn, type ChildProcess } from 'node:child_process'
-import { closeSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, realpathSync, statSync, type Dirent } from 'node:fs'
+import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, realpathSync, statSync, type Dirent } from 'node:fs'
 import { join, relative, resolve, sep } from 'node:path'
 import type { CommandResult, CommandRunner, GoalFile } from './service.ts'
 
-const TICKET = /^[A-Za-z0-9_-]{1,128}$/
 const OUT_CHARS = 20_000
 const TAIL_CHARS = 2_000
 
@@ -102,34 +99,49 @@ export function localRunner(workspace: (ticketId: string) => string | { cwd: str
   }
 }
 
-/** Runs the command inside the worker's running container, in `/workspace`, bounded by `timeout` there and here. */
-export function containerRunner(podman = 'podman'): CommandRunner {
-  return async (ticketId, command, timeoutSec): Promise<CommandResult> => {
-    if (!TICKET.test(ticketId)) return { command, code: -1, ms: 0, tail: '任务编号不合法' }
-    const ran = await runProcess(podman, [
-      'exec', '--workdir', '/workspace', '--env', 'HOME=/tmp', `sa-${ticketId}`,
-      'timeout', '-k', '5', String(timeoutSec), 'sh', '-c', command,
-    ], { timeoutMs: (timeoutSec + 30) * 1000 })
-    let note = ''
-    if (ran.code === 124) note = `\n（超过 ${timeoutSec} 秒，已停止）`
-    if (ran.code === 125 && /no such container|no container with name/i.test(ran.out)) note = '\n（执行者的容器已经不在了，没能运行）'
-    return { command, code: ran.code, ms: ran.ms, tail: tailOf(`${ran.out}${note}`) }
-  }
-}
-
-const CONTEXT_SCRIPT = [
-  'cd /workspace 2>/dev/null || exit 0',
-  "echo '文件（最多 80 个）：'",
-  "find . -maxdepth 3 -type f -not -path './.git/*' -not -path '*/node_modules/*' -not -path '*/__pycache__/*' 2>/dev/null | head -80",
-  "if git rev-parse --git-dir >/dev/null 2>&1; then echo; echo 'git status：'; git status --short 2>/dev/null | head -40; echo; echo 'git diff --stat：'; git diff --stat 2>/dev/null | tail -20; fi",
-].join('\n')
-
-/** Files and git state of the worker's workspace, for the judge; empty when it cannot be read. */
-export function containerContext(podman = 'podman'): (ticketId: string) => Promise<string> {
+/** Files and git state of the ticket's workspace on this host machine, for AI acceptance judge. */
+export function localContext(
+  workspace: (ticketId: string) => string | { cwd: string; outputDir?: string },
+): (ticketId: string) => Promise<string> {
   return async ticketId => {
-    if (!TICKET.test(ticketId)) return ''
-    const ran = await runProcess(podman, ['exec', '--workdir', '/workspace', '--env', 'HOME=/tmp', `sa-${ticketId}`, 'sh', '-c', CONTEXT_SCRIPT], { timeoutMs: 60_000 })
-    return ran.code === 0 ? ran.out.slice(0, 6000) : ''
+    let cwd: string
+    let outputDir: string | undefined
+    try {
+      const target = workspace(ticketId)
+      cwd = realpathSync(typeof target === 'string' ? target : target.cwd)
+      if (typeof target !== 'string' && target.outputDir) outputDir = realpathSync(target.outputDir)
+    } catch {
+      return ''
+    }
+    const files: string[] = []
+    const walk = (dir: string, depth: number, prefix: string): void => {
+      if (files.length >= 80 || depth > 3) return
+      let entries: Dirent[]
+      try {
+        entries = readdirSync(dir, { withFileTypes: true })
+      } catch {
+        return
+      }
+      entries.sort((a, b) => a.name.localeCompare(b.name))
+      for (const entry of entries) {
+        if (files.length >= 80) return
+        const full = join(dir, entry.name)
+        const rel = prefix ? `${prefix}/${entry.name}` : entry.name
+        if (entry.isFile()) files.push(rel)
+        else if (entry.isDirectory() && depth < 3 && !SKIP_DIRS.has(entry.name)) walk(full, depth + 1, rel)
+      }
+    }
+    walk(cwd, 1, '')
+    if (outputDir && outputDir !== cwd) walk(outputDir, 1, 'output')
+    const sections: string[] = []
+    if (files.length > 0) sections.push(`文件（最多 80 个）：\n${files.join('\n')}`)
+    if (existsSync(join(cwd, '.git'))) {
+      const st = await runProcess('git', ['-C', cwd, 'status', '--short'], { timeoutMs: 8000 })
+      if (st.code === 0 && st.out.trim()) sections.push(`git status：\n${st.out.trim().split('\n').slice(0, 40).join('\n')}`)
+      const diff = await runProcess('git', ['-C', cwd, 'diff', '--stat'], { timeoutMs: 8000 })
+      if (diff.code === 0 && diff.out.trim()) sections.push(`git diff --stat：\n${diff.out.trim().split('\n').slice(-20).join('\n')}`)
+    }
+    return sections.join('\n\n').slice(0, 6000)
   }
 }
 
@@ -158,39 +170,6 @@ export function goalFiles(read: { path: string; size: number; head: Buffer }[]):
     files.push({ path: item.path, size: item.size, text: head.toString('utf8'), truncated: item.size > head.length })
   }
   return files
-}
-
-const FILES_SCRIPT = [
-  'cd /workspace 2>/dev/null || exit 0',
-  'for n in "$@"; do',
-  `  case "$n" in */*) printf '%s\\n' "./$n" ;; *) find . -maxdepth ${NAME_DEPTH} -type f -name "$n" -not -path './.git/*' -not -path '*/node_modules/*' -not -path '*/__pycache__/*' 2>/dev/null | head -${PER_NAME} ;; esac`,
-  'done | while IFS= read -r f; do',
-  '  [ -f "$f" ] && [ ! -L "$f" ] || continue',
-  `  printf 'F\\t%s\\t%s\\t' "$f" "$(wc -c < "$f" | tr -d ' ')"`,
-  `  head -c ${FILE_BYTES} "$f" | base64 | tr -d '\\n'`,
-  '  echo',
-  'done',
-].join('\n')
-
-/**
- * Reads the named files inside the worker's container: what the judge sees is what the worker left in `/workspace`,
- * and a symbolic link cannot reach anything on the host. The names go to the script as arguments, never into its text.
- */
-export function containerFiles(podman = 'podman'): (ticketId: string, names: string[]) => Promise<GoalFile[]> {
-  return async (ticketId, names) => {
-    if (!TICKET.test(ticketId) || names.length === 0) return []
-    const ran = await runProcess(podman, [
-      'exec', '--workdir', '/workspace', '--env', 'HOME=/tmp', `sa-${ticketId}`, 'sh', '-c', FILES_SCRIPT, 'sh', ...names,
-    ], { timeoutMs: 60_000 })
-    if (ran.code !== 0) return []
-    const read: { path: string; size: number; head: Buffer }[] = []
-    for (const line of ran.out.split('\n')) {
-      const [tag, path, size, data] = line.split('\t')
-      if (tag !== 'F' || path === undefined || size === undefined || data === undefined) continue
-      read.push({ path: path.replace(/^\.\//, ''), size: Number(size) || 0, head: Buffer.from(data, 'base64') })
-    }
-    return goalFiles(read)
-  }
 }
 
 /** Reads the named files from the ticket's workspace on this machine; links are skipped and nothing outside it is read. */

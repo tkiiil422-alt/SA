@@ -191,7 +191,7 @@ describe('V2 Stage A: 记忆归属隔离、结构化规则键版本链与意图�
     expect(store.getScopeVersion({ ownerKey: 'owner' })).toBeGreaterThan(vBeforeUpdate)
 
     // 普通无 ruleKey 同标题短句覆盖“只留三条。”也不能因长度比例保留旧长正文
-    const plainLong = store.save({
+    store.save({
       scope: 'user',
       kind: 'preference',
       title: '日报格式要求',

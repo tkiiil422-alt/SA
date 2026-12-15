@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { del, post, put } from './api'
 import { ago, usePoll } from './hooks'
 import { ToolProviderPolicyPanel } from './tools'
+import { PushAndDesktopPanel } from './components/PushAndDesktopPanel'
 import { toast, useAction, Empty, QrSvg, confirmAction, safeDecode, useMediaQuery } from './ui'
 import './styles/tools-sync.css'
 
@@ -139,13 +140,10 @@ const EXECUTOR_PERMISSION_OPTS: [string, string][] = [
 
 function ExecutorForm({ f, set }: FormProps) {
   return <>
-    <Group title="执行环境" hint="管理并发容器与各宿主机 AI CLI 引擎的通用资源与执行策略；改并发、超时与默认权限立即生效，不打断正在跑的任务。">
+    <Group title="执行环境" hint="管理所有宿主机 AI 工具（Pi / Claude Code / Codex / OpenCode / AGY）的统一并发策略与共享工具链。">
       <div className="cols">
         <Num label="同时运行的任务数" hint="1–8；4 核主机建议不超过 3" min={1} max={8} step={1} v={f.maxWorkers} set={v => set({ maxWorkers: v })} />
-        <Text label="每个任务的 CPU" hint="如 1、1.5" v={f.cpus} set={v => set({ cpus: v })} />
-        <Text label="每个任务的内存" hint="如 4g、512m" v={f.memory} set={v => set({ memory: v })} />
       </div>
-      <Text label="容器镜像" mono v={f.image} set={v => set({ image: v })} />
     </Group>
     <Group title="长耗时防强停与默认执行权限" hint="解决 300 秒默认墙钟超时误杀长任务问题：默认放开总时长上限，仅在真正无任何输出的静默期超限时触发看门狗。">
       <Select
@@ -608,7 +606,7 @@ function WechatForm({ f, set, reload, dirty }: FormProps) {
   </>
 }
 function PreviewForm({ f, set }: FormProps) {
-  return <Group title="网页预览" hint="AI 在容器里起的网页可以发布成临时链接。">
+  return <Group title="网页预览" hint="AI 在工作区启动的本地 Web 服务可以发布成临时访问链接。">
     <Check label="启用预览" v={f.enabled} set={v => set({ enabled: v })} />
     <div className="cols">
       <Num label="起始端口" step={1} min={1024} max={65535} v={f.portStart} set={v => set({ portStart: v })} />
@@ -660,7 +658,7 @@ function CollabForm({ f, set }: FormProps) {
     <Group title="多模型协作" hint="任务执行时，主 AI 可以把一部分工作交给下面的角色，每个角色可以用不同的模型。花费记在这张任务上，受费用上限约束。">
       <Check label="启用协作" hint="关掉后，之后启动的任务不再能叫子代理" v={f.enabled} set={v => set({ enabled: v })} />
       <div className="cols">
-        <Num label="同时最多跑几个子代理" hint="1–4，容器只有 1 核时建议 2" step={1} min={1} max={4} v={f.maxConcurrent} set={v => set({ maxConcurrent: v })} />
+        <Num label="同时最多跑几个子代理" hint="1–4；多核主机建议 2–3" step={1} min={1} max={4} v={f.maxConcurrent} set={v => set({ maxConcurrent: v })} />
         <Num label="每张任务最多调用几次" hint="0 表示不限（推荐）；填 1–200 则按子代理次数设上限" step={1} min={0} max={200} v={f.maxCalls} set={v => set({ maxCalls: v })} />
       </div>
     </Group>
@@ -679,7 +677,7 @@ function CollabForm({ f, set }: FormProps) {
           <Area label="给这个角色的提示词" rows={4} v={r.prompt} set={v => upd({ prompt: v })} />
         </>} />
     </Group>
-    <p className="hint">“只读”“只回答”靠工具限制和提示词约束，不是安全边界：子代理和主 AI 在同一个容器里，权限不会比主 AI 更大。子代理拿不到汇报、发 PR、发邮件这些工具，也不能再往下派。</p>
+    <p className="hint">“只读”“只回答”靠工具限制和提示词约束，不是安全边界：子代理与主 AI 共享工作区与宿主环境。子代理拿不到汇报、发 PR、发邮件这些工具，也不能再往下派。</p>
   </>
 }
 function GoalForm({ f, set }: FormProps) {
@@ -694,7 +692,7 @@ function GoalForm({ f, set }: FormProps) {
       </div>
       <RefSelect label="判定模型" hint="核对目标是否达成；想更严可以换成更强的模型" nullLabel="跟随任务自己的模型" v={f.judge ?? undefined} options={opts} set={v => set({ judge: v })} />
     </Group>
-    <p className="hint">到了任何一个上限，任务会停下问你；回复“继续”就再给同样一批。验收命令在执行者自己的容器里跑，权限和执行者一样。</p>
+    <p className="hint">到了任何一个上限，任务会停下问你；回复“继续”就再给同样一批。验收命令在任务自己的工作区运行，并与共享开发环境保持一致。</p>
   </>
 }
 const WEB_ORDERS: [string, string][] = [
@@ -711,7 +709,7 @@ function WebForm({ f, set }: FormProps) {
   const opts = useModelOptions()
   const order = (f.backends || []).join(',')
   return <>
-    <Group title="联网搜索" hint="任务里的 AI（主 AI 和子代理）可以用“搜索”和“读网页”两个工具查资料。搜索由宿主代办，读网页在执行者自己的容器里进行。">
+    <Group title="联网搜索" hint="任务里的 AI（主 AI 和子代理）可以用“搜索”和“读网页”两个工具查资料（读网页已启用本机内网/回环地址防护）。">
       <Check label="允许联网搜索" hint="关掉后，新启动的执行者拿不到这两个工具" v={f.enabled} set={v => set({ enabled: v })} />
       <Select label="搜索后端顺序" hint="前一个出错或被限流，就自动换下一个" v={order} options={WEB_ORDERS} set={v => set({ backends: v.split(',').filter(Boolean) })} />
       <RefSelect label="Gemini 自带搜索用的模型" hint="支持已启用服务商上的 Gemini 模型（内置 Google 搜索）；每次约 $0.01 搜索费加少量 token" nullLabel="自动：第一个可用的 Gemini（优先 flash / neon）" v={f.geminiModel ?? undefined} options={opts} set={v => set({ geminiModel: v })} />
@@ -801,7 +799,7 @@ function DirectorForm({ f, set }: FormProps) {
 
 function ProxyForm({ f, set }: FormProps) {
   return <>
-    <Group title="宿主机网络代理（FlClash / Mihomo）" hint="让平台 GitHub API、项目仓库同步、宿主机运维命令、Pi 执行容器及联网搜索自动复用宿主机 Clash/Mihomo 代理端口。">
+    <Group title="宿主机网络代理（FlClash / Mihomo）" hint="让平台 GitHub API、个人浏览器、宿主机运维命令、AI 工具与联网搜索自动复用宿主机 Clash/Mihomo 代理端口。">
       <Check label="启用全链路代理分流" hint="开启后按下方作用域与直连白名单（noProxy）自动走代理" v={f.enabled ?? false} set={v => set({ enabled: v })} />
       <div className="cols">
         <Text label="混合/HTTP 代理地址" hint="宿主机 FlClash / Mihomo 默认 http://127.0.0.1:7890" mono v={f.url ?? 'http://127.0.0.1:7890'} set={v => set({ url: v })} />
@@ -812,8 +810,7 @@ function ProxyForm({ f, set }: FormProps) {
     </Group>
     <Group title="代理作用域" hint="可按模块精细控制是否经过代理；本地回环与内网网段始终直连。">
       <Check label="GitHub（仓库连通测试、同步拉取代码与自动创建 PR）" v={f.applyToGithub ?? true} set={v => set({ applyToGithub: v })} />
-      <Check label="GY 智能体宿主机命令（host_exec 默认注入 HTTP_PROXY / HTTPS_PROXY）" v={f.applyToHostExec ?? true} set={v => set({ applyToHostExec: v })} />
-      <Check label="Pi Worker 执行容器（pasta 仅安全转发代理端口，绝不暴露控制器端口）" v={f.applyToContainers ?? true} set={v => set({ applyToContainers: v })} />
+      <Check label="GY 智能体与全部宿主机 AI 工具（自动注入 HTTP_PROXY / HTTPS_PROXY）" v={f.applyToHostExec ?? true} set={v => set({ applyToHostExec: v })} />
       <Check label="联网搜索后端（Exa MCP 出站请求）" v={f.applyToWebSearch ?? true} set={v => set({ applyToWebSearch: v })} />
     </Group>
   </>
@@ -1132,9 +1129,10 @@ const SECTIONS: { key: string; group: SectionGroup; label: string; desc: string;
   { key: 'mcp', group: '通道与集成', label: '外部 MCP', desc: '接入外部 HTTP / SSE / stdio MCP 工具服务', form: McpForm },
   { key: 'webhooks', group: '通道与集成', label: 'Webhook 联动', desc: '入站告警触发与钉钉/飞书/企微/Slack 出站推送', form: WebhooksForm },
 
-  { key: 'executor', group: '运行与环境', label: '执行环境', desc: '并发工位数、单容器 CPU 与内存配额', form: ExecutorForm },
+  { key: 'executor', group: '运行与环境', label: '执行环境', desc: '并发工位数、超时上限与默认权限策略', form: ExecutorForm },
+  { key: 'desktop-push', group: '运行与环境', label: '推送与桌面控制', desc: 'PWA Web Push 系统通知、桌面级 GUI 自动化与 Tauri 托盘壳' },
   { key: 'proxy', group: '运行与环境', label: '网络代理', desc: '宿主机代理节点、控制器与分流策略', form: ProxyForm, test: true },
-  { key: 'preview', group: '运行与环境', label: '网页预览', desc: '容器内 Web 服务端口池与公网访问基址', form: PreviewForm },
+  { key: 'preview', group: '运行与环境', label: '网页预览', desc: 'Web 服务端口池与公网访问基址', form: PreviewForm },
   { key: 'projects', group: '运行与环境', label: '项目库', desc: '压缩包上传与解压体积上限', form: ProjectsForm },
 
   { key: 'budget', group: '治理与安全', label: '费用上限', desc: '单工单与每日美元花费预警与拦截', form: BudgetForm },
@@ -1314,7 +1312,7 @@ export function Settings() {
             <a className="back only-mobile" href="#/settings">← 全部设置</a>
             <h1 className="set-title">{cur.label}</h1>
             <p className="meta">{cur.desc}</p>
-            {cur.key === 'account' ? <Account /> : <SectionForm key={cur.key} sec={cur} />}
+            {cur.key === 'account' ? <Account /> : cur.key === 'desktop-push' ? <PushAndDesktopPanel /> : <SectionForm key={cur.key} sec={cur} />}
           </>
         )}
       </div>

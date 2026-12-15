@@ -13,6 +13,7 @@ import { ago } from '../hooks'
 import { Icon } from '../icons'
 import { EXTRA_CMD_SHORTCUTS, NAV_BY_KEY, NAV_ITEMS, isNavVisible } from '../nav'
 import { prefetchRoute } from '../route-loader'
+import { markOverlayNavigationPending } from '../platform'
 import { Sheet, THEME_OPTIONS, toast, type ThemeMode } from '../ui'
 
 const RECENT_ROUTES_KEY = 'ghosyn.recent.routes.v1'
@@ -115,9 +116,14 @@ export function CommandPalette({
     return () => { clearTimeout(timer); ctl.abort() }
   }, [open, prefixMode, queryBody])
 
-  const pick = (href: string) => { onClose(); location.hash = href }
+  const pick = (href: string) => {
+    markOverlayNavigationPending()
+    onClose()
+    location.hash = href
+  }
   const openDirectorSession = (sessionId: string) => {
     try { sessionStorage.setItem('sa-director-open-session', sessionId) } catch { /* ignore */ }
+    markOverlayNavigationPending()
     onClose()
     location.hash = '#/director'
     setTimeout(() => window.dispatchEvent(new CustomEvent('sa-director-select-session', { detail: { sessionId } })), 60)

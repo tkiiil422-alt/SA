@@ -94,7 +94,6 @@ function scrub(text: string, cfg: FeishuWsConfig): string {
 export class FeishuWs {
   private readonly deps: FeishuWsOptions
   private client?: WsClientLike
-  private dispatcher?: EventDispatcher
   private state: FeishuWsStatus = { state: 'off' }
   private bot?: Promise<string | undefined>
   private starting?: Promise<void>
@@ -130,7 +129,6 @@ export class FeishuWs {
     this.starting = undefined
     const client = this.client
     this.client = undefined
-    this.dispatcher = undefined
     this.bot = undefined
     if (client) {
       try {
@@ -216,12 +214,10 @@ export class FeishuWs {
     }
 
     this.client = client
-    this.dispatcher = dispatcher
     try {
       await client.start({ eventDispatcher: dispatcher })
     } catch (error) {
       this.client = undefined
-      this.dispatcher = undefined
       try {
         client.close()
       } catch {

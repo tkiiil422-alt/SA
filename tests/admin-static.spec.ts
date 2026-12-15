@@ -62,7 +62,7 @@ describe('static handler', () => {
     expect(response.headers.get('etag')).toBeNull()
     expect(response.headers.get('x-content-type-options')).toBe('nosniff')
     expect(response.headers.get('x-frame-options')).toBe('DENY')
-    expect(response.headers.get('content-security-policy')).toBe("default-src 'self'; style-src 'self' 'unsafe-inline'")
+    expect(response.headers.get('content-security-policy')).toBe("default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; connect-src 'self' ws: wss:")
     expect(await response.text()).toContain('<title>后台</title>')
 
     const revalidated = await fetch(`${base}/`, { headers: { 'if-none-match': '"any-stale-tag"' } })

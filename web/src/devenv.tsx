@@ -155,8 +155,8 @@ export function DevEnv() {
   return <div className="page">
     <header className="phead">
       <div>
-        <h1>开发环境与共享缓存</h1>
-        <p className="phead__sub">开发工具链与跨任务下载缓存（Node / Python / Go / Rust / Playwright）</p>
+        <h1>统一开发与编译环境</h1>
+        <p className="phead__sub">全部 AI 工具共用的编译工具链、SDK 与跨任务下载缓存（C/C++ / Rust / Go / Python / Node / Java / Playwright）</p>
       </div>
     </header>
 
@@ -328,9 +328,9 @@ export function DevEnv() {
       {hostTools && <section className="card" aria-label="宿主机 SSH 与常用 CLI 工具">
         <div className="headrow">
           <div>
-            <h2>宿主机 SSH 与常用工具链</h2>
+            <h2>宿主机 SSH 与全局编译工具链</h2>
             <p className="meta">
-              检查宿主机 OpenSSH 配置、GitHub 访问代理与常用开发工具就绪情况。容器工单 SSH 连接请在
+              巡检全部 AI 工具共享的 C/C++、Rust、Go、JDK、Python、Node 编译器与 SSH 配置。工单 SSH 连接请在
               {' '}<a href="#/connections">连接中心 → SSH</a> 配置。
             </p>
           </div>

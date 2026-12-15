@@ -72,6 +72,16 @@ const COMPACT_CORE_QUERIES = new Set<string>([
 
 const PURE_TEXT_REWRITE_RE = /^(?:请|帮我|麻烦)?(?:把(?:下面|以下|这)?(?:段|句|篇)?(?:话|文字|文案|内容)?|将(?:下面|以下|这)?(?:段|句|篇)?(?:话|文字|文案|内容)?).{0,16}(?:润色|改写|翻译|缩写|扩写|修饰|纠错|译成|翻成)/i
 
+const BROWSER_QUERY_ACTIONS = new Set([
+  'browser_open', 'browser_observe', 'browser_read', 'browser_follow',
+  'browser_click', 'browser_hover', 'browser_drag', 'browser_upload',
+  'browser_type', 'browser_press', 'browser_select',
+  'browser_scroll', 'browser_wait', 'browser_navigate', 'browser_tabs',
+  'browser_profiles_list', 'browser_recordings_list', 'browser_replay_recording',
+  'browser_extension_tabs', 'browser_extension_command',
+  'browser_pause', 'browser_draft',
+])
+
 function unique(base: readonly string[], extra: readonly string[]): string[] {
   const seen = new Set<string>(base)
   for (const item of extra) seen.add(item)
@@ -85,6 +95,10 @@ export interface BuildDirectorToolOptions {
   readOnly?: boolean
   intentKind?: DirectorTurnIntentKind
   availability?: CapabilityAvailability
+  /** 当前会话是否具备已认证的个人浏览器调用资格（已登录网页控制台或已绑定的自用 IM 私聊）。 */
+  browserEligible?: boolean
+  /** 当前会话的个人浏览器是否正处于开启状态（active / human / starting）。 */
+  browserActive?: boolean
   /** 仅用于排序，不将用户目录、任务 ID 写入模型工具定义。 */
   projectId?: string
   ticketId?: string
@@ -271,7 +285,7 @@ export function buildDirectorToolDefinitions(
   }
 
   const domain = capabilityDomain(userMsg)
-  const isPureTextRewrite = Boolean(userMsg) && (
+  const isPureTextRewrite = !opts?.browserActive && Boolean(userMsg) && (
     /^(?:请|帮我|麻烦|请帮我)?\s*(?:润色|改写|翻译|转述|纠错|扩写|缩写)(?:这|以下|下面|[:：])/i.test(userMsg)
     || (PURE_TEXT_REWRITE_RE.test(userMsg) && !/(?:工单|项目库|平台|周报|本周总结)/.test(userMsg))
     || (
@@ -286,10 +300,10 @@ export function buildDirectorToolDefinitions(
   }
 
   const showAll = /(?:discover_all|all_tools)/i.test(domainText)
-  const showSecurity = showAll || /(?:pentest|defense|security|漏洞|渗透|扫描|红队|防御|加固|owasp|appsec)/i.test(domainText)
+  const showSecurity = showAll || /(?:pentest|defense|security|漏洞|渗透|扫描|红队|防御|加固|owasp|appsec|策略|规则|代位|sentinel|白名单)/i.test(domainText)
   const showCouncil = showAll || /(?:council|会商|圆桌|多方评审)/i.test(domainText)
   const showEnv = showAll || /(?:ai_tool|pi_status|pi_build|pi_apply|devenv|orphan|host_dirs|开发环境|镜像|孤儿|版本检测|安装cli)/i.test(domainText)
-  const showChannelSettings = showAll || /(?:channel|wechat|feishu|qq|email|ssh|secret|policy|settings|model_test|model_discover|微信|飞书|邮件|邮箱|通道|扫码|密钥|设置|预算|模型测试|模型探测)/i.test(domainText)
+  const showChannelSettings = showAll || /(?:channel|wechat|feishu|qq|email|ssh|secret|policy|settings|model_test|model_discover|telegram|slack|whatsapp|微信|飞书|邮件|邮箱|通道|扫码|密钥|设置|预算|模型测试|模型探测)/i.test(domainText)
   const offline = offlineOnly(userMsg)
   const availability = opts.availability
   const showWebMcp = !offline && (showAll || /(?:web_search|mcp|联网|搜索网页|外网|外部工具)/i.test(domainText))
@@ -304,15 +318,17 @@ export function buildDirectorToolDefinitions(
     : selection?.recommended
       ? '建议先查 ' + selection.recommended + '；缺少来源或参数时用 discover_capabilities 查候选。'
       : selection?.hint
-  const showScheduleMission = showAll || !userMsg || /(?:schedule|mission|dag|定时|巡检|每天|每周|计划|排期|拆解)/i.test(domainText)
+  const showScheduleMission = showAll || !userMsg || /(?:schedule|mission|dag|定时|巡检|每天|每周|计划|排期|拆解|routine|晨报|复盘)/i.test(domainText)
   const showHostOps = showAll || /(?:host_ops|host_inspect|host_logs|host_files|host_read_file|host_exec|host_processes|host_net_diag|host_http_probe|podman|docker|systemd|service_status|service_control|service_list|proxy_status|proxy_control|ssh_exec|宿主机|服务器|容器|服务状态|重启服务|端口|进程|磁盘|内存|代理节点|系统日志|journalctl)/i.test(domainText)
-  const showHighRisk = showAll || /(?:high_risk|secret_request|secret_manage|ticket_secrets|ticket_delete|tickets_batch_delete|cleanup_workspaces|cleanup_orphans|platform_set_paused|budget_update|settings_update|ssh_manage|wechat_qr_logout|ai_tool_install|pi_apply|pi_remove|devenv_apply|devenv_remove|project_delete|project_restore|project_snapshot_delete|security_delete_engagement|密钥|清理工作区|清理孤儿|暂停接单|恢复接单|改预算|修改预算|修改设置|更新设置|删工单|批量删除|删除项目|回滚项目|退出微信)/i.test(domainText)
+  const showHighRisk = showAll || /(?:high_risk|secret_request|secret_manage|ticket_secrets|ticket_delete|tickets_batch_delete|cleanup_workspaces|cleanup_orphans|platform_set_paused|budget_update|settings_update|ssh_manage|wechat_qr_logout|ai_tool_install|pi_apply|pi_remove|devenv_apply|devenv_remove|project_delete|project_restore|project_snapshot_delete|security_delete_engagement|desktop_action|computer\s*use|桌面|gui|点击屏幕|键鼠|密钥|清理工作区|清理孤儿|暂停接单|恢复接单|改预算|修改预算|修改设置|更新设置|删工单|批量删除|删除项目|回滚项目|退出微信)/i.test(domainText)
 
   const allowCompactQuery = (name: string): boolean => {
     if (availability?.projects === false && ['project_files', 'project_read_file'].includes(name)) return false
     if (availability?.ticketFiles === false && ['ticket_files', 'ticket_read_file'].includes(name)) return false
-    if (['browser_open', 'browser_read', 'browser_follow', 'browser_pause', 'browser_draft'].includes(name)) {
-      return !offline && !source && (showAll || /浏览器|网页|表单|https:\/\/|翻页|下一页|接管|交还|验证后继续|^继续[。！! ]*$/i.test(userMsg))
+    if (BROWSER_QUERY_ACTIONS.has(name)) {
+      if (offline || source) return false
+      if (opts?.browserActive || opts?.browserEligible) return true
+      return showAll || /浏览器|网页|网站|网址|页面|表单|https?:\/\/|打开|访问|查看|登录|搜索|点击|截图|翻页|下一页|接管|交还|验证后继续|标签页|共享标签|扩展|chrome|^继续[。！! ]*$/i.test(userMsg)
     }
     if (COMPACT_CORE_QUERIES.has(name)) return true
     if (/^(?:pentest_|security_)/.test(name)) return showSecurity
@@ -320,7 +336,7 @@ export function buildDirectorToolDefinitions(
     if (['ai_tools_status', 'pi_status', 'devenv_status', 'orphans_list', 'plugins_list', 'host_dirs'].includes(name)) return showEnv
     if (['model_test', 'model_discover', 'channel_test', 'wechat_qr_status', 'secrets_overview', 'ssh_list', 'policy_get', 'settings_get'].includes(name)) return showChannelSettings
     if (name === 'web_search') return !source && !offline && availability?.web !== false
-      && (showWebMcp || activeDomain === 'research') && selection?.recommended !== 'mcp_list_tools'
+      && (showWebMcp || activeDomain === 'research' || Boolean(opts?.browserEligible || opts?.browserActive)) && selection?.recommended !== 'mcp_list_tools'
     if (name === 'mcp_list_tools') return !offline && (!availability || availability.servers.length > 0)
       && (showWebMcp || selection?.recommended === name || Boolean(selection?.serverIds?.length))
     if (name === 'ticket_session_history') return showWebMcp
@@ -371,8 +387,8 @@ export function buildDirectorToolDefinitions(
     || /(?:照老规矩|按规矩).{0,6}(?:写|出)?(?:周报|本周总结)/.test(userMsg)
 
   const hasExplicitMutatingCue = isWeeklyReportTurn
-    ? /(?:派单|派发|建单|新建工单|创建工单|续做|重试|停止|取消|删除|清理|发邮件|发微信|重连|备份|定时|会商|扫描|渗透|dispatch)/i.test(userMsg)
-    : /(?:派单|派发|建单|重构|修复|开发|实现|改代码|写代码|跑测试|单测|脚本|对比|续做|重试|停止|取消|设置|修改|更新|创建|新建|删除|清理|同步|发邮件|发微信|重连|备份|记住|保存|忘掉|撤销|定时|巡检|会商|扫描|渗透|上线|发版|部署|发布|codex|claude|opencode|agy|worktree|dispatch|workbench)/i.test(userMsg)
+    ? /(?:派单|派发|建单|新建工单|创建工单|续做|重试|停止|取消|删除|清理|发邮件|发微信|重连|备份|定时|会商|扫描|渗透|dispatch|excel|xlsx|csv|pdf|ppt|图表|看板|交付物|artifact)/i.test(userMsg)
+    : /(?:派单|派发|建单|重构|修复|开发|实现|改代码|写代码|跑测试|单测|脚本|对比|续做|重试|停止|取消|设置|修改|更新|创建|新建|删除|清理|同步|发邮件|发微信|重连|备份|记住|保存|忘掉|撤销|定时|巡检|会商|扫描|渗透|上线|发版|部署|发布|codex|claude|opencode|agy|worktree|dispatch|workbench|excel|xlsx|csv|pdf|ppt|图表|看板|画图|生图|沙箱|python|会议纪要|转写|朗读|语音|接力|连接器|telegram|slack|whatsapp|@)/i.test(userMsg)
 
   const onlyReadQueryGroup = Boolean(userMsg)
     && !showAll

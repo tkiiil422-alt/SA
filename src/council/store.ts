@@ -99,7 +99,6 @@ export interface CouncilPatch {
 
 /** CRUD for `councils`; the runner reads a row, applies its change and writes it back in one synchronous step. */
 export class CouncilStore {
-  private readonly db: DatabaseSync
   private readonly insertRow: StatementSync
   private readonly selectRow: StatementSync
   private readonly selectRecent: StatementSync
@@ -109,7 +108,6 @@ export class CouncilStore {
   private readonly interruptRows: StatementSync
 
   constructor(db: DatabaseSync) {
-    this.db = db
     db.exec(SCHEMA)
     this.insertRow = db.prepare(`
       INSERT INTO councils

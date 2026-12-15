@@ -56,6 +56,7 @@ export interface WechatSourceOptions {
   onEvent?: (event: WechatEvent) => void
   ilinkStore?: WechatIlinkStore
   onIlinkConnected?: (info: { accountId: string; userId: string; baseUrl: string }) => void
+  transcribeVoice?: (audio: Buffer, opts?: { format?: string }) => Promise<{ ok: true; text: string } | { ok: false; error: string }>
   fetch?: typeof globalThis.fetch
   now?: () => Date
 }
@@ -210,6 +211,7 @@ export class WechatSource implements SourceScope {
       onRecovered: () => {
         this.state.lastError = undefined
       },
+      ...(options.transcribeVoice ? { transcribeVoice: options.transcribeVoice } : {}),
       fetch: this.doFetch,
       now: this.doNow,
     })
@@ -336,9 +338,27 @@ export class WechatSource implements SourceScope {
         return
       }
       const from = String(data.from ?? data.userId ?? data.sender ?? '').trim()
-      const text = String(data.text ?? data.content ?? '').trim()
+      let text = String(data.text ?? data.content ?? '').trim()
       const chatId = String(data.chatId ?? from).trim()
       const messageId = String(data.messageId ?? data.id ?? `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`).trim()
+      const voiceBase64 = typeof data.voiceBase64 === 'string'
+        ? data.voiceBase64
+        : typeof data.audioBase64 === 'string' ? data.audioBase64 : ''
+      if (!text && voiceBase64 && this.options.transcribeVoice && from) {
+        try {
+          const buf = Buffer.from(voiceBase64, 'base64')
+          const format = typeof data.format === 'string' ? data.format : 'silk'
+          const tr = await this.options.transcribeVoice(buf, { format })
+          if (!tr.ok) {
+            jsonResponse(res, 502, { ok: false, error: tr.error })
+            return
+          }
+          if (tr.text.trim()) text = `[语音转文字] ${tr.text.trim()}`
+        } catch (err) {
+          jsonResponse(res, 400, { ok: false, error: describe(err) })
+          return
+        }
+      }
       if (!from || !text) {
         jsonResponse(res, 400, { ok: false, error: 'missing from or text' })
         return
@@ -440,8 +460,74 @@ export class WechatSource implements SourceScope {
 
     if (msgType === 'text' && from && content) {
       this.dispatchInbound(cfg, { from, chatId: from, messageId: msgId, text: content })
+    } else if (msgType === 'voice' && from) {
+      const recognition = xmlTag(xml, 'Recognition').trim()
+      if (recognition) {
+        this.dispatchInbound(cfg, { from, chatId: from, messageId: msgId, text: `[语音转文字] ${recognition}` })
+      } else {
+        const mediaId = xmlTag(xml, 'MediaId').trim()
+        const format = (xmlTag(xml, 'Format').trim() || 'amr').toLowerCase()
+        if (mediaId) {
+          void this.handleVoiceMediaAsync(cfg, { from, msgId, mediaId, format })
+        }
+      }
     }
     textResponse(res, 200, 'success')
+  }
+
+  private async handleVoiceMediaAsync(
+    cfg: WechatOptions,
+    msg: { from: string; msgId: string; mediaId: string; format: string },
+  ): Promise<void> {
+    if (!this.options.transcribeVoice) {
+      this.recordError(cfg, '收到微信语音消息，但当前未启用本地离线语音识别器')
+      return
+    }
+    try {
+      const isWecom = cfg.mode === 'wecom'
+      let token = isWecom ? await this.fetchWecomToken(cfg) : await this.fetchMpToken(cfg)
+      const base = (isWecom
+        ? (cfg.apiBase || 'https://qyapi.weixin.qq.com')
+        : (cfg.apiBase && !cfg.apiBase.includes('qyapi.') ? cfg.apiBase : 'https://api.weixin.qq.com')).replace(/\/+$/, '')
+      const fetchMedia = async (tok: string) =>
+        await this.timedFetch(`${base}/cgi-bin/media/get?access_token=${encodeURIComponent(tok)}&media_id=${encodeURIComponent(msg.mediaId)}`)
+
+      let res = await fetchMedia(token)
+      const ctype = (res.headers.get('content-type') ?? '').toLowerCase()
+      if (res.ok && ctype.includes('application/json')) {
+        const body = await res.json() as { errcode?: number; errmsg?: string }
+        if (body.errcode === 40001 || body.errcode === 40014 || body.errcode === 42001) {
+          this.tokenCache = undefined
+          token = isWecom ? await this.fetchWecomToken(cfg, true) : await this.fetchMpToken(cfg, true)
+          res = await fetchMedia(token)
+        } else if (body.errcode && body.errcode !== 0) {
+          throw new Error(`下载微信语音媒体失败（${body.errcode}）：${body.errmsg ?? '未知错误'}`)
+        }
+      }
+      if (!res.ok) {
+        throw new Error(`下载微信语音媒体失败（HTTP ${res.status}）`)
+      }
+      const audioBuf = Buffer.from(await res.arrayBuffer())
+      const tr = await this.options.transcribeVoice(audioBuf, { format: msg.format })
+      if (!tr.ok) {
+        throw new Error(tr.error)
+      }
+      const text = tr.text.trim()
+      if (!text) {
+        await this.sendNew({ to: msg.from, text: '收到你的语音消息，但未能识别出有效文字。' }).catch(() => {})
+        return
+      }
+      this.dispatchInbound(cfg, {
+        from: msg.from,
+        chatId: msg.from,
+        messageId: msg.msgId,
+        text: `[语音转文字] ${text}`,
+      })
+    } catch (err) {
+      const reason = this.scrub(describe(err), cfg)
+      this.recordError(cfg, `微信语音转文字失败：${reason}`)
+      await this.sendNew({ to: msg.from, text: `收到你的语音消息，但本地语音识别失败：${reason}` }).catch(() => {})
+    }
   }
 
   /** Best-effort "typing..." indicator (1 = typing, 2 = cancel) for personal WeChat iLink mode. */
@@ -503,6 +589,119 @@ export class WechatSource implements SourceScope {
       const msg = this.scrub(describe(error), cfg)
       this.recordError(cfg, `微信发送失败：${msg}`)
       throw new Error(`微信发送失败：${msg}`)
+    }
+  }
+
+  /**
+   * 发送微信语音回复：
+   * - `wecom` / `mp` 模式：若带有音频字节，上传至微信临时语音素材接口（`/cgi-bin/media/upload?type=voice`）并发送 `msgtype: "voice"`；
+   * - `webhook` 自定义桥接模式：携带 `type: "voice"` 与 `audioBase64` 推送给桥接端；
+   * - 若无音频数据、模式不支持原生语音消息（如 iLink / 普通 Webhook）或语音素材上传失败，自动降级为带 `[语音播报]` 标记的文本消息，避免静默丢失。
+   */
+  async sendVoice(input: { to?: string; text: string; audioBase64?: string; mimeType?: string }): Promise<{
+    mode: WechatOptions['mode']
+    deliveredAs: 'voice' | 'text'
+    mediaId?: string
+  }> {
+    const cfg = this.options.config()
+    if (!cfg.enabled) throw new Error('微信连接未启用，请先在「连接 → 微信」中开启。')
+    const audioBuf = input.audioBase64 ? Buffer.from(input.audioBase64.replace(/^data:[^;]+;base64,/, ''), 'base64') : undefined
+    const ext = input.mimeType?.includes('amr') ? 'amr' : input.mimeType?.includes('wav') ? 'wav' : 'mp3'
+    try {
+      if (audioBuf && audioBuf.byteLength > 0 && (cfg.mode === 'wecom' || cfg.mode === 'mp')) {
+        const isWecom = cfg.mode === 'wecom'
+        const token = isWecom ? await this.fetchWecomToken(cfg) : await this.fetchMpToken(cfg)
+        const base = (isWecom
+          ? (cfg.apiBase || 'https://qyapi.weixin.qq.com')
+          : (cfg.apiBase && !cfg.apiBase.includes('qyapi.') ? cfg.apiBase : 'https://api.weixin.qq.com')).replace(/\/+$/, '')
+        const form = new FormData()
+        form.append('media', new Blob([audioBuf], { type: input.mimeType || 'audio/mpeg' }), `reply.${ext}`)
+        const upRes = await this.timedFetch(`${base}/cgi-bin/media/upload?access_token=${encodeURIComponent(token)}&type=voice`, {
+          method: 'POST',
+          body: form,
+        })
+        const upData = await upRes.json().catch(() => ({})) as { errcode?: number; errmsg?: string; media_id?: string }
+        if (upRes.ok && (!upData.errcode || upData.errcode === 0) && upData.media_id) {
+          if (isWecom) {
+            const agentid = Number(cfg.agentId)
+            const touser = input.to || cfg.allowedUsers[0] || '@all'
+            const sendRes = await this.timedFetch(`${base}/cgi-bin/message/send?access_token=${encodeURIComponent(token)}`, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({
+                touser,
+                msgtype: 'voice',
+                agentid: Number.isFinite(agentid) && agentid > 0 ? agentid : cfg.agentId,
+                voice: { media_id: upData.media_id },
+              }),
+            })
+            const sendData = await sendRes.json().catch(() => ({})) as { errcode?: number; errmsg?: string }
+            if (!sendRes.ok || (sendData.errcode && sendData.errcode !== 0)) {
+              throw new Error(`企业微信发送语音失败（${sendData.errcode ?? sendRes.status}）：${sendData.errmsg ?? '未知错误'}`)
+            }
+          } else {
+            const touser = input.to || cfg.allowedUsers[0]
+            if (!touser) throw new Error('公众号发送语音需要目标用户的 OpenID。')
+            const sendRes = await this.timedFetch(`${base}/cgi-bin/message/custom/send?access_token=${encodeURIComponent(token)}`, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ touser, msgtype: 'voice', voice: { media_id: upData.media_id } }),
+            })
+            const sendData = await sendRes.json().catch(() => ({})) as { errcode?: number; errmsg?: string }
+            if (!sendRes.ok || (sendData.errcode && sendData.errcode !== 0)) {
+              throw new Error(`公众号发送语音失败（${sendData.errcode ?? sendRes.status}）：${sendData.errmsg ?? '未知错误'}`)
+            }
+          }
+          this.state.sent += 1
+          this.state.lastEventAt = this.doNow().toISOString()
+          this.state.lastError = undefined
+          this.emit({
+            kind: 'wechat.sent',
+            level: 'info',
+            text: `已发送微信语音消息${input.to ? `给 ${input.to}` : ''}`,
+            data: { mode: cfg.mode, mediaId: upData.media_id, voice: true },
+          })
+          return { mode: cfg.mode, deliveredAs: 'voice', mediaId: upData.media_id }
+        }
+      }
+
+      if (audioBuf && audioBuf.byteLength > 0 && cfg.mode === 'webhook' && cfg.bridgeUrl) {
+        const headers: Record<string, string> = { 'content-type': 'application/json' }
+        if (cfg.bridgeToken) headers.authorization = `Bearer ${cfg.bridgeToken}`
+        const res = await this.timedFetch(cfg.bridgeUrl, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            to: input.to ?? '',
+            type: 'voice',
+            text: input.text,
+            audioBase64: audioBuf.toString('base64'),
+            mimeType: input.mimeType || 'audio/mpeg',
+          }),
+        })
+        if (!res.ok) throw new Error(`微信桥接发送语音返回 HTTP ${res.status}`)
+        this.state.sent += 1
+        this.state.lastEventAt = this.doNow().toISOString()
+        this.state.lastError = undefined
+        this.emit({
+          kind: 'wechat.sent',
+          level: 'info',
+          text: `已通过桥接发送微信语音${input.to ? `给 ${input.to}` : ''}`,
+          data: { mode: cfg.mode, voice: true },
+        })
+        return { mode: cfg.mode, deliveredAs: 'voice' }
+      }
+
+      // 降级为带语音转文字标识的文本发送，确保回复必达
+      await this.sendNew({
+        ...(input.to ? { to: input.to } : {}),
+        text: `🎙️ [语音回复] ${input.text}`,
+      })
+      return { mode: cfg.mode, deliveredAs: 'text' }
+    } catch (error) {
+      const msg = this.scrub(describe(error), cfg)
+      this.recordError(cfg, `微信语音发送失败：${msg}`)
+      throw new Error(`微信语音发送失败：${msg}`)
     }
   }
 

@@ -1,7 +1,6 @@
 import { useEffect, useState } from 'react'
 import { API, get, post, put, del, uploadProject } from './api'
 import { usePoll, ago, money } from './hooks'
-import { useLive } from './useLive'
 import { toast, useAction, Empty, Tabs, bytes, Sheet, Markdown, QrSvg, confirmAction, safeDecode, Loading, useMediaQuery } from './ui'
 import { Icon } from './icons'
 import { GoalFields, emptyGoal, goalPayload } from './goal'
@@ -9,6 +8,9 @@ import { NAV_GROUPS_ORDER, NAV_ITEMS, isNavVisible } from './nav'
 import { useDisabledPlugins } from './components/AppShell'
 import { SystemIssues } from './components/SystemIssues'
 import { EventFeed } from './components/EventsPanel'
+import { ConnectorsHub } from './components/ConnectorsHub'
+import { RunnerModelSelect } from './components/RunnerModelSelect'
+import { SecuritySentinelPanel } from './components/SecuritySentinelPanel'
 
 /** Path segments after the page key, e.g. #/councils/c_1 → ['c_1']. */
 const segs = () => location.hash.replace(/^#\//, '').split('?')[0]!.split('/').slice(1).map(safeDecode)
@@ -88,16 +90,25 @@ export function NewTask() {
     location.hash = id ? `#/tickets/${encodeURIComponent(id)}` : '#/tickets'
   }, council ? '会商已开始' : '已发出')
   const ready = (projects.d?.items || []).filter((p: any) => p.status === 'ready')
+  const gatewayModels = models.d?.items || []
   const runnerList: any[] = runners.d?.items || [{ id: 'pi', name: 'Pi 默认容器执行器', kind: 'agent', available: true }]
   const scriptList: any[] = runners.d?.scripts || []
   return <><h1>发任务</h1>
     <textarea className="big" rows={7} value={text} onChange={e => setText(e.target.value)} placeholder="想让它做什么？写清楚要什么结果。" autoFocus />
     <div className="grid2">
-      <label className="field">执行模型
-        <select value={model} onChange={e => setModel(e.target.value)} disabled={council || runnerId === 'script'}>
-          <option value="">{models.d?.autoSelect === false ? `默认（${models.d?.default || ''}）` : '让它挑'}</option>
-          {(models.d?.items || []).map((m: any) => <option key={m.ref} value={m.ref}>{m.label || m.ref}{m.providerName ? `（${m.providerName}）` : ''}</option>)}
-        </select></label>
+      <div className="field"><span>执行模型</span>
+        <RunnerModelSelect
+          runnerId={runnerId}
+          runners={runnerList}
+          gatewayModels={gatewayModels}
+          defaultGatewayModel={models.d?.default}
+          value={model}
+          onChange={setModel}
+          disabled={council || runnerId === 'script'}
+          ariaLabel="执行模型"
+          defaultLabel={models.d?.autoSelect === false ? `默认（${models.d?.default || ''}）` : '让它挑'}
+        />
+      </div>
       <label className="field">项目
         <select value={projectId} onChange={e => setProjectId(e.target.value)}>
           <option value="">不带项目</option>
@@ -106,7 +117,18 @@ export function NewTask() {
     </div>
     {!council && <div className="grid2">
       <label className="field">执行器（本机）
-        <select value={runnerId} onChange={e => setRunnerId(e.target.value)}>
+        <select
+          value={runnerId}
+          onChange={e => {
+            const nextRunner = e.target.value
+            setRunnerId(nextRunner)
+            if (nextRunner === 'script') {
+              setModel('')
+            } else if (nextRunner === 'pi' && model && !gatewayModels.some((m: any) => m.ref === model)) {
+              setModel('')
+            }
+          }}
+        >
           {runnerList.map((rn: any) => <option key={rn.id} value={rn.id} disabled={rn.available === false}>{rn.name}{rn.kind === 'script' ? '（0 Token）' : ''}{rn.available === false ? '（未安装）' : ''}</option>)}
         </select></label>
       {runnerId !== 'script'
@@ -793,6 +815,7 @@ export function Connections() {
     <div className="row"><b>网页预览</b><span className="meta">{pv.d ? (pv.d.enabled ? `端口 ${pv.d.portStart}–${pv.d.portEnd} · ${pv.d.publicBase || '无公网地址'}` : '未启用') : '加载中…'}</span>
       <span className="actions"><a className="btn" href="#/settings/preview">设置</a></span></div>
     <SshConnections />
+    <ConnectorsHub showGlobalIm />
     {qrOpen && <WechatQrModal onClose={() => setQrOpen(false)} onDone={() => { setQrOpen(false); wechat.reload() }} />}
     {sendBox && <Sheet title={sendBox === 'email' ? '发送测试邮件' : '发送微信消息'} onClose={() => setSendBox('')}>
       <label className="field"><span>{sendBox === 'email' ? '收件人邮箱' : '目标用户 ID / OpenID（留空则用默认接收人/群）'}</span>
@@ -805,7 +828,7 @@ export function Connections() {
     </Sheet>}</>
 }
 
-/* ---------- SSH 连接：私钥进密钥库，只交给容器里的 ssh-agent ---------- */
+/* ---------- SSH 连接：私钥进密钥库，由单票隔离代理安全加载 ---------- */
 const emptySsh = { name: '', host: '', port: '22', user: '', privateKey: '' }
 function SshConnections() {
   const s = usePoll<any>('api/ssh', 60000)
@@ -823,7 +846,7 @@ function SshConnections() {
   const d = s.d
   return <>
     <div className="headrow"><h2>SSH</h2><button className="primary" disabled={busy} onClick={() => setEdit({ ...emptySsh, isNew: true })}>新增</button></div>
-    <p className="meta">登记后，任务里可以直接 <span className="mono">ssh 名字</span>，scp、rsync、git 也能用。私钥存进密钥库，启动时只交给容器里的 ssh-agent，AI 读不到私钥本身；主机指纹在登记时记下，对不上就拒绝连接。</p>
+    <p className="meta">登记后，任务里可以直接 <span className="mono">ssh 名字</span>，scp、rsync、git 也能用。私钥存进密钥库，启动时按工单隔离加载与校验指纹（对不上就拒绝连接），AI 读不到私钥本身。</p>
     {d && <label className="check"><input type="checkbox" checked={!!d.allTickets} disabled={busy} onChange={e => setAll(e.target.checked)} />
       <span><b>所有任务都能用</b><small className="hint">关掉后，只有在密钥页授权了 SSH_KEY_名字 的任务能用</small></span></label>}
     {(d?.connections || []).map((c: any) => <div className="row" key={c.name}>
@@ -871,6 +894,7 @@ export function Secrets() {
           }
         }}>删除</button></span></div>)}
     {d && !(d.items || []).length && <Empty>还没有密钥。值加密保存，只有被授权的任务能拿到。</Empty>}
+    <SecuritySentinelPanel />
     {edit && <Sheet title={edit.isNew ? '新增密钥' : `修改 ${edit.name}`} onClose={() => setEdit(null)}>
       {edit.isNew && <label className="field">名称（大写字母、数字、下划线）<input className="mono" value={edit.name} onChange={e => setEdit({ ...edit, name: e.target.value.toUpperCase() })} placeholder="API_TOKEN" /></label>}
       <label className="field">值{edit.isNew ? '' : '（留空=不改）'}<input type="password" autoComplete="new-password" value={edit.value} onChange={e => setEdit({ ...edit, value: e.target.value })} /></label>

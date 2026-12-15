@@ -33,7 +33,7 @@ const SHELL_TOOL_NAMES = new Set([
 ])
 
 export function unwrapUntrustedOutput(raw: string): string {
-  const trimmed = raw.trim()
+  const trimmed = (raw ?? '').trim()
   const m = /^\[UNTRUSTED_DATA:[^\]]+\]\r?\n([\s\S]*?)\r?\n\[\/UNTRUSTED_DATA\]$/i.exec(trimmed)
   return (m ? m[1]! : trimmed).trim()
 }

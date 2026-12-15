@@ -144,16 +144,6 @@ export function runWithViewTransition(update: () => void): void {
   }
 }
 
-/** 让出主线程一帧以维持低 INP 响应（优先使用原生 `scheduler.yield()`）。 */
-export async function yieldToMainThread(): Promise<void> {
-  const sched = (globalThis as { scheduler?: { yield?: () => Promise<void> } }).scheduler
-  if (sched && typeof sched.yield === 'function') {
-    await sched.yield()
-    return
-  }
-  await new Promise<void>(resolve => setTimeout(resolve, 0))
-}
-
 export const Director = lazyWithRetry(() => import('./director').then(m => ({ default: m.Director })))
 export const WorkbenchPage = lazyWithRetry(() => import('./workbench').then(m => ({ default: m.WorkbenchPage })))
 export const HubPage = lazyWithRetry(() => import('./hub').then(m => ({ default: m.HubPage })))

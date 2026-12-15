@@ -306,9 +306,11 @@ describe('Director (SA助手 Grok Bot 级交互体验)', () => {
     await toolbar.findByText('助手可操作')
     fireEvent.click(toolbar.getByRole('button', { name: '停止浏览器' }))
     await toolbar.findByText('浏览器已关闭')
-    expect(controls).toEqual(['takeover', 'resume', 'stop'].map(action => ({
-      action, sessionId: 'sess_web_1', runId: 'browser-A',
-    })))
+    expect(controls).toEqual([
+      { action: 'takeover', force: true, sessionId: 'sess_web_1', runId: 'browser-A' },
+      { action: 'resume', sessionId: 'sess_web_1', runId: 'browser-A' },
+      { action: 'stop', sessionId: 'sess_web_1', runId: 'browser-A' },
+    ])
     expect(calls.some(c => c.url === 'api/director/chat/stream')).toBe(false)
   })
 
@@ -745,7 +747,7 @@ describe('Director (SA助手 Grok Bot 级交互体验)', () => {
 
     // 打开对话列表抽屉，默认会话自动排第一，点另一会话的「设为默认」
     fireEvent.click(container.querySelector('.dir-sessbtn') as HTMLButtonElement)
-    const rows = container.querySelectorAll('.dir-sessrow')
+    const rows = document.querySelectorAll('.dir-sessrow')
     expect(rows[0]?.textContent).toContain('飞书核心值守群')
     expect(rows[0]?.textContent).toContain('默认打开')
 

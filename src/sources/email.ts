@@ -20,9 +20,7 @@ import type { OutboundMessage, ScopeResult, SourceScope } from '../core/ports.ts
 
 export const EMAIL_SOURCE = 'email'
 export const EMAIL_HOST = 'imap.gmail.com'
-export const EMAIL_IMAP_PORT = 993
 export const EMAIL_SMTP_HOST = 'smtp.gmail.com'
-export const EMAIL_SMTP_PORT = 465
 /** The IMAP keyword (Gmail label) added after a message was handled. */
 export const EMAIL_KEYWORD = 'superagent'
 

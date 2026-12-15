@@ -119,13 +119,58 @@ const hostError = (status: number, json: Record<string, unknown>): string => {
 
 // ---------------------------------------------------------------------------------------------- web_fetch
 
+import { lookup } from 'node:dns/promises'
+import { BlockList, isIP } from 'node:net'
+
+const PRIVATE_NETS = new BlockList()
+for (const cidr of [
+  '0.0.0.0/8', '10.0.0.0/8', '100.64.0.0/10', '127.0.0.0/8', '169.254.0.0/16',
+  '172.16.0.0/12', '192.0.0.0/24', '192.0.2.0/24', '192.88.99.0/24', '192.168.0.0/16',
+  '198.18.0.0/15', '198.51.100.0/24', '203.0.113.0/24', '224.0.0.0/4', '240.0.0.0/4',
+  '168.63.129.16/32',
+]) {
+  const [addr, prefix] = cidr.split('/')
+  PRIVATE_NETS.addSubnet(addr!, Number(prefix))
+}
+
+function isBlockedIp(addr: string): boolean {
+  const clean = addr.replace(/^\[|\]$/g, '').toLowerCase()
+  const mappedV4 = clean.startsWith('::ffff:') ? clean.slice(7) : ''
+  const v4 = isIP(clean) === 4 ? clean : (isIP(mappedV4) === 4 ? mappedV4 : '')
+  if (v4) return PRIVATE_NETS.check(v4)
+  if (isIP(clean) === 6) {
+    return clean === '::' || clean === '::1' || clean.startsWith('fc') || clean.startsWith('fd') || clean.startsWith('fe80')
+  }
+  return false
+}
+
 export function checkUrl(raw: string): URL {
   let url: URL
   try { url = new URL(raw.trim()) } catch { throw new Error('网址不合法') }
   if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new Error('只支持 http:// 和 https://')
   if (url.username || url.password) throw new Error('网址里不能带用户名和密码')
+  const host = url.hostname.toLowerCase()
+  if (host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal') || host.endsWith('.lan') || isBlockedIp(host)) {
+    throw new Error('安全策略禁止访问本机回环或局域网地址')
+  }
   url.hash = ''
   return url
+}
+
+async function assertPublicHost(url: URL): Promise<void> {
+  const host = url.hostname.toLowerCase()
+  if (isIP(host.replace(/^\[|\]$/g, ''))) {
+    if (isBlockedIp(host)) throw new Error('安全策略禁止访问内网或回环 IP')
+    return
+  }
+  try {
+    const records = await lookup(host, { all: true })
+    if (records.some(r => isBlockedIp(r.address))) {
+      throw new Error('目标域名解析指向本机或内网地址，已被安全策略拦截')
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message.includes('安全策略')) throw err
+  }
 }
 
 async function readCapped(response: Response): Promise<{ bytes: Buffer; truncated: boolean }> {
@@ -149,6 +194,7 @@ async function readCapped(response: Response): Promise<{ bytes: Buffer; truncate
 async function fetchFollow(start: URL, userAgent: string, signal: AbortSignal): Promise<{ url: URL; response: Response }> {
   let url = start
   for (let hop = 0; ; hop++) {
+    await assertPublicHost(url)
     const response = await fetch(url, {
       redirect: 'manual',
       signal,

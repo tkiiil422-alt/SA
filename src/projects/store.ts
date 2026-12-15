@@ -124,7 +124,6 @@ function toRecord(row: Row): ProjectRecord {
 
 /** CRUD for `projects` plus the trigger and ticket associations the runtime needs before a ticket exists. */
 export class ProjectStore {
-  private readonly db: DatabaseSync
   private readonly insertRow: StatementSync
   private readonly selectRow: StatementSync
   private readonly selectAll: StatementSync
@@ -140,7 +139,6 @@ export class ProjectStore {
   private readonly deletePendingRefs: StatementSync
 
   constructor(db: DatabaseSync) {
-    this.db = db
     db.exec(SCHEMA)
     // 兼容旧版 SQLite 数据库：增量补齐 GitHub 同步元数据列与工单模式列
     const projectCols = db.prepare('PRAGMA table_info(projects)').all() as { name: string }[]

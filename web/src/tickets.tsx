@@ -4,8 +4,10 @@
  * - 全部任务列表与批量管理（#/tickets）
  * - 任务完整详情、实时步骤时间线、工作区文件浏览、代码审查、会商与模型/密钥操作（#/tickets/:id）
  */
-import { useEffect, useMemo, useState } from 'react'
-import { API, del, post, put } from './api'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { API, del, get, post, put } from './api'
+import { receiptGap, TicketReceiptNext } from './components/TicketReceiptNext'
+import { RunnerModelSelect } from './components/RunnerModelSelect'
 import { useDisabledPlugins } from './components/AppShell'
 import { GoalCard, GoalSheet } from './goal'
 import { ago, money, usePoll } from './hooks'
@@ -36,9 +38,16 @@ const PERMISSION_LABEL: Record<string, string> = {
 }
 /** 放宽今日面板静默提醒阈值至 30 分钟，避免几十上百分钟长耗时任务在 5 分钟时误标停滞。 */
 const STALL_SEC = 1800
-const TOOL_WORD: Record<string, string> = { bash: '命令', read: '读文件', write: '写文件', edit: '改文件', subagent: '协作', say: '说', think: '想', turn: '节点', goal: '目标', web_search: '搜索', web_fetch: '读网页' }
-const KIND_WORD: Record<string, string> = { say: '说', think: '想', turn: '节点', goal: '目标', web_search: '搜索', web_fetch: '读网页' }
-const TOOL_LABEL: Record<string, string> = { subagent: '协作' }
+const TOOL_WORD: Record<string, string> = {
+  bash: '命令', exec: '执行命令', shell: '终端命令', read: '读文件', read_file: '读文件',
+  write: '写文件', write_file: '写文件', edit: '改文件', edit_file: '改文件',
+  grep: '检索内容', glob: '查找文件', find: '查找文件', ls: '列目录',
+  subagent: '协作', say: '回复', think: '推理', turn: '节点', goal: '目标',
+  web_search: '联网搜索', web_fetch: '抓取网页', test: '测试', git: '版本操作', mcp: '外部工具',
+  browser_open: '打开网页', browser_observe: '观察页面', browser_click: '点击元素', browser_type: '输入内容',
+}
+const KIND_WORD: Record<string, string> = { say: '回复', think: '推理', turn: '节点', goal: '目标', web_search: '联网搜索', web_fetch: '抓取网页', tool: '工具' }
+const TOOL_LABEL: Record<string, string> = { ...TOOL_WORD }
 const AGENT_WORD: Record<string, string> = { queued: '排队', running: '进行中', done: '完成', failed: '失败', stopped: '中断' }
 const ROLE_NAME: Record<string, string> = { scout: '侦察', planner: '规划', reviewer: '审查', advisor: '顾问', helper: '帮手' }
 const WEEK = '日一二三四五六'
@@ -561,7 +570,7 @@ function StepList({ id, mainModel, active, goalChecking, prompt, inputs }: {
               <li key={s.id} data-st={s.status}>
                 <time>{new Date(s.at).toLocaleTimeString()}</time>
                 {tag && <span className="who" data-who={who} title={m ? `主 AI 用的模型：${m}` : undefined}>{tag}</span>}
-                {!sub && <b>{(s.tool && TOOL_LABEL[s.tool]) || s.tool || KIND_WORD[s.kind] || s.kind}</b>} <span>{s.summary}</span>
+                {!sub && <b>{(s.tool && (TOOL_WORD[s.tool] || TOOL_LABEL[s.tool])) || s.tool || KIND_WORD[s.kind] || s.kind}</b>} <span>{s.summary}</span>
                 {s.status === 'running' ? <em> 进行中</em> : s.ms ? <em> {(s.ms / 1000).toFixed(1)}s</em> : null}
                 {sub && !!s.agents?.length && (
                   <span className="agents">
@@ -654,26 +663,33 @@ function CouncilPanel({ ticketId, current }: { ticketId: string; current?: { id:
   )
 }
 
-function ModelSheet({ id, onClose, current, currentPermission }: { id: string; onClose: () => void; current?: string; currentPermission?: string }) {
+function ModelSheet({ id, runnerId = 'pi', onClose, current, currentPermission }: { id: string; runnerId?: string; onClose: () => void; current?: string; currentPermission?: string }) {
   const models = usePoll<any>('api/models', 60000)
+  const runners = usePoll<any>('api/runners', 60000)
   const [model, setModel] = useState(current || '')
   const [permissionMode, setPermissionMode] = useState(currentPermission || '')
   const [text, setText] = useState('请按新配置继续执行。')
   const { busy, run } = useAction()
   const items: any[] = models.d?.items || []
   useEffect(() => {
-    if (!model && items.length > 0 && items[0]?.ref) {
+    if (runnerId === 'pi' && !model && items.length > 0 && items[0]?.ref) {
       setModel(items[0].ref)
     }
-  }, [model, items])
+  }, [runnerId, model, items])
   return (
     <Sheet title="切换模型与执行权限" onClose={onClose}>
-      <label className="field">
+      <div className="field">
         <span>模型</span>
-        <select value={model} onChange={e => setModel(e.target.value)}>
-          {items.map((m: any) => <option key={m.ref} value={m.ref}>{m.label}（{m.providerName}）</option>)}
-        </select>
-      </label>
+        <RunnerModelSelect
+          runnerId={runnerId}
+          runners={runners.d?.items || []}
+          gatewayModels={items}
+          defaultGatewayModel={models.d?.default}
+          value={model}
+          onChange={setModel}
+          ariaLabel="模型"
+        />
+      </div>
       <label className="field">
         <span>AI 执行权限（最高完全权限）</span>
         <select value={permissionMode} onChange={e => setPermissionMode(e.target.value)}>
@@ -731,7 +747,46 @@ export function TicketDetail({ id }: { id: string }) {
   const base = `api/tickets/${encodeURIComponent(id)}`
   const ended = d?.status === 'ended'
   const cur = tab || (d && !ended && !d.attention ? 'steps' : 'result')
-  const send = () => { if (text.trim()) run(() => post(`${base}/reply`, { text }), ended ? '已重新打开' : '已发送', () => { setText(''); reload() }) }
+  const gap = !err ? receiptGap(id, d) : undefined
+  const composer = useRef<HTMLTextAreaElement>(null)
+  const [draftStamp, setDraftStamp] = useState('')
+  const stale = !!draftStamp && draftStamp !== gap?.stamp
+  const prepare = () => {
+    if (!gap?.draft || busy || text) return
+    setDraftStamp(gap.stamp)
+    setText(gap.draft)
+    composer.current?.focus()
+  }
+  useEffect(() => {
+    const el = composer.current
+    if (el && (!text || draftStamp)) {
+      el.style.height = 'auto'
+      if (text) el.style.height = Math.min(140, el.scrollHeight) + 'px'
+    }
+  }, [text, draftStamp])
+  const send = () => {
+    if (!text.trim() || stale || busy) return
+    run(async () => {
+      if (draftStamp) {
+        const latest = await get(base)
+        if (!composer.current || receiptGap(id, latest)?.stamp !== draftStamp) {
+          setDraftStamp('expired')
+          void reload()
+          throw new Error('任务或验收记录有变化，补验请求未发送。')
+        }
+      }
+      return post(`${base}/reply`, { text })
+    }, ended ? '已重新打开' : '已发送', () => { setText(''); setDraftStamp(''); void reload() })
+  }
+  const acceptTicket = (mode: 'manual' | 'ai') => {
+    if (busy) return
+    run(async () => {
+      const res = await post<{ ok: boolean; met?: boolean; message?: string }>(`${base}/accept`, { mode })
+      const passed = res?.met ?? (mode === 'manual')
+      toast(res?.message || (passed ? '验收成功' : 'AI 自动验收未通过'), !passed)
+      void reload()
+    })
+  }
   const reports: any[] = d?.reports || []
   const last = reports[reports.length - 1]
   const [rawReport, setRawReport] = useState(false)
@@ -752,7 +807,7 @@ export function TicketDetail({ id }: { id: string }) {
       <Loading d={d} err={err} />
       {d && (
         <div className="dmeta">
-          <span className="pill" data-tone={tone}>{d.stageLabel}</span>
+          <span className="pill" data-tone={gap ? 'human' : tone}>{gap ? '执行结束 · ' + gap.label : d.stageLabel}</span>
           {d.runnerId && <span className="mono" title="绑定执行引擎"><Icon name="workbench" size={15} />{d.runnerId}</span>}
           {d.model?.label && <span><Icon name="model" size={15} />{d.model.label}</span>}
           {d.thinkingLevel && <span title="思考等级">思考：{THINKING_LABEL[d.thinkingLevel] || d.thinkingLevel}</span>}
@@ -778,8 +833,12 @@ export function TicketDetail({ id }: { id: string }) {
       {cur === 'steps' && <StepList id={id} mainModel={d?.model?.label} active={!!d && d.status !== 'ended' && !d.attention} goalChecking={!!d?.goal?.checking} prompt={d?.prompt} inputs={d?.inputs} />}
       {cur === 'result' && (
         <>
-          {d?.receipt && <DeliveryReceiptCard ticketId={id} receipt={d.receipt}
-            completed={ended && (d.outcome === 'completed' || d.outcome === 'merged') && !d.needsPerson && !d.attention} />}
+          {d?.receipt?.ticketId === id && <DeliveryReceiptCard ticketId={id} receipt={d.receipt}
+            canAccept={!err && ended && (d.outcome === 'completed' || d.outcome === 'merged') && !d.needsPerson && !d.attention}
+            onAccepted={reload}
+            nextStep={gap && <TicketReceiptNext gap={gap} onDraft={prepare} occupied={!!text} busy={busy}
+              onAcceptAi={() => acceptTicket('ai')} onAcceptManual={() => acceptTicket('manual')} acceptBusy={busy} />}
+            completed={!err && ended && (d.outcome === 'completed' || d.outcome === 'merged') && !d.needsPerson && !d.attention} />}
           {d?.contract && <ContractCard ticketId={id} contract={d.contract} onUpdated={reload} />}
           {last ? (
             <div className="card">
@@ -844,12 +903,16 @@ export function TicketDetail({ id }: { id: string }) {
           {(d.events || []).slice(0, 30).map((e: any, i: number) => <p key={e.id ?? i} className="meta" data-lv={e.level}>{ago(e.at)} · {e.text}</p>)}
         </div>
       )}
+      {stale && <p role="alert" className="warn">无法确认最新回执，草稿已保留。请清空输入框后重新起草。</p>}
       <div className="sticky-spacer" aria-hidden="true" />
       <div className="compose">
         <button type="button" className="ghost" aria-label="更多操作" onClick={() => setSheet('more')}><Icon name="more" size={20} /></button>
         <textarea
+          ref={composer}
+          readOnly={!!draftStamp && busy}
           value={text}
           onChange={e => {
+            if (!e.target.value) setDraftStamp('')
             setText(e.target.value)
             e.target.style.height = 'auto'
             e.target.style.height = `${Math.min(140, e.target.scrollHeight)}px`
@@ -858,7 +921,9 @@ export function TicketDetail({ id }: { id: string }) {
           placeholder={ended ? '写一句话重新打开…' : d?.attention ? '回答它的问题…' : '补充要求或追问…'}
           rows={1}
         />
-        <button type="button" className="primary" onClick={send} disabled={busy || !text.trim()}>发送</button>
+        <button type="button" className="primary" onClick={send} disabled={busy || stale || !text.trim()}>
+          {draftStamp ? '重新打开并发送' : '发送'}
+        </button>
       </div>
       {sheet === 'more' && (
         <Sheet title="任务操作" onClose={() => setSheet('')}>
@@ -872,7 +937,7 @@ export function TicketDetail({ id }: { id: string }) {
         </Sheet>
       )}
       {sheet === 'goal' && <GoalSheet id={id} onClose={() => { setSheet(''); reload() }} />}
-      {sheet === 'model' && <ModelSheet id={id} current={d?.model?.ref} currentPermission={d?.permissionMode} onClose={() => { setSheet(''); reload() }} />}
+      {sheet === 'model' && <ModelSheet id={id} runnerId={d?.runnerId || 'pi'} current={d?.model?.ref} currentPermission={d?.permissionMode} onClose={() => { setSheet(''); reload() }} />}
       {sheet === 'secrets' && <SecretsSheet id={id} granted={d?.secrets || []} onClose={() => { setSheet(''); reload() }} />}
     </div>
   )

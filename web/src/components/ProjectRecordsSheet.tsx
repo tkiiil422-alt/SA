@@ -3,10 +3,16 @@ import { createPortal } from 'react-dom'
 import type {
   DeliveryReceipt, ProjectRunRecord, ProjectRunRecordsResponse, WorkbenchFleetItem, WorkbenchHistoryResponse,
 } from '../../../src/shared/api-types.ts'
-import { API, get, HttpError } from '../api'
-import { bytes, Empty, Sheet } from '../ui'
+import { API, get, HttpError, post } from '../api'
+import { bytes, Empty, Sheet, toast } from '../ui'
 import { Icon } from '../icons'
 import './project-records.css'
+
+const ACCEPT_MODE_LABEL: Record<'manual' | 'ai' | 'command', string> = {
+  manual: '人工验收',
+  ai: 'AI 验收',
+  command: '命令检查',
+}
 
 export type RecordTarget = { projectId: string; name: string; trigger: HTMLButtonElement }
 
@@ -87,6 +93,7 @@ export function ProjectRecordsSheet({ target, onClose, onOpen }: {
   const [loading, setLoading] = useState(true)
   const [failed, setFailed] = useState<{ cursor: string | null; message: string }>()
   const [opening, setOpening] = useState('')
+  const [accepting, setAccepting] = useState('')
   const [expanded, setExpanded] = useState('')
   const [missing, setMissing] = useState('')
   const request = useRef<AbortController>()
@@ -187,7 +194,44 @@ export function ProjectRecordsSheet({ target, onClose, onOpen }: {
     })
   }, [filesOnly, records, query])
 
-  const busy = loading || !!opening
+  const acceptRecord = async (ticketId: string, mode: 'manual' | 'ai') => {
+    if (accepting || opening) return
+    setAccepting(ticketId + ':' + mode)
+    try {
+      const res = await post<{ ok: boolean; met?: boolean; message?: string; receipt?: { status?: string } }>(
+        `api/tickets/${encodeURIComponent(ticketId)}/accept`,
+        { mode },
+      )
+      const passed = res?.met ?? res?.receipt?.status === 'verified'
+      setRecords(prev => prev.map(row => {
+        if (row.ticketId !== ticketId) return row
+        if (passed) {
+          return {
+            ...row,
+            status: 'completed',
+            statusLabel: '已验收',
+            result: mode === 'ai' ? 'AI 自动验收已通过' : '人工已确认验收通过',
+            canAccept: false,
+            acceptanceMode: mode,
+          }
+        }
+        return {
+          ...row,
+          status: 'partial',
+          statusLabel: '部分通过',
+          result: res?.message || 'AI 自动验收未通过，请查看详情或人工确认',
+          acceptanceMode: 'ai',
+        }
+      }))
+      toast(res?.message || (passed ? '验收成功' : 'AI 验收未通过，请查看详情'), !passed)
+    } catch (error) {
+      toast(error instanceof Error ? error.message : '验收操作失败，请稍后重试', true)
+    } finally {
+      setAccepting('')
+    }
+  }
+
+  const busy = loading || !!opening || !!accepting
   return createPortal(<Sheet title="项目记录" onClose={onClose}>
     <div className="wb-records">
       <div className="wb-records__header" tabIndex={-1} ref={header}>
@@ -211,6 +255,16 @@ export function ProjectRecordsSheet({ target, onClose, onOpen }: {
               <span className="wb-records__status">{item.statusLabel}</span>
               <strong>{item.title || item.ticketId}</strong>
             </div>
+            {(item.runnerLabel || item.durationText || (item.costUsd && item.costUsd > 0) || item.acceptanceMode) && (
+              <div className="wb-records__meta">
+                {item.runnerLabel && <span className="wb-records__tag">引擎 {item.runnerLabel}</span>}
+                {item.durationText && <span className="wb-records__tag">耗时 {item.durationText}</span>}
+                {typeof item.costUsd === 'number' && item.costUsd > 0 && (
+                  <span className="wb-records__tag">费用 ${item.costUsd < 0.01 ? item.costUsd.toFixed(4) : item.costUsd.toFixed(2)}</span>
+                )}
+                {item.acceptanceMode && <span className="wb-records__tag">{ACCEPT_MODE_LABEL[item.acceptanceMode]}</span>}
+              </div>
+            )}
             {item.result && <p>{item.result}</p>}
             {filesOnly && item.files && <div className="wb-records__files">
               <DownloadLinks projectId={projectId} ticketId={item.ticketId} files={item.files} />
@@ -221,6 +275,16 @@ export function ProjectRecordsSheet({ target, onClose, onOpen }: {
                 {item.endedAt && <span>结束 <time dateTime={item.endedAt}>{when(item.endedAt)}</time></span>}
               </div>
               <div className="wb-records__actions">
+                {!filesOnly && item.canAccept && <>
+                  <button type="button" className="ghost accept-btn" disabled={busy}
+                    onClick={() => void acceptRecord(item.ticketId, 'ai')}>
+                    {accepting === item.ticketId + ':ai' ? 'AI验收中…' : 'AI 验收'}
+                  </button>
+                  <button type="button" className="ghost accept-btn is-pass" disabled={busy}
+                    onClick={() => void acceptRecord(item.ticketId, 'manual')}>
+                    {accepting === item.ticketId + ':manual' ? '提交中…' : '验收成功'}
+                  </button>
+                </>}
                 {!filesOnly && <button type="button" className="ghost" disabled={busy}
                   aria-expanded={expanded === item.ticketId} aria-label={'交付文件：' + (item.title || item.ticketId)}
                   onClick={() => setExpanded(current => current === item.ticketId ? '' : item.ticketId)}>

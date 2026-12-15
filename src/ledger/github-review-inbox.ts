@@ -20,11 +20,16 @@ export class GithubReviewInbox {
         number INTEGER NOT NULL,
         delivery_hash TEXT NOT NULL,
         received_at TEXT NOT NULL,
+        read_at TEXT,
         duplicates INTEGER NOT NULL DEFAULT 0,
         UNIQUE(rule_id, delivery_hash),
         UNIQUE(rule_id, repo, kind, number)
       )
     `)
+    const columns = db.prepare('PRAGMA table_info(github_review_inbox)').all()
+    if (!columns.some(column => column.name === 'read_at')) {
+      db.exec('ALTER TABLE github_review_inbox ADD COLUMN read_at TEXT')
+    }
   }
 
   receive(item: GithubReview, delivery: string): 'accepted' | 'duplicate' {
@@ -52,10 +57,19 @@ export class GithubReviewInbox {
     return 'accepted'
   }
 
-  list() {
+  /** A read receipt is local UI state only. Stale or mismatched snapshots may not update a different item. */
+  setRead(item: GithubReview & { id: number; receivedAt: string; read: boolean }): boolean {
     return this.db.prepare(`
-      SELECT id, rule_id AS ruleId, repo, kind, number, received_at AS receivedAt, duplicates
-      FROM github_review_inbox ORDER BY id DESC LIMIT 50
-    `).all()
+      UPDATE github_review_inbox SET read_at = CASE WHEN ? THEN COALESCE(read_at, ?) ELSE NULL END
+      WHERE id = ? AND rule_id = ? AND repo = ? AND kind = ? AND number = ? AND received_at = ?
+    `).run(item.read ? 1 : 0, this.now().toISOString(), item.id, item.ruleId,
+      item.repo, item.kind, item.number, item.receivedAt).changes === 1
+  }
+
+  list(limit = 50) {
+    return this.db.prepare(`
+      SELECT id, rule_id AS ruleId, repo, kind, number, received_at AS receivedAt, duplicates, read_at AS readAt
+      FROM github_review_inbox ORDER BY id DESC LIMIT ?
+    `).all(Math.max(1, Math.min(500, Math.trunc(limit))))
   }
 }

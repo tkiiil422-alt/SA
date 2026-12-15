@@ -5,7 +5,7 @@
  * - 斜杠命令 `/` 实时键盘可导航补全菜单；
  * - 自动感知当前页面路由、聚焦工单 ID 与页面划选文本；
  * - 双轨会话策略（默认复用主 Web 会话，忙碌时自动接入围观流并可一键切独立快问）；
- * - 浏览器原生语音口述输入（可用时自动启用）与会话内消息缓存无损衔接。
+ * - 支持会话内消息缓存无损衔接与跨端切至主对话。
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { API, get, post } from '../../../api'
@@ -43,26 +43,6 @@ export interface MiniCopilotTabProps {
   onCloseDeck: () => void
 }
 
-interface SpeechRecognitionLike {
-  lang: string
-  interimResults: boolean
-  continuous: boolean
-  onresult: ((ev: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null
-  onerror: (() => void) | null
-  onend: (() => void) | null
-  start: () => void
-  stop: () => void
-}
-
-function getSpeechRecognitionCtor(): (new () => SpeechRecognitionLike) | null {
-  if (typeof window === 'undefined') return null
-  const w = window as unknown as {
-    SpeechRecognition?: new () => SpeechRecognitionLike
-    webkitSpeechRecognition?: new () => SpeechRecognitionLike
-  }
-  return w.SpeechRecognition || w.webkitSpeechRecognition || null
-}
-
 export function MiniCopilotTab({
   board,
   health,
@@ -91,18 +71,15 @@ export function MiniCopilotTab({
   const [spectateNote, setSpectateNote] = useState('')
   const [slashIdx, setSlashIdx] = useState(0)
   const [selectionHint, setSelectionHint] = useState<string>(() => extractSelectionSnippet())
-  const [listening, setListening] = useState(false)
 
   const inputRef = useRef<HTMLInputElement>(null)
   const feedRef = useRef<HTMLDivElement>(null)
   const abortRef = useRef<AbortController | null>(null)
-  const speechRef = useRef<SpeechRecognitionLike | null>(null)
+  const sendSeqRef = useRef(0)
   const streamBufRef = useRef('')
   const streamRafRef = useRef<number | null>(null)
   const msgSeqRef = useRef(messages.length + 1)
   const stepSeqRef = useRef(0)
-
-  const speechSupported = useMemo(() => Boolean(getSpeechRecognitionCtor()), [])
 
   // 持久化随身会话记录到 sessionStorage，切 Tab 不丢上下文
   useEffect(() => {
@@ -195,7 +172,6 @@ export function MiniCopilotTab({
 
   useEffect(() => () => {
     abortRef.current?.abort()
-    speechRef.current?.stop()
     if (streamRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
       cancelAnimationFrame(streamRafRef.current)
     }
@@ -248,7 +224,7 @@ export function MiniCopilotTab({
 
   const sendPrompt = useCallback(async (rawText: string) => {
     const text = rawText.trim()
-    if (!text || sending) return
+    if (!text) return
     setDraft('')
 
     // 先跑零 Token 本地智能意图路由器，高频操作毫秒直达
@@ -307,7 +283,7 @@ export function MiniCopilotTab({
       if (intent.kind === 'reset_circuits') {
         try {
           await post('api/models/health/reset', {})
-          recordPetBrainEvent('heal', '通过语音/指令重置全部熔断', 16)
+          recordPetBrainEvent('heal', '通过快捷指令重置全部熔断', 16)
           toast('已重置全部模型熔断器')
           appendPair(text, '已一键重置全部模型熔断状态，调用链路已恢复。')
         } catch (e: unknown) {
@@ -320,6 +296,12 @@ export function MiniCopilotTab({
         await quickCreateTicket(intent.prompt)
         return
       }
+    }
+
+    const mySeq = ++sendSeqRef.current
+    if (abortRef.current) {
+      abortRef.current.abort()
+      abortRef.current = null
     }
 
     setSending(true)
@@ -384,6 +366,7 @@ export function MiniCopilotTab({
       await consumeDirectorSseResponse(
         resp,
         ev => {
+          if (sendSeqRef.current !== mySeq) return
           if (ev.type === 'start') {
             resolvedSid = ev.sessionId
             setActiveSessionId(ev.sessionId)
@@ -414,6 +397,7 @@ export function MiniCopilotTab({
         ctl.signal,
       )
 
+      if (sendSeqRef.current !== mySeq) return
       if (streamRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
         cancelAnimationFrame(streamRafRef.current)
         streamRafRef.current = null
@@ -428,6 +412,7 @@ export function MiniCopilotTab({
         setMessages(prev => [...prev, { id: `a_${++msgSeqRef.current}`, role: 'assistant', text: '已完成处理，可在主舞台查看完整记录。' }])
       }
     } catch (e: unknown) {
+      if (sendSeqRef.current !== mySeq) return
       setStreamingReply('')
       if (!ctl.signal.aborted) {
         const msg = e instanceof Error ? e.message : String(e)
@@ -435,10 +420,9 @@ export function MiniCopilotTab({
       }
     } finally {
       if (abortRef.current === ctl) abortRef.current = null
-      setSending(false)
+      if (sendSeqRef.current === mySeq) setSending(false)
     }
   }, [
-    sending,
     copilotMode,
     primarySessionId,
     activeSessionId,
@@ -482,36 +466,6 @@ export function MiniCopilotTab({
     abortRef.current?.abort()
     setStreamingReply('')
     setSending(false)
-  }
-
-  const toggleVoiceInput = () => {
-    const Ctor = getSpeechRecognitionCtor()
-    if (!Ctor) return
-    if (listening && speechRef.current) {
-      speechRef.current.stop()
-      setListening(false)
-      return
-    }
-    try {
-      const rec = new Ctor()
-      rec.lang = 'zh-CN'
-      rec.interimResults = false
-      rec.continuous = false
-      rec.onresult = ev => {
-        const transcript = ev.results?.[0]?.[0]?.transcript?.trim()
-        if (transcript) {
-          setDraft(prev => (prev ? `${prev} ${transcript}` : transcript))
-          inputRef.current?.focus()
-        }
-      }
-      rec.onerror = () => setListening(false)
-      rec.onend = () => setListening(false)
-      speechRef.current = rec
-      setListening(true)
-      rec.start()
-    } catch {
-      setListening(false)
-    }
   }
 
   const openInMainStage = () => {
@@ -717,7 +671,6 @@ export function MiniCopilotTab({
           className="ghosyn-deck__input"
           placeholder={shouldSpectateMain ? '主会话忙碌中，可点上方「切换独立快问」或输 /诊断…' : '问 GY，或输入 /诊断 /派单 /工作台 /专注…'}
           aria-label="向 GY 智能体快问"
-          disabled={shouldSpectateMain && !draft.startsWith('/')}
           value={draft}
           onChange={e => setDraft(e.target.value)}
           onKeyDown={e => {
@@ -736,30 +689,18 @@ export function MiniCopilotTab({
             }
           }}
         />
-        {speechSupported && !sending && (
-          <button
-            type="button"
-            className={listening ? 'ghosyn-deck__btn is-danger' : 'ghosyn-deck__btn'}
-            aria-label={listening ? '停止语音输入' : '语音输入'}
-            title={listening ? '正在听写，点击停止' : '中文语音口述指令'}
-            onClick={toggleVoiceInput}
-          >
-            {listening ? '听写中' : '语音'}
-          </button>
-        )}
-        {sending ? (
+        {sending && (
           <button type="button" className="ghosyn-deck__btn is-danger" onClick={() => void abortCurrentTurn()}>
             停止
           </button>
-        ) : (
-          <button
-            type="submit"
-            className="ghosyn-deck__btn is-primary"
-            disabled={(shouldSpectateMain && !draft.trim().startsWith('/')) || !draft.trim()}
-          >
-            发送
-          </button>
         )}
+        <button
+          type="submit"
+          className="ghosyn-deck__btn is-primary"
+          disabled={!draft.trim()}
+        >
+          发送
+        </button>
       </form>
     </div>
   )

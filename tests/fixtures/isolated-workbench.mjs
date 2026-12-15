@@ -98,17 +98,41 @@ try {
   assert.equal(done.status, 'ended')
   assert.equal(done.outcome, 'completed')
   check('fixed_exit=0 receipt=' + done.receipt.status + ' pending=' + done.receipt.pendingItems.length)
-  if (done.receipt.status === 'verified') {
-    await p.getByText('全部通过验收').first().waitFor()
-    await p.getByRole('button', { name: '起草复用技能' }).click()
-    await p.getByLabel('复用步骤与验收方法').fill('请核对预发标记并重新验收。')
-    await p.getByRole('button', { name: '保存草稿' }).click()
-    await p.getByText(/已保存到这张任务/).first().waitFor()
-    check('verified_draft_saved')
-  } else {
-    assert.ok(done.receipt.pendingItems.length > 0)
-    assert.equal(await p.getByRole('button', { name: '起草复用技能' }).count(), 0)
-    check('draft_locked_pending_criteria')
+  // No verifier ever bound to c1 in this fixture. A green goal command MUST NOT
+  // clear that independent condition or unlock skill authoring.
+  assert.equal(done.receipt.status, 'pending')
+  assert.ok(done.receipt.criteria.some(c => c.id === 'c1' && c.required && c.status === 'pending'))
+  await p.getByRole('region', { name: '验收下一步' }).waitFor()
+  assert.equal(await p.getByRole('button', { name: '起草复用技能' }).count(), 0)
+  check('draft_locked_pending_criteria')
+  let extraReplies = 0
+  p.on('request', req => {
+    if (req.url() === origin + '/api/' + path + '/reply' && req.method() === 'POST') extraReplies++
+  })
+  for (const width of [1366, 390]) {
+    await p.setViewportSize({ width, height: 844 })
+    await p.getByRole('link', { name: '在工作台查看直播' }).click()
+    const chip = p.getByRole('link', { name: '查看交付回执：待验收' })
+    await chip.waitFor()
+    assert.equal(await chip.getAttribute('href'), '#/tickets/' + ticketId)
+    await chip.click()
+    const hint = p.getByRole('region', { name: '验收下一步' })
+    await hint.getByText(/退出码.*0/).waitFor()
+    const prepare = hint.getByRole('button', { name: '起草补验请求' })
+    const input = p.locator('.compose textarea')
+    assert.equal(await input.inputValue(), '')
+    await prepare.click()
+    assert.match(await input.inputValue(), /c1/)
+    assert.doesNotMatch(await input.inputValue(), /done\.txt|process\.exit/)
+    const send = p.getByRole('button', { name: '重新打开并发送' })
+    assert.ok(await send.isVisible())
+    for (const item of [hint, input, send]) {
+      const box = await item.boundingBox()
+      assert.ok(box && box.x >= 0 && box.x + box.width <= width + 1)
+    }
+    assert.equal((await get(path)).status, 'ended')
+    assert.equal(extraReplies, 0)
+    check('receipt_next_draft_no_send_width=' + width)
   }
   await p.setViewportSize({ width: 390, height: 844 })
   await p.goto(origin + '/#/hub?tab=mcp')

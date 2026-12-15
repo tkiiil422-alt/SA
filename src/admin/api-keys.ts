@@ -188,6 +188,9 @@ export class ApiKeyStore {
 
 /** 根据 API Key 作用域校验当前请求路由是否被允许。 */
 export function apiKeyAllowsRoute(scopes: readonly ApiKeyScope[], route: string, method: string): boolean {
+  if (!route || !route.startsWith('/') || route.includes('..') || route.includes('//') || /%2e/i.test(route) || route.includes('\\')) {
+    return false
+  }
   if (scopes.includes('admin')) return true
   const m = method.toUpperCase()
   const isRead = m === 'GET' || m === 'HEAD'
@@ -227,6 +230,26 @@ export function apiKeyAllowsRoute(scopes: readonly ApiKeyScope[], route: string,
   }
   if (route.startsWith('/director')) {
     if (scopes.includes('director')) return true
+    return isRead && scopes.includes('read')
+  }
+  // Chrome 伴侣扩展协同路由（按最小权限仅放行共享标签组与站点白名单，绝不放行 login/remote/vnc/control）
+  if (route === '/browser/extension/tabs' || route === '/browser/extension/commands') {
+    if (scopes.includes('director')) return m === 'GET' || m === 'HEAD' || m === 'POST'
+    if (route === '/browser/extension/tabs') return isRead && scopes.includes('read')
+    return false
+  }
+  if (route === '/browser/sites') {
+    if (scopes.includes('director')) return m === 'GET' || m === 'HEAD' || m === 'POST' || m === 'DELETE'
+    return isRead && scopes.includes('read')
+  }
+  // GY 智能体协同子系统路由：沙箱交付物 / 幕僚长 Bot 团队 / 个人知识库 RAG / 双向语音多模态
+  if (
+    route === '/artifacts' || route.startsWith('/artifacts/')
+    || route === '/team' || route.startsWith('/team/')
+    || route === '/knowledge' || route.startsWith('/knowledge/')
+    || route === '/multimodal' || route.startsWith('/multimodal/')
+  ) {
+    if (scopes.includes('director')) return m === 'GET' || m === 'HEAD' || m === 'POST' || m === 'PUT' || m === 'DELETE'
     return isRead && scopes.includes('read')
   }
   if (isRead && scopes.includes('read')) {

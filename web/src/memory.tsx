@@ -1,10 +1,11 @@
 /**
  * 长期记忆、主人意图画像与可进化技能库管理页面（#/memory）。
  */
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { del, get, post, put } from './api'
 import { ago, usePoll } from './hooks'
 import { Empty, Markdown, Sheet, Tabs, confirmAction, toast, useAction } from './ui'
+import './styles/boost-features.css'
 import type {
   BenchmarkMetrics,
   MemoryKind,
@@ -199,10 +200,17 @@ export function MemoryPage() {
       onChange={setTab}
       items={[
         ['memories', `主人画像与记忆 (${stats?.total ?? mems.d?.total ?? 0})`],
+        ['memory-md', 'Memory.md 双向视图'],
+        ['knowledge', '个人文档知识库 (RAG)'],
+        ['quarantine', '污点隔离审查'],
         ['skills', `技能 SOP 库 (${skills.d?.total ?? 0})`],
         ['evolution', `自进化与评测${evoBadge > 0 ? ` (${evoBadge} 待审)` : ''}`],
       ]}
     />
+
+    {tab === 'memory-md' && <MemoryMdTab onSynced={reloadMem} />}
+    {tab === 'knowledge' && <PersonalKnowledgeTab />}
+    {tab === 'quarantine' && <QuarantineTaintTab onChanged={reloadMem} />}
 
     {tab === 'memories' && <>
       {prof && <section className="card mem-profile" aria-label="主人意图画像">
@@ -564,9 +572,362 @@ function SkillEditor({ initial, onClose, onSaved }: { initial: Partial<SkillReco
       <input type="checkbox" checked={enabled} onChange={e => setEnabled(e.target.checked)} />
       <span><b>启用该技能</b></span>
     </label>
-    <div className="actions dialog__actions">
+      <div className="actions dialog__actions">
       <button onClick={onClose}>取消</button>
       <button className="primary" disabled={busy} onClick={save}>{busy ? '保存中…' : '保存'}</button>
     </div>
   </Sheet>
+}
+
+/* ---------- Memory.md 人类可读双向同步视图 ---------- */
+function MemoryMdTab({ onSynced }: { onSynced: () => void }) {
+  const [markdown, setMarkdown] = useState('')
+  const [meta, setMeta] = useState<{ activeCount: number; quarantinedCount: number }>({ activeCount: 0, quarantinedCount: 0 })
+  const [archiveMissing, setArchiveMissing] = useState(false)
+  const [diffResult, setDiffResult] = useState<{
+    created: number | Array<{ id?: string; title?: string }>
+    updated: number | Array<{ id?: string; title?: string }>
+    archived: number | Array<{ id?: string; title?: string }>
+    unchanged: number
+    warnings?: string[]
+    dryRun: boolean
+  } | null>(null)
+  const [loading, setLoading] = useState(true)
+  const { busy, run } = useAction()
+  const countOf = (v: number | Array<unknown> | undefined) => (Array.isArray(v) ? v.length : Number(v ?? 0))
+
+  const load = async () => {
+    setLoading(true)
+    try {
+      const res = await get<{ markdown: string; activeCount: number; quarantinedCount: number }>('api/memories/memory-md')
+      setMarkdown(res.markdown || '')
+      setMeta({ activeCount: res.activeCount ?? 0, quarantinedCount: res.quarantinedCount ?? 0 })
+    } catch {
+      toast('读取 Memory.md 失败', true)
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  useEffect(() => { void load() }, [])
+
+  const syncMd = (dryRun: boolean) => {
+    if (!markdown.trim()) { toast('Memory.md 内容不能为空', true); return }
+    run(async () => {
+      const res = await put<{
+        sync: {
+          created: number | Array<{ id?: string; title?: string }>
+          updated: number | Array<{ id?: string; title?: string }>
+          archived: number | Array<{ id?: string; title?: string }>
+          unchanged: number
+          warnings?: string[]
+          dryRun: boolean
+        }
+        markdown: string
+      }>('api/memories/memory-md', {
+        markdown,
+        dryRun,
+        archiveMissing,
+      })
+      setDiffResult(res.sync)
+      if (!dryRun) {
+        if (res.markdown) setMarkdown(res.markdown)
+        onSynced()
+        toast(`已双向同步：新增 ${countOf(res.sync.created)}、更新 ${countOf(res.sync.updated)}、归档 ${countOf(res.sync.archived)}`)
+      }
+    })
+  }
+
+  const exportFile = () => {
+    const blob = new Blob([markdown], { type: 'text/markdown;charset=utf-8' })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = 'Memory.md'
+    a.click()
+    setTimeout(() => URL.revokeObjectURL(url), 1000)
+  }
+
+  return (
+    <section className="boost-card" aria-label="Memory.md 双向编辑视图">
+      <div className="boost-card__head">
+        <div>
+          <b>📄 Memory.md 全景记忆双向视图</b>
+          <div className="meta">当前包含 {meta.activeCount} 条可信活跃记忆（已自动隔离排除 {meta.quarantinedCount} 条外部污点记忆，防止提示词注入污染）。</div>
+        </div>
+        <div className="actions" style={{ margin: 0 }}>
+          <button type="button" className="ghost small" disabled={busy || loading} onClick={() => void load()}>重新拉取</button>
+          <button type="button" className="ghost small" disabled={!markdown} onClick={exportFile}>导出 Memory.md</button>
+          <button type="button" className="small" disabled={busy || loading} onClick={() => syncMd(true)}>预览变更 (Dry-Run)</button>
+          <button type="button" className="primary small" disabled={busy || loading} onClick={() => syncMd(false)}>保存并双向同步</button>
+        </div>
+      </div>
+
+      <label className="check" style={{ marginBottom: 4 }}>
+        <input type="checkbox" checked={archiveMissing} onChange={e => setArchiveMissing(e.target.checked)} />
+        <span>同步时自动归档在文档中被删掉的条目</span>
+      </label>
+
+      {diffResult && (
+        <div className="kb-hit">
+          <b>{diffResult.dryRun ? '变更预览（尚未写入）' : '已完成同步'}</b>：
+          新增 <b>{countOf(diffResult.created)}</b> 条 · 更新 <b>{countOf(diffResult.updated)}</b> 条 · 归档 <b>{countOf(diffResult.archived)}</b> 条 · 保持不变 {diffResult.unchanged} 条
+          {Array.isArray(diffResult.warnings) && diffResult.warnings.length > 0 && (
+            <div className="warn" style={{ marginTop: 4 }}>{diffResult.warnings.join('；')}</div>
+          )}
+        </div>
+      )}
+
+      <textarea
+        className="big mono"
+        rows={18}
+        aria-label="Memory.md 编辑器"
+        value={markdown}
+        onChange={e => setMarkdown(e.target.value)}
+        placeholder={loading ? '正在生成 Memory.md…' : '# Memory.md'}
+      />
+    </section>
+  )
+}
+
+/* ---------- 持久化个人文档知识库 (RAG) ---------- */
+interface KbDocItem {
+  id: string
+  title: string
+  filename: string
+  format: string
+  sourceType: string
+  taintLevel: 'clean' | 'untrusted' | 'verified'
+  taintOrigin?: string | null
+  chunkCount: number
+  sizeBytes: number
+  createdAt: string
+}
+
+interface KbHitItem {
+  docId: string
+  docTitle?: string
+  title?: string
+  filename?: string
+  chunkIndex?: number
+  content?: string
+  snippet?: string
+  score: number
+  taintLevel: string
+}
+
+function PersonalKnowledgeTab() {
+  const [docs, setDocs] = useState<KbDocItem[]>([])
+  const [searchQ, setSearchQ] = useState('')
+  const [hits, setHits] = useState<KbHitItem[] | null>(null)
+  const [noteTitle, setNoteTitle] = useState('')
+  const [noteBody, setNoteBody] = useState('')
+  const [fileObj, setFileObj] = useState<File | null>(null)
+  const [markExternal, setMarkExternal] = useState(false)
+  const { busy, run } = useAction()
+
+  const loadDocs = async () => {
+    const res = await get<{ items?: KbDocItem[] }>('api/knowledge/docs').catch(() => ({ items: [] }))
+    setDocs(res?.items ?? [])
+  }
+
+  useEffect(() => { void loadDocs() }, [])
+
+  const doSearch = () => {
+    if (!searchQ.trim()) { setHits(null); return }
+    run(async () => {
+      const res = await get<{ items?: KbHitItem[] }>(`api/knowledge/search?q=${encodeURIComponent(searchQ.trim())}&limit=8`)
+      setHits(res?.items ?? [])
+    })
+  }
+
+  const uploadDoc = () => {
+    if (!fileObj && !noteBody.trim()) { toast('请选择 PDF/Word/Excel/Markdown 文件或输入笔记正文', true); return }
+    run(async () => {
+      if (fileObj) {
+        const base64Content = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader()
+          reader.onload = () => {
+            const s = String(reader.result || '')
+            const idx = s.indexOf('base64,')
+            resolve(idx >= 0 ? s.slice(idx + 7) : s)
+          }
+          reader.onerror = () => reject(new Error('读取文档失败'))
+          reader.readAsDataURL(fileObj)
+        })
+        await post('api/knowledge/docs', {
+          title: noteTitle.trim() || fileObj.name,
+          filename: fileObj.name,
+          base64Content,
+          sourceType: markExternal ? 'web' : 'upload',
+          ...(markExternal ? { taintLevel: 'untrusted', taintOrigin: 'external:upload' } : {}),
+        })
+      } else {
+        await post('api/knowledge/docs', {
+          title: noteTitle.trim() || '个人笔记',
+          filename: `${(noteTitle.trim() || 'note').slice(0, 40)}.md`,
+          textContent: noteBody.trim(),
+          sourceType: markExternal ? 'web' : 'note',
+          ...(markExternal ? { taintLevel: 'untrusted', taintOrigin: 'external:note' } : {}),
+        })
+      }
+      setFileObj(null)
+      setNoteTitle('')
+      setNoteBody('')
+      setMarkExternal(false)
+      await loadDocs()
+    }, '文档已解析分块并写入持久化知识库索引')
+  }
+
+  const trustDoc = (doc: KbDocItem) => {
+    run(async () => {
+      await post(`api/knowledge/docs/${encodeURIComponent(doc.id)}/trust`, {})
+      await loadDocs()
+    }, `已信任文档「${doc.title}」并纳入默认检索`)
+  }
+
+  const deleteDoc = async (doc: KbDocItem) => {
+    if (!(await confirmAction(`确定删除知识库文档「${doc.title}」及其全部向量/全文索引分块吗？`, { title: '删除文档', danger: true, okLabel: '删除' }))) return
+    run(async () => {
+      await del(`api/knowledge/docs/${encodeURIComponent(doc.id)}`)
+      await loadDocs()
+    }, '已删除知识库文档')
+  }
+
+  return (
+    <div style={{ display: 'grid', gap: 14 }}>
+      <section className="boost-card" aria-label="上传个人文档到知识库">
+        <b>📚 导入文档或笔记至持久化 RAG 知识库</b>
+        <p className="boost-card__desc">支持直接解析 <code>.pdf</code>、<code>.docx</code>、<code>.xlsx</code>、<code>.csv</code>、<code>.md</code>、<code>.txt</code>，自动切块并建立 SQLite FTS5 + 语义混合检索索引，对话与工单自动引用。</p>
+        <div className="grid2">
+          <label className="field"><span>标题（可选）</span><input value={noteTitle} onChange={e => setNoteTitle(e.target.value)} placeholder="留空默认使用文件名" /></label>
+          <label className="field"><span>选择本地文档</span><input type="file" accept=".pdf,.docx,.xlsx,.csv,.md,.txt,.json" onChange={e => setFileObj(e.target.files?.[0] ?? null)} /></label>
+        </div>
+        <label className="field"><span>或直接录入文本/Markdown 笔记</span><textarea rows={3} value={noteBody} onChange={e => setNoteBody(e.target.value)} placeholder="输入规章制度、产品方案、个人资料或长文笔记…" /></label>
+        <label className="check">
+          <input type="checkbox" checked={markExternal} onChange={e => setMarkExternal(e.target.checked)} />
+          <span>标记为外部不可信来源（入库先隔离，避免提示词注入）</span>
+        </label>
+        <div className="actions">
+          <button type="button" className="primary small" disabled={busy} onClick={uploadDoc}>{busy ? '索引中…' : '解析并入库'}</button>
+        </div>
+      </section>
+
+      <section className="boost-card" aria-label="知识库混合检索">
+        <b>🔎 混合检索测试（FTS5 BM25 + 语义 2-gram 余弦）</b>
+        <div className="boost-nlbox">
+          <input value={searchQ} onChange={e => setSearchQ(e.target.value)} onKeyDown={e => { if (e.key === 'Enter') doSearch() }} placeholder="输入问题或关键词检索个人文档片段…" />
+          <button type="button" className="primary small" disabled={busy} onClick={doSearch}>检索</button>
+          {hits && <button type="button" className="ghost small" onClick={() => { setHits(null); setSearchQ('') }}>清空</button>}
+        </div>
+        {hits && (
+          <div className="list" style={{ marginTop: 8 }}>
+            {hits.length === 0 ? <span className="meta">未命中相关片段。</span> : hits.map((h, i) => (
+              <div key={`${h.docId}_${h.chunkIndex ?? i}`} className="kb-hit">
+                <div>
+                  <b>{h.docTitle || h.title || h.docId}</b>{' '}
+                  <span className="meta mono">
+                    ({h.filename ? `${h.filename} · ` : typeof h.chunkIndex === 'number' ? `片段 #${h.chunkIndex + 1} · ` : ''}相关度 {Number(h.score ?? 0).toFixed(2)})
+                  </span>
+                </div>
+                <p style={{ margin: '4px 0 0', fontSize: 13 }}>{h.content || h.snippet || ''}</p>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
+      <section aria-label="已索引文档列表">
+        <h3>已入库文档（{docs.length}）</h3>
+        {docs.length === 0 ? (
+          <Empty>知识库还是空的，上传你的第一份 PDF、Word、Excel 或笔记吧。</Empty>
+        ) : (
+          <div className="boost-grid">
+            {docs.map(doc => (
+              <div key={doc.id} className="boost-card">
+                <div className="boost-card__head">
+                  <b>{doc.title}</b>
+                  <span className="boost-badge" data-tone={doc.taintLevel === 'untrusted' ? 'warn' : 'ok'}>
+                    {doc.taintLevel === 'untrusted' ? '外部隔离' : '可信索引'}
+                  </span>
+                </div>
+                <div className="meta mono">{doc.filename} · {doc.chunkCount} 块</div>
+                <div className="boost-card__foot">
+                  {doc.taintLevel === 'untrusted' && (
+                    <button type="button" className="primary small" disabled={busy} onClick={() => trustDoc(doc)}>人工信任转正</button>
+                  )}
+                  <button type="button" className="ghost small danger" disabled={busy} onClick={() => void deleteDoc(doc)}>删除</button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+    </div>
+  )
+}
+
+/* ---------- 不可信来源污点隔离审查 ---------- */
+function QuarantineTaintTab({ onChanged }: { onChanged: () => void }) {
+  const [items, setItems] = useState<MemoryRecord[]>([])
+  const { busy, run } = useAction()
+
+  const load = async () => {
+    const res = await get<{ items?: MemoryRecord[] }>('api/memories/quarantine').catch(() => ({ items: [] }))
+    setItems(res?.items ?? [])
+  }
+
+  useEffect(() => { void load() }, [])
+
+  const verify = (m: MemoryRecord) => {
+    run(async () => {
+      await post(`api/memories/${encodeURIComponent(m.id)}/verify-taint`, {})
+      await load()
+      onChanged()
+    }, `已复核并信任记忆「${m.title}」`)
+  }
+
+  const remove = async (m: MemoryRecord) => {
+    if (!(await confirmAction(`永久删除隔离记忆「${m.title}」？`, { title: '删除隔离记忆', danger: true, okLabel: '删除' }))) return
+    run(async () => {
+      await del(`api/memories/${encodeURIComponent(m.id)}`)
+      await load()
+      onChanged()
+    }, '已删除隔离记忆')
+  }
+
+  return (
+    <section aria-label="不可信来源污点隔离审查">
+      <div className="boost-card" style={{ marginBottom: 12 }}>
+        <b>🧪 外部来源污点隔离舱（防间接提示词注入）</b>
+        <p className="boost-card__desc">
+          所有来自外部网页、邮件正文或检测到疑似指令劫持特征的记忆都会被自动打上污点标记并隔离于此：禁止自动置顶、禁止作为强制规则、不会混入 <code>Memory.md</code>。仅当你人工复核点击「信任转正」后才会恢复为常规记忆。
+        </p>
+      </div>
+      {items.length === 0 ? (
+        <Empty>当前没有被隔离的不可信记忆，系统记忆库安全洁净。</Empty>
+      ) : (
+        <div className="list">
+          {items.map(m => (
+            <article key={m.id} className="boost-card" style={{ borderColor: 'rgba(217, 119, 6, 0.45)' }}>
+              <div className="boost-card__head">
+                <div>
+                  <span className="boost-badge" data-tone="warn" style={{ marginRight: 6 }}>污点隔离</span>
+                  <b>{m.title}</b>
+                </div>
+                <div className="actions" style={{ margin: 0 }}>
+                  <button type="button" className="primary small" disabled={busy} onClick={() => verify(m)}>人工信任转正</button>
+                  <button type="button" className="ghost small danger" disabled={busy} onClick={() => void remove(m)}>永久删除</button>
+                </div>
+              </div>
+              <p className="boost-card__desc">{m.content}</p>
+              <div className="meta">
+                来源：{m.taintOrigin || m.source || '外部内容'} · 隔离时间：{ago(m.updatedAt)}
+              </div>
+            </article>
+          ))}
+        </div>
+      )}
+    </section>
+  )
 }

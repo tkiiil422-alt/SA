@@ -48,6 +48,8 @@ export interface PendingActionMeta {
   ticketId?: string
   targetVersion?: string
   constraintVersion?: number
+  rememberable?: boolean
+  rememberScopeSummary?: string
 }
 
 export interface PendingAction {
@@ -398,7 +400,7 @@ export class DirectorStore {
   private readonly now: () => Date
   readonly turnWakes: DirectorTurnWakes
 
-  constructor(private readonly db: DatabaseSync, opts: { now?: () => Date } = {}) {
+  constructor(readonly db: DatabaseSync, opts: { now?: () => Date } = {}) {
     this.now = opts.now ?? (() => new Date())
     this.db.exec(SCHEMA)
     this.turnWakes = new DirectorTurnWakes(db)
@@ -1173,6 +1175,8 @@ export class DirectorStore {
       ...(typeof rawMeta.ticketId === 'string' && rawMeta.ticketId ? { ticketId: rawMeta.ticketId } : {}),
       ...(typeof rawMeta.targetVersion === 'string' && rawMeta.targetVersion ? { targetVersion: rawMeta.targetVersion } : {}),
       ...(typeof rawMeta.constraintVersion === 'number' ? { constraintVersion: rawMeta.constraintVersion } : {}),
+      ...(typeof rawMeta.rememberable === 'boolean' ? { rememberable: rawMeta.rememberable } : {}),
+      ...(typeof rawMeta.rememberScopeSummary === 'string' && rawMeta.rememberScopeSummary ? { rememberScopeSummary: rawMeta.rememberScopeSummary } : {}),
     }
     return {
       id: row.id!,

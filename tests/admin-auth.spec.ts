@@ -196,33 +196,56 @@ describe('AdminAuth login', () => {
 })
 
 describe('AdminAuth sessions', () => {
-  it('slides the 12 hour expiry forward on every verification', () => {
+  it('uses a fixed 365-day deadline without renewing it on activity or restart', () => {
     const dir = tempDir()
     const clock = clockAt()
     const auth = authFor(dir, { SA_ADMIN_PASSWORD: PASSWORD }, clock)
     auth.init()
     const result = auth.login('10.5.0.1', PASSWORD)
-    expect(result.ok).toBe(true)
-    if (!result.ok) return
+    if (!result.ok) throw new Error('login should have succeeded')
     const { token } = result
-
+    clock.now += 365 * 24 * 60 * 60 * 1000 - 1
     expect(auth.verify(token)).toBe(true)
-    clock.now += 11 * 60 * 60 * 1000
-    expect(auth.verify(token)).toBe(true)
-    clock.now += 12 * 60 * 60 * 1000
-    expect(auth.verify(token)).toBe(false)
+    const restarted = authFor(dir, {}, clock)
+    restarted.init()
+    expect(restarted.verify(token)).toBe(true)
+    clock.now += 1
+    expect(restarted.verify(token)).toBe(false)
     expect(auth.verify(token)).toBe(false)
   })
 
-  it('expires a session that is never touched within 12 hours', () => {
+  it('persists session hashes, not raw tokens, and does not revive logout after restart', () => {
     const dir = tempDir()
     const clock = clockAt()
     const auth = authFor(dir, { SA_ADMIN_PASSWORD: PASSWORD }, clock)
     auth.init()
-    const result = auth.login('10.5.0.2', PASSWORD)
+    const first = auth.login('10.5.0.2', PASSWORD)
+    const second = auth.login('10.5.0.2', PASSWORD)
+    if (!first.ok || !second.ok) throw new Error('login should have succeeded')
+    const disk = readFileSync(join(dir, 'admin-sessions.json'), 'utf8')
+    expect(disk).not.toContain(first.token)
+    expect(disk).not.toContain(second.token)
+    const restarted = authFor(dir, {}, clock)
+    restarted.init()
+    expect(restarted.verify(first.token)).toBe(true)
+    restarted.logout(first.token)
+    const again = authFor(dir, {}, clock)
+    again.init()
+    expect(again.verify(first.token)).toBe(false)
+    expect(again.verify(second.token)).toBe(true)
+  })
+
+  it('rejects all old sessions across restart after a successful password change', () => {
+    const dir = tempDir()
+    const clock = clockAt()
+    const auth = authFor(dir, { SA_ADMIN_PASSWORD: PASSWORD }, clock)
+    auth.init()
+    const result = auth.login('10.5.0.4', PASSWORD)
     if (!result.ok) throw new Error('login should have succeeded')
-    clock.now += 12 * 60 * 60 * 1000 + 1
-    expect(auth.verify(result.token)).toBe(false)
+    expect(auth.changePassword(PASSWORD, 'different-test-password').ok).toBe(true)
+    const restarted = authFor(dir, {}, clock)
+    restarted.init()
+    expect(restarted.verify(result.token)).toBe(false)
   })
 
   it('logs out and ignores undefined tokens', () => {

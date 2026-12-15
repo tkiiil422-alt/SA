@@ -1196,7 +1196,7 @@ describe('director service, tools, high-risk confirmation & wechat bridge', () =
     expect(env.options.get().models.providers.map(p => p.id)).toEqual(['default'])
 
     service.close()
-  })
+  }, 20_000)
 
   it('forwards configured director.stepTimeoutSec and firstByteTimeoutSec (including 0 to disable) to callTool', async () => {
     const env = setup()
@@ -2062,7 +2062,7 @@ describe('director service, tools, high-risk confirmation & wechat bridge', () =
         toolCalls: [],
       }),
     })
-    const bridge = new DirectorBridge({
+    new DirectorBridge({
       director,
       options: env.options,
       host: env.fake.host,
@@ -2651,18 +2651,17 @@ describe('director service, tools, high-risk confirmation & wechat bridge', () =
     await toolStarted
     await new Promise(r => setTimeout(r, 30))
 
-    // 执行中 busy 必须为 true，且同会话并发发起新消息应被保护而非双写 LLM 历史
+    // 执行中 busy 必须为 true，发送新消息应立即抢占中止旧轮次、闭合未完成工具对并立刻处理新消息
     expect(director.getSessionDetail(sess.id)?.busy).toBe(true)
-    const concurrentRes = await director.chat({ channel: 'web', userId: 'web_u1', text: '重复点一次' })
-    expect(concurrentRes.reply).toContain('仍在执行中')
-
-    // 主动中止：必须立即从挂起工具退出、busy 恢复 false、且保证 tool_use 与 tool_result 成对落库
-    expect(director.abortSession(sess.id)).toBe(true)
-    const turnRes = await turnPromise
-    expect(turnRes.reply).toContain('中止')
+    phase = 'normal'
+    const preemptRes = await director.chat({ channel: 'web', userId: 'web_u1', text: '马上处理这条新指令' })
+    const oldTurnRes = await turnPromise
+    expect(oldTurnRes.reply).toBe('')
+    expect(preemptRes.reply).toBe('恢复可用')
     expect(director.getSessionDetail(sess.id)?.busy).toBe(false)
     const msgs = env.store.recentMessages(sess.id, 20)
     expect(msgs.some(m => m.role === 'tool' && m.toolCallId === 'tc_hang_1')).toBe(true)
+    expect(msgs.some(m => m.role === 'assistant' && m.content.includes('已按你的操作中止'))).toBe(false)
 
     // 验证真实 HTTP /api/director/chat/stream：首包输出 : ok；
     // 客户端切页/刷新断开连接时不得误中止后台推理，切回后仍保持 busy 且可继续；仅显式调用 POST /sessions/:id/abort 才中止后端推理

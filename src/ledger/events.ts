@@ -8,6 +8,7 @@
 import type { DatabaseSync, StatementSync } from 'node:sqlite'
 import type { DomainEvent } from '../core/ports.ts'
 import { SystemIssueStore } from './system-issues.ts'
+import { approvalEvents } from './approval-events.ts'
 import { GithubReviewInbox } from './github-review-inbox.ts'
 
 export type EventLevel = 'info' | 'warn' | 'error'
@@ -54,8 +55,8 @@ CREATE INDEX IF NOT EXISTS events_id ON events (id);
 const KEEP = 20_000
 const TRIM_EVERY = 200
 const TRIM_SLACK = 200
-/** Human-facing one-liners stay short enough for the console's event list. */
-const MAX_TEXT = 40
+/** Human-facing one-liners stay concise while remaining readable in full Chinese sentences. */
+const MAX_TEXT = 160
 
 const limitOf = (value: number | undefined): number => Math.min(Math.max(Math.trunc(value ?? 100), 1), 500)
 
@@ -155,6 +156,10 @@ export class EventLog {
     const where = clauses.length ? ` WHERE ${clauses.join(' AND ')}` : ''
     return this.db.prepare(`SELECT * FROM events${where} ORDER BY id DESC LIMIT ?`)
       .all(...params).map(row => this.stored(row))
+  }
+
+  approvals({ limit, before }: Pick<EventQuery, 'limit' | 'before'> = {}) {
+    return approvalEvents(this.db, limitOf(limit), before)
   }
 
   recent(count = 15): StoredEvent[] {

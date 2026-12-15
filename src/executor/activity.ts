@@ -95,18 +95,22 @@ function head(text: string, limit = DETAIL_CHARS): string {
   return trimmed.length <= limit ? trimmed : `${trimmed.slice(0, limit)}…`
 }
 
-/** The most telling argument of a tool call: a command, a path, a URL, else the JSON. */
+/** The most telling argument of a tool call: a command, a path, a URL, else readable key=value summary. */
 export function argsSummary(args: unknown): string {
   if (!isObject(args)) return typeof args === 'string' ? oneLine(args) : ''
-  for (const key of ['command', 'path', 'file_path', 'url', 'query', 'pattern']) {
+  for (const key of ['command', 'cmd', 'path', 'file_path', 'filePath', 'url', 'query', 'pattern', 'text', 'selector', 'ref', 'action', 'name', 'title']) {
     const value = args[key]
     if (typeof value === 'string' && value.trim() !== '') return oneLine(value)
   }
-  try {
-    return oneLine(JSON.stringify(args))
-  } catch {
-    return ''
+  const pairs: string[] = []
+  for (const [k, v] of Object.entries(args)) {
+    if (v === undefined || v === null || v === '') continue
+    const val = typeof v === 'string' ? v : typeof v === 'number' || typeof v === 'boolean' ? String(v) : JSON.stringify(v)
+    if (!val) continue
+    pairs.push(`${k}=${val.slice(0, 40)}`)
+    if (pairs.length >= 3) break
   }
+  return pairs.length > 0 ? oneLine(pairs.join(' · '), 120) : ''
 }
 
 const ROLE_WORD: Record<string, string> = { scout: '侦察', planner: '规划', reviewer: '审查', advisor: '顾问', helper: '帮手' }

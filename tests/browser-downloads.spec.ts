@@ -28,7 +28,7 @@ describe('浏览器会话成果', () => {
     try {
       const candidates = store.index('run', new URL(origin + '/private?key=hidden'), [
         origin + '/my/' + name, origin + '/my/' + name, other + '/second.pdf', origin + '/CON.txt',
-        origin + '/weekly.pdf?token=hidden', origin + '/weekly.pdf#page', origin + '/setup.exe',
+        origin + '/weekly.pdf?token=hidden', origin + '/weekly.pdf?p=login', origin + '/weekly.pdf#page', origin + '/setup.exe',
         origin + '/app.html', origin + '/image.svg', origin + '/secret/token.txt',
         origin + '/remove/report.pdf', origin + '/x.exe.txt', origin + '/pay/weekly.txt', origin + '/evil%2fok.pdf',
         origin + '/report%0a.txt', origin + '/file%3aads.txt', 'https://name@documents.example.invalid/good.txt',

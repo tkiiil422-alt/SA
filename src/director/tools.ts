@@ -10,6 +10,7 @@ import { closeSync, existsSync, lstatSync, mkdtempSync, openSync, readdirSync, r
 import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { inspectCommandOutput } from './command-outcome.ts'
+import { noBrowserNavigation } from './login-handoff.ts'
 import { defaultHostRunner, type HostOpsService } from './host-ops.ts'
 import { readLatestPiSession } from '../executor/pi-sessions.ts'
 import { routeTask } from './router.ts'
@@ -46,6 +47,8 @@ import type { RunnerRegistry } from '../executor/runner.ts'
 import type { MultiRunnerExecutor } from '../executor/runner-executor.ts'
 import type { ToolDefinition } from './llm.ts'
 import { DirectorActionPrechecker, isReadOnlyUnpackedAction, resolveMemoryStore } from './precheck.ts'
+import { deriveApprovalScope, type ApprovalGrantStore } from './approval-grants.ts'
+import type { PolicyRuleStore } from '../security/policy-compiler.ts'
 import type { PendingActionMeta } from './store.ts'
 import { BASE_QUERY_ACTIONS, buildDirectorToolDefinitions, DIRECTOR_TOOL_DEFINITIONS, type BuildDirectorToolOptions } from './tool-schemas.ts'
 import {
@@ -85,6 +88,10 @@ export interface DirectorToolsDeps {
   memories?: MemoryStore
   /** 可选直接注入的技能库（未传时自动从 `memory-skills` 插件解析）。 */
   skills?: SkillStore
+  /** 分级记忆式审批规则存储（竞品 P0-2）。 */
+  approvalGrants?: ApprovalGrantStore
+  /** 自然语言编译的确定性审批策略规则表。 */
+  policyRules?: PolicyRuleStore
   /** 外部 MCP 服务管理器（用于发现与调用外部 MCP 工具）。 */
   externalMcp?: ExternalMcpManager
   /** 多引擎注册表与非 Pi 多执行器调度器（Stage 2A：Claude Code / Codex / Pi / Script）。 */
@@ -96,7 +103,9 @@ export interface DirectorToolsDeps {
 }
 
 export interface ToolRunContext {
-  browserConsole?: boolean
+  browserBinding?: string
+  /** 内部标记：当前为受控授权的后台定时浏览器巡检。 */
+  browserScheduled?: boolean
   session: DirectorSession
   /** 本轮用户原话，仅用于收紧工具选择；不从工具输出或自动触发中推导授权。 */
   userMessage?: string
@@ -123,6 +132,7 @@ export interface ToolRunResult {
   browserLog?: string
   browserHandoff?: boolean
   browserDraft?: boolean
+  images?: Array<{ mimeType: string; dataUrl: string }>
   ok: boolean
   output: string
   pendingActionId?: string
@@ -131,7 +141,45 @@ export interface ToolRunResult {
   linkedTicketId?: string
 }
 
-const BROWSER_ACTIONS = new Set(['browser_open', 'browser_read', 'browser_follow', 'browser_pause', 'browser_draft'])
+const BROWSER_ACTIONS = new Set([
+  'browser_open',
+  'browser_observe',
+  'browser_read',
+  'browser_follow',
+  'browser_click',
+  'browser_hover',
+  'browser_drag',
+  'browser_upload',
+  'browser_type',
+  'browser_press',
+  'browser_select',
+  'browser_scroll',
+  'browser_wait',
+  'browser_navigate',
+  'browser_tabs',
+  'browser_profiles_list',
+  'browser_recordings_list',
+  'browser_replay_recording',
+  'browser_extension_tabs',
+  'browser_extension_command',
+  'browser_pause',
+  'browser_draft',
+])
+/** 同轮次调用过浏览器工具后仍安全放行的纯只读公开查询（零本机隐私与零写操作）。 */
+const BROWSER_TURN_SAFE_READS = new Set([
+  'web_search',
+  'discover_capabilities',
+  'office_template_get',
+  'planning_framework_get',
+])
+/** 同轮次调用过浏览器工具后允许衔接的任务流转动作（强制进入人工二次确认，严禁网页内容静默触发）。 */
+const BROWSER_TURN_CONFIRM_LABELS: Record<string, string> = {
+  dispatch_ticket: '派发执行工单',
+  mission_create: '创建编排任务计划',
+  followup_set: '设置自动续接跟踪',
+  schedule_create: '创建定时巡检任务',
+}
+const BROWSER_TURN_CONFIRM_ACTIONS = new Set(Object.keys(BROWSER_TURN_CONFIRM_LABELS))
 const MAX_TOOL_OUTPUT_CHARS = 12_000
 const MAX_READ_BYTES = 384 * 1024
 const VALID_THINKING_LEVELS = new Set<ThinkingLevel>(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
@@ -271,6 +319,7 @@ export class DirectorToolExecutor {
   readonly prechecker = new DirectorActionPrechecker()
   private readonly reportedIssueTurns = new WeakSet<object>()
   private readonly browserTurns = new WeakSet<object>()
+  isBrowserTurn(token: object) { return this.browserTurns.has(token) }
 
   constructor(private readonly deps: DirectorToolsDeps) {}
 
@@ -322,17 +371,18 @@ export class DirectorToolExecutor {
 
     const userText = ctx.userMessage ?? ''
     const browsing = BROWSER_ACTIONS.has(toolName)
-    if (ctx.turnToken && this.browserTurns.has(ctx.turnToken) && !browsing) {
-      return fail('已进入网页资料隔离轮次，不能根据网页内容调用其他工具。请先汇报结果。')
+    const afterBrowserTurn = Boolean(ctx.turnToken && this.browserTurns.has(ctx.turnToken) && !browsing)
+    if (afterBrowserTurn && !BROWSER_TURN_SAFE_READS.has(toolName) && !BROWSER_TURN_CONFIRM_ACTIONS.has(toolName)) {
+      return fail('已进入网页资料隔离轮次，不能根据网页内容调用内部读取或高危工具。请先汇报结果。')
     }
     if (browsing) {
       const plugin = this.deps.plugins?.get('personal-browser')
       if (!plugin?.directorQueries?.[toolName] || !this.deps.plugins?.isEnabled(plugin)) return fail('个人浏览器当前未启用。')
-      if (rawToolName !== 'platform_query' || !ctx.browserConsole || ctx.session.channel !== 'web'
-        || ctx.backgroundTicketId || !userText || ctx.quotedOrHypothetical || offlineOnly(userText)
-        || sourcePreference(userText, this.deps.options.get().mcp?.servers ?? [])
-        || !/(?:浏览器|网页|表单|https:\/\/|翻页|下一页|接管|交还|验证后继续|^继续[。！! ]*$)/i.test(userText)) {
-        return fail('仅允许已登录的私人网页对话明确调用浏览器；每次单独发起一个操作。')
+      const scheduledAllowed = Boolean(ctx.browserScheduled === true && ctx.browserBinding?.startsWith('schedule:') && ctx.session.channel === 'web' && ctx.session.userId === ctx.browserBinding)
+      if (rawToolName !== 'platform_query' || !ctx.browserBinding || !['web', 'wechat', 'qq', 'feishu'].includes(ctx.session.channel)
+        || ctx.backgroundTicketId || (!scheduledAllowed && !userText) || ctx.quotedOrHypothetical || offlineOnly(userText)
+        || sourcePreference(userText, this.deps.options.get().mcp?.servers ?? [])) {
+        return fail('仅允许已登录的控制台私人对话、已绑定的本人 IM 私聊或受控授权的定时浏览器巡检调用浏览器。')
       }
       if (toolName === 'browser_draft') {
         if (ctx.readOnly || !/填写|填入|填表|起草|草拟|草稿|准备表单|帮我填|表单填/.test(userText)
@@ -343,10 +393,24 @@ export class DirectorToolExecutor {
         }
       }
       if (toolName === 'browser_open') {
-        const supplied = userText.match(/https:\/\/[^\s，。！？；、）】）》」"'<>]+/gi) ?? []
-        if (typeof args.url !== 'string' || !supplied.some(raw => {
-          try { return new URL(raw).href === new URL(String(args.url)).href } catch { return false }
-        })) return fail('请在当前对话中明确给出要打开的完整 HTTPS 地址，或从个人浏览器面板打开。')
+        if (noBrowserNavigation(userText)) return fail('本轮没有授权打开网站。')
+        const supplied = userText.match(/https?:\/\/[^\s，。！？；、）】）》」“”‘’"'<>]+/gi) ?? []
+        if (typeof args.url !== 'string') {
+          return fail('请提供要打开的公网网页地址（http:// 或 https://）。')
+        }
+        try {
+          const parsedTarget = new URL(String(args.url))
+          if (parsedTarget.protocol !== 'https:' && parsedTarget.protocol !== 'http:') {
+            return fail('仅支持打开 http:// 或 https:// 网页地址。')
+          }
+          if (supplied.length > 0 && !supplied.some(raw => {
+            try { return new URL(raw).href === parsedTarget.href } catch { return false }
+          })) {
+            return fail('当前对话已指定网址，只能打开用户明确给出的网页地址。')
+          }
+        } catch {
+          return fail('网页地址格式无效，请确认完整 URL 后重试。')
+        }
       }
       if (ctx.turnToken) this.browserTurns.add(ctx.turnToken)
     }
@@ -458,6 +522,19 @@ export class DirectorToolExecutor {
     }
 
     const descriptor = precheck.descriptor
+    // 检查自然语言编译的确定性安全策略：若命中显式 deny 规则则直接阻断（不受审批放行绕过）
+    if (!ctx.bypassConfirm && this.deps.policyRules) {
+      const deniedEval = this.deps.policyRules.evaluate(toolName, args, { projectId: descriptor.projectId })
+      if (deniedEval.decision === 'deny') {
+        this.deps.onAudit?.({
+          kind: 'director.policy_denied',
+          level: 'warn',
+          text: deniedEval.reason,
+          data: { ruleId: deniedEval.matchedRule?.id, toolName, sessionId: ctx.session.id },
+        })
+        return fail(deniedEval.reason)
+      }
+    }
     const defaultPendingMeta: PendingActionMeta = {
       ...(descriptor.projectId ? { projectId: descriptor.projectId } : {}),
       ...(descriptor.ticketId ? { ticketId: descriptor.ticketId } : {}),
@@ -465,7 +542,45 @@ export class DirectorToolExecutor {
       constraintVersion: descriptor.constraintVersion,
     }
 
-    const createConfirmation = (summary: string, cleanArgs: Record<string, unknown>, meta: PendingActionMeta = defaultPendingMeta): ToolRunResult => {
+    const tryAutoGrant = (cleanArgs: Record<string, unknown>): boolean => {
+      if (ctx.bypassConfirm) return false
+      const policyEval = this.deps.policyRules?.evaluate(toolName, cleanArgs, { projectId: descriptor.projectId })
+      if (policyEval?.decision === 'deny' || policyEval?.decision === 'confirm') {
+        return false
+      }
+      if (policyEval?.decision === 'allow') {
+        this.deps.onAudit?.({
+          kind: 'director.policy_auto_approved',
+          level: 'info',
+          text: policyEval.reason,
+          data: { ruleId: policyEval.matchedRule?.id, toolName, sessionId: ctx.session.id },
+        })
+        return true
+      }
+      const hit = this.deps.approvalGrants?.match(ctx.session.userId, toolName, cleanArgs)
+      if (!hit) return false
+      this.deps.onAudit?.({
+        kind: 'director.grant_auto_approved',
+        level: 'info',
+        text: `命中已记住授权规则，自动放行：${hit.scope.summary}`,
+        data: { grantId: hit.grant.id, scopeKey: hit.grant.scopeKey, toolName, sessionId: ctx.session.id },
+      })
+      return true
+    }
+
+    const createConfirmation = (
+      summary: string,
+      cleanArgs: Record<string, unknown>,
+      baseMeta: PendingActionMeta = defaultPendingMeta,
+      forceUnrememberable = false,
+    ): ToolRunResult => {
+      const derived = deriveApprovalScope(toolName, cleanArgs)
+      const rememberable = !forceUnrememberable && derived.rememberable
+      const meta: PendingActionMeta = {
+        ...baseMeta,
+        rememberable,
+        ...(rememberable ? { rememberScopeSummary: derived.summary } : {}),
+      }
       if (toolName === 'dispatch_ticket') {
         const source = optStr(cleanArgs.fromTicketId)
         const followup = optStr(cleanArgs.onComplete)
@@ -501,21 +616,30 @@ export class DirectorToolExecutor {
           pendingConfirmation: true,
           actionId: pending.id,
           summary,
+          rememberable,
+          ...(rememberable ? { rememberScopeSummary: derived.summary } : {}),
           ...(meta.targetVersion ? { targetVersion: meta.targetVersion } : {}),
           expiresAt: pending.expiresAt,
-          instruction: `该操作受安全策略或明确用户约束保护，已被系统安全闸门拦截，尚未执行。请向用户清晰说明影响范围，并告知回复「/确认 ${pending.id}」（或直接回复「确认」）即可执行，回复「取消」则放弃。`,
+          instruction: `该操作受安全策略或明确用户约束保护，已被系统安全闸门拦截，尚未执行。请向用户清晰说明影响范围，并告知回复「/确认 ${pending.id}」（或直接回复「确认」）即可执行，${rememberable ? `回复「/记住 ${pending.id}」可记住同类操作 7 天，` : ''}回复「取消」则放弃。`,
         }, null, 2),
       }
     }
 
     if (precheck.kind === 'require_confirm') {
-      return createConfirmation(precheck.summary, args, precheck.meta)
+      return createConfirmation(precheck.summary, args, precheck.meta, true)
+    }
+
+    if (afterBrowserTurn && BROWSER_TURN_CONFIRM_ACTIONS.has(toolName)) {
+      const actionTitle = BROWSER_TURN_CONFIRM_LABELS[toolName] ?? toolName
+      const detail = str(args.prompt) || str(args.title) || str(args.goal) || str(args.name) || actionTitle
+      return createConfirmation(`【浏览网页后人工确认】${actionTitle}：${detail.slice(0, 120)}`, args, defaultPendingMeta, true)
     }
 
     const needConfirm = (summary: string, cleanArgs: Record<string, unknown>, opts?: { destructive?: boolean }): ToolRunResult | undefined => {
       const autonomy = ctx.systemAutonomy ?? (ctx.confirmHighRisk ? 'confirm_all' : 'full')
       if (!ctx.confirmHighRisk || ctx.bypassConfirm || autonomy === 'full') return undefined
       if (autonomy === 'confirm_destructive' && opts?.destructive !== true) return undefined
+      if (tryAutoGrant(cleanArgs)) return undefined
       return createConfirmation(summary, cleanArgs, defaultPendingMeta)
     }
 
@@ -2964,6 +3088,8 @@ export class DirectorToolExecutor {
               ? focusTid
               : undefined
             const pCtx = {
+              ...(BROWSER_ACTIONS.has(toolName) && ctx.browserBinding ? { browserBinding: ctx.browserBinding } : {}),
+              ...(BROWSER_ACTIONS.has(toolName) && ctx.browserScheduled ? { browserScheduled: true } : {}),
               sessionId: ctx.session.id,
               channel: ctx.session.channel,
               userId: ctx.session.userId,
@@ -2976,11 +3102,21 @@ export class DirectorToolExecutor {
             }
             const queryHit = await this.deps.plugins.dispatchDirectorQuery(toolName, args, pCtx)
             if (queryHit.matched && BROWSER_ACTIONS.has(toolName)) {
-              const human = (queryHit.result as { state?: unknown })?.state === 'human'
-              return out(queryHit.result, {
+              const rawResult = queryHit.result as Record<string, unknown>
+              const human = rawResult?.state === 'human'
+              const visible = { ...rawResult }
+              const rawImages = Array.isArray(visible.__images)
+                ? visible.__images.filter((img): img is { mimeType: string; dataUrl: string } =>
+                    Boolean(img && typeof img === 'object' && typeof (img as { mimeType?: unknown }).mimeType === 'string'
+                    && typeof (img as { dataUrl?: unknown }).dataUrl === 'string'))
+                : undefined
+              delete visible.runId
+              delete visible.__images
+              return out(visible, {
                 browserHandoff: human,
-                browserDraft: (queryHit.result as { draftReady?: unknown })?.draftReady === true,
-                browserLog: human ? '个人浏览器已暂停，等待人工操作。' : '个人浏览器返回状态或网页资料；原始页面不写入工具记录。',
+                browserDraft: rawResult?.draftReady === true,
+                ...(rawImages && rawImages.length > 0 ? { images: rawImages } : {}),
+                browserLog: human ? '个人浏览器已暂停，等待人工操作。' : `个人浏览器执行 ${toolName} 完成；原始页面不写入工具记录。`,
               })
             }
             if (queryHit.matched) return out(queryHit.result)

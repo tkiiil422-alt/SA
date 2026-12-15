@@ -168,4 +168,24 @@ describe('native Pi host contract', () => {
     expect(built.forwardLoopbackPorts).toEqual([])
     expect(built.warnings.join(' ')).not.toContain('private')
   })
+
+  it('inherits host compiler and SDK environment variables in native piHostBaseEnv', () => {
+    const scope = resolvePiHostScope(paths())
+    const env = piHostBaseEnv(scope, dev(), {
+      PATH: process.env.PATH ?? '',
+      CC: '/usr/bin/clang',
+      CXX: '/usr/bin/clang++',
+      RUSTUP_HOME: join(root, '.rustup'),
+      JAVA_HOME: join(root, 'java'),
+      PKG_CONFIG_PATH: '/usr/local/lib/pkgconfig',
+      CMAKE_PREFIX_PATH: '/opt/local',
+    })
+    expect(env.CC).toBe('/usr/bin/clang')
+    expect(env.CXX).toBe('/usr/bin/clang++')
+    expect(env.RUSTUP_HOME).toBe(join(root, '.rustup'))
+    expect(env.JAVA_HOME).toBe(join(root, 'java'))
+    expect(env.PKG_CONFIG_PATH).toBe('/usr/local/lib/pkgconfig')
+    expect(env.CMAKE_PREFIX_PATH).toBe('/opt/local')
+    expect(env.CCACHE_DIR).toBe(join(dev().SA_CACHE_ROOT, 'ccache'))
+  })
 })

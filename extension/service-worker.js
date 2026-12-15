@@ -19,7 +19,192 @@ const ALARM_POLL = 'ghosyn-overview-poll'
 const STORAGE_CONFIG = 'ghosynConfig'
 const STORAGE_SNAPSHOT = 'ghosynLastSnapshot'
 const STORAGE_PENDING_PROMPT = 'ghosynPendingPrompt'
+const STORAGE_TRUSTED_SITES = 'ghosynTrustedSites'
+const STORAGE_SHARED_TABS = 'ghosynSharedTabIds'
+const STORAGE_GROUP_ID = 'ghosynSharedGroupId'
 const SESSION_NOTIFIED_KEY = 'ghosynNotifiedSig'
+const SHARED_GROUP_TITLE = 'Ghosyn 协同'
+
+function originOfUrl(rawUrl) {
+  try {
+    const u = new URL(String(rawUrl || ''))
+    if (u.protocol !== 'https:' && u.protocol !== 'http:') return ''
+    return u.origin
+  } catch {
+    return ''
+  }
+}
+
+async function getTrustedSites() {
+  const data = await chrome.storage.local.get(STORAGE_TRUSTED_SITES)
+  return Array.isArray(data?.[STORAGE_TRUSTED_SITES]) ? data[STORAGE_TRUSTED_SITES] : []
+}
+
+async function setTrustedSites(sites) {
+  const unique = [...new Set(sites.filter(s => typeof s === 'string' && s.startsWith('http')))]
+  await chrome.storage.local.set({ [STORAGE_TRUSTED_SITES]: unique })
+  return unique
+}
+
+async function getSharedTabIds() {
+  const data = await chrome.storage.local.get(STORAGE_SHARED_TABS)
+  return Array.isArray(data?.[STORAGE_SHARED_TABS]) ? data[STORAGE_SHARED_TABS].filter(n => Number.isInteger(n)) : []
+}
+
+async function setSharedTabIds(ids) {
+  const unique = [...new Set(ids.filter(n => Number.isInteger(n)))]
+  await chrome.storage.local.set({ [STORAGE_SHARED_TABS]: unique })
+  return unique
+}
+
+async function notifyTabCollabHighlight(tabId, shared, trusted) {
+  if (!tabId) return
+  try {
+    await chrome.tabs.sendMessage(tabId, { type: 'GHOSYN_COLLAB_HIGHLIGHT', shared, trusted })
+  } catch { /* 页面未加载 content script 时忽略 */ }
+}
+
+async function syncSharedTabsWithBackend() {
+  const [sharedIds, trustedSites] = await Promise.all([getSharedTabIds(), getTrustedSites()])
+  const trustedSet = new Set(trustedSites)
+  const allTabs = await chrome.tabs.query({})
+  const aliveIds = new Set(allTabs.map(t => t.id).filter(Number.isInteger))
+  const nextIds = sharedIds.filter(id => aliveIds.has(id))
+  if (nextIds.length !== sharedIds.length) {
+    await setSharedTabIds(nextIds)
+  }
+  const sharedSet = new Set(nextIds)
+  const payloadTabs = allTabs
+    .filter(t => t.id && sharedSet.has(t.id))
+    .map(t => {
+      const origin = originOfUrl(t.url)
+      return {
+        tabId: t.id,
+        windowId: t.windowId,
+        groupId: t.groupId,
+        title: t.title || '',
+        url: t.url || '',
+        origin,
+        active: Boolean(t.active),
+        trusted: Boolean(origin && trustedSet.has(origin)),
+      }
+    })
+  try {
+    await apiRequest('api/browser/extension/tabs', { method: 'POST', body: { tabs: payloadTabs } })
+  } catch { /* 离线时不阻断扩展操作 */ }
+  return payloadTabs
+}
+
+async function toggleSiteTrust(origin, label = '') {
+  if (!origin) throw new Error('当前标签页不是可放行的公网网页')
+  const current = await getTrustedSites()
+  const exists = current.includes(origin)
+  const next = exists ? current.filter(s => s !== origin) : [...current, origin]
+  await setTrustedSites(next)
+  try {
+    if (exists) {
+      await apiRequest(`api/browser/sites?origin=${encodeURIComponent(origin)}`, { method: 'DELETE' })
+    } else {
+      await apiRequest('api/browser/sites', {
+        method: 'POST',
+        body: { origin, source: 'chrome_extension', label: label || new URL(origin).host },
+      })
+    }
+  } catch { /* 控制台未在线时仍保留本地放行记录 */ }
+  const sharedTabs = await syncSharedTabsWithBackend()
+  const activeTabs = await chrome.tabs.query({ active: true, currentWindow: true })
+  const activeTab = activeTabs[0]
+  if (activeTab?.id && originOfUrl(activeTab.url) === origin) {
+    const sharedIds = await getSharedTabIds()
+    await notifyTabCollabHighlight(activeTab.id, sharedIds.includes(activeTab.id), !exists)
+  }
+  return { origin, trusted: !exists, trustedSites: next, sharedTabs }
+}
+
+async function toggleShareTab(tab) {
+  if (!tab?.id || !tab.url || !/^https?:\/\//i.test(tab.url)) {
+    throw new Error('仅支持将普通 HTTP/HTTPS 网页加入共享标签组')
+  }
+  const origin = originOfUrl(tab.url)
+  const [sharedIds, trustedSites, storedGroup] = await Promise.all([
+    getSharedTabIds(),
+    getTrustedSites(),
+    chrome.storage.local.get(STORAGE_GROUP_ID),
+  ])
+  const isShared = sharedIds.includes(tab.id)
+  if (isShared) {
+    const nextIds = sharedIds.filter(id => id !== tab.id)
+    await setSharedTabIds(nextIds)
+    try {
+      await chrome.tabs.ungroup(tab.id)
+    } catch { /* 标签页可能已手工移出分组 */ }
+    await notifyTabCollabHighlight(tab.id, false, trustedSites.includes(origin))
+    const sharedTabs = await syncSharedTabsWithBackend()
+    await showPageToast(tab.id, '已将该标签页移出「Ghosyn 协同」共享组', 'info')
+    return { shared: false, sharedTabs }
+  }
+
+  let groupId = storedGroup?.[STORAGE_GROUP_ID]
+  try {
+    if (typeof groupId === 'number' && groupId >= 0) {
+      groupId = await chrome.tabs.group({ tabIds: [tab.id], groupId })
+    } else {
+      groupId = await chrome.tabs.group({ tabIds: [tab.id] })
+    }
+    await chrome.tabGroups.update(groupId, { title: SHARED_GROUP_TITLE, color: 'cyan', collapsed: false })
+    await chrome.storage.local.set({ [STORAGE_GROUP_ID]: groupId })
+  } catch {
+    try {
+      groupId = await chrome.tabs.group({ tabIds: [tab.id] })
+      await chrome.tabGroups.update(groupId, { title: SHARED_GROUP_TITLE, color: 'cyan', collapsed: false })
+      await chrome.storage.local.set({ [STORAGE_GROUP_ID]: groupId })
+    } catch { /* 某些受限窗口环境回退仅高亮页面边框 */ }
+  }
+  const nextIds = await setSharedTabIds([...sharedIds, tab.id])
+  await notifyTabCollabHighlight(tab.id, true, trustedSites.includes(origin))
+  const sharedTabs = await syncSharedTabsWithBackend()
+  await showPageToast(tab.id, '已加入「Ghosyn 协同」高亮共享标签组', 'success')
+  return { shared: true, sharedTabIds: nextIds, sharedTabs }
+}
+
+const inFlightCommandIds = new Set()
+
+async function pollExtensionCommands() {
+  try {
+    const res = await apiRequest('api/browser/extension/commands', { method: 'GET' })
+    const cmds = Array.isArray(res?.items) ? res.items : []
+    for (const cmd of cmds) {
+      if (!cmd?.id || inFlightCommandIds.has(cmd.id)) continue
+      inFlightCommandIds.add(cmd.id)
+      try {
+        if (cmd.action === 'focus') {
+          await chrome.tabs.update(cmd.tabId, { active: true })
+          await apiRequest('api/browser/extension/commands', { method: 'POST', body: { commandId: cmd.id, ok: true, result: { focused: true } } })
+        } else if (cmd.action === 'read') {
+          const results = await chrome.scripting.executeScript({
+            target: { tabId: cmd.tabId },
+            func: () => ({
+              title: document.title,
+              url: location.href,
+              text: ((document.querySelector('main, article, [role="main"]') || document.body)?.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 3000),
+            }),
+          })
+          await apiRequest('api/browser/extension/commands', { method: 'POST', body: { commandId: cmd.id, ok: true, result: results?.[0]?.result || {} } })
+        } else if (cmd.action === 'highlight') {
+          await notifyTabCollabHighlight(cmd.tabId, true, true)
+          await apiRequest('api/browser/extension/commands', { method: 'POST', body: { commandId: cmd.id, ok: true } })
+        }
+      } catch (err) {
+        await apiRequest('api/browser/extension/commands', {
+          method: 'POST',
+          body: { commandId: cmd.id, ok: false, result: { error: err instanceof Error ? err.message : String(err) } },
+        }).catch(() => {})
+      } finally {
+        inFlightCommandIds.delete(cmd.id)
+      }
+    }
+  } catch { /* 控制台未连接时跳过 */ }
+}
 
 function normalizeBaseUrl(raw) {
   const clean = String(raw || '').trim().replace(/\/+$/, '')
@@ -192,6 +377,8 @@ async function pollOverview() {
     await updateBadgeFromSnapshot(board, true)
     await notifyIfUrgent(board, cfg)
     await broadcastSnapshotToTabs(snapshot)
+    await syncSharedTabsWithBackend()
+    await pollExtensionCommands()
     return snapshot
   } catch (err) {
     const snapshot = {
@@ -265,6 +452,11 @@ async function setupContextMenus() {
       title: '切换当前网页 Ghosyn 悬浮宠物精灵',
       contexts: ['page'],
     })
+    chrome.contextMenus.create({
+      id: 'ghosyn-trust-and-share',
+      title: '一键放行当前站点并加入 Ghosyn 共享标签组',
+      contexts: ['page'],
+    })
   } catch { /* ignore */ }
 }
 
@@ -328,6 +520,20 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
           } catch { /* ignore */ }
         }
         await showPageToast(tab?.id, next.petEnabled ? '已开启网页悬浮 Ghosyn 宠物' : '已隐藏网页悬浮宠物', 'info')
+      } else if (info.menuItemId === 'ghosyn-trust-and-share') {
+        const origin = originOfUrl(tab?.url)
+        if (origin) {
+          const trusted = await getTrustedSites()
+          if (!trusted.includes(origin)) {
+            await toggleSiteTrust(origin, tab?.title || '')
+          }
+        }
+        const sharedIds = await getSharedTabIds()
+        if (tab?.id && !sharedIds.includes(tab.id)) {
+          await toggleShareTab(tab)
+        } else {
+          await showPageToast(tab?.id, '当前站点已放行并在「Ghosyn 协同」共享标签组中', 'success')
+        }
       }
     } catch (err) {
       await showPageToast(tab?.id, `操作失败：${err instanceof Error ? err.message : String(err)}`, 'error')
@@ -470,6 +676,36 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           await chrome.sidePanel.open({ windowId: winId })
         }
         sendResponse({ ok: true })
+        return
+      }
+      if (message?.type === 'GET_COLLAB_STATE') {
+        const [tab] = await chrome.tabs.query({ active: true, currentWindow: true })
+        const origin = originOfUrl(tab?.url)
+        const [trustedSites, sharedIds] = await Promise.all([getTrustedSites(), getSharedTabIds()])
+        const sharedTabs = await syncSharedTabsWithBackend()
+        sendResponse({
+          ok: true,
+          activeTab: tab ? { tabId: tab.id, title: tab.title || '', url: tab.url || '', origin } : null,
+          trusted: Boolean(origin && trustedSites.includes(origin)),
+          shared: Boolean(tab?.id && sharedIds.includes(tab.id)),
+          trustedSites,
+          sharedTabs,
+        })
+        return
+      }
+      if (message?.type === 'TOGGLE_SITE_TRUST') {
+        const [tab] = await chrome.tabs.query({ active: true, currentWindow: true })
+        const origin = message.origin || originOfUrl(tab?.url)
+        const result = await toggleSiteTrust(origin, tab?.title || '')
+        sendResponse({ ok: true, ...result })
+        return
+      }
+      if (message?.type === 'TOGGLE_SHARE_TAB') {
+        const targetTab = typeof message.tabId === 'number'
+          ? await chrome.tabs.get(message.tabId)
+          : (await chrome.tabs.query({ active: true, currentWindow: true }))[0]
+        const result = await toggleShareTab(targetTab)
+        sendResponse({ ok: true, ...result })
         return
       }
       if (message?.type === 'GET_ACTIVE_TAB_CONTEXT') {

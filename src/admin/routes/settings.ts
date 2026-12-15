@@ -11,7 +11,8 @@ import { decodeSegment, duplicates, invalid, issuesOf, parseJsonBody, sendJson, 
 import { ExternalMcpServerSchema, OptionsError, OptionsSchema, OutboundWebhookTargetSchema, QqSchema, SshConnectionSchema as SshConnectionOptionSchema, findModel, formatRef } from '../options.ts'
 import { LIMITS } from '../../limits.ts'
 import { createSafeSubdir, listSafeSubdirs } from '../../shared/path-guard.ts'
-import { keySecretName, looksLikeKey, scanHostKeys } from '../../ssh/connections.ts'
+import { scanHostKeys, keySecretName, looksLikeKey } from '../../ssh/connections.ts'
+import { buildSharedHostDevEnv } from '../../executor/dev-env.ts'
 import type { AdminRouteDeps, AdminRouteRequest } from './types.ts'
 
 const ExecutorSchema = OptionsSchema.shape.executor
@@ -172,10 +173,23 @@ function runTerminalExec(input: {
       file = '/bin/sh'
       args = ['-lc', input.command]
     }
+    let env: NodeJS.ProcessEnv | undefined
+    if (input.target === 'host') {
+      const shared = buildSharedHostDevEnv({ includeGlobalInstallPrefixes: true, ensureDirs: false })
+      const delim = process.platform === 'win32' ? ';' : ':'
+      const pathKey = Object.keys(process.env).find(k => k.toUpperCase() === 'PATH') ?? 'PATH'
+      const curParts = (process.env[pathKey] ?? '').split(delim).filter(Boolean)
+      const merged: string[] = []
+      for (const dir of [...shared.pathDirs, ...curParts]) {
+        if (dir && !merged.includes(dir)) merged.push(dir)
+      }
+      env = { ...process.env, ...shared.env, [pathKey]: merged.join(delim) }
+    }
     execFile(
       file,
       args,
       {
+        ...(env ? { env } : {}),
         ...(input.target === 'host' && input.cwd ? { cwd: input.cwd } : {}),
         timeout: input.timeoutMs,
         maxBuffer: 256 * 1024,

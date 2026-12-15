@@ -24,6 +24,17 @@
 
     <section id="sp-banner" class="sp-banner is-hidden" role="status" aria-live="polite"></section>
 
+    <section id="sp-collab-bar" class="sp-collab-bar" aria-label="Chrome 站点放行与共享标签组协同">
+      <div class="sp-collab-meta">
+        <span id="sp-collab-origin" class="sp-ellipsis">当前站点</span>
+        <span id="sp-collab-count" class="sp-meta">0 个共享标签</span>
+      </div>
+      <div class="sp-collab-acts">
+        <button type="button" id="btn-toggle-site-trust" class="sp-btn">一键放行此站</button>
+        <button type="button" id="btn-toggle-share-tab" class="sp-btn is-primary">共享标签组</button>
+      </div>
+    </section>
+
     <nav class="sp-tabs" role="tablist" aria-label="工作舱分区">
       <button type="button" role="tab" data-tab="copilot" aria-selected="true" class="sp-tab is-active">问 SA</button>
       <button type="button" role="tab" data-tab="approvals" aria-selected="false" class="sp-tab">

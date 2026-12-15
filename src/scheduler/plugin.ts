@@ -13,7 +13,7 @@ import { previewCronTimes } from './cron.ts'
 import { issuesOf } from '../admin/http.ts'
 
 const TriggerKindSchema = z.enum(['cron', 'interval', 'once'])
-const ActionKindSchema = z.enum(['dispatch_ticket', 'director_prompt', 'http_watch'])
+const ActionKindSchema = z.enum(['dispatch_ticket', 'director_prompt', 'http_watch', 'browser_routine'])
 
 const ScheduleCreateSchema = z.object({
   name: z.string().trim().min(1, '请填写任务名称').max(120),
@@ -29,6 +29,16 @@ const ScheduleCreateSchema = z.object({
 }).strict()
 
 const ScheduleUpdateSchema = ScheduleCreateSchema.partial().strict()
+
+const ReviewReadSchema = z.object({
+  id: z.number().int().positive(),
+  ruleId: z.string().min(1).max(64),
+  repo: z.string().min(1).max(200),
+  kind: z.enum(['issues', 'pull_request']),
+  number: z.number().int().positive(),
+  receivedAt: z.string().min(1).max(64),
+  read: z.boolean(),
+}).strict()
 
 const PreviewCronSchema = z.object({
   expr: z.string().trim().min(1, '请填写 Cron 表达式').max(100),
@@ -84,7 +94,22 @@ export function createSchedulerPlugin(scheduler: SchedulerService, opts: Schedul
 
       if (route === '/schedules/event-inbox') {
         if (method !== 'GET') sendJson(res, 405, { error: 'method_not_allowed' }, { allow: 'GET' })
-        else sendJson(res, 200, { items: events.reviewInbox.list() }, { 'cache-control': 'no-store' })
+        else {
+          const limit = clampInt(url.searchParams.get('limit'), 50, 1, 500)
+          sendJson(res, 200, { items: events.reviewInbox.list(limit) }, { 'cache-control': 'no-store' })
+        }
+        return true
+      }
+
+      if (route === '/schedules/event-inbox/read') {
+        if (method !== 'PUT') {
+          sendJson(res, 405, { error: 'method_not_allowed' }, { allow: 'PUT' })
+          return true
+        }
+        const parsed = ReviewReadSchema.safeParse(await parseJsonBody(req))
+        if (!parsed.success) invalid(res, issuesOf(parsed.error))
+        else if (!events.reviewInbox.setRead(parsed.data)) sendJson(res, 404, { error: 'not_found', message: '收件记录已变更，请刷新。' })
+        else sendJson(res, 200, { ok: true }, { 'cache-control': 'no-store' })
         return true
       }
 
@@ -217,17 +242,20 @@ export function createSchedulerPlugin(scheduler: SchedulerService, opts: Schedul
         const triggerKind = args.triggerKind === 'cron' || args.triggerKind === 'interval' || args.triggerKind === 'once'
           ? args.triggerKind
           : (str(args.cronExpr) ? 'cron' : args.intervalSec ? 'interval' : 'once')
-        const actionKind = args.actionKind === 'dispatch_ticket' || args.actionKind === 'director_prompt' || args.actionKind === 'http_watch'
+        const actionKind = args.actionKind === 'dispatch_ticket' || args.actionKind === 'director_prompt' || args.actionKind === 'http_watch' || args.actionKind === 'browser_routine'
           ? args.actionKind
           : 'director_prompt'
         const rawCfg = typeof args.actionConfig === 'object' && args.actionConfig !== null && !Array.isArray(args.actionConfig)
           ? { ...(args.actionConfig as Record<string, unknown>) }
           : {}
-        // 允许直接平铺常用字段（prompt / url / projectId）降低 LLM 传参出错率
+        // 允许直接平铺常用字段（prompt / url / projectId / profileId / recordingId / allowBrowser）降低 LLM 传参出错率
         if (!rawCfg.prompt && str(args.prompt)) rawCfg.prompt = str(args.prompt)
         if (!rawCfg.url && str(args.url)) rawCfg.url = str(args.url)
         if (!rawCfg.projectId && str(args.projectId)) rawCfg.projectId = str(args.projectId)
-        if (actionKind === 'director_prompt') {
+        if (!rawCfg.profileId && str(args.profileId)) rawCfg.profileId = str(args.profileId)
+        if (!rawCfg.recordingId && str(args.recordingId)) rawCfg.recordingId = str(args.recordingId)
+        if (typeof args.allowBrowser === 'boolean') rawCfg.allowBrowser = args.allowBrowser
+        if (actionKind === 'director_prompt' || actionKind === 'browser_routine') {
           if (!rawCfg.channel) rawCfg.channel = ctx.channel
           if (!rawCfg.userId) rawCfg.userId = ctx.userId
         }
@@ -307,7 +335,7 @@ export function createSchedulerPlugin(scheduler: SchedulerService, opts: Schedul
       const lines: string[] = [
         '## 主动定时与巡检调度（已启用）',
         '- 查询动作（`platform_query`）：`schedules_list`、`schedule_detail({id})`',
-        '- 管理动作（`subsystem_action`）：`schedule_create({name,triggerKind:"cron"|"interval"|"once",cronExpr?,intervalSec?,runAt?,actionKind:"director_prompt"|"dispatch_ticket"|"http_watch",prompt?,url?,actionConfig?})`、`schedule_toggle({id,enabled})`、`schedule_update`、`schedule_run_now({id})`、`schedule_delete({id})`',
+        '- 管理动作（`subsystem_action`）：`schedule_create({name,triggerKind:"cron"|"interval"|"once",cronExpr?,intervalSec?,runAt?,actionKind:"director_prompt"|"dispatch_ticket"|"http_watch"|"browser_routine",prompt?,url?,profileId?,recordingId?,allowBrowser?,actionConfig?})`、`schedule_toggle({id,enabled})`、`schedule_update`、`schedule_run_now({id})`、`schedule_delete({id})`',
         '- 当主人说“每天/每周/每隔几小时帮我巡检/拉数据/检查某网站”时，直接调用 `schedule_create` 落盘，无需口头答应。',
       ]
       if (active.length > 0) {

@@ -13,7 +13,7 @@ export const ENGINE_META: Record<string, EngineMetaInfo> = {
   'claude-code': { label: 'Claude Code', short: 'Claude', color: '#E08B5B', hint: '复杂架构、多文件开发与深度推理' },
   codex: { label: 'Codex', short: 'Codex', color: '#34C782', hint: '快速定点修复、单测补全与代码审查' },
   agy: { label: 'Antigravity (AGY)', short: 'AGY', color: '#38BDF8', hint: 'Google Antigravity 代理引擎，支持深度规划与全权限执行' },
-  pi: { label: 'Pi 容器', short: 'Pi', color: '#6B9EFF', hint: '隔离容器沙箱，完整 MCP 与工具链' },
+  pi: { label: 'Pi（宿主机）', short: 'Pi', color: '#6B9EFF', hint: '宿主机原生 Pi，共用开发编译环境与完整 MCP' },
   opencode: { label: 'OpenCode', short: 'OpenCode', color: '#A78BFA', hint: '开源多模型 CLI 编程助手' },
   script: { label: '0 Token 脚本', short: '脚本', color: '#9B968D', hint: '零模型费用的确定性校验脚本' },
 }

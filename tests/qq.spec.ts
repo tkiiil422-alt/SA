@@ -1,8 +1,5 @@
 import { createServer } from 'node:http'
-import { mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { describe, expect, it } from 'vitest'
 import {
   buildQqChoicePayload,
   buildQqPendingActionPayload,
@@ -22,17 +19,6 @@ import {
   type QqWsLike,
 } from '../src/sources/qq.ts'
 import { sign as edSign, verify as edVerify } from 'node:crypto'
-
-const dirs: string[] = []
-function tempDir(prefix: string): string {
-  const dir = mkdtempSync(join(tmpdir(), prefix))
-  dirs.push(dir)
-  return dir
-}
-
-afterEach(() => {
-  while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true })
-})
 
 function baseQqConfig(patch: Partial<QqConfig> = {}): QqConfig {
   return {

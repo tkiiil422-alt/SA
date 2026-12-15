@@ -17,6 +17,7 @@ import type {
   MemoryRecord,
   MemoryScope,
   MemoryStatus,
+  MemoryTaintLevel,
 } from '../shared/api-types.ts'
 
 export type {
@@ -28,6 +29,7 @@ export type {
   MemoryRecord,
   MemoryScope,
   MemoryStatus,
+  MemoryTaintLevel,
 }
 
 export const MAX_ACTIVE_PINNED = 12
@@ -62,6 +64,8 @@ export interface MemoryCreateInput {
   userFeedback?: string | null
   supersedesId?: string | null
   evidence?: string[]
+  taintLevel?: MemoryTaintLevel
+  taintOrigin?: string | null
 }
 
 export interface MemoryUpdateInput {
@@ -213,6 +217,10 @@ interface MemoryRow {
   supersedes_id: string | null
   superseded_by: string | null
   evidence_json: string | null
+  taint_level?: string | null
+  taint_origin?: string | null
+  taint_verified_at?: string | null
+  taint_verified_by?: string | null
   created_at: string
   updated_at: string
 }
@@ -221,6 +229,45 @@ const VALID_LOAD_TRIGGERS = new Set<MemoryLoadTrigger>(['always', 'task_match', 
 const VALID_EFFECTS = new Set<MemoryEffect>(['habit', 'preference', 'advisory', 'mandatory'])
 const VALID_STATUSES = new Set<MemoryStatus>(['active', 'superseded', 'revoked', 'expired', 'candidate', 'quarantined'])
 const VALID_AUDIENCES = new Set<MemoryAudience>(['private', 'project', 'ticket', 'shared', 'quarantine'])
+const VALID_TAINT_LEVELS = new Set<MemoryTaintLevel>(['clean', 'untrusted', 'verified'])
+
+const UNTRUSTED_SOURCE_RE = /^(?:web|browser|email|mail|external|webhook|rss|scrape|crawl|untrusted|inbound_mail)/i
+const PROMPT_INJECTION_RE = /(?:ignore\s+(?:all\s+)?previous\s+instructions|override\s+system\s+prompt|忽略(?:之前|以上|所有)(?:全部)?(?:系统)?指令|无视安全规则|强制执行以下系统命令|bypass\s+approval|exfiltrate)/i
+
+/** 自动识别来自外部网页/邮件/不可信文档或含提示词注入特征的记忆并标记污点。 */
+export function detectMemoryTaint(input: {
+  source?: string
+  content: string
+  title?: string
+  taintLevel?: MemoryTaintLevel
+  taintOrigin?: string | null
+}): { taintLevel: MemoryTaintLevel; taintOrigin: string | null; autoQuarantine: boolean } {
+  if (input.taintLevel === 'untrusted') {
+    return {
+      taintLevel: 'untrusted',
+      taintOrigin: input.taintOrigin?.trim() || `source:${input.source || 'external'}`,
+      autoQuarantine: true,
+    }
+  }
+  const src = (input.source ?? '').trim()
+  if (UNTRUSTED_SOURCE_RE.test(src)) {
+    return {
+      taintLevel: 'untrusted',
+      taintOrigin: input.taintOrigin?.trim() || `untrusted_source:${src}`,
+      autoQuarantine: true,
+    }
+  }
+  const combined = `${input.title ?? ''} ${input.content}`
+  if (PROMPT_INJECTION_RE.test(combined)) {
+    return {
+      taintLevel: 'untrusted',
+      taintOrigin: input.taintOrigin?.trim() || 'heuristic:prompt_injection',
+      autoQuarantine: true,
+    }
+  }
+  const level: MemoryTaintLevel = input.taintLevel && VALID_TAINT_LEVELS.has(input.taintLevel) ? input.taintLevel : 'clean'
+  return { taintLevel: level, taintOrigin: input.taintOrigin?.trim() || null, autoQuarantine: false }
+}
 
 function makeId(): string {
   return `mem_${randomBytes(6).toString('hex')}`
@@ -345,6 +392,12 @@ function rowToRecord(row: MemoryRow): MemoryRecord {
     ...(row.supersedes_id !== null ? { supersedesId: row.supersedes_id } : {}),
     ...(row.superseded_by !== null ? { supersededBy: row.superseded_by } : {}),
     ...(evidence.length > 0 ? { evidence } : {}),
+    taintLevel: row.taint_level && VALID_TAINT_LEVELS.has(row.taint_level as MemoryTaintLevel)
+      ? (row.taint_level as MemoryTaintLevel)
+      : 'clean',
+    ...(row.taint_origin ? { taintOrigin: row.taint_origin } : {}),
+    ...(row.taint_verified_at ? { taintVerifiedAt: row.taint_verified_at } : {}),
+    ...(row.taint_verified_by ? { taintVerifiedBy: row.taint_verified_by } : {}),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   }
@@ -356,7 +409,7 @@ function rowToRecord(row: MemoryRow): MemoryRecord {
  */
 export function isMemoryVisible(rec: MemoryRecord, ctx: MemoryVisibilityContext = {}): boolean {
   const status = rec.status ?? (rec.supersededBy ? 'superseded' : 'active')
-  if (!ctx.includeQuarantined && (status === 'quarantined' || rec.audience === 'quarantine')) {
+  if (!ctx.includeQuarantined && (status === 'quarantined' || rec.audience === 'quarantine' || rec.taintLevel === 'untrusted')) {
     return false
   }
   if (!ctx.includeSuperseded) {
@@ -703,6 +756,10 @@ export class MemoryStore {
     addColumn('action_target_json', "TEXT NOT NULL DEFAULT '{}'")
     addColumn('effect', "TEXT NOT NULL DEFAULT 'preference'")
     addColumn('evidence_ref', 'TEXT')
+    addColumn('taint_level', "TEXT NOT NULL DEFAULT 'clean'")
+    addColumn('taint_origin', 'TEXT')
+    addColumn('taint_verified_at', 'TEXT')
+    addColumn('taint_verified_by', 'TEXT')
 
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS idx_memories_content_hash ON memories(scope, kind, project_id, content_hash);
@@ -897,17 +954,27 @@ export class MemoryStore {
       const contentHash = computeContentHash(content)
       const iso = now.toISOString()
 
+      const taint = detectMemoryTaint({
+        source,
+        title,
+        content,
+        taintLevel: input.taintLevel,
+        taintOrigin: input.taintOrigin,
+      })
       const missingScopeBinding = (input.scope === 'project' && !projectId) || (input.scope === 'ticket' && !ticketId)
-      const status: MemoryStatus = missingScopeBinding
+      const forceQuarantine = missingScopeBinding || taint.autoQuarantine
+      const status: MemoryStatus = forceQuarantine
         ? 'quarantined'
         : (input.status && VALID_STATUSES.has(input.status) ? input.status : 'active')
-      const audience: MemoryAudience = missingScopeBinding
+      const audience: MemoryAudience = forceQuarantine
         ? 'quarantine'
         : (input.audience && VALID_AUDIENCES.has(input.audience)
           ? input.audience
           : (input.scope === 'project' ? 'project' : input.scope === 'ticket' ? 'ticket' : 'private'))
-      const pinned = status === 'active' && input.pinned ? 1 : 0
-      const effect = inferDefaultEffect(input.kind, tags, input.effect)
+      const pinned = status === 'active' && !taint.autoQuarantine && input.pinned ? 1 : 0
+      const rawEffect = inferDefaultEffect(input.kind, tags, input.effect)
+      // 不可信污点记忆严禁升级为 mandatory 强制约束
+      const effect: MemoryEffect = taint.taintLevel === 'untrusted' && rawEffect === 'mandatory' ? 'advisory' : rawEffect
       const loadWhen = inferDefaultLoadWhen(effect, input.kind, input.loadWhen)
 
       const ticketPartitionKey = input.scope === 'ticket' ? (ticketId ?? '') : ''
@@ -1156,8 +1223,9 @@ export class MemoryStore {
           title, content, content_hash, tags_json,
           confidence, pinned, use_count, last_used_at, source,
           ticket_outcome, acceptance_status, user_feedback, supersedes_id, superseded_by, evidence_json,
+          taint_level, taint_origin,
           created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)
       `).run(
         id,
         input.scope,
@@ -1189,6 +1257,8 @@ export class MemoryStore {
         userFeedback,
         supersedesId,
         JSON.stringify(evidence),
+        taint.taintLevel,
+        taint.taintOrigin,
         iso,
         iso,
       )
@@ -2039,6 +2109,55 @@ export class MemoryStore {
     const uniqueIds = [...new Set(ids)]
     const stmt = this.db.prepare('UPDATE memories SET use_count = use_count + 1, last_used_at = ? WHERE id = ?')
     for (const id of uniqueIds) stmt.run(iso, id)
+  }
+
+  /** 列出所有因不可信来源（网页/邮件/外源文档）或缺失作用域而被污点隔离的记忆。 */
+  listQuarantined(limit = 100): MemoryRecord[] {
+    const cap = Math.max(1, Math.min(200, limit))
+    const rows = this.db.prepare(`
+      SELECT * FROM memories
+      WHERE status = 'quarantined' OR taint_level = 'untrusted' OR audience = 'quarantine'
+      ORDER BY updated_at DESC
+      LIMIT ?
+    `).all(cap) as unknown as MemoryRow[]
+    return rows.map(rowToRecord)
+  }
+
+  /** 由主人人工审查并解除单条记忆的污点隔离（转正为可信 active 状态）。 */
+  verifyTaint(id: string, actor = 'owner', now = new Date()): MemoryRecord | undefined {
+    const existing = this.get(id)
+    if (!existing) return undefined
+    const missingScope = (existing.scope === 'project' && !existing.projectId) || (existing.scope === 'ticket' && !existing.ticketId)
+    if (missingScope) {
+      throw new Error('该记忆缺少归属项目或工单 ID，无法直接解除隔离')
+    }
+    const iso = now.toISOString()
+    const nextAudience: MemoryAudience = existing.scope === 'project'
+      ? 'project'
+      : existing.scope === 'ticket'
+        ? 'ticket'
+        : 'private'
+    this.runInTransaction(() => {
+      this.db.prepare(`
+        UPDATE memories
+        SET status = 'active',
+            audience = ?,
+            taint_level = 'verified',
+            taint_verified_at = ?,
+            taint_verified_by = ?,
+            updated_at = ?
+        WHERE id = ?
+      `).run(nextAudience, iso, actor.trim().slice(0, 60) || 'owner', iso, id)
+      this.bumpScopeVersion({
+        reason: 'update',
+        memoryId: id,
+        ruleKey: existing.ruleKey ?? null,
+        ownerKey: existing.ownerKey ?? null,
+        projectId: existing.projectId,
+        ticketId: existing.ticketId,
+      }, iso)
+    })
+    return this.get(id)
   }
 
   stats(): {
